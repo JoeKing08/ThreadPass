@@ -511,37 +511,60 @@ export function packBudgetedEnvelope(
     );
   }
 
-  const manifestHash = sha256Hex(full);
   const utf8Bytes = Buffer.byteLength(full, 'utf8');
+  const { manifest_hash: manifestHash, parts } = splitMarkdownIntoEnvelopeParts(
+    envelopeId,
+    full,
+    budget.per_turn_input_limit,
+  );
 
-  if (full.length <= budget.per_turn_input_limit) {
+  return {
+    envelope_id: envelopeId,
+    full_markdown: full,
+    manifest_hash: manifestHash,
+    utf8_bytes: utf8Bytes,
+    estimated_tokens: finalEstimatedTokens,
+    parts,
+    folded_sections: folded,
+    deduplicated_sections: deduplicated,
+  };
+}
+
+/**
+ * Splits a markdown envelope into line- and fence-aware `Part i/N` chunks
+ * respecting `perTurnInputLimit`. Returns 1 unwrapped part when within limit.
+ */
+export function splitMarkdownIntoEnvelopeParts(
+  envelopeId: string,
+  fullMarkdown: string,
+  perTurnInputLimit: number = DEFAULT_HOST_BUDGET.per_turn_input_limit,
+): {
+  manifest_hash: string;
+  parts: PackedEnvelopeResult['parts'];
+} {
+  const manifestHash = sha256Hex(fullMarkdown);
+  if (fullMarkdown.length <= perTurnInputLimit) {
     return {
-      envelope_id: envelopeId,
-      full_markdown: full,
       manifest_hash: manifestHash,
-      utf8_bytes: utf8Bytes,
-      estimated_tokens: finalEstimatedTokens,
       parts: [
         {
           part_index: 1,
           total_parts: 1,
-          part_hash: sha256Hex(full),
-          text: full,
+          part_hash: manifestHash,
+          text: fullMarkdown,
         },
       ],
-      folded_sections: folded,
-      deduplicated_sections: deduplicated,
     };
   }
 
-  // Split into line-aware multi-part clipboard chunks respecting per_turn_input_limit
-  if (budget.per_turn_input_limit < headerReserve + 256) {
+  const headerReserve = 420;
+  if (perTurnInputLimit < headerReserve + 256) {
     throw new BudgetExceededError(
-      `per_turn_input_limit (${budget.per_turn_input_limit}) is too small to carry ThreadPass chunk headers (minimum ${headerReserve + 256}).`,
+      `per_turn_input_limit (${perTurnInputLimit}) is too small to carry ThreadPass chunk headers (minimum ${headerReserve + 256}).`,
     );
   }
-  const payloadMax = budget.per_turn_input_limit - headerReserve;
-  const rawChunks = splitIntoFenceAwareChunks(full, payloadMax);
+  const payloadMax = perTurnInputLimit - headerReserve;
+  const rawChunks = splitIntoFenceAwareChunks(fullMarkdown, payloadMax);
   const totalParts = rawChunks.length;
   const parts = rawChunks.map((chunk, idx) => {
     const partIndex = idx + 1;
@@ -565,13 +588,7 @@ export function packBudgetedEnvelope(
   });
 
   return {
-    envelope_id: envelopeId,
-    full_markdown: full,
     manifest_hash: manifestHash,
-    utf8_bytes: utf8Bytes,
-    estimated_tokens: finalEstimatedTokens,
     parts,
-    folded_sections: folded,
-    deduplicated_sections: deduplicated,
   };
 }

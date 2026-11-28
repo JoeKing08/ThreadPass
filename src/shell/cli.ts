@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { sha256Hex } from '../core/canonical.js';
+import { DEFAULT_HOST_BUDGET, type HostBudgetSpec } from './budget.js';
 import { ThreadPassService, type TranscriptInputOptions } from './service.js';
 import { normalizeConfirmationText } from './trust.js';
 import { startThreadPassWeb } from './web.js';
@@ -18,6 +19,7 @@ const BOOLEAN_FLAGS = new Set([
   'authorize',
   'foreign-canonical',
   'attachment',
+  'attachment-parts',
   'require-disaster-redundant',
   'disaster-verified',
   'act-as-main',
@@ -156,27 +158,36 @@ function readTranscriptOptions(
   };
 }
 
+function readBudgetOption(flags: Record<string, string | boolean>): HostBudgetSpec | undefined {
+  const limit = intFlag(flags, 'limit', 700);
+  if (limit === undefined) return undefined;
+  return {
+    ...DEFAULT_HOST_BUDGET,
+    per_turn_input_limit: limit,
+  };
+}
+
 function printHelp(): void {
   console.log(`ThreadPass CLI (thp) — Pure Node.js local-offline kernel & prompt shell
 
 Usage:
-  thp init --project <id> [--thread <id>] [--main <stream>] [--workspace <dir>] [--summary <text>] [--authorize] [--host-session-id <id>] [--transcript-file <path>] [--cloud-host <provider>] [--upload-transcript <path>]
+  thp init --project <id> [--thread <id>] [--main <stream>] [--workspace <dir>] [--summary <text>] [--authorize] [--host-session-id <id>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--upload-transcript <path>]
   thp status --project <id> --thread <id>
   thp prompt adopt-extract [--source <label>]
   thp prompt checkpoint --project <id> --thread <id> [--stream <id>]
-  thp adopt --project <id> --thread <id> --source <label> (--file <path>... | --text <str>) [--authorize] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
-  thp reconcile pack --project <id> --thread <id> [--sources s1,s2,...] [--goal <text>] [--workspace <dir>] [--attachment]
-  thp reconcile commit --project <id> --thread <id> [--pack <envelope_id>] [--sources s1,s2,...] (--file <path>... | --text <str>) [--authorize] [--confirm-topics <t1,t2>] [--workspace <dir>] [--transcript-file <path>] [--upload-transcript <path>]
-  thp handoff pack --project <id> --thread <id> [--stream <id>] [--goal <text>] [--workspace <dir>] [--attachment]
-  thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--upload-transcript <path>]
-  thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--act-as-main] [--transcript-file <path>] [--machine <host>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
+  thp adopt --project <id> --thread <id> --source <label> (--file <path>... | --text <str>) [--authorize] [--foreign-canonical] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
+  thp reconcile pack --project <id> --thread <id> [--sources s1,s2,...] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
+  thp reconcile commit --project <id> --thread <id> [--pack <envelope_id>] [--sources s1,s2,...] (--file <path>... | --text <str>) [--authorize] [--confirm-topics <t1,t2>] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
+  thp handoff pack --project <id> --thread <id> [--stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
+  thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
+  thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--disaster-verified] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate]
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>]
   thp mailbox send --project <id> --thread <id> --from <stream> --to <stream> --text <msg> [--authorize]
   thp peek --project <id> --thread <id> --stream <id>
   thp fsck --project <id> --thread <id> [--rebuild]
   thp gc --project <id> --thread <id> [--grace-ms <ms>]
-  thp device show | pin --project <id> --device <id> --pubkey <b64> | revoke --project <id> --device <id>
+  thp device show | pin --project <id> --device <id> --pubkey <b64> [--thread <id>] | revoke --project <id> --device <id> | retire --project <id> --device <id>
   thp web [--project <id>] [--thread <id>] [--idle-ms <ms>]
 `);
 }
@@ -258,7 +269,9 @@ async function main(): Promise<void> {
       sourceStreamIds: sourcesCsv ? sourcesCsv.split(',').filter(Boolean) : undefined,
       mainGoal: strFlag(flags, 'goal'),
       workspaceDir: strFlag(flags, 'workspace'),
+      budget: readBudgetOption(flags),
       writeAttachment: flags.attachment === true,
+      writePartAttachments: flags['attachment-parts'] === true,
     });
     console.log(JSON.stringify(out, null, 2));
     return;
@@ -294,7 +307,9 @@ async function main(): Promise<void> {
       streamId: strFlag(flags, 'stream'),
       goalOverride: strFlag(flags, 'goal'),
       workspaceDir: strFlag(flags, 'workspace'),
+      budget: readBudgetOption(flags),
       writeAttachment: flags.attachment === true,
+      writePartAttachments: flags['attachment-parts'] === true,
     });
     console.log(JSON.stringify(out, null, 2));
     return;
@@ -335,6 +350,9 @@ async function main(): Promise<void> {
       taskBrief,
       confirmationProof: proof,
       workspaceDir: strFlag(flags, 'workspace'),
+      budget: readBudgetOption(flags),
+      writeAttachment: flags.attachment === true,
+      writePartAttachments: flags['attachment-parts'] === true,
       requireDisasterRedundant: flags['require-disaster-redundant'] === true,
       disasterVerified: flags['disaster-verified'] === true,
       actAsMain: flags['act-as-main'] === true,

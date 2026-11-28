@@ -52,7 +52,12 @@ import {
   type FsckReport,
   type StagedBlobInput,
 } from '../profile/local-offline/txn-engine.js';
-import { type HostBudgetSpec, type PackedEnvelopeResult } from './budget.js';
+import {
+  DEFAULT_HOST_BUDGET,
+  splitMarkdownIntoEnvelopeParts,
+  type HostBudgetSpec,
+  type PackedEnvelopeResult,
+} from './budget.js';
 import {
   buildEventsFromAdoptedPackage,
   normalizeHostSessionId,
@@ -1038,9 +1043,65 @@ export class ThreadPassService {
   }
 
   /**
+   * Writes full and/or split per-part `.md` attachments under the thread's `bundlesDir`,
+   * enforcing outbound redaction and exclusive file ACLs.
+   */
+  private writeEnvelopeAttachments(params: {
+    projectId: string;
+    threadId: string;
+    baseName: string;
+    fullMarkdown: string;
+    parts: readonly { part_index: number; total_parts: number; text: string }[];
+    writeAttachment?: boolean;
+    writePartAttachments?: boolean;
+  }): { attachment_path?: string; part_attachment_paths?: string[] } {
+    if (!params.writeAttachment && !params.writePartAttachments) {
+      return {};
+    }
+    if (!/^[A-Za-z0-9._-]+$/.test(params.baseName) || params.baseName.includes('..')) {
+      throw new Error(`Invalid attachment baseName: ${params.baseName}`);
+    }
+    const layout = this.engine.getLayout(params.projectId, params.threadId);
+    fs.mkdirSync(layout.bundlesDir, { recursive: true });
+    ensureExclusiveAcl(layout.bundlesDir, 'dir');
+
+    let attachmentPath: string | undefined;
+    if (params.writeAttachment) {
+      assertOutboundEgressSafe(this.engine.redactor, params.fullMarkdown);
+      attachmentPath = path.join(layout.bundlesDir, `${params.baseName}.md`);
+      fs.writeFileSync(attachmentPath, params.fullMarkdown, 'utf8');
+      ensureExclusiveAcl(attachmentPath, 'file');
+    }
+
+    let partAttachmentPaths: string[] | undefined;
+    if (params.writePartAttachments) {
+      const totalParts = params.parts[0]?.total_parts ?? params.parts.length;
+      const padWidth = Math.max(2, String(totalParts).length);
+      partAttachmentPaths = [];
+      for (const part of params.parts) {
+        assertOutboundEgressSafe(this.engine.redactor, part.text);
+        const pIdx = String(part.part_index).padStart(padWidth, '0');
+        const pTot = String(part.total_parts).padStart(padWidth, '0');
+        const partPath = path.join(
+          layout.bundlesDir,
+          `${params.baseName}.part${pIdx}of${pTot}.md`,
+        );
+        fs.writeFileSync(partPath, part.text, 'utf8');
+        ensureExclusiveAcl(partPath, 'file');
+        partAttachmentPaths.push(partPath);
+      }
+    }
+
+    return {
+      ...(attachmentPath ? { attachment_path: attachmentPath } : {}),
+      ...(partAttachmentPaths ? { part_attachment_paths: partAttachmentPaths } : {}),
+    };
+  }
+
+  /**
    * Builds an explicit multi-source Reconciliation Prompt envelope (e.g. merging 7 adopted AIs into Main),
    * deduplicating shared blocks, enforcing budget ceilings, running the Outbound Egress Gate,
-   * and optionally exporting `.md` attachments.
+   * and optionally exporting full and/or split `.md` attachments.
    */
   packReconcile(params: {
     projectId: string;
@@ -1050,11 +1111,13 @@ export class ThreadPassService {
     workspaceDir?: string;
     budget?: HostBudgetSpec;
     writeAttachment?: boolean;
+    writePartAttachments?: boolean;
   }): PackedEnvelopeResult & {
     pack_manifest: ReconcilePackManifest;
     common_ancestors: string[];
     source_anchors: Array<{ stream_id: string; anchor_id: string }>;
     attachment_path?: string;
+    part_attachment_paths?: string[];
   } {
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
     let threadRow: ReturnType<typeof store.getThread>;
@@ -1189,15 +1252,15 @@ export class ThreadPassService {
     );
     ensureExclusiveAcl(finalPackPath, 'file');
 
-    let attachmentPath: string | undefined;
-    if (params.writeAttachment) {
-      fs.mkdirSync(layout.bundlesDir, { recursive: true });
-      attachmentPath = path.join(
-        layout.bundlesDir,
-        `reconcile.${packed.envelope_id}.md`,
-      );
-      fs.writeFileSync(attachmentPath, packed.full_markdown, 'utf8');
-    }
+    const att = this.writeEnvelopeAttachments({
+      projectId: params.projectId,
+      threadId: params.threadId,
+      baseName: `reconcile.${packed.envelope_id}`,
+      fullMarkdown: packed.full_markdown,
+      parts: packed.parts,
+      writeAttachment: params.writeAttachment,
+      writePartAttachments: params.writePartAttachments,
+    });
 
     return {
       ...packed,
@@ -1207,7 +1270,7 @@ export class ThreadPassService {
         stream_id: s.streamId,
         anchor_id: s.anchor.anchor_id,
       })),
-      attachment_path: attachmentPath,
+      ...att,
     };
   }
 
@@ -1637,11 +1700,13 @@ export class ThreadPassService {
     workspaceDir?: string;
     budget?: HostBudgetSpec;
     writeAttachment?: boolean;
+    writePartAttachments?: boolean;
   }): PackedEnvelopeResult & {
     stream_id: string;
     anchor_id: string;
     offered_batch_id?: string;
     attachment_path?: string;
+    part_attachment_paths?: string[];
   } {
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
     let targetStreamId: string;
@@ -1806,23 +1871,22 @@ export class ThreadPassService {
 
     assertOutboundEgressSafe(this.engine.redactor, packed.full_markdown);
 
-    let attachmentPath: string | undefined;
-    if (params.writeAttachment) {
-      const layout = this.engine.getLayout(params.projectId, params.threadId);
-      fs.mkdirSync(layout.bundlesDir, { recursive: true });
-      attachmentPath = path.join(
-        layout.bundlesDir,
-        `${targetStreamId}.${headAnchor.anchor_id}.md`,
-      );
-      fs.writeFileSync(attachmentPath, packed.full_markdown, 'utf8');
-    }
+    const att = this.writeEnvelopeAttachments({
+      projectId: params.projectId,
+      threadId: params.threadId,
+      baseName: `${targetStreamId}.${headAnchor.anchor_id}`,
+      fullMarkdown: packed.full_markdown,
+      parts: packed.parts,
+      writeAttachment: params.writeAttachment,
+      writePartAttachments: params.writePartAttachments,
+    });
 
     return {
       ...packed,
       stream_id: targetStreamId,
       anchor_id: headAnchor.anchor_id,
       offered_batch_id: offeredBatch?.batch_id,
-      attachment_path: attachmentPath,
+      ...att,
     };
   }
 
@@ -2077,6 +2141,9 @@ export class ThreadPassService {
     disasterVerified?: boolean;
     actAsMain?: boolean;
     hostSessionId?: string;
+    budget?: HostBudgetSpec;
+    writeAttachment?: boolean;
+    writePartAttachments?: boolean;
   } & TranscriptInputOptions): {
     dispatch_id: string;
     worker_stream_id: string;
@@ -2086,6 +2153,9 @@ export class ThreadPassService {
     durability_state: 'local_committed' | 'disaster_redundant';
     release_gated: boolean;
     worker_prompt?: string;
+    worker_prompt_parts?: PackedEnvelopeResult['parts'];
+    attachment_path?: string;
+    part_attachment_paths?: string[];
     warnings?: string[];
   } {
     assertSafeIdentifier('project_id', params.projectId);
@@ -2344,6 +2414,9 @@ export class ThreadPassService {
       Boolean(params.requireDisasterRedundant) && !params.disasterVerified;
 
     let workerPrompt: string | undefined;
+    let workerPromptParts: PackedEnvelopeResult['parts'] | undefined;
+    let attachmentPath: string | undefined;
+    let partAttachmentPaths: string[] | undefined;
     if (!releaseGated) {
       // Strictly separate feed surface from global archive capsule snapshot,
       // while including recent fenced events from the origin checkpoint so scoped workers have real context.
@@ -2429,6 +2502,20 @@ export class ThreadPassService {
         : '';
       workerPrompt = `${roleHeader}\n\n## Scoped Parent Context\n\n${scopedCtx}${locatorBlock}\n\n## Scope & Working Boundaries\n- ${capsule.permission_boundary.join('\n- ')}\n\n## Expected Artifacts\n- ${capsule.expected_artifacts.join('\n- ')}\n\n## Return Format Reminder\n${returnReminder}`;
       assertOutboundEgressSafe(this.engine.redactor, workerPrompt);
+      const forkLimit = params.budget?.per_turn_input_limit ?? DEFAULT_HOST_BUDGET.per_turn_input_limit;
+      const forkChunked = splitMarkdownIntoEnvelopeParts(dispatchId, workerPrompt, forkLimit);
+      workerPromptParts = forkChunked.parts;
+      const att = this.writeEnvelopeAttachments({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        baseName: `${workerStreamId}.${workerAnchorId}.fork`,
+        fullMarkdown: workerPrompt,
+        parts: forkChunked.parts,
+        writeAttachment: params.writeAttachment,
+        writePartAttachments: params.writePartAttachments,
+      });
+      attachmentPath = att.attachment_path;
+      partAttachmentPaths = att.part_attachment_paths;
     }
 
     return {
@@ -2440,6 +2527,9 @@ export class ThreadPassService {
       durability_state: durabilityState,
       release_gated: releaseGated,
       worker_prompt: workerPrompt,
+      ...(workerPromptParts ? { worker_prompt_parts: workerPromptParts } : {}),
+      ...(attachmentPath ? { attachment_path: attachmentPath } : {}),
+      ...(partAttachmentPaths ? { part_attachment_paths: partAttachmentPaths } : {}),
       ...(forkWarning ? { warnings: [forkWarning] } : {}),
     };
   }

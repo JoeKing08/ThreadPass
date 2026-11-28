@@ -110,6 +110,8 @@ function renderHtmlPage(
   .alert.err { background: #450a0a; border-color: #ef4444; color: #fecaca; }
   .alert.ok { background: #052e16; border-color: #22c55e; color: #bbf7d0; }
   .file-label { font-size: 12px; color: var(--acc); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+  details.adv { margin-top: 8px; background: #0b1220; border: 1px solid #334155; border-radius: 6px; padding: 6px 10px; }
+  details.adv > summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; }
 </style>
 </head>
 <body>
@@ -126,16 +128,36 @@ function renderHtmlPage(
   <datalist id="streamIdsList"></datalist>
   <div id="uiAlert" class="alert" role="status"></div>
 
-  <div class="bar row">
-    <div style="flex:1; min-width:150px;"><label>Project ID</label><input id="projectId" type="text" /></div>
-    <div style="flex:1; min-width:150px;"><label>Thread ID</label><input id="threadId" type="text" /></div>
-    <div style="flex:2; min-width:200px;"><label>Main 初始化目标（可选 Summary）</label><input id="initSummary" type="text" placeholder="Initialize ThreadPass Main coordination stream." /></div>
-    <div style="align-self:flex-end; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
-        <input id="initConfirm" type="checkbox" /> 确认目标并授权
-      </label>
-      <button onclick="runUiAction('adoptOut', initThread)">新建 / 初始化 Main</button>
+  <div class="bar">
+    <div class="row">
+      <div style="flex:1; min-width:150px;"><label>Project ID</label><input id="projectId" type="text" /></div>
+      <div style="flex:1; min-width:150px;"><label>Thread ID</label><input id="threadId" type="text" /></div>
+      <div style="flex:2; min-width:200px;"><label>Main 初始化目标（可选 Summary）</label><input id="initSummary" type="text" placeholder="Initialize ThreadPass Main coordination stream." /></div>
+      <div style="align-self:flex-end; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+          <input id="initConfirm" type="checkbox" /> 确认目标并授权
+        </label>
+        <button onclick="runUiAction('adoptOut', initThread)">新建 / 初始化 Main</button>
+      </div>
     </div>
+    <details class="adv">
+      <summary>高级初始化参数（Main Stream / Workspace / 定位符）</summary>
+      <div class="row" style="margin-top:8px;">
+        <div style="flex:1; min-width:140px;"><label>Main Stream ID（可选）</label><input id="initMainStream" type="text" placeholder="strm_main" /></div>
+        <div style="flex:1; min-width:180px;"><label>Workspace 目录（可选）</label><input id="initWorkspace" type="text" placeholder="例如 C:\\Projects\\ThreadPass" /></div>
+        <div style="flex:2; min-width:200px;"><label>本地会话文件路径（可选）</label><input id="initTranscriptPath" type="text" placeholder="例如 C:\\Users\\...\\transcript_full.jsonl" /></div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <div style="flex:1; min-width:130px;"><label>云端宿主（可选）</label><input id="initCloudHost" type="text" placeholder="如 grok_bot" /></div>
+        <div style="flex:1; min-width:130px;"><label>Host Session ID（可选）</label><input id="initHostSess" type="text" placeholder="可选会话 ID" /></div>
+        <div style="flex:1; min-width:130px;"><label>Hostname（可选）</label><input id="initMachine" type="text" placeholder="可选主机名" /></div>
+        <div style="flex:1; min-width:140px;"><label>Machine Fingerprint（可选）</label><input id="initMachineFp" type="text" placeholder="mach_xxx" /></div>
+        <div style="flex:1; min-width:160px;"><label>Remote URI（可选）</label><input id="initRemoteUri" type="text" placeholder="可选远程 URI" /></div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <label class="file-label">可选：上传初始原始会话副本（自动脱敏）<input id="initUploadFile" type="file" accept=".md,.txt,.json,.jsonl,text/plain,text/markdown" /></label>
+      </div>
+    </details>
   </div>
 
   <div class="tabs">
@@ -159,11 +181,25 @@ function renderHtmlPage(
     <div class="row" style="margin-top:8px; justify-content:space-between;">
       <label class="file-label">可选：上传 Web 端原始会话文件备份（脱敏存入本地 blob）<input id="adoptUploadFile" type="file" accept=".md,.txt,.json,.jsonl,text/plain,text/markdown" /></label>
     </div>
+    <details class="adv">
+      <summary>高级参数（Workspace / 机器标记 / 远端 URI / Foreign Canonical）</summary>
+      <div class="row" style="margin-top:8px;">
+        <div style="flex:1; min-width:180px;"><label>Workspace 目录（可选）</label><input id="adoptWorkspace" type="text" placeholder="例如 C:\\Projects\\ThreadPass" /></div>
+        <div style="flex:1; min-width:130px;"><label>Hostname（可选）</label><input id="adoptMachine" type="text" placeholder="可选主机名" /></div>
+        <div style="flex:1; min-width:140px;"><label>Machine Fingerprint（可选）</label><input id="adoptMachineFp" type="text" placeholder="mach_xxx" /></div>
+        <div style="flex:1; min-width:160px;"><label>Remote URI（可选）</label><input id="adoptRemoteUri" type="text" placeholder="可选远程 URI" /></div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+          <input id="adoptForeignCanonical" type="checkbox" /> 允许导入外来 ThreadPass Canonical 信封 (--foreign-canonical)
+        </label>
+      </div>
+    </details>
     <div class="row" style="justify-content:space-between; margin-top:10px;">
-      <label style="margin:0;">粘贴源 AI 回复或原始对话全文（支持按顺序粘贴/追加多段分片 JSON，自动脱敏 + 防重复收编反查，支持拖放 .md/.txt）</label>
+      <label style="margin:0;">粘贴源 AI 回复或原始对话全文（支持按顺序粘贴/多选拖放或追加多份分片 .md/.txt，自动脱敏 + 防重复收编反查）</label>
       <div class="row" style="gap:10px;">
-        <label class="file-label">选择文件导入<input type="file" accept=".md,.txt,.json,text/plain,text/markdown" style="display:none;" onchange="loadFileInto('adoptText', this)" /></label>
-        <label class="file-label">+ 追加分片文件<input type="file" accept=".md,.txt,.json,text/plain,text/markdown" style="display:none;" onchange="appendFileInto('adoptText', this)" /></label>
+        <label class="file-label">选择文件导入(可多选)<input type="file" multiple accept=".md,.txt,.json,.jsonl,text/plain,text/markdown" style="display:none;" onchange="loadFileInto('adoptText', this)" /></label>
+        <label class="file-label">+ 追加分片文件(可多选)<input type="file" multiple accept=".md,.txt,.json,.jsonl,text/plain,text/markdown" style="display:none;" onchange="appendFileInto('adoptText', this)" /></label>
       </div>
     </div>
     <textarea id="adoptText" placeholder="在此粘贴、拖放或追加外部 AI 输出的单段/多段 JSON 交接块或原始聊天记录..."></textarea>
@@ -179,19 +215,28 @@ function renderHtmlPage(
   <section id="panel-reconcile" class="card panel">
     <h3>显式多源合并（选择要纳入 Main 的会话流）</h3>
     <div id="streamsChecklist" class="streams-grid"></div>
-    <label>Main 综合目标</label>
-    <input id="recGoal" type="text" value="Synthesize all selected streams into unified ThreadPass Main engineering plan." />
-    <div class="row" style="margin-top:8px;">
+    <div class="row">
+      <div style="flex:2; min-width:200px;"><label>Main 综合目标</label><input id="recGoal" type="text" value="Synthesize all selected streams into unified ThreadPass Main engineering plan." /></div>
+      <div style="flex:1; min-width:180px;"><label>工作区目录（可选）</label><input id="recWorkspace" type="text" placeholder="例如 C:\\Projects\\ThreadPass" /></div>
+    </div>
+    <div class="row" style="margin-top:8px; gap:12px;">
       <label>单次粘贴上限 (chars)：<input id="recLimit" type="text" value="24000" style="width:90px;display:inline;" /></label>
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+        <input id="recWriteAtt" type="checkbox" /> 落盘完整 .md
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+        <input id="recWriteParts" type="checkbox" /> 落盘分片 .md
+      </label>
       <button onclick="runUiAction('recOut', packReconcile)">生成 Reconcile 合并信封 & 分片</button>
-      <button class="sec" onclick="downloadLatestMd()">导出 .md 附件</button>
+      <button class="sec" onclick="downloadBundleFull('reconcile')">导出完整 .md</button>
+      <button class="sec" onclick="downloadBundleParts('reconcile')">导出全部分片 .md</button>
     </div>
     <div id="recParts"></div>
     <div class="row" style="justify-content:space-between; margin-top:12px;">
-      <label style="margin:0;">粘贴合并 AI 返回的 ReconciliationReceipt（支持多段分片 JSON 或纯文本总结，支持拖放文件）</label>
+      <label style="margin:0;">粘贴合并 AI 返回的 ReconciliationReceipt（支持多选/拖放多份分片 .md 或纯文本总结）</label>
       <div class="row" style="gap:10px;">
-        <label class="file-label">选择文件导入<input type="file" accept=".md,.txt,.json,text/plain,text/markdown" style="display:none;" onchange="loadFileInto('recReceipt', this)" /></label>
-        <label class="file-label">+ 追加分片文件<input type="file" accept=".md,.txt,.json,text/plain,text/markdown" style="display:none;" onchange="appendFileInto('recReceipt', this)" /></label>
+        <label class="file-label">选择文件导入(可多选)<input type="file" multiple accept=".md,.txt,.json,.jsonl,text/plain,text/markdown" style="display:none;" onchange="loadFileInto('recReceipt', this)" /></label>
+        <label class="file-label">+ 追加分片文件(可多选)<input type="file" multiple accept=".md,.txt,.json,.jsonl,text/plain,text/markdown" style="display:none;" onchange="appendFileInto('recReceipt', this)" /></label>
       </div>
     </div>
     <textarea id="recReceipt" placeholder="粘贴、拖放或追加单段/多段 JSON ReconciliationReceipt 或总结文本"></textarea>
@@ -202,6 +247,16 @@ function renderHtmlPage(
     <div class="row" style="margin-top:8px;">
       <label class="file-label">可选：上传合并 AI 原始会话副本（自动脱敏）<input id="recUploadFile" type="file" accept=".md,.txt,.json,.jsonl,text/plain,text/markdown" /></label>
     </div>
+    <details class="adv">
+      <summary>高级参数（Workspace / Host Session / 机器标记 / 远端 URI）</summary>
+      <div class="row" style="margin-top:8px;">
+        <div style="flex:1; min-width:170px;"><label>Workspace 目录（可选）</label><input id="recCommitWorkspace" type="text" placeholder="默认复用上方或留空" /></div>
+        <div style="flex:1; min-width:130px;"><label>Host Session ID（可选）</label><input id="recHostSess" type="text" placeholder="可选会话 ID" /></div>
+        <div style="flex:1; min-width:130px;"><label>Hostname（可选）</label><input id="recMachine" type="text" placeholder="可选主机名" /></div>
+        <div style="flex:1; min-width:140px;"><label>Machine Fingerprint（可选）</label><input id="recMachineFp" type="text" placeholder="mach_xxx" /></div>
+        <div style="flex:1; min-width:160px;"><label>Remote URI（可选）</label><input id="recRemoteUri" type="text" placeholder="可选远程 URI" /></div>
+      </div>
+    </details>
     <div class="row" style="margin-top:8px;">
       <div style="flex:1; min-width:220px;"><label>Bound Reconcile Pack ID（生成信封时自动填入，防止来源漂移）</label><input id="recPackId" type="text" placeholder="env_xxx" /></div>
       <div style="flex:1; min-width:220px;"><label>仅确认指定冲突主题（可选，逗号分隔；留空且勾选确认则确认全部）</label><input id="recConfirmTopics" type="text" placeholder="Topic A, Topic B" /></div>
@@ -224,10 +279,10 @@ function renderHtmlPage(
       <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('hoOut', () => copyCheckpointPrompt(this))">复制已纳管流备份 Prompt</button></div>
     </div>
     <div class="row" style="justify-content:space-between; margin-top:8px;">
-      <label style="margin:0;">粘贴 AI 返回的检查点 JSON（支持多段分片 JSON 或这段新对话原文，支持拖放文件）</label>
+      <label style="margin:0;">粘贴 AI 返回的检查点 JSON（支持多选/拖放多份分片 .md 或对话原文）</label>
       <div class="row" style="gap:10px;">
-        <label class="file-label">选择文件导入<input type="file" accept=".md,.txt,.json,text/plain,text/markdown" style="display:none;" onchange="loadFileInto('ckptText', this)" /></label>
-        <label class="file-label">+ 追加分片文件<input type="file" accept=".md,.txt,.json,text/plain,text/markdown" style="display:none;" onchange="appendFileInto('ckptText', this)" /></label>
+        <label class="file-label">选择文件导入(可多选)<input type="file" multiple accept=".md,.txt,.json,.jsonl,text/plain,text/markdown" style="display:none;" onchange="loadFileInto('ckptText', this)" /></label>
+        <label class="file-label">+ 追加分片文件(可多选)<input type="file" multiple accept=".md,.txt,.json,.jsonl,text/plain,text/markdown" style="display:none;" onchange="appendFileInto('ckptText', this)" /></label>
       </div>
     </div>
     <textarea id="ckptText" placeholder="粘贴、拖放或追加单段/多段检查点 JSON 或新阶段对话原文..."></textarea>
@@ -238,6 +293,17 @@ function renderHtmlPage(
     <div class="row" style="margin-top:8px;">
       <label class="file-label">可选：上传该阶段原始会话副本（自动脱敏）<input id="ckptUploadFile" type="file" accept=".md,.txt,.json,.jsonl,text/plain,text/markdown" /></label>
     </div>
+    <details class="adv">
+      <summary>高级参数（信箱回执 ACK / Host Session / 机器标记 / 远端 URI）</summary>
+      <div class="row" style="margin-top:8px;">
+        <div style="flex:1; min-width:140px;"><label>Ack Batch ID（可选）</label><input id="ckptAckBatch" type="text" placeholder="batch_xxx" /></div>
+        <div style="flex:1; min-width:160px;"><label>Ack Message IDs（逗号分隔，可选）</label><input id="ckptAckMsgs" type="text" placeholder="msg_1,msg_2" /></div>
+        <div style="flex:1; min-width:130px;"><label>Host Session ID（可选）</label><input id="ckptHostSess" type="text" placeholder="可选会话 ID" /></div>
+        <div style="flex:1; min-width:130px;"><label>Hostname（可选）</label><input id="ckptMachine" type="text" placeholder="可选主机名" /></div>
+        <div style="flex:1; min-width:140px;"><label>Machine Fingerprint（可选）</label><input id="ckptMachineFp" type="text" placeholder="mach_xxx" /></div>
+        <div style="flex:1; min-width:160px;"><label>Remote URI（可选）</label><input id="ckptRemoteUri" type="text" placeholder="可选远程 URI" /></div>
+      </div>
+    </details>
     <div class="row" style="margin-top:8px;">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="ckptConfirm" type="checkbox" /> 我已审阅原文并签发哈希绑定授权凭证
@@ -248,10 +314,21 @@ function renderHtmlPage(
     <hr style="border-color:#334155;margin:16px 0;" />
     <h3>B. 跨宿主续聊 (Handoff Pack)</h3>
     <div class="row">
-      <div style="flex:1;"><label>Target Stream ID（留空默认 Main）</label><input id="hoStream" type="text" list="streamIdsList" /></div>
+      <div style="flex:1; min-width:160px;"><label>Target Stream ID（留空默认 Main）</label><input id="hoStream" type="text" list="streamIdsList" /></div>
+      <div style="flex:2; min-width:180px;"><label>本轮目标覆盖 Goal（可选）</label><input id="hoGoal" type="text" placeholder="可选：覆盖默认 anchor summary 目标" /></div>
+      <div style="flex:1; min-width:160px;"><label>工作区目录（可选）</label><input id="hoWorkspace" type="text" placeholder="例如 C:\\Projects\\ThreadPass" /></div>
       <div style="width:130px;"><label>单次上限 (chars)</label><input id="hoLimit" type="text" value="24000" /></div>
-      <div style="align-self:flex-end;"><button onclick="runUiAction('hoOut', packHandoff)">打包续聊 Handoff</button></div>
-      <div style="align-self:flex-end;"><button class="sec" onclick="downloadLatestMd()">导出 .md 附件</button></div>
+    </div>
+    <div class="row" style="margin-top:8px; gap:12px;">
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+        <input id="hoWriteAtt" type="checkbox" /> 落盘完整 .md
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+        <input id="hoWriteParts" type="checkbox" /> 落盘分片 .md
+      </label>
+      <button onclick="runUiAction('hoOut', packHandoff)">打包续聊 Handoff</button>
+      <button class="sec" onclick="downloadBundleFull('handoff')">导出完整 .md</button>
+      <button class="sec" onclick="downloadBundleParts('handoff')">导出全部分片 .md</button>
     </div>
     <div id="hoParts"></div>
 
@@ -264,8 +341,11 @@ function renderHtmlPage(
       <div style="flex:1;"><label>独立工作区 / worktree 目录（可选）</label><input id="forkWs" type="text" /></div>
     </div>
     <div class="row" style="margin-top:8px;">
-      <div style="flex:1;"><label>派生子流任务描述 (Fork Task Brief)</label><input id="forkTask" type="text" placeholder="Implement sub-module X" /></div>
+      <div style="flex:2; min-width:220px;"><label>派生子流任务描述 (Fork Task Brief)</label><input id="forkTask" type="text" placeholder="Implement sub-module X" /></div>
+      <div style="width:130px;"><label>单次上限 (chars)</label><input id="forkLimit" type="text" value="24000" /></div>
       <div style="align-self:flex-end;"><button onclick="runUiAction('hoOut', doFork)">原子派发 Fork</button></div>
+      <div style="align-self:flex-end;"><button class="sec" onclick="downloadBundleFull('fork')">导出完整 .md</button></div>
+      <div style="align-self:flex-end;"><button class="sec" onclick="downloadBundleParts('fork')">导出全部分片 .md</button></div>
     </div>
     <div class="row" style="margin-top:6px; gap:16px;">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
@@ -274,11 +354,37 @@ function renderHtmlPage(
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="forkActAsMain" type="checkbox" /> 以 Main 协调权威直接从子流分叉 (actAsMain)
       </label>
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+        <input id="forkWriteAtt" type="checkbox" /> 落盘完整 .md
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+        <input id="forkWriteParts" type="checkbox" /> 落盘分片 .md
+      </label>
     </div>
     <div class="row" style="margin-top:8px;">
       <div style="flex:2; min-width:200px;"><label>子流原生会话路径（可选）</label><input id="forkTranscriptPath" type="text" placeholder="可选本地日志路径" /></div>
       <div style="flex:1; min-width:140px;"><label>子流云端宿主（可选）</label><input id="forkCloudHost" type="text" placeholder="如 devin_cloud" /></div>
     </div>
+    <details class="adv">
+      <summary>高级参数（灾备门禁 / Host Session / 机器标记 / 远端 URI / 上传副本）</summary>
+      <div class="row" style="margin-top:8px; gap:16px;">
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+          <input id="forkRequireDisaster" type="checkbox" /> 要求独立灾备确认 (requireDisasterRedundant)
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+          <input id="forkDisasterVerified" type="checkbox" /> 已核验独立灾备 (disasterVerified)
+        </label>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <div style="flex:1; min-width:130px;"><label>Host Session ID（可选）</label><input id="forkHostSess" type="text" placeholder="可选会话 ID" /></div>
+        <div style="flex:1; min-width:130px;"><label>Hostname（可选）</label><input id="forkMachine" type="text" placeholder="可选主机名" /></div>
+        <div style="flex:1; min-width:140px;"><label>Machine Fingerprint（可选）</label><input id="forkMachineFp" type="text" placeholder="mach_xxx" /></div>
+        <div style="flex:1; min-width:160px;"><label>Remote URI（可选）</label><input id="forkRemoteUri" type="text" placeholder="可选远程 URI" /></div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <label class="file-label">可选：上传子流原始会话副本（自动脱敏）<input id="forkUploadFile" type="file" accept=".md,.txt,.json,.jsonl,text/plain,text/markdown" /></label>
+      </div>
+    </details>
     <div id="forkPromptBox"></div>
 
     <hr style="border-color:#334155;margin:16px 0;" />
@@ -365,7 +471,7 @@ function renderHtmlPage(
 const TOKEN = ${safeToken};
 document.getElementById('projectId').value = ${safeProj} || 'threadpass-bootstrap';
 document.getElementById('threadId').value = ${safeThr} || '';
-let latestMarkdown = '';
+const latestBundles = { reconcile: null, handoff: null, fork: null };
 let latestStreams = [];
 
 function showAlert(msg, kind) {
@@ -402,6 +508,53 @@ async function copyTextWithFeedback(text, btn) {
   }
 }
 
+function padPartNum(n, total) {
+  const w = Math.max(2, String(total || 1).length);
+  return String(n).padStart(w, '0');
+}
+
+function downloadMarkdownFile(filename, text) {
+  const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadBundleFull(kind) {
+  const b = latestBundles[kind];
+  if (!b || !b.fullMarkdown) {
+    showAlert('暂无可导出的信封，请先生成 Reconcile / Handoff / Fork 包。', 'err');
+    return;
+  }
+  downloadMarkdownFile((b.baseName || 'threadpass-bundle') + '.md', b.fullMarkdown);
+}
+
+function downloadBundleParts(kind) {
+  const b = latestBundles[kind];
+  if (!b || !b.parts || b.parts.length === 0) {
+    showAlert('暂无可导出的分片，请先生成 Reconcile / Handoff / Fork 包。', 'err');
+    return;
+  }
+  const base = b.baseName || 'threadpass-bundle';
+  b.parts.forEach((p, idx) => {
+    const fname = base + '.part' + padPartNum(p.part_index, p.total_parts) + 'of' + padPartNum(p.total_parts, p.total_parts) + '.md';
+    setTimeout(() => downloadMarkdownFile(fname, p.text), idx * 120);
+  });
+  showAlert('已触发下载 ' + b.parts.length + ' 份分片 .md 文件', 'ok');
+}
+
+function sortAndReadFiles(fileList) {
+  const files = Array.from(fileList || []).sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+  );
+  return Promise.all(files.map(f => f.text())).then(texts => texts.join('\\n\\n'));
+}
+
 function wireDropAndFile(textareaId) {
   const ta = document.getElementById(textareaId);
   if (!ta) return;
@@ -413,23 +566,26 @@ function wireDropAndFile(textareaId) {
   ta.addEventListener('drop', async (e) => {
     e.preventDefault();
     ta.classList.remove('drag-over');
-    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (file) ta.value = await file.text();
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (files && files.length > 0) {
+      ta.value = await sortAndReadFiles(files);
+    }
   });
 }
 
 async function loadFileInto(textareaId, inputEl) {
-  const file = inputEl && inputEl.files && inputEl.files[0];
-  if (file) {
-    document.getElementById(textareaId).value = await file.text();
+  const files = inputEl && inputEl.files;
+  if (files && files.length > 0) {
+    document.getElementById(textareaId).value = await sortAndReadFiles(files);
+    inputEl.value = '';
   }
 }
 
 async function appendFileInto(textareaId, inputEl) {
-  const file = inputEl && inputEl.files && inputEl.files[0];
-  if (!file) return;
+  const files = inputEl && inputEl.files;
+  if (!files || files.length === 0) return;
   const ta = document.getElementById(textareaId);
-  const next = await file.text();
+  const next = await sortAndReadFiles(files);
   ta.value = ta.value.trim() ? (ta.value.trimEnd() + '\\n\\n' + next) : next;
   inputEl.value = '';
 }
@@ -460,16 +616,40 @@ function getIds() {
   };
 }
 
+function valOrUndef(id) {
+  const el = document.getElementById(id);
+  const v = el ? String(el.value || '').trim() : '';
+  return v || undefined;
+}
+
 async function initThread() {
   const { projectId, threadId } = getIds();
-  const summary = document.getElementById('initSummary').value.trim() || undefined;
+  const summary = valOrUndef('initSummary');
+  const mainStreamId = valOrUndef('initMainStream');
+  const workspaceDir = valOrUndef('initWorkspace');
+  const transcriptFilePath = valOrUndef('initTranscriptPath');
+  const cloudProvider = valOrUndef('initCloudHost');
+  const hostSessionId = valOrUndef('initHostSess');
+  const machineHostname = valOrUndef('initMachine');
+  const machineFingerprint = valOrUndef('initMachineFp');
+  const remoteUri = valOrUndef('initRemoteUri');
+  const upload = await readOptionalUpload('initUploadFile');
   const confirmInit = document.getElementById('initConfirm').checked;
   const summaryText = summary || 'Initialize ThreadPass Main coordination stream.';
   const authFields = confirmInit ? await prepareWebAuthChallenge(summaryText) : {};
   const res = await api('/api/init', {
     projectId,
-    threadId: threadId || undefined,
+    threadId,
+    mainStreamId,
     summary,
+    workspaceDir,
+    transcriptFilePath,
+    cloudProvider,
+    hostSessionId,
+    machineHostname,
+    machineFingerprint,
+    remoteUri,
+    ...upload,
     ...authFields
   });
   document.getElementById('threadId').value = res.thread_id;
@@ -544,35 +724,53 @@ async function prepareWebAuthChallenge(rawText) {
 async function doAdopt() {
   const { projectId, threadId } = getIds();
   const rawText = document.getElementById('adoptText').value;
-  const sourceLabel = document.getElementById('adoptSource').value.trim();
+  const sourceLabel = valOrUndef('adoptSource') || 'external_ai_1';
   const confirm = document.getElementById('adoptConfirm').checked;
   const authFields = confirm ? await prepareWebAuthChallenge(rawText) : {};
-  const transcriptFilePath = document.getElementById('adoptTranscriptPath').value.trim() || undefined;
-  const cloudProvider = document.getElementById('adoptCloudHost').value.trim() || undefined;
-  const hostSessionId = document.getElementById('adoptHostSess').value.trim() || undefined;
+  const workspaceDir = valOrUndef('adoptWorkspace');
+  const transcriptFilePath = valOrUndef('adoptTranscriptPath');
+  const cloudProvider = valOrUndef('adoptCloudHost');
+  const hostSessionId = valOrUndef('adoptHostSess');
+  const machineHostname = valOrUndef('adoptMachine');
+  const machineFingerprint = valOrUndef('adoptMachineFp');
+  const remoteUri = valOrUndef('adoptRemoteUri');
+  const allowForeignCanonical = Boolean(document.getElementById('adoptForeignCanonical').checked);
   const upload = await readOptionalUpload('adoptUploadFile');
   const res = await api('/api/adopt', {
-    projectId, threadId, sourceLabel, rawText, ...authFields,
-    transcriptFilePath, cloudProvider, hostSessionId, ...upload
+    projectId, threadId, sourceLabel, rawText, allowForeignCanonical, workspaceDir, ...authFields,
+    transcriptFilePath, cloudProvider, hostSessionId, machineHostname, machineFingerprint, remoteUri, ...upload
   });
   document.getElementById('adoptOut').textContent = JSON.stringify(res, null, 2);
   showAlert('已收编流 ' + res.stream_id + ' (trust=' + res.trust_tier + ')', 'ok');
   await refreshStatus();
 }
 
-function renderParts(containerId, parts) {
+function renderParts(containerId, parts, baseName) {
   const el = document.getElementById(containerId);
   el.textContent = '';
+  const safeBase = baseName || 'threadpass-bundle';
   for (const p of parts) {
     const d = document.createElement('div');
     d.className = 'part-box';
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.style.marginBottom = '6px';
     const btn = document.createElement('button');
     btn.className = 'sec';
     btn.textContent = '一键复制 Part ' + p.part_index + '/' + p.total_parts;
     btn.onclick = () => copyTextWithFeedback(p.text, btn);
+    const dlBtn = document.createElement('button');
+    dlBtn.className = 'sec';
+    dlBtn.textContent = '导出 Part ' + p.part_index + '/' + p.total_parts + ' .md';
+    dlBtn.onclick = () => downloadMarkdownFile(
+      safeBase + '.part' + padPartNum(p.part_index, p.total_parts) + 'of' + padPartNum(p.total_parts, p.total_parts) + '.md',
+      p.text
+    );
     const pre = document.createElement('pre');
     pre.textContent = p.text;
-    d.appendChild(btn);
+    row.appendChild(btn);
+    row.appendChild(dlBtn);
+    d.appendChild(row);
     d.appendChild(pre);
     el.appendChild(d);
   }
@@ -582,58 +780,58 @@ async function packReconcile() {
   const { projectId, threadId } = getIds();
   const selected = Array.from(document.querySelectorAll('.rec-src:checked')).map(c => c.value);
   const perTurnLimit = Number(document.getElementById('recLimit').value) || 24000;
+  const workspaceDir = valOrUndef('recWorkspace');
+  const writeAttachment = Boolean(document.getElementById('recWriteAtt').checked);
+  const writePartAttachments = Boolean(document.getElementById('recWriteParts').checked);
   const res = await api('/api/reconcile/pack', {
     projectId,
     threadId,
     sourceStreamIds: selected,
     mainGoal: document.getElementById('recGoal').value,
-    perTurnLimit
+    workspaceDir,
+    perTurnLimit,
+    writeAttachment,
+    writePartAttachments
   });
-  latestMarkdown = res.full_markdown;
+  const baseName = 'reconcile.' + (res.envelope_id || 'bundle');
+  latestBundles.reconcile = { baseName, fullMarkdown: res.full_markdown, parts: res.parts || [] };
   document.getElementById('recPackId').value = res.envelope_id || '';
-  renderParts('recParts', res.parts);
+  renderParts('recParts', res.parts || [], baseName);
   document.getElementById('recOut').textContent = JSON.stringify({
     envelope_id: res.envelope_id,
     manifest_hash: res.manifest_hash,
     parts: res.parts.length,
     estimated_tokens: res.estimated_tokens,
     deduplicated_sections: res.deduplicated_sections,
-    folded_sections: res.folded_sections
+    folded_sections: res.folded_sections,
+    attachment_path: res.attachment_path,
+    part_attachment_paths: res.part_attachment_paths
   }, null, 2);
-}
-
-function downloadLatestMd() {
-  if (!latestMarkdown) {
-    showAlert('暂无可导出的信封，请先生成 Reconcile 或 Handoff 包。', 'err');
-    return;
-  }
-  const blob = new Blob([latestMarkdown], { type: 'text/markdown;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'threadpass-bundle.md';
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function commitReconcile() {
   const { projectId, threadId } = getIds();
   const selected = Array.from(document.querySelectorAll('.rec-src:checked')).map(c => c.value);
   const receiptRawText = document.getElementById('recReceipt').value;
-  const packEnvelopeId = document.getElementById('recPackId').value.trim() || undefined;
+  const packEnvelopeId = valOrUndef('recPackId');
   const confirmTopicsRaw = document.getElementById('recConfirmTopics').value.trim();
   const confirmedConflictTopics = confirmTopicsRaw
     ? confirmTopicsRaw.split(',').map(s => s.trim()).filter(Boolean)
     : undefined;
   const confirmAuthorize = document.getElementById('recConfirm').checked;
   const authFields = confirmAuthorize ? await prepareWebAuthChallenge(receiptRawText) : {};
-  const transcriptFilePath = document.getElementById('recTranscriptPath').value.trim() || undefined;
-  const cloudProvider = document.getElementById('recCloudHost').value.trim() || undefined;
+  const workspaceDir = valOrUndef('recCommitWorkspace') || valOrUndef('recWorkspace');
+  const transcriptFilePath = valOrUndef('recTranscriptPath');
+  const cloudProvider = valOrUndef('recCloudHost');
+  const hostSessionId = valOrUndef('recHostSess');
+  const machineHostname = valOrUndef('recMachine');
+  const machineFingerprint = valOrUndef('recMachineFp');
+  const remoteUri = valOrUndef('recRemoteUri');
   const upload = await readOptionalUpload('recUploadFile');
   const res = await api('/api/reconcile/commit', {
     projectId, threadId, sourceStreamIds: selected, receiptRawText, packEnvelopeId,
-    confirmedConflictTopics, ...authFields,
-    transcriptFilePath, cloudProvider, ...upload
+    confirmedConflictTopics, workspaceDir, ...authFields,
+    transcriptFilePath, cloudProvider, hostSessionId, machineHostname, machineFingerprint, remoteUri, ...upload
   });
   document.getElementById('recOut').textContent = JSON.stringify(res, null, 2);
   showAlert('已合并提交到 Main (anchor=' + res.anchor_id + ')', 'ok');
@@ -642,9 +840,13 @@ async function commitReconcile() {
 
 async function copyCheckpointPrompt(btn) {
   const { projectId, threadId } = getIds();
-  const streamId = document.getElementById('ckptStream').value.trim() || undefined;
+  const streamId = valOrUndef('ckptStream');
   const res = await api('/api/prompt/checkpoint', { projectId, threadId, streamId });
   document.getElementById('ckptBaseAnchor').value = res.anchor_id || '';
+  if (res.pending_batch_id) {
+    document.getElementById('ckptAckBatch').value = res.pending_batch_id;
+    document.getElementById('ckptAckMsgs').value = (res.pending_message_ids || []).join(',');
+  }
   await copyTextWithFeedback(res.prompt, btn);
   document.getElementById('hoOut').textContent = res.prompt;
 }
@@ -657,16 +859,24 @@ async function doIngest() {
     streamId = st.thread && st.thread.main_stream_id;
   }
   const rawText = document.getElementById('ckptText').value;
-  const expectedBaseAnchorId = document.getElementById('ckptBaseAnchor').value.trim() || undefined;
-  const workspaceDir = document.getElementById('ckptWorkspace').value.trim() || undefined;
+  const expectedBaseAnchorId = valOrUndef('ckptBaseAnchor');
+  const workspaceDir = valOrUndef('ckptWorkspace');
+  const ackBatchId = valOrUndef('ckptAckBatch');
+  const ackMsgsRaw = valOrUndef('ckptAckMsgs');
+  const ackMessageIds = ackMsgsRaw ? ackMsgsRaw.split(',').map(s => s.trim()).filter(Boolean) : undefined;
   const confirmAuthorize = document.getElementById('ckptConfirm').checked;
   const authFields = confirmAuthorize ? await prepareWebAuthChallenge(rawText) : {};
-  const transcriptFilePath = document.getElementById('ckptTranscriptPath').value.trim() || undefined;
-  const cloudProvider = document.getElementById('ckptCloudHost').value.trim() || undefined;
+  const transcriptFilePath = valOrUndef('ckptTranscriptPath');
+  const cloudProvider = valOrUndef('ckptCloudHost');
+  const hostSessionId = valOrUndef('ckptHostSess');
+  const machineHostname = valOrUndef('ckptMachine');
+  const machineFingerprint = valOrUndef('ckptMachineFp');
+  const remoteUri = valOrUndef('ckptRemoteUri');
   const upload = await readOptionalUpload('ckptUploadFile');
   const res = await api('/api/ingest', {
-    projectId, threadId, streamId, rawText, expectedBaseAnchorId, workspaceDir, ...authFields,
-    transcriptFilePath, cloudProvider, ...upload
+    projectId, threadId, streamId, rawText, expectedBaseAnchorId, workspaceDir,
+    ackBatchId, ackMessageIds, ...authFields,
+    transcriptFilePath, cloudProvider, hostSessionId, machineHostname, machineFingerprint, remoteUri, ...upload
   });
   document.getElementById('hoOut').textContent = JSON.stringify(res, null, 2);
   showAlert('已提交检查点存档到流 ' + streamId, 'ok');
@@ -675,39 +885,67 @@ async function doIngest() {
 
 async function packHandoff() {
   const { projectId, threadId } = getIds();
-  const streamId = document.getElementById('hoStream').value.trim() || undefined;
+  const streamId = valOrUndef('hoStream');
+  const goalOverride = valOrUndef('hoGoal');
+  const workspaceDir = valOrUndef('hoWorkspace');
   const perTurnLimit = Number(document.getElementById('hoLimit').value) || 24000;
-  const res = await api('/api/handoff/pack', { projectId, threadId, streamId, perTurnLimit });
-  latestMarkdown = res.full_markdown;
-  renderParts('hoParts', res.parts);
+  const writeAttachment = Boolean(document.getElementById('hoWriteAtt').checked);
+  const writePartAttachments = Boolean(document.getElementById('hoWriteParts').checked);
+  const res = await api('/api/handoff/pack', {
+    projectId, threadId, streamId, goalOverride, workspaceDir, perTurnLimit, writeAttachment, writePartAttachments
+  });
+  const baseName = (res.stream_id || 'handoff') + '.' + (res.anchor_id || 'head');
+  latestBundles.handoff = { baseName, fullMarkdown: res.full_markdown, parts: res.parts || [] };
+  renderParts('hoParts', res.parts || [], baseName);
   document.getElementById('hoOut').textContent = JSON.stringify({
     stream_id: res.stream_id,
     anchor_id: res.anchor_id,
     offered_batch_id: res.offered_batch_id,
-    parts: res.parts.length
+    parts: res.parts.length,
+    attachment_path: res.attachment_path,
+    part_attachment_paths: res.part_attachment_paths
   }, null, 2);
 }
 
 async function doFork() {
   const { projectId, threadId } = getIds();
-  const originStreamId = document.getElementById('forkOrigin').value.trim() || undefined;
-  const sourceAnchorId = document.getElementById('forkSourceAnchor').value.trim() || undefined;
-  const workerStreamId = document.getElementById('forkWorker').value.trim() || undefined;
-  const workspaceDir = document.getElementById('forkWs').value.trim() || undefined;
+  const originStreamId = valOrUndef('forkOrigin');
+  const sourceAnchorId = valOrUndef('forkSourceAnchor');
+  const workerStreamId = valOrUndef('forkWorker');
+  const workspaceDir = valOrUndef('forkWs');
   const taskBrief = document.getElementById('forkTask').value;
+  const perTurnLimit = Number(document.getElementById('forkLimit').value) || 24000;
   const confirmFork = document.getElementById('forkConfirm').checked;
   const actAsMain = document.getElementById('forkActAsMain').checked;
+  const writeAttachment = Boolean(document.getElementById('forkWriteAtt').checked);
+  const writePartAttachments = Boolean(document.getElementById('forkWriteParts').checked);
+  const requireDisasterRedundant = Boolean(document.getElementById('forkRequireDisaster').checked);
+  const disasterVerified = Boolean(document.getElementById('forkDisasterVerified').checked);
   const authFields = confirmFork ? await prepareWebAuthChallenge(taskBrief.trim() || 'Execute scoped subtask') : {};
-  const transcriptFilePath = document.getElementById('forkTranscriptPath').value.trim() || undefined;
-  const cloudProvider = document.getElementById('forkCloudHost').value.trim() || undefined;
+  const transcriptFilePath = valOrUndef('forkTranscriptPath');
+  const cloudProvider = valOrUndef('forkCloudHost');
+  const hostSessionId = valOrUndef('forkHostSess');
+  const machineHostname = valOrUndef('forkMachine');
+  const machineFingerprint = valOrUndef('forkMachineFp');
+  const remoteUri = valOrUndef('forkRemoteUri');
+  const upload = await readOptionalUpload('forkUploadFile');
   const res = await api('/api/fork', {
-    projectId, threadId, originStreamId, sourceAnchorId, workerStreamId, workspaceDir, taskBrief, actAsMain, ...authFields,
-    transcriptFilePath, cloudProvider
+    projectId, threadId, originStreamId, sourceAnchorId, workerStreamId, workspaceDir, taskBrief,
+    perTurnLimit, writeAttachment, writePartAttachments,
+    requireDisasterRedundant, disasterVerified, actAsMain, ...authFields,
+    transcriptFilePath, cloudProvider, hostSessionId, machineHostname, machineFingerprint, remoteUri, ...upload
   });
   const box = document.getElementById('forkPromptBox');
   box.textContent = '';
-  if (res.worker_prompt) {
-    renderParts('forkPromptBox', [{ part_index: 1, total_parts: 1, text: res.worker_prompt }]);
+  const baseName = (res.worker_stream_id || 'fork') + '.' + (res.worker_anchor_id || 'head') + '.fork';
+  const forkParts = (res.worker_prompt_parts && res.worker_prompt_parts.length > 0)
+    ? res.worker_prompt_parts
+    : (res.worker_prompt ? [{ part_index: 1, total_parts: 1, text: res.worker_prompt }] : []);
+  latestBundles.fork = res.worker_prompt
+    ? { baseName, fullMarkdown: res.worker_prompt, parts: forkParts }
+    : null;
+  if (forkParts.length > 0) {
+    renderParts('forkPromptBox', forkParts, baseName);
   }
   document.getElementById('hoOut').textContent = JSON.stringify({
     dispatch_id: res.dispatch_id,
@@ -715,7 +953,10 @@ async function doFork() {
     worker_anchor_id: res.worker_anchor_id,
     trust_tier: res.trust_tier,
     durability_state: res.durability_state,
-    release_gated: res.release_gated
+    release_gated: res.release_gated,
+    parts: forkParts.length,
+    attachment_path: res.attachment_path,
+    part_attachment_paths: res.part_attachment_paths
   }, null, 2);
   showAlert('已派生子流 ' + res.worker_stream_id, 'ok');
   await refreshStatus();
@@ -883,6 +1124,37 @@ export async function startThreadPassWeb(
     return undefined;
   };
 
+  const trimStr = (val: unknown): string | undefined =>
+    typeof val === 'string' && val.trim() ? val.trim() : undefined;
+
+  const readWebTranscriptOptions = (body: Record<string, unknown>) => ({
+    transcriptFilePath: trimStr(body.transcriptFilePath),
+    machineHostname: trimStr(body.machineHostname),
+    machineFingerprint: trimStr(body.machineFingerprint),
+    cloudProvider: trimStr(body.cloudProvider),
+    remoteUri: trimStr(body.remoteUri),
+    hostSessionId: trimStr(body.hostSessionId),
+    uploadedTranscriptText:
+      typeof body.uploadedTranscriptText === 'string' ? body.uploadedTranscriptText : undefined,
+    uploadedTranscriptFilename: trimStr(body.uploadedTranscriptFilename),
+  });
+
+  const parseWebBudget = (body: Record<string, unknown>) => {
+    let perTurn = 24000;
+    if (body.perTurnLimit !== undefined) {
+      if (typeof body.perTurnLimit !== 'number' || !Number.isFinite(body.perTurnLimit) || body.perTurnLimit < 700) {
+        throw new Error('perTurnLimit must be a number >= 700');
+      }
+      perTurn = body.perTurnLimit;
+    }
+    return {
+      effective_context_budget: 120000,
+      per_turn_input_limit: perTurn,
+      budget_confidence: 'heuristic' as const,
+      supports_attachments: true,
+    };
+  };
+
   const isAllowedOriginOrHost = (req: http.IncomingMessage): boolean => {
     const allowedHosts = new Set([
       `127.0.0.1:${serverPort}`,
@@ -945,51 +1217,20 @@ export async function startThreadPassWeb(
         const svc = options.service;
 
         if (reqUrl.pathname === '/api/init') {
-          const summary =
-            typeof body.summary === 'string' && body.summary.trim() ? body.summary.trim() : undefined;
+          const summary = trimStr(body.summary);
           const summaryText = summary ?? 'Initialize ThreadPass Main coordination stream.';
           const proof = consumeWebChallengeProof(svc, body, summaryText);
           sendJson(
             res,
             200,
             svc.initThread({
-              projectId:
-                typeof body.projectId === 'string' && body.projectId.trim()
-                  ? body.projectId.trim()
-                  : 'threadpass-bootstrap',
-              threadId: typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim() : undefined,
+              projectId: trimStr(body.projectId) ?? 'threadpass-bootstrap',
+              threadId: trimStr(body.threadId),
+              mainStreamId: trimStr(body.mainStreamId),
               summary,
               confirmationProof: proof,
-              workspaceDir:
-                typeof body.workspaceDir === 'string' && body.workspaceDir.trim()
-                  ? body.workspaceDir.trim()
-                  : undefined,
-              transcriptFilePath:
-                typeof body.transcriptFilePath === 'string' && body.transcriptFilePath.trim()
-                  ? body.transcriptFilePath.trim()
-                  : undefined,
-              machineHostname:
-                typeof body.machineHostname === 'string' && body.machineHostname.trim()
-                  ? body.machineHostname.trim()
-                  : undefined,
-              cloudProvider:
-                typeof body.cloudProvider === 'string' && body.cloudProvider.trim()
-                  ? body.cloudProvider.trim()
-                  : undefined,
-              remoteUri:
-                typeof body.remoteUri === 'string' && body.remoteUri.trim()
-                  ? body.remoteUri.trim()
-                  : undefined,
-              hostSessionId:
-                typeof body.hostSessionId === 'string' && body.hostSessionId.trim()
-                  ? body.hostSessionId.trim()
-                  : undefined,
-              uploadedTranscriptText:
-                typeof body.uploadedTranscriptText === 'string' ? body.uploadedTranscriptText : undefined,
-              uploadedTranscriptFilename:
-                typeof body.uploadedTranscriptFilename === 'string' && body.uploadedTranscriptFilename.trim()
-                  ? body.uploadedTranscriptFilename.trim()
-                  : undefined,
+              workspaceDir: trimStr(body.workspaceDir),
+              ...readWebTranscriptOptions(body),
             }),
           );
           return;
@@ -1068,45 +1309,14 @@ export async function startThreadPassWeb(
               threadId: reqBodyStr(body, 'threadId'),
               streamId: reqBodyStr(body, 'streamId'),
               rawText,
-              expectedBaseAnchorId:
-                typeof body.expectedBaseAnchorId === 'string' && body.expectedBaseAnchorId.trim()
-                  ? body.expectedBaseAnchorId.trim()
-                  : undefined,
+              expectedBaseAnchorId: trimStr(body.expectedBaseAnchorId),
               confirmationProof: proof,
-              ackBatchId: typeof body.ackBatchId === 'string' && body.ackBatchId.trim() ? body.ackBatchId.trim() : undefined,
+              ackBatchId: trimStr(body.ackBatchId),
               ackMessageIds: Array.isArray(body.ackMessageIds)
                 ? body.ackMessageIds.map(String)
                 : undefined,
-              workspaceDir:
-                typeof body.workspaceDir === 'string' && body.workspaceDir.trim()
-                  ? body.workspaceDir.trim()
-                  : undefined,
-              transcriptFilePath:
-                typeof body.transcriptFilePath === 'string' && body.transcriptFilePath.trim()
-                  ? body.transcriptFilePath.trim()
-                  : undefined,
-              machineHostname:
-                typeof body.machineHostname === 'string' && body.machineHostname.trim()
-                  ? body.machineHostname.trim()
-                  : undefined,
-              cloudProvider:
-                typeof body.cloudProvider === 'string' && body.cloudProvider.trim()
-                  ? body.cloudProvider.trim()
-                  : undefined,
-              remoteUri:
-                typeof body.remoteUri === 'string' && body.remoteUri.trim()
-                  ? body.remoteUri.trim()
-                  : undefined,
-              hostSessionId:
-                typeof body.hostSessionId === 'string' && body.hostSessionId.trim()
-                  ? body.hostSessionId.trim()
-                  : undefined,
-              uploadedTranscriptText:
-                typeof body.uploadedTranscriptText === 'string' ? body.uploadedTranscriptText : undefined,
-              uploadedTranscriptFilename:
-                typeof body.uploadedTranscriptFilename === 'string' && body.uploadedTranscriptFilename.trim()
-                  ? body.uploadedTranscriptFilename.trim()
-                  : undefined,
+              workspaceDir: trimStr(body.workspaceDir),
+              ...readWebTranscriptOptions(body),
             }),
           );
           return;
@@ -1137,51 +1347,17 @@ export async function startThreadPassWeb(
             svc.adoptExternal({
               projectId: reqBodyStr(body, 'projectId'),
               threadId: reqBodyStr(body, 'threadId'),
-              sourceLabel:
-                typeof body.sourceLabel === 'string' && body.sourceLabel.trim()
-                  ? body.sourceLabel.trim()
-                  : 'web_adopt',
+              sourceLabel: trimStr(body.sourceLabel) ?? 'web_adopt',
               rawText,
               confirmationProof: proof,
               allowForeignCanonical: Boolean(body.allowForeignCanonical),
-              transcriptFilePath:
-                typeof body.transcriptFilePath === 'string' && body.transcriptFilePath.trim()
-                  ? body.transcriptFilePath.trim()
-                  : undefined,
-              machineHostname:
-                typeof body.machineHostname === 'string' && body.machineHostname.trim()
-                  ? body.machineHostname.trim()
-                  : undefined,
-              cloudProvider:
-                typeof body.cloudProvider === 'string' && body.cloudProvider.trim()
-                  ? body.cloudProvider.trim()
-                  : undefined,
-              remoteUri:
-                typeof body.remoteUri === 'string' && body.remoteUri.trim()
-                  ? body.remoteUri.trim()
-                  : undefined,
-              hostSessionId:
-                typeof body.hostSessionId === 'string' && body.hostSessionId.trim()
-                  ? body.hostSessionId.trim()
-                  : undefined,
-              uploadedTranscriptText:
-                typeof body.uploadedTranscriptText === 'string' ? body.uploadedTranscriptText : undefined,
-              uploadedTranscriptFilename:
-                typeof body.uploadedTranscriptFilename === 'string' && body.uploadedTranscriptFilename.trim()
-                  ? body.uploadedTranscriptFilename.trim()
-                  : undefined,
+              workspaceDir: trimStr(body.workspaceDir),
+              ...readWebTranscriptOptions(body),
             }),
           );
           return;
         }
         if (reqUrl.pathname === '/api/reconcile/pack') {
-          let perTurn = 24000;
-          if (body.perTurnLimit !== undefined) {
-            if (typeof body.perTurnLimit !== 'number' || !Number.isFinite(body.perTurnLimit) || body.perTurnLimit < 700) {
-              throw new Error('perTurnLimit must be a number >= 700');
-            }
-            perTurn = body.perTurnLimit;
-          }
           sendJson(
             res,
             200,
@@ -1191,13 +1367,11 @@ export async function startThreadPassWeb(
               sourceStreamIds: Array.isArray(body.sourceStreamIds)
                 ? body.sourceStreamIds.map(String)
                 : undefined,
-              mainGoal: typeof body.mainGoal === 'string' && body.mainGoal.trim() ? body.mainGoal.trim() : undefined,
-              budget: {
-                effective_context_budget: 120000,
-                per_turn_input_limit: perTurn,
-                budget_confidence: 'heuristic',
-                supports_attachments: true,
-              },
+              mainGoal: trimStr(body.mainGoal),
+              workspaceDir: trimStr(body.workspaceDir),
+              budget: parseWebBudget(body),
+              writeAttachment: Boolean(body.writeAttachment),
+              writePartAttachments: Boolean(body.writePartAttachments),
             }),
           );
           return;
@@ -1215,72 +1389,38 @@ export async function startThreadPassWeb(
                 ? body.sourceStreamIds.map(String)
                 : [],
               receiptRawText,
-              packEnvelopeId:
-                typeof body.packEnvelopeId === 'string' && body.packEnvelopeId.trim()
-                  ? body.packEnvelopeId.trim()
-                  : undefined,
+              packEnvelopeId: trimStr(body.packEnvelopeId),
               confirmedConflictTopics: Array.isArray(body.confirmedConflictTopics)
                 ? body.confirmedConflictTopics.map(String)
                 : undefined,
               confirmAllConflicts:
                 typeof body.confirmAllConflicts === 'boolean' ? body.confirmAllConflicts : undefined,
               confirmationProof: proof,
-              transcriptFilePath:
-                typeof body.transcriptFilePath === 'string' && body.transcriptFilePath.trim()
-                  ? body.transcriptFilePath.trim()
-                  : undefined,
-              machineHostname:
-                typeof body.machineHostname === 'string' && body.machineHostname.trim()
-                  ? body.machineHostname.trim()
-                  : undefined,
-              cloudProvider:
-                typeof body.cloudProvider === 'string' && body.cloudProvider.trim()
-                  ? body.cloudProvider.trim()
-                  : undefined,
-              remoteUri:
-                typeof body.remoteUri === 'string' && body.remoteUri.trim()
-                  ? body.remoteUri.trim()
-                  : undefined,
-              uploadedTranscriptText:
-                typeof body.uploadedTranscriptText === 'string' ? body.uploadedTranscriptText : undefined,
-              uploadedTranscriptFilename:
-                typeof body.uploadedTranscriptFilename === 'string' && body.uploadedTranscriptFilename.trim()
-                  ? body.uploadedTranscriptFilename.trim()
-                  : undefined,
+              workspaceDir: trimStr(body.workspaceDir),
+              ...readWebTranscriptOptions(body),
             }),
           );
           return;
         }
         if (reqUrl.pathname === '/api/handoff/pack') {
-          let perTurn = 24000;
-          if (body.perTurnLimit !== undefined) {
-            if (typeof body.perTurnLimit !== 'number' || !Number.isFinite(body.perTurnLimit) || body.perTurnLimit < 700) {
-              throw new Error('perTurnLimit must be a number >= 700');
-            }
-            perTurn = body.perTurnLimit;
-          }
           sendJson(
             res,
             200,
             svc.packHandoff({
               projectId: reqBodyStr(body, 'projectId'),
               threadId: reqBodyStr(body, 'threadId'),
-              streamId: typeof body.streamId === 'string' && body.streamId.trim() ? body.streamId.trim() : undefined,
-              budget: {
-                effective_context_budget: 120000,
-                per_turn_input_limit: perTurn,
-                budget_confidence: 'heuristic',
-                supports_attachments: true,
-              },
+              streamId: trimStr(body.streamId),
+              goalOverride: trimStr(body.goalOverride),
+              workspaceDir: trimStr(body.workspaceDir),
+              budget: parseWebBudget(body),
+              writeAttachment: Boolean(body.writeAttachment),
+              writePartAttachments: Boolean(body.writePartAttachments),
             }),
           );
           return;
         }
         if (reqUrl.pathname === '/api/fork') {
-          const taskBrief =
-            typeof body.taskBrief === 'string' && body.taskBrief.trim()
-              ? body.taskBrief.trim()
-              : 'Execute scoped subtask';
+          const taskBrief = trimStr(body.taskBrief) ?? 'Execute scoped subtask';
           const proof = consumeWebChallengeProof(svc, body, taskBrief);
           sendJson(
             res,
@@ -1288,53 +1428,19 @@ export async function startThreadPassWeb(
             svc.forkDispatch({
               projectId: reqBodyStr(body, 'projectId'),
               threadId: reqBodyStr(body, 'threadId'),
-              originStreamId:
-                typeof body.originStreamId === 'string' && body.originStreamId.trim()
-                  ? body.originStreamId.trim()
-                  : undefined,
-              sourceAnchorId:
-                typeof body.sourceAnchorId === 'string' && body.sourceAnchorId.trim()
-                  ? body.sourceAnchorId.trim()
-                  : undefined,
-              workerStreamId:
-                typeof body.workerStreamId === 'string' && body.workerStreamId.trim()
-                  ? body.workerStreamId.trim()
-                  : undefined,
-              workspaceDir:
-                typeof body.workspaceDir === 'string' && body.workspaceDir.trim()
-                  ? body.workspaceDir.trim()
-                  : undefined,
+              originStreamId: trimStr(body.originStreamId),
+              sourceAnchorId: trimStr(body.sourceAnchorId),
+              workerStreamId: trimStr(body.workerStreamId),
+              workspaceDir: trimStr(body.workspaceDir),
               taskBrief,
               confirmationProof: proof,
+              budget: parseWebBudget(body),
+              writeAttachment: Boolean(body.writeAttachment),
+              writePartAttachments: Boolean(body.writePartAttachments),
               requireDisasterRedundant: Boolean(body.requireDisasterRedundant),
               disasterVerified: Boolean(body.disasterVerified),
               actAsMain: Boolean(body.actAsMain),
-              transcriptFilePath:
-                typeof body.transcriptFilePath === 'string' && body.transcriptFilePath.trim()
-                  ? body.transcriptFilePath.trim()
-                  : undefined,
-              machineHostname:
-                typeof body.machineHostname === 'string' && body.machineHostname.trim()
-                  ? body.machineHostname.trim()
-                  : undefined,
-              cloudProvider:
-                typeof body.cloudProvider === 'string' && body.cloudProvider.trim()
-                  ? body.cloudProvider.trim()
-                  : undefined,
-              remoteUri:
-                typeof body.remoteUri === 'string' && body.remoteUri.trim()
-                  ? body.remoteUri.trim()
-                  : undefined,
-              hostSessionId:
-                typeof body.hostSessionId === 'string' && body.hostSessionId.trim()
-                  ? body.hostSessionId.trim()
-                  : undefined,
-              uploadedTranscriptText:
-                typeof body.uploadedTranscriptText === 'string' ? body.uploadedTranscriptText : undefined,
-              uploadedTranscriptFilename:
-                typeof body.uploadedTranscriptFilename === 'string' && body.uploadedTranscriptFilename.trim()
-                  ? body.uploadedTranscriptFilename.trim()
-                  : undefined,
+              ...readWebTranscriptOptions(body),
             }),
           );
           return;

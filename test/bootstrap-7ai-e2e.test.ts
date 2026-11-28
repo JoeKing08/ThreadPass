@@ -3457,3 +3457,314 @@ test('4-tier locator origins (operator_verified / system_prompt_provided / model
     fs.rmSync(homeB, { recursive: true, force: true });
   }
 });
+
+test('Split .md attachment export, multi-.md import, and full Web/CLI parity', async () => {
+  const home = makeTempHome('split-md-parity');
+  const tmpFiles = makeTempHome('split-md-files');
+  const svc = new ThreadPassService({ homeDir: home });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const hdrs = { 'Content-Type': 'application/json', 'X-ThreadPass-Token': web.token };
+  const cliPath = path.resolve(import.meta.dirname, '..', 'src', 'shell', 'cli.js');
+  const longDetail = 'Detailed verification evidence block across heterogeneous hosts. '.repeat(25);
+
+  try {
+    // 1. Verify Web HTML + inline <script> includes split-.md & multi-file parity controls cleanly
+    const htmlRes = await fetch(web.url);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch && scriptMatch[1]);
+    const scriptBody = scriptMatch[1];
+    assert.doesNotThrow(() => new vm.Script(scriptBody, { filename: 'thp-web-parity.js' }));
+    assert.ok(scriptBody.includes('downloadBundleParts'));
+    assert.ok(scriptBody.includes('downloadBundleFull'));
+    assert.ok(scriptBody.includes('导出 Part '));
+    assert.ok(scriptBody.includes("'\\n\\n'"));
+    assert.ok(html.includes('multiple accept=".md,.txt,.json,.jsonl'));
+
+    // 2. Web /api/init with full CLI-aligned params (mainStreamId, machineFingerprint, cloudProvider)
+    const initRes = await fetch(`http://127.0.0.1:${web.port}/api/init`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({
+        projectId: 'proj_parity',
+        threadId: 'thr_parity',
+        mainStreamId: 'strm_main_p',
+        summary: 'Test full Web/CLI parity & split markdown attachments',
+        cloudProvider: 'antigravity_local',
+        machineFingerprint: 'mach_web000111222',
+      }),
+    });
+    assert.equal(initRes.status, 200);
+    const initJson = (await initRes.json()) as { main_stream_id: string };
+    assert.equal(initJson.main_stream_id, 'strm_main_p');
+
+    // 3. CLI multi-.md input (`--file part1.md --file part2.md`) assembling 2-part JSON cleanly
+    const part1Md = path.join(tmpFiles, 'adopt.part01of02.md');
+    const part2Md = path.join(tmpFiles, 'adopt.part02of02.md');
+    fs.writeFileSync(
+      part1Md,
+      `# Part 1\n\`\`\`json\n${JSON.stringify({
+        threadpass_handoff: true,
+        part_group_id: 'grp_md_adopt_1',
+        part_index: 1,
+        total_parts: 2,
+        is_final: false,
+        source_label: 'cli_multi_md',
+        transcript_file_path: null,
+        transcript_path_origin: 'unknown_null',
+        summary_text: `Chunk1: ${longDetail}`,
+        decisions_made: ['Decision from MD part 1'],
+      })}\n\`\`\``,
+      'utf8',
+    );
+    fs.writeFileSync(
+      part2Md,
+      `# Part 2\n\`\`\`json\n${JSON.stringify({
+        part_group_id: 'grp_md_adopt_1',
+        part_index: 2,
+        total_parts: 2,
+        is_final: true,
+        files_and_artifacts: ['artifact.md'],
+        pending_tasks: [`Next: ${longDetail}`],
+      })}\n\`\`\``,
+      'utf8',
+    );
+    const cliEnv = { ...process.env, THREADPASS_HOME: home };
+    const adoptCli = spawnSync(
+      process.execPath,
+      [
+        cliPath,
+        'adopt',
+        '--project', 'proj_parity',
+        '--thread', 'thr_parity',
+        '--source', 'cli_multi_md',
+        '--file', part1Md,
+        '--file', part2Md,
+        '--cloud-host', 'grok_bot',
+        '--machine-fingerprint', 'mach_cli000111222',
+      ],
+      { env: cliEnv, encoding: 'utf8' },
+    );
+    assert.equal(adoptCli.status, 0, adoptCli.stderr);
+    const adoptCliOut = JSON.parse(adoptCli.stdout) as {
+      stream_id: string;
+      assembled_parts?: { total_parts: number };
+    };
+    assert.equal(adoptCliOut.assembled_parts?.total_parts, 2);
+
+    // 4. Web /api/adopt with second session + CLI reconcile pack `--limit 1200 --attachment --attachment-parts`
+    const webAdoptRes = await fetch(`http://127.0.0.1:${web.port}/api/adopt`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({
+        projectId: 'proj_parity',
+        threadId: 'thr_parity',
+        sourceLabel: 'web_multi_md',
+        rawText: JSON.stringify({
+          threadpass_handoff: true,
+          transcript_file_path: null,
+          transcript_path_origin: 'unknown_null',
+          summary_text: `Second source summary: ${longDetail}`,
+          pending_tasks: [`Verify split export: ${longDetail}`],
+        }),
+        cloudProvider: 'devin_cloud',
+        machineFingerprint: 'mach_web222333444',
+      }),
+    });
+    assert.equal(webAdoptRes.status, 200);
+    const webAdoptJson = (await webAdoptRes.json()) as { stream_id: string };
+
+    const cliRecPack = spawnSync(
+      process.execPath,
+      [
+        cliPath,
+        'reconcile', 'pack',
+        '--project', 'proj_parity',
+        '--thread', 'thr_parity',
+        '--sources', `${adoptCliOut.stream_id},${webAdoptJson.stream_id}`,
+        '--limit', '1200',
+        '--attachment',
+        '--attachment-parts',
+      ],
+      { env: cliEnv, encoding: 'utf8' },
+    );
+    assert.equal(cliRecPack.status, 0, cliRecPack.stderr);
+    const cliRecOut = JSON.parse(cliRecPack.stdout) as {
+      envelope_id: string;
+      full_markdown: string;
+      parts: Array<{ part_index: number; total_parts: number; text: string }>;
+      attachment_path?: string;
+      part_attachment_paths?: string[];
+    };
+    assert.ok(cliRecOut.parts.length >= 2, `Expected >=2 reconcile parts, got ${cliRecOut.parts.length}`);
+    assert.ok(cliRecOut.attachment_path && fs.existsSync(cliRecOut.attachment_path));
+    assert.equal(fs.readFileSync(cliRecOut.attachment_path, 'utf8'), cliRecOut.full_markdown);
+    assert.equal(cliRecOut.part_attachment_paths?.length, cliRecOut.parts.length);
+    cliRecOut.part_attachment_paths!.forEach((pPath, idx) => {
+      assert.match(path.basename(pPath), new RegExp(`^reconcile\\.${cliRecOut.envelope_id}\\.part\\d+of\\d+\\.md$`));
+      assert.equal(fs.readFileSync(pPath, 'utf8'), cliRecOut.parts[idx].text);
+    });
+
+    // Commit reconcile via Web so Main has rich history for Handoff & Fork split tests
+    const commitRes = await fetch(`http://127.0.0.1:${web.port}/api/reconcile/commit`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({
+        projectId: 'proj_parity',
+        threadId: 'thr_parity',
+        sourceStreamIds: [adoptCliOut.stream_id, webAdoptJson.stream_id],
+        packEnvelopeId: cliRecOut.envelope_id,
+        receiptRawText: JSON.stringify({
+          reconciliation_receipt: true,
+          pack_envelope_id: cliRecOut.envelope_id,
+          adopted_items: [`${adoptCliOut.stream_id}: MD part assembly`, `${webAdoptJson.stream_id}: web adopt`],
+          conflicts: [],
+          synthesis_summary: `Unified synthesis: ${longDetail}`,
+          next_actions: [`Handoff & Fork split test: ${longDetail}`],
+        }),
+      }),
+    });
+    assert.equal(commitRes.status, 200);
+
+    // 5. Web /api/handoff/pack & CLI `handoff pack` split .md output verification
+    const webHoRes = await fetch(`http://127.0.0.1:${web.port}/api/handoff/pack`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({
+        projectId: 'proj_parity',
+        threadId: 'thr_parity',
+        goalOverride: 'Continue via split .md attachment handoff',
+        perTurnLimit: 1200,
+        writeAttachment: true,
+        writePartAttachments: true,
+      }),
+    });
+    assert.equal(webHoRes.status, 200);
+    const webHoOut = (await webHoRes.json()) as {
+      stream_id: string;
+      anchor_id: string;
+      parts: Array<{ text: string }>;
+      attachment_path?: string;
+      part_attachment_paths?: string[];
+      full_markdown: string;
+    };
+    assert.ok(webHoOut.parts.length >= 2);
+    assert.ok(webHoOut.attachment_path && fs.existsSync(webHoOut.attachment_path));
+    assert.equal(webHoOut.part_attachment_paths?.length, webHoOut.parts.length);
+    for (let i = 0; i < webHoOut.parts.length; i++) {
+      assert.equal(fs.readFileSync(webHoOut.part_attachment_paths![i], 'utf8'), webHoOut.parts[i].text);
+    }
+
+    const cliHo = spawnSync(
+      process.execPath,
+      [
+        cliPath,
+        'handoff', 'pack',
+        '--project', 'proj_parity',
+        '--thread', 'thr_parity',
+        '--limit', '1200',
+        '--attachment',
+        '--attachment-parts',
+      ],
+      { env: cliEnv, encoding: 'utf8' },
+    );
+    assert.equal(cliHo.status, 0, cliHo.stderr);
+    const cliHoOut = JSON.parse(cliHo.stdout) as {
+      parts: Array<{ text: string }>;
+      attachment_path?: string;
+      part_attachment_paths?: string[];
+    };
+    assert.ok(cliHoOut.parts.length >= 2);
+    assert.ok(cliHoOut.attachment_path && fs.existsSync(cliHoOut.attachment_path));
+    assert.equal(cliHoOut.part_attachment_paths?.length, cliHoOut.parts.length);
+
+    const webIngestRes = await fetch(`http://127.0.0.1:${web.port}/api/ingest`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({
+        projectId: 'proj_parity',
+        threadId: 'thr_parity',
+        streamId: webHoOut.stream_id,
+        expectedBaseAnchorId: webHoOut.anchor_id,
+        rawText: JSON.stringify({
+          threadpass_handoff: true,
+          base_anchor_id: webHoOut.anchor_id,
+          transcript_file_path: null,
+          transcript_path_origin: 'unknown_null',
+          summary_text: 'Checkpoint ingest after split .md handoff',
+          decisions_made: ['Verified split .md handoff roundtrip'],
+        }),
+        cloudProvider: 'grok_bot',
+        machineFingerprint: 'mach_ingest_web_1',
+      }),
+    });
+    assert.equal(webIngestRes.status, 200);
+    const webIngestOut = (await webIngestRes.json()) as { anchor_id: string };
+    assert.ok(webIngestOut.anchor_id.startsWith('anc_'));
+
+    // 6. Web /api/fork & CLI `fork` split .md output + unchanged worker_prompt
+    const webForkRes = await fetch(`http://127.0.0.1:${web.port}/api/fork`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({
+        projectId: 'proj_parity',
+        threadId: 'thr_parity',
+        workerStreamId: 'wrk_web_split',
+        taskBrief: `Web parity fork task: ${longDetail}`,
+        perTurnLimit: 1200,
+        writeAttachment: true,
+        writePartAttachments: true,
+        machineFingerprint: 'mach_fork_web_1',
+      }),
+    });
+    assert.equal(webForkRes.status, 200);
+    const webForkOut = (await webForkRes.json()) as {
+      worker_prompt?: string;
+      worker_prompt_parts?: Array<{ text: string }>;
+      attachment_path?: string;
+      part_attachment_paths?: string[];
+    };
+    assert.ok(webForkOut.worker_prompt);
+    assert.ok((webForkOut.worker_prompt_parts?.length ?? 0) >= 2);
+    assert.ok(webForkOut.attachment_path && fs.existsSync(webForkOut.attachment_path));
+    assert.equal(fs.readFileSync(webForkOut.attachment_path, 'utf8'), webForkOut.worker_prompt);
+    assert.equal(webForkOut.part_attachment_paths?.length, webForkOut.worker_prompt_parts?.length);
+    for (let i = 0; i < webForkOut.part_attachment_paths!.length; i++) {
+      assert.equal(
+        fs.readFileSync(webForkOut.part_attachment_paths![i], 'utf8'),
+        webForkOut.worker_prompt_parts![i].text,
+      );
+    }
+
+    const cliFork = spawnSync(
+      process.execPath,
+      [
+        cliPath,
+        'fork',
+        '--project', 'proj_parity',
+        '--thread', 'thr_parity',
+        '--worker', 'wrk_cli_split',
+        '--task', `CLI parity fork task: ${longDetail}`,
+        '--limit', '1200',
+        '--attachment',
+        '--attachment-parts',
+        '--machine-fingerprint', 'mach_fork_cli_1',
+      ],
+      { env: cliEnv, encoding: 'utf8' },
+    );
+    assert.equal(cliFork.status, 0, cliFork.stderr);
+    const cliForkOut = JSON.parse(cliFork.stdout) as {
+      worker_prompt_parts?: Array<{ text: string }>;
+      attachment_path?: string;
+      part_attachment_paths?: string[];
+    };
+    assert.ok((cliForkOut.worker_prompt_parts?.length ?? 0) >= 2);
+    assert.ok(cliForkOut.attachment_path && fs.existsSync(cliForkOut.attachment_path));
+    assert.equal(cliForkOut.part_attachment_paths?.length, cliForkOut.worker_prompt_parts?.length);
+  } finally {
+    await web.close();
+    fs.rmSync(tmpFiles, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
