@@ -301,8 +301,11 @@ async function main(): Promise<void> {
   const sub = positional[1];
   const commandKey = COMMAND_FLAGS[`${cmd} ${sub}`] ? `${cmd} ${sub}` : cmd;
   assertFlagsAllowed(commandKey, flags);
-  if (flags['confirm-all'] === true && flags['no-confirm-conflicts'] === true) {
-    throw new Error('--confirm-all and --no-confirm-conflicts are mutually exclusive');
+  if (
+    [flags['confirm-topics'] !== undefined, flags['confirm-all'] === true, flags['no-confirm-conflicts'] === true].filter(Boolean)
+      .length > 1
+  ) {
+    throw new Error('--confirm-topics, --confirm-all and --no-confirm-conflicts are mutually exclusive');
   }
 
   const svc = new ThreadPassService();

@@ -1518,6 +1518,13 @@ export class ThreadPassService {
       throw new Error('confirmedConflictTopics must contain at least one non-empty topic name');
     }
     if (
+      normalizedConfirmTopics &&
+      normalizedConfirmTopics.length > 0 &&
+      params.confirmAllConflicts !== undefined
+    ) {
+      throw new Error('confirmedConflictTopics and confirmAllConflicts are mutually exclusive');
+    }
+    if (
       ((normalizedConfirmTopics && normalizedConfirmTopics.length > 0) ||
         params.confirmAllConflicts === true) &&
       (!proofAccepted || reconcileTrustTier !== 'human_authority')

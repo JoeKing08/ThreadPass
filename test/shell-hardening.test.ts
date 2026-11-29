@@ -158,6 +158,13 @@ test('CLI parses dash-leading values, rejects unknown/unsupported options, and m
     assert.notEqual(bothConfirm.status, 0);
     assert.match(bothConfirm.stderr, /mutually exclusive/);
 
+    const topicsAndNoConfirm = runCli(home, [
+      'reconcile', 'commit', '--project', 'proj_cli', '--thread', 'thr_cli', '--text', '{}',
+      '--confirm-topics', 'x', '--no-confirm-conflicts',
+    ]);
+    assert.notEqual(topicsAndNoConfirm.status, 0);
+    assert.match(topicsAndNoConfirm.stderr, /mutually exclusive/);
+
     const dev = runCli(home, ['device', 'show']);
     assert.equal(dev.status, 0, dev.stderr);
     assert.ok(Array.isArray((JSON.parse(dev.stdout) as { trusted_keys?: unknown }).trusted_keys));

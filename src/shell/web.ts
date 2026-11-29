@@ -817,12 +817,13 @@ async function commitReconcile() {
   const selected = Array.from(document.querySelectorAll('.rec-src:checked')).map(c => c.value);
   const receiptRawText = document.getElementById('recReceipt').value;
   const packEnvelopeId = valOrUndef('recPackId');
-  const confirmTopicsRaw = document.getElementById('recConfirmTopics').value.trim();
+  const noConfirmConflicts = document.getElementById('recNoConfirmConflicts').checked;
+  const confirmTopicsRaw = noConfirmConflicts ? '' : document.getElementById('recConfirmTopics').value.trim();
   const confirmedConflictTopics = confirmTopicsRaw
     ? confirmTopicsRaw.split(',').map(s => s.trim()).filter(Boolean)
     : undefined;
   const confirmAuthorize = document.getElementById('recConfirm').checked;
-  const confirmAllConflicts = document.getElementById('recNoConfirmConflicts').checked ? false : undefined;
+  const confirmAllConflicts = noConfirmConflicts ? false : undefined;
   const authFields = confirmAuthorize ? await prepareWebAuthChallenge(receiptRawText) : {};
   const workspaceDir = valOrUndef('recCommitWorkspace') || valOrUndef('recWorkspace');
   const transcriptFilePath = valOrUndef('recTranscriptPath');
