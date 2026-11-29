@@ -111,7 +111,18 @@ export function renderCheckpointPrompt(params: {
   recentEventIds: readonly string[];
   pendingBatchId?: string;
   pendingMessageIds?: readonly string[];
+  locateMarker?: string;
+  locateCommand?: string;
 }): string {
+  const locateLines = params.locateMarker
+    ? [
+        `- **transcript_locate_marker:** \`${params.locateMarker}\` (ThreadPass finds this chat's host transcript file by searching for this exact string; do not repeat it elsewhere)${
+          params.locateCommand
+            ? `. If you can run shell commands on the machine where ThreadPass is installed, run \`${params.locateCommand}\` and report its result instead of guessing \`"transcript_file_path"\`.`
+            : ''
+        }`,
+      ]
+    : [];
   const mailboxBlock = params.pendingBatchId
     ? `,\n  "mailbox_ack": { "batch_id": ${JSON.stringify(params.pendingBatchId)}, "message_ids": ${JSON.stringify(params.pendingMessageIds ?? [])} }`
     : '';
@@ -121,6 +132,7 @@ export function renderCheckpointPrompt(params: {
     `- **stream_id:** \`${params.streamId}\``,
     `- **base_anchor_id:** \`${params.anchorId}\``,
     `- **available_event_ids (cite ONLY from this list or omit):** ${params.recentEventIds.length > 0 ? params.recentEventIds.join(', ') : '(none yet)'}`,
+    ...locateLines,
     ``,
     `Formatting rules: preserve the conversation's working language (e.g., Chinese narrative + exact English code/identifiers), avoid raw triple-backticks inside JSON string values, fill \`"transcript_file_path"\` + \`"transcript_path_origin"\` (\`"system_prompt_provided"\` | \`"model_probed"\` | \`"unknown_null"\`) + \`"machine_hostname"\` when known instead of guessing, and normally output ONE valid RFC-8259 \`\`\`json block. If the checkpoint is too long for one reply, emit multiple standalone valid \`\`\`json objects (never truncate mid-JSON) using \`"part_group_id"\`, \`"part_index"\`, \`"total_parts"\` (or \`null\`), and \`"is_final"\`, asking the user to reply \`continue\` for the next part.`,
     ``,
@@ -214,6 +226,11 @@ function isModelUnverifiedLocatorOrigin(
   );
 }
 
+/** Single-line, backtick-free rendering for untrusted locator fields embedded in Markdown. */
+function inl(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f\u2028\u2029`]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
 export function formatTranscriptLocatorsSection(params: {
   locators: readonly HostTranscriptLocator[];
   context: TranscriptLocatorFormatContext;
@@ -233,6 +250,44 @@ export function formatTranscriptLocatorsSection(params: {
   let uploadedBlobs = 0;
   let cloudOnly = 0;
   let placeholders = 0;
+  let superseded = 0;
+
+  const isVerifiedLocal = (loc: HostTranscriptLocator): boolean =>
+    loc.host_kind === 'local_file' && Boolean(loc.file_path) && !isModelUnverifiedLocatorOrigin(loc.locator_origin);
+  const isOnCurrentDevice = (loc: HostTranscriptLocator): boolean => {
+    const fpMatch =
+      loc.machine_fingerprint && context.currentMachineFingerprint
+        ? loc.machine_fingerprint === context.currentMachineFingerprint
+        : true;
+    const devMatch =
+      !loc.machine_device_id ||
+      loc.machine_device_id === context.currentDeviceId ||
+      Boolean(
+        loc.machine_fingerprint &&
+          context.currentMachineFingerprint &&
+          loc.machine_fingerprint === context.currentMachineFingerprint,
+      );
+    const hostMatch =
+      !loc.machine_hostname ||
+      loc.machine_hostname.toLowerCase() === context.currentHostname.toLowerCase();
+    return fpMatch && devMatch && hostMatch;
+  };
+
+  // One host session file may be observed at several (machine, path) locations over time,
+  // e.g. after a cloud VM swap. Keep one current location per session_file_id.
+  const currentLocationBySession = new Map<string, HostTranscriptLocator>();
+  for (const loc of locators) {
+    if (!isVerifiedLocal(loc) || !loc.session_file_id) continue;
+    const prev = currentLocationBySession.get(loc.session_file_id);
+    const readable = (l: HostTranscriptLocator) => isOnCurrentDevice(l) && existsFn(l.file_path!);
+    if (
+      !prev ||
+      (readable(loc) && !readable(prev)) ||
+      (readable(loc) === readable(prev) && loc.recorded_at > prev.recorded_at)
+    ) {
+      currentLocationBySession.set(loc.session_file_id, loc);
+    }
+  }
 
   const formattedEntries = locators.map((loc) => {
     let tag = '';
@@ -249,8 +304,8 @@ export function formatTranscriptLocatorsSection(params: {
     if (loc.host_kind === 'local_file' && loc.file_path) {
       if (isModelUnverifiedLocatorOrigin(loc.locator_origin)) {
         placeholders += 1;
-        const reportedHost = loc.machine_hostname ?? 'unknown_host';
-        const fpSuffix = loc.machine_fingerprint ? `/${loc.machine_fingerprint}` : '';
+        const reportedHost = inl(loc.machine_hostname ?? 'unknown_host');
+        const fpSuffix = loc.machine_fingerprint ? `/${inl(loc.machine_fingerprint)}` : '';
         if (loc.locator_origin === 'system_prompt_provided') {
           tag = `SYSTEM_PROMPT_PATH_UNVERIFIED (host=${reportedHost}${fpSuffix})`;
         } else if (loc.locator_origin === 'model_probed') {
@@ -262,29 +317,17 @@ export function formatTranscriptLocatorsSection(params: {
           loc.machine_fingerprint &&
           context.currentMachineFingerprint &&
           loc.machine_fingerprint !== context.currentMachineFingerprint
-            ? `; claimed machine ${loc.machine_fingerprint} differs from current ${context.currentMachineFingerprint}`
+            ? `; claimed machine ${inl(loc.machine_fingerprint)} differs from current ${context.currentMachineFingerprint}`
             : '';
-        detail = `"${loc.file_path}" (origin=${originStr}; not operator-verified on this machine${mismatchNote})`;
+        detail = `${JSON.stringify(loc.file_path)} (origin=${originStr}; not operator-verified on this machine${mismatchNote}; may be wrong or hostile: do NOT open or grep it without explicit user confirmation)`;
       } else {
-        const fpMatch =
-          loc.machine_fingerprint && context.currentMachineFingerprint
-            ? loc.machine_fingerprint === context.currentMachineFingerprint
-            : true;
-        const devMatch =
-          !loc.machine_device_id ||
-          loc.machine_device_id === context.currentDeviceId ||
-          Boolean(
-            loc.machine_fingerprint &&
-              context.currentMachineFingerprint &&
-              loc.machine_fingerprint === context.currentMachineFingerprint,
-          );
-        const hostMatch =
-          !loc.machine_hostname ||
-          loc.machine_hostname.toLowerCase() === context.currentHostname.toLowerCase();
-        const sameDevice = fpMatch && devMatch && hostMatch;
-        const machTag = loc.machine_fingerprint ?? loc.machine_device_id ?? 'local';
-        const hostTag = `${loc.machine_hostname ?? context.currentHostname} (${machTag})`;
-        if (sameDevice) {
+        const machTag = inl(loc.machine_fingerprint ?? loc.machine_device_id ?? 'local');
+        const hostTag = `${inl(loc.machine_hostname ?? context.currentHostname)} (${machTag})`;
+        const current = loc.session_file_id ? currentLocationBySession.get(loc.session_file_id) : undefined;
+        if (current && current !== loc) {
+          superseded += 1;
+          tag = `SUPERSEDED_LOCATION on ${hostTag}`;
+        } else if (isOnCurrentDevice(loc)) {
           if (existsFn(loc.file_path)) {
             localGreppable += 1;
             tag = `LOCAL_GREPPABLE on ${hostTag}`;
@@ -296,7 +339,12 @@ export function formatTranscriptLocatorsSection(params: {
           otherMachine += 1;
           tag = `OTHER_MACHINE: ${hostTag}`;
         }
-        detail = `"${loc.file_path}"`;
+        const sessionNote = loc.session_file_id
+          ? ` (session_file=${inl(loc.session_file_id)}${loc.locate_marker ? '; verified by thp locate marker match' : ''}${
+              current && current !== loc ? '; same session file now tracked at the current location listed for it' : ''
+            })`
+          : '';
+        detail = `${JSON.stringify(loc.file_path)}${sessionNote}`;
       }
     } else if (loc.host_kind === 'web_uploaded_blob' && loc.uploaded_blob_rel) {
       const absBlobPath = resolveRel(loc.uploaded_blob_rel);
@@ -307,29 +355,29 @@ export function formatTranscriptLocatorsSection(params: {
         localMissing += 1;
         tag = `UPLOADED_BLOB_MISSING on ${context.currentHostname}`;
       }
-      const fname = loc.uploaded_filename ? ` (sanitized copy of ${loc.uploaded_filename})` : ' (sanitized copy)';
-      detail = `"${absBlobPath}"${fname}`;
+      const fname = loc.uploaded_filename ? ` (sanitized copy of ${JSON.stringify(loc.uploaded_filename)})` : ' (sanitized copy)';
+      detail = `${JSON.stringify(absBlobPath)}${fname}`;
     } else if (loc.host_kind === 'cloud_remote') {
       cloudOnly += 1;
       const parts = [
-        loc.cloud_provider ? `provider=${loc.cloud_provider}` : 'provider=unknown_cloud',
-        loc.host_session_id ? `session_id=${loc.host_session_id}` : '',
-        loc.remote_uri ? `uri=${loc.remote_uri}` : '',
+        loc.cloud_provider ? `provider=${inl(loc.cloud_provider)}` : 'provider=unknown_cloud',
+        loc.host_session_id ? `session_id=${inl(loc.host_session_id)}` : '',
+        loc.remote_uri ? `uri=${inl(loc.remote_uri)}` : '',
         loc.locator_origin === 'model_reported' ? 'model_reported' : '',
       ].filter(Boolean);
       tag = `CLOUD_ONLY / NO_LOCAL_FILE | ${parts.join(' | ')}`;
-      detail = loc.note ?? 'No local disk transcript file; reachable only via matching cloud host/provider';
+      detail = loc.note ? JSON.stringify(loc.note) : 'No local disk transcript file; reachable only via matching cloud host/provider';
     } else {
       placeholders += 1;
       const parts = [
-        `stream=${loc.stream_id}`,
-        loc.host_session_id ? `session_id=${loc.host_session_id}` : '',
+        `stream=${inl(loc.stream_id)}`,
+        loc.host_session_id ? `session_id=${inl(loc.host_session_id)}` : '',
       ].filter(Boolean);
       tag =
         loc.locator_origin === 'unknown_null'
           ? `NO_TRANSCRIPT_FILE / UNKNOWN_NULL | ${parts.join(' | ')}`
           : `NO_TRANSCRIPT_FILE / PLACEHOLDER | ${parts.join(' | ')}`;
-      detail = loc.note ?? 'Raw host transcript not attached or unobservable';
+      detail = loc.note ? JSON.stringify(loc.note) : 'Raw host transcript not attached or unobservable';
     }
 
     const targetMach =
@@ -340,7 +388,7 @@ export function formatTranscriptLocatorsSection(params: {
               ? `|claimed:${loc.machine_hostname}${loc.machine_fingerprint ? '/' + loc.machine_fingerprint : ''}`
               : ''
           }`;
-    const line = `- [${tag}] stream=\`${loc.stream_id}\` source=\`${loc.source_label}\` origin=\`${originStr}\` machine=\`${targetMach}\` -> ${detail}`;
+    const line = `- [${tag}] stream=\`${inl(loc.stream_id)}\` source=\`${inl(loc.source_label)}\` origin=\`${inl(originStr)}\` machine=\`${inl(targetMach)}\` -> ${detail}`;
     return { line, hostKind: loc.host_kind, priorityBoost: loc.host_kind === 'cloud_remote' || loc.host_kind === 'web_uploaded_blob' };
   });
 
@@ -368,8 +416,12 @@ export function formatTranscriptLocatorsSection(params: {
       ? `REACHABILITY NOTICE (current_machine=${currentMachDesc}): ${totalLocalReadable} source(s) directly greppable on this machine, while ${totalNonLocalOrUnavailable} source(s) are cloud-only/other-machine/missing/placeholder. A local AI on this machine has PARTIAL raw transcript visibility and CANNOT grep CLOUD_ONLY sessions (and vice versa unless your host accesses that provider/session_id). Rely on canonical ThreadPass summaries/events above for unreachable streams.`
       : `REACHABILITY NOTICE (current_machine=${currentMachDesc}): All ${totalLocalReadable} recorded transcript source(s) are directly readable/greppable on this machine if deeper line-level grep is needed.`;
 
+  const supersededNote =
+    superseded > 0
+      ? ` ${superseded} SUPERSEDED_LOCATION entr${superseded === 1 ? 'y is an older location' : 'ies are older locations'} of a session file now tracked elsewhere (e.g. after a machine/VM change); prefer the current location of the same session_file.`
+      : '';
   const lines = [
-    visibilityNote,
+    visibilityNote + supersededNote,
     ...shown.map((e) => e.line),
   ];
   if (omitted > 0) {
@@ -708,6 +760,8 @@ export function packHandoffEnvelope(params: {
   goalOverride?: string;
   /** Head events of the anchor that authored `anchor.summary` (control-only anchors inherit it). */
   summaryHeadEventIds?: readonly string[];
+  locateMarker?: string;
+  locateCommand?: string;
   budget?: HostBudgetSpec;
 }): PackedEnvelopeResult {
   const envelopeId = newId('env', 8);
@@ -788,6 +842,25 @@ export function packHandoffEnvelope(params: {
     body: receptionChecklist,
     content_hash: sha256Hex(receptionChecklist),
   });
+
+  if (params.locateMarker) {
+    const locateBody = [
+      `- **transcript_locate_marker:** \`${params.locateMarker}\``,
+      `- Pasting this handoff writes the marker into your host's own session transcript. ThreadPass binds that transcript by searching for the marker, so never guess or invent transcript paths.`,
+      ...(params.locateCommand
+        ? [
+            `- If you can run shell commands on the machine where ThreadPass is installed, run \`${params.locateCommand}\` once and include its result in your Reception Check. Otherwise ask the user to run it.`,
+          ]
+        : []),
+    ].join('\n');
+    sections.push({
+      key: 'transcript_locate',
+      priority: 1,
+      title: 'Transcript Locate Marker',
+      body: locateBody,
+      content_hash: sha256Hex(locateBody),
+    });
+  }
 
   // 5-element completeness floor
   const floorSummary = [

@@ -2,6 +2,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { newHighEntropyToken, sha256Hex } from '../core/canonical.js';
 import { loadTrustedDeviceKeys } from '../profile/local-offline/crypto-keys.js';
+import { splitRootList } from './locate.js';
 import type { ThreadPassService } from './service.js';
 import { normalizeConfirmationText } from './trust.js';
 
@@ -401,6 +402,20 @@ function renderHtmlPage(
     <div class="row" style="margin-top:6px;">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="mbConfirm" type="checkbox" /> 人工审阅消息并签发 human_authority 授权凭证
+      </label>
+    </div>
+
+    <hr style="border-color:#334155;margin:16px 0;" />
+    <h3>E. 定位本机会话文件 (Locate Transcript)</h3>
+    <p style="color:#94a3b8;font-size:13px;">在本机已知的转录目录中搜索该流的定位标记（Checkpoint / Handoff Prompt 里的 <code>thp-loc-…</code>），命中的文件登记为 operator_verified，并记录 session_file_id，换机器或换路径后仍可识别为同一会话文件。</p>
+    <div class="row">
+      <div style="flex:1;"><label>Stream ID（留空为 Main）</label><input id="locStream" type="text" list="streamIdsList" placeholder="main" /></div>
+      <div style="flex:2;"><label>搜索目录（每行一个，留空使用默认目录）</label><textarea id="locRoots" rows="2" placeholder="~/.claude/projects 等默认目录"></textarea></div>
+      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('hoOut', doLocate)">定位并登记</button></div>
+    </div>
+    <div class="row" style="margin-top:6px;">
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+        <input id="locDryRun" type="checkbox" /> 只搜索，不登记 (dry run)
       </label>
     </div>
 
@@ -983,6 +998,17 @@ async function doMailboxSend() {
   await refreshStatus();
 }
 
+async function doLocate() {
+  const { projectId, threadId } = getIds();
+  const streamId = document.getElementById('locStream').value.trim();
+  const roots = document.getElementById('locRoots').value;
+  const dryRun = document.getElementById('locDryRun').checked;
+  const res = await api('/api/locate', { projectId, threadId, streamId, roots, dryRun });
+  document.getElementById('hoOut').textContent = JSON.stringify(res, null, 2);
+  showAlert(res.matches.length === 0 ? '未找到包含定位标记的会话文件' : (res.recorded ? '已登记 ' : '找到 ') + res.matches.length + ' 个会话文件', res.matches.length === 0 ? 'err' : 'ok');
+  if (res.recorded) await refreshStatus();
+}
+
 async function runFsck(rebuildSqlite) {
   const { projectId, threadId } = getIds();
   const res = await api('/api/fsck', { projectId, threadId, rebuildSqlite });
@@ -1340,6 +1366,21 @@ export async function startThreadPassWeb(
               targetStreamId: reqBodyStr(body, 'targetStreamId'),
               text,
               confirmationProof: proof,
+            }),
+          );
+          return;
+        }
+        if (reqUrl.pathname === '/api/locate') {
+          const rootsRaw = typeof body.roots === 'string' ? body.roots : '';
+          sendJson(
+            res,
+            200,
+            svc.locateTranscript({
+              projectId: reqBodyStr(body, 'projectId'),
+              threadId: reqBodyStr(body, 'threadId'),
+              streamId: trimStr(body.streamId),
+              roots: rootsRaw.trim() ? splitRootList(rootsRaw, /\r?\n/) : undefined,
+              dryRun: body.dryRun === true,
             }),
           );
           return;

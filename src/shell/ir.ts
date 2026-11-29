@@ -9,6 +9,7 @@ import {
   type ProvenanceChain,
   type TrustTier,
 } from '../core/types.js';
+import { hasUnsafeControlChars } from './locate.js';
 
 export interface ParsedTurnMessage {
   role: 'user' | 'assistant' | 'tool';
@@ -545,7 +546,7 @@ export function assembleMultipartObjects(objects: readonly Record<string, unknow
 export function normalizeOptionalMetaString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const s = value.trim();
-  if (!s) return undefined;
+  if (!s || hasUnsafeControlChars(s)) return undefined;
   const lower = s.toLowerCase();
   if (
     lower === 'null' ||
@@ -716,6 +717,9 @@ export function parseExternalConversationInput(
       }
       hostSessionId ??= normalizeHostSessionId(obj.host_session_id);
       transcriptFilePath ??= normalizeOptionalMetaString(obj.transcript_file_path);
+      if (typeof obj.transcript_file_path === 'string' && hasUnsafeControlChars(obj.transcript_file_path.trim())) {
+        parseWarnings.push('Dropped transcript_file_path containing control characters (newlines are never valid in a path).');
+      }
       if (transcriptPathOrigin === undefined) {
         const rawOrigin = normalizeOptionalMetaString(obj.transcript_path_origin);
         if (rawOrigin) {

@@ -57,6 +57,8 @@ node dist/src/shell/cli.js reconcile commit --project ThreadPass --thread main_d
 node dist/src/shell/cli.js handoff pack --project ThreadPass --thread main_dev --limit 12000 --attachment --attachment-parts
 node dist/src/shell/cli.js prompt checkpoint --project ThreadPass --thread main_dev
 node dist/src/shell/cli.js ingest --project ThreadPass --thread main_dev --stream <main_stream_id> --base-anchor <anchor_id> --file ckpt.json --authorize --workspace .
+# 在 AI 所在机器上定位其宿主会话文件：搜索 Prompt 中的 thp-loc-… 标记，命中即登记为 operator_verified 并记录 session_file_id（换机器/换路径后仍识别为同一会话文件）
+node dist/src/shell/cli.js locate --project ThreadPass --thread main_dev --stream <stream_id> [--roots <dir1>:<dir2>] [--dry-run]
 
 # 5. 原子派发独立 Subagent（同样支持 --limit / --attachment / --attachment-parts）与 Escrow 授权管理
 node dist/src/shell/cli.js fork --project ThreadPass --thread main_dev --worker sub_a --task "Subtask A" --workspace ./wt-a --attachment-parts

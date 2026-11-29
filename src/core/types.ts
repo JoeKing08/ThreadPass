@@ -368,6 +368,12 @@ export interface HostTranscriptLocator {
   recorded_by_device_id?: string;
   recorded_by_machine_fingerprint?: string;
   file_path?: string;
+  /** Stable host-session identity (hash of transcript prefix through the locate marker). */
+  session_file_id?: string;
+  locate_marker?: string;
+  file_sha256?: string;
+  file_size?: number;
+  file_mtime?: string;
   cloud_provider?: string;
   host_session_id?: string;
   remote_uri?: string;

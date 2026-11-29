@@ -79,6 +79,14 @@ import {
   type TranscriptLocatorFormatContext,
 } from './prompts.js';
 import {
+  defaultTranscriptRoots,
+  hasUnsafeControlChars,
+  scanTranscriptRootsForMarker,
+  transcriptLocateCommand,
+  transcriptLocateMarker,
+  type TranscriptMarkerMatch,
+} from './locate.js';
+import {
   computeTrustTier,
   formatOriginLabel,
   issueConfirmationProof,
@@ -292,6 +300,20 @@ export class ThreadPassService {
 
     const op = params.operatorOptions ?? {};
     const mod = params.modelOptions ?? {};
+    const singleLineOptions = [
+      'transcriptFilePath',
+      'machineHostname',
+      'machineFingerprint',
+      'cloudProvider',
+      'remoteUri',
+      'uploadedTranscriptFilename',
+    ] as const;
+    for (const name of singleLineOptions) {
+      const value: unknown = op[name];
+      if (typeof value === 'string' && hasUnsafeControlChars(value.trim())) {
+        throw new Error(`Transcript option ${name} must not contain control characters`);
+      }
+    }
     const localMach = this.engine.machine;
 
     const opFilePath = normalizeOptionalMetaString(op.transcriptFilePath);
@@ -653,6 +675,7 @@ export class ThreadPassService {
     streamId?: string,
   ): {
     prompt: string;
+    locate_marker: string;
     thread_id: string;
     stream_id: string;
     anchor_id: string;
@@ -707,10 +730,13 @@ export class ThreadPassService {
       recentEventIds,
       pendingBatchId,
       pendingMessageIds,
+      locateMarker: transcriptLocateMarker(threadId, targetStreamId),
+      locateCommand: transcriptLocateCommand(projectId, threadId, targetStreamId),
     });
 
     return {
       prompt,
+      locate_marker: transcriptLocateMarker(threadId, targetStreamId),
       thread_id: threadId,
       stream_id: targetStreamId,
       anchor_id: headAnchorId,
@@ -1882,6 +1908,8 @@ export class ThreadPassService {
       transcriptContext: this.getTranscriptFormatContext(params.projectId, params.threadId),
       goalOverride: params.goalOverride,
       summaryHeadEventIds,
+      locateMarker: transcriptLocateMarker(params.threadId, targetStreamId),
+      locateCommand: transcriptLocateCommand(params.projectId, params.threadId, targetStreamId),
       budget: params.budget,
     });
 
@@ -2548,6 +2576,133 @@ export class ThreadPassService {
       ...(partAttachmentPaths ? { part_attachment_paths: partAttachmentPaths } : {}),
       ...(forkWarning ? { warnings: [forkWarning] } : {}),
     };
+  }
+
+  /**
+   * Finds this machine's host transcript file(s) for a stream by searching known transcript roots
+   * for the stream's locate marker, then records each hit as an operator-verified locator with a
+   * stable `session_file_id` so the same session file is recognised after a machine/path change.
+   */
+  locateTranscript(params: {
+    projectId: string;
+    threadId: string;
+    streamId?: string;
+    roots?: readonly string[];
+    dryRun?: boolean;
+  }): {
+    stream_id: string;
+    locate_marker: string;
+    searched_roots: string[];
+    missing_roots: string[];
+    files_scanned: number;
+    truncated: boolean;
+    matches: TranscriptMarkerMatch[];
+    recorded: boolean;
+    txn_id?: string;
+    machine_hostname: string;
+    machine_fingerprint: string;
+  } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    let streamId: string;
+    let headAnchor: LineageAnchor;
+    try {
+      const threadRow = store.getThread(params.threadId);
+      if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
+      streamId = assertSafeIdentifier('stream_id', params.streamId ?? threadRow.main_stream_id);
+      const sRow = store.getStream(streamId);
+      if (!sRow || !sRow.head_anchor_id) {
+        throw new Error(`Stream ${streamId} has no published head anchor`);
+      }
+      if (sRow.health === 'quarantined' || sRow.health === 'divergent_heads') {
+        throw new Error(`Stream ${streamId} has health=${sRow.health}; resolve before recording locators`);
+      }
+      const anc = store.getAnchor(sRow.head_anchor_id);
+      if (!anc) throw new Error(`Anchor ${sRow.head_anchor_id} missing`);
+      headAnchor = anc;
+    } finally {
+      store.close();
+    }
+
+    const marker = transcriptLocateMarker(params.threadId, streamId);
+    const roots = params.roots && params.roots.length > 0 ? [...params.roots] : defaultTranscriptRoots();
+    for (const r of roots) {
+      if (hasUnsafeControlChars(r)) throw new Error('Transcript root paths must not contain control characters');
+    }
+    const scan = scanTranscriptRootsForMarker({
+      marker,
+      roots,
+      excludeDirs: [this.engine.homeDir],
+    });
+    const mach = this.engine.machine;
+    const base = {
+      stream_id: streamId,
+      locate_marker: marker,
+      ...scan,
+      machine_hostname: mach.hostname,
+      machine_fingerprint: mach.machine_fingerprint,
+    };
+    if (params.dryRun || scan.matches.length === 0) {
+      return { ...base, recorded: false };
+    }
+
+    const nowIso = this.engine.clock.wallIso();
+    const nextAnchor: LineageAnchor = {
+      anchor_id: newId('anc', 8),
+      thread_id: params.threadId,
+      stream_id: streamId,
+      parents: [headAnchor.anchor_id],
+      workspace_manifest: headAnchor.workspace_manifest,
+      summary: headAnchor.summary,
+      head_event_ids: [],
+      created_at: nowIso,
+    };
+    const controls: ControlRecord[] = scan.matches.map((m) => {
+      const locator: HostTranscriptLocator = {
+        locator_id: newId('tloc', 8),
+        stream_id: streamId,
+        anchor_id: nextAnchor.anchor_id,
+        source_label: 'thp_locate',
+        host_kind: 'local_file',
+        locator_origin: 'operator_verified',
+        machine_hostname: mach.hostname,
+        machine_device_id: this.engine.identity.device_id,
+        machine_fingerprint: mach.machine_fingerprint,
+        recorded_by_hostname: mach.hostname,
+        recorded_by_device_id: this.engine.identity.device_id,
+        recorded_by_machine_fingerprint: mach.machine_fingerprint,
+        file_path: this.engine.redactor.sanitizeText(m.file_path).sanitized,
+        session_file_id: m.session_file_id,
+        locate_marker: marker,
+        file_sha256: m.file_sha256,
+        file_size: m.file_size,
+        file_mtime: m.file_mtime,
+        recorded_at: nowIso,
+      };
+      return {
+        schema_version: SCHEMA_VERSION,
+        kind: 'control',
+        control_id: newId('ctrl', 8),
+        stream_id: streamId,
+        commit_txn_id: 'pending',
+        created_at: nowIso,
+        payload: { type: 'transcript_locator', locator },
+      };
+    });
+    const res = this.engine.executeTransaction(params.projectId, {
+      thread_id: params.threadId,
+      affected_streams: [
+        {
+          stream_id: streamId,
+          expected_parent_head: headAnchor.anchor_id,
+          anchor: nextAnchor,
+          events: [],
+          controls,
+        },
+      ],
+    });
+    return { ...base, recorded: true, txn_id: res.txn_id };
   }
 
   sendMailboxMessage(params: {

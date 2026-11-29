@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { sha256Hex } from '../core/canonical.js';
 import { loadTrustedDeviceKeys } from '../profile/local-offline/crypto-keys.js';
+import { splitRootList } from './locate.js';
 import { DEFAULT_HOST_BUDGET, type HostBudgetSpec } from './budget.js';
 import { ThreadPassService, type TranscriptInputOptions } from './service.js';
 import { normalizeConfirmationText } from './trust.js';
@@ -28,6 +29,7 @@ const BOOLEAN_FLAGS = new Set([
   'can-redelegate',
   'confirm-all',
   'no-confirm-conflicts',
+  'dry-run',
 ]);
 
 const TRANSCRIPT_FLAGS = [
@@ -93,6 +95,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   'grant revoke': ['project', 'thread', 'grant', 'reason'],
   'mailbox send': ['project', 'thread', 'from', 'to', 'authorize', ...INPUT_FLAGS],
   peek: ['project', 'thread', 'stream'],
+  locate: ['project', 'thread', 'stream', 'roots', 'dry-run'],
   fsck: ['project', 'thread', 'rebuild'],
   gc: ['project', 'thread', 'grace-ms'],
   'device show': [],
@@ -282,6 +285,7 @@ Usage:
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>]
   thp mailbox send --project <id> --thread <id> --from <stream> --to <stream> (--text <msg> | --file <path> | stdin) [--authorize]
   thp peek --project <id> --thread <id> --stream <id>
+  thp locate --project <id> --thread <id> [--stream <id>] [--roots <dir1>${path.delimiter}<dir2>...] [--dry-run]
   thp fsck --project <id> --thread <id> [--rebuild]
   thp gc --project <id> --thread <id> [--grace-ms <ms>]
   thp device show | pin --project <id> --device <id> --pubkey <b64> [--thread <id>] | revoke --project <id> --device <id> | retire --project <id> --device <id>
@@ -525,6 +529,19 @@ async function main(): Promise<void> {
       targetStreamId: reqFlag(flags, 'to'),
       text: msgText,
       confirmationProof: proof,
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'locate') {
+    const rootsRaw = strFlag(flags, 'roots');
+    const out = svc.locateTranscript({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      streamId: strFlag(flags, 'stream'),
+      roots: rootsRaw ? splitRootList(rootsRaw) : undefined,
+      dryRun: flags['dry-run'] === true,
     });
     console.log(JSON.stringify(out, null, 2));
     return;
