@@ -75,6 +75,42 @@ test('Handoff pack keeps untrusted adopted summary and tool errors out of active
   }
 });
 
+test('Mailbox offer anchors keep the human-confirmed summary as task_goal', () => {
+  const home = makeTempHome('handoff-mailbox');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const goal = 'Human confirmed goal for main';
+    svc.initThread({
+      projectId: 'proj_mb',
+      threadId: 'thr_mb',
+      mainStreamId: 'strm_main',
+      summary: goal,
+      confirmationProof: svc.issueLocalConfirmationProof(goal, 'authorize_instruction', 'local_cli'),
+    });
+    const goalLine = (md: string) => md.split('\n').find((l) => l.startsWith('- **task_goal:**'));
+    const before = svc.packHandoff({ projectId: 'proj_mb', threadId: 'thr_mb' });
+    assert.equal(goalLine(before.full_markdown), `- **task_goal:** ${goal}`);
+    const peer = svc.adoptExternal({
+      projectId: 'proj_mb',
+      threadId: 'thr_mb',
+      sourceLabel: 'ai_peer',
+      rawText: JSON.stringify({ threadpass_handoff: true, source_label: 'ai_peer', summary_text: 'peer' }),
+    });
+    svc.sendMailboxMessage({
+      projectId: 'proj_mb',
+      threadId: 'thr_mb',
+      fromStreamId: peer.stream_id,
+      targetStreamId: 'strm_main',
+      text: 'ping',
+    });
+    const after = svc.packHandoff({ projectId: 'proj_mb', threadId: 'thr_mb' });
+    assert.ok(after.full_markdown.includes('ping'), 'mailbox batch must be offered');
+    assert.equal(goalLine(after.full_markdown), `- **task_goal:** ${goal}`);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('Prompt JSON templates stay valid for quoted labels/ids and placeholder echoes are dropped', () => {
   const label = 'ai"1\\x';
   const adoptJson = extractJsonBlock(renderAdoptExtractPrompt(label));

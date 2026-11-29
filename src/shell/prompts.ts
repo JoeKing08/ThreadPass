@@ -706,6 +706,8 @@ export function packHandoffEnvelope(params: {
   transcriptLocators?: readonly HostTranscriptLocator[];
   transcriptContext?: TranscriptLocatorFormatContext;
   goalOverride?: string;
+  /** Head events of the anchor that authored `anchor.summary` (control-only anchors inherit it). */
+  summaryHeadEventIds?: readonly string[];
   budget?: HostBudgetSpec;
 }): PackedEnvelopeResult {
   const envelopeId = newId('env', 8);
@@ -734,7 +736,7 @@ export function packHandoffEnvelope(params: {
     );
   }
 
-  const headIds = new Set(params.anchor.head_event_ids);
+  const headIds = new Set(params.summaryHeadEventIds ?? params.anchor.head_event_ids);
   const headEvents = events.filter((e) => headIds.has(e.event_id));
   const summaryTrusted =
     headEvents.length > 0 && headEvents.every((e) => e.trust_tier === 'human_authority');

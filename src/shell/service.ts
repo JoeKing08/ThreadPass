@@ -1719,6 +1719,7 @@ export class ThreadPassService {
     let targetStreamId: string;
     let isMain: boolean;
     let headAnchor: LineageAnchor;
+    let summaryHeadEventIds: readonly string[] = [];
     let transcriptLocators: HostTranscriptLocator[] = [];
     let pendingMsgs: Array<{
       message_id: string;
@@ -1748,6 +1749,13 @@ export class ThreadPassService {
       const anc = store.getAnchor(sRow.head_anchor_id);
       if (!anc) throw new Error(`Anchor ${sRow.head_anchor_id} missing`);
       headAnchor = anc;
+      let summarySource = anc;
+      while (summarySource.head_event_ids.length === 0 && summarySource.parents.length === 1) {
+        const parent = store.getAnchor(summarySource.parents[0]);
+        if (!parent || parent.summary !== summarySource.summary) break;
+        summarySource = parent;
+      }
+      summaryHeadEventIds = summarySource.head_event_ids;
       isMain = sRow.is_main === 1 || targetStreamId === threadRow.main_stream_id;
 
       pendingMsgs = store.db
@@ -1873,6 +1881,7 @@ export class ThreadPassService {
       transcriptLocators,
       transcriptContext: this.getTranscriptFormatContext(params.projectId, params.threadId),
       goalOverride: params.goalOverride,
+      summaryHeadEventIds,
       budget: params.budget,
     });
 
