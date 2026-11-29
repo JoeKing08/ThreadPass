@@ -19,8 +19,8 @@ export function hasUnsafeControlChars(value: string): boolean {
  * Stable per-stream marker embedded in checkpoint/handoff prompts. Pasting the prompt writes it
  * into the host's own transcript, so `thp locate` can find that file without trusting model paths.
  */
-export function transcriptLocateMarker(threadId: string, streamId: string): string {
-  return `thp-loc-${sha256Hex(`threadpass-locate|${threadId}|${streamId}`).slice(0, 20)}`;
+export function transcriptLocateMarker(projectId: string, threadId: string, streamId: string): string {
+  return `thp-loc-${sha256Hex(`threadpass-locate|${projectId}|${threadId}|${streamId}`).slice(0, 20)}`;
 }
 
 export function transcriptLocateCommand(projectId: string, threadId: string, streamId: string): string {
@@ -39,6 +39,12 @@ export function defaultTranscriptRoots(homeDir = os.homedir()): string[] {
   const extra = process.env.THREADPASS_TRANSCRIPT_ROOTS;
   if (extra) roots.push(...splitRootList(extra));
   return roots;
+}
+
+export function expandHomeDir(p: string, homeDir = os.homedir()): string {
+  if (p === '~') return homeDir;
+  if (p.startsWith('~/') || p.startsWith('~\\')) return path.join(homeDir, p.slice(2));
+  return p;
 }
 
 export function splitRootList(raw: string, delimiter: string | RegExp = path.delimiter): string[] {
@@ -77,6 +83,8 @@ export interface TranscriptMarkerScanResult {
   missing_roots: string[];
   files_scanned: number;
   truncated: boolean;
+  /** Saved handoff/checkpoint bundles that contain the marker but are ThreadPass output, not host transcripts. */
+  skipped_threadpass_bundles: string[];
   matches: TranscriptMarkerMatch[];
 }
 
@@ -175,6 +183,16 @@ export function extractMarkedConversations(text: string, marker: string): Marked
   return out;
 }
 
+/**
+ * A saved ThreadPass bundle (.md/.txt) carries the marker as a raw multi-line section. Host transcripts
+ * stored as JSON/JSONL escape newlines, so they never match this.
+ */
+function isDownloadedThreadPassBundle(filePath: string, marker: string): boolean {
+  if (!['.md', '.txt'].includes(path.extname(filePath).toLowerCase())) return false;
+  const text = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+  return text.includes(`## Transcript Locate Marker\n\n- **transcript_locate_marker:** \`${marker}\``);
+}
+
 /** Read-only walk of `roots` (no symlink following) for transcript files containing `marker`. */
 export function scanTranscriptRootsForMarker(params: {
   marker: string;
@@ -191,6 +209,7 @@ export function scanTranscriptRootsForMarker(params: {
   const missing: string[] = [];
   const matches: TranscriptMarkerMatch[] = [];
   const seen = new Set<string>();
+  const skippedBundles: string[] = [];
   let filesScanned = 0;
   let truncated = false;
 
@@ -226,7 +245,9 @@ export function scanTranscriptRootsForMarker(params: {
       filesScanned += 1;
       try {
         const hit = scanFile(full, markerBuf);
-        if (hit) {
+        if (hit && isDownloadedThreadPassBundle(full, params.marker)) {
+          skippedBundles.push(full);
+        } else if (hit) {
           const match: TranscriptMarkerMatch = { file_path: full, ...hit, file_mtime: st.mtime.toISOString() };
           if (path.extname(full).toLowerCase() === '.json') {
             const conversations = extractMarkedConversations(fs.readFileSync(full, 'utf8'), params.marker);
@@ -241,7 +262,7 @@ export function scanTranscriptRootsForMarker(params: {
   };
 
   for (const raw of params.roots) {
-    const root = path.resolve(raw);
+    const root = path.resolve(expandHomeDir(raw));
     let st: fs.Stats | undefined;
     try {
       st = fs.statSync(root);
@@ -257,5 +278,12 @@ export function scanTranscriptRootsForMarker(params: {
   }
 
   matches.sort((a, b) => b.file_mtime.localeCompare(a.file_mtime));
-  return { searched_roots: searched, missing_roots: missing, files_scanned: filesScanned, truncated, matches };
+  return {
+    searched_roots: searched,
+    missing_roots: missing,
+    files_scanned: filesScanned,
+    truncated,
+    skipped_threadpass_bundles: skippedBundles,
+    matches,
+  };
 }

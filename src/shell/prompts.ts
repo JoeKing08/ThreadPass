@@ -231,6 +231,15 @@ function inl(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f\u2028\u2029`]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
+/** Newer observation first: recorded_at, then source file mtime (several exports found in one scan). */
+function observationOrder(a: HostTranscriptLocator, b: HostTranscriptLocator): number {
+  return (
+    a.recorded_at.localeCompare(b.recorded_at) ||
+    (a.file_mtime ?? '').localeCompare(b.file_mtime ?? '') ||
+    (a.file_size ?? 0) - (b.file_size ?? 0)
+  );
+}
+
 export function formatTranscriptLocatorsSection(params: {
   locators: readonly HostTranscriptLocator[];
   context: TranscriptLocatorFormatContext;
@@ -286,7 +295,7 @@ export function formatTranscriptLocatorsSection(params: {
     if (
       !prev ||
       (readable(loc) && !readable(prev)) ||
-      (readable(loc) === readable(prev) && loc.recorded_at > prev.recorded_at)
+      (readable(loc) === readable(prev) && observationOrder(loc, prev) > 0)
     ) {
       currentLocationBySession.set(loc.session_file_id, loc);
     }

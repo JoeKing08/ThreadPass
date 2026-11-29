@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import type { HostTranscriptLocator } from '../src/core/types.js';
 import { parseExternalConversationInput } from '../src/shell/ir.js';
-import { transcriptLocateMarker } from '../src/shell/locate.js';
+import { expandHomeDir, transcriptLocateMarker } from '../src/shell/locate.js';
 import { formatTranscriptLocatorsSection } from '../src/shell/prompts.js';
 import { ThreadPassService } from '../src/shell/service.js';
 
@@ -37,7 +37,7 @@ test('Checkpoint and handoff prompts embed the stream locate marker and command'
   const home = tmp('prompt');
   try {
     const svc = initThread(home);
-    const marker = transcriptLocateMarker('thr_loc', 'strm_main');
+    const marker = transcriptLocateMarker('proj_loc', 'thr_loc', 'strm_main');
     const ckpt = svc.getCheckpointPrompt('proj_loc', 'thr_loc');
     assert.equal(ckpt.locate_marker, marker);
     assert.ok(ckpt.prompt.includes(marker));
@@ -55,7 +55,7 @@ test('thp locate records the marked transcript and survives a machine/path chang
   const rootA = tmp('rootA');
   const rootB = tmp('rootB');
   try {
-    const marker = transcriptLocateMarker('thr_loc', 'strm_main');
+    const marker = transcriptLocateMarker('proj_loc', 'thr_loc', 'strm_main');
     const fileA = path.join(rootA, 'proj', 'session-1.jsonl');
     fs.mkdirSync(path.dirname(fileA), { recursive: true });
     fs.writeFileSync(fileA, `{"role":"user","text":"handoff ${marker}"}\n`);
@@ -185,7 +185,7 @@ test('CLI locate supports --roots and --dry-run', () => {
   const root = tmp('cliroot');
   try {
     initThread(home);
-    const marker = transcriptLocateMarker('thr_loc', 'strm_main');
+    const marker = transcriptLocateMarker('proj_loc', 'thr_loc', 'strm_main');
     const file = path.join(root, 'chat.md');
     fs.writeFileSync(file, `pasted ${marker}\n`);
     const r = spawnSync(
@@ -208,7 +208,7 @@ test('Marker split across read chunks still yields a prefix-stable session_file_
   const { scanTranscriptRootsForMarker } = await import('../src/shell/locate.js');
   const root = tmp('chunk');
   try {
-    const marker = transcriptLocateMarker('thr_loc', 'strm_main');
+    const marker = transcriptLocateMarker('proj_loc', 'thr_loc', 'strm_main');
     const file = path.join(root, 'big.jsonl');
     const pad = 'a'.repeat(1024 * 1024 - 5);
     fs.writeFileSync(file, `${pad}${marker}`);
@@ -227,7 +227,7 @@ test('thp locate extracts only the marked conversation from an account-wide expo
   const home = tmp('export-home');
   const root = tmp('export-root');
   try {
-    const marker = transcriptLocateMarker('thr_loc', 'strm_main');
+    const marker = transcriptLocateMarker('proj_loc', 'thr_loc', 'strm_main');
     const conv = (id: string, title: string, texts: string[]) => ({
       id,
       title,
@@ -281,6 +281,61 @@ test('thp locate extracts only the marked conversation from an account-wide expo
     assert.equal(convLines.filter((l) => l.includes('[UPLOADED_TRANSCRIPT_BLOB')).length, 1);
     const newest = convLines.find((l) => l.includes('[UPLOADED_TRANSCRIPT_BLOB'))!;
     assert.ok(fs.readFileSync(newest.match(/-> "([^"]+)"/)![1], 'utf8').includes('more work done'));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('locate marker is project-scoped and ~ roots expand to the home directory', () => {
+  assert.notEqual(transcriptLocateMarker('proj_a', 'thr', 'strm'), transcriptLocateMarker('proj_b', 'thr', 'strm'));
+  assert.equal(expandHomeDir('~', '/h/u'), '/h/u');
+  assert.equal(expandHomeDir('~/Downloads', '/h/u'), path.join('/h/u', 'Downloads'));
+  assert.equal(expandHomeDir('/abs/~x', '/h/u'), '/abs/~x');
+});
+
+test('locate skips saved ThreadPass bundles and does not invalidate an in-flight checkpoint', () => {
+  const home = tmp('ckpt');
+  const root = tmp('ckptroot');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_loc', threadId: 'thr_loc', mainStreamId: 'strm_main' });
+    const ckpt = svc.getCheckpointPrompt('proj_loc', 'thr_loc');
+    const packed = svc.packHandoff({ projectId: 'proj_loc', threadId: 'thr_loc' });
+    fs.writeFileSync(path.join(root, 'handoff.md'), packed.full_markdown);
+    fs.writeFileSync(
+      path.join(root, 'session.jsonl'),
+      `${JSON.stringify({ role: 'user', text: `pasted ${ckpt.locate_marker}` })}\n`,
+    );
+    const res = svc.locateTranscript({ projectId: 'proj_loc', threadId: 'thr_loc', roots: [root] });
+    assert.equal(res.matches.length, 1);
+    assert.ok(res.matches[0].file_path.endsWith('session.jsonl'));
+    assert.deepEqual(res.skipped_threadpass_bundles, [path.join(root, 'handoff.md')]);
+    assert.equal(res.recorded, true);
+    const ing = svc.ingestReply({
+      projectId: 'proj_loc',
+      threadId: 'thr_loc',
+      streamId: 'strm_main',
+      expectedBaseAnchorId: init.anchor_id,
+      rawText: JSON.stringify({
+        threadpass_handoff: true,
+        handoff_mode: 'model_authored',
+        summary_text: 'checkpoint after locate',
+        pending_tasks: ['next'],
+      }),
+    });
+    assert.ok(ing.anchor_id);
+    assert.throws(
+      () =>
+        svc.ingestReply({
+          projectId: 'proj_loc',
+          threadId: 'thr_loc',
+          streamId: 'strm_main',
+          expectedBaseAnchorId: init.anchor_id,
+          rawText: JSON.stringify({ threadpass_handoff: true, handoff_mode: 'model_authored', summary_text: 'stale' }),
+        }),
+      /stream has advanced/,
+    );
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });

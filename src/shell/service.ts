@@ -149,6 +149,28 @@ export interface TranscriptInputOptions {
   transcriptNote?: string;
 }
 
+/**
+ * True when `headId` equals `baseId`, or reaches it only through anchors that merely append
+ * transcript locators (e.g. `thp locate` run while a checkpoint/reconcile prompt was in flight).
+ */
+function headDiffersOnlyByLocatorAnchors(
+  store: { getAnchor(anchorId: string): LineageAnchor | null },
+  headId: string | null | undefined,
+  baseId: string | null | undefined,
+): boolean {
+  let cur = headId ?? null;
+  for (let hops = 0; hops < 10_000; hops += 1) {
+    if (cur === (baseId ?? null)) return true;
+    if (!cur) return false;
+    const a = store.getAnchor(cur);
+    if (!a || a.control_only_kind !== 'transcript_locator' || a.head_event_ids.length > 0 || a.parents.length !== 1) {
+      return false;
+    }
+    cur = a.parents[0];
+  }
+  return false;
+}
+
 export class ThreadPassService {
   public readonly engine: LocalOfflineEngine;
 
@@ -731,13 +753,13 @@ export class ThreadPassService {
       recentEventIds,
       pendingBatchId,
       pendingMessageIds,
-      locateMarker: transcriptLocateMarker(threadId, targetStreamId),
+      locateMarker: transcriptLocateMarker(projectId, threadId, targetStreamId),
       locateCommand: transcriptLocateCommand(projectId, threadId, targetStreamId),
     });
 
     return {
       prompt,
-      locate_marker: transcriptLocateMarker(threadId, targetStreamId),
+      locate_marker: transcriptLocateMarker(projectId, threadId, targetStreamId),
       thread_id: threadId,
       stream_id: targetStreamId,
       anchor_id: headAnchorId,
@@ -1444,7 +1466,7 @@ export class ThreadPassService {
         }
         if (
           mainRow.health !== 'divergent_heads' &&
-          mainRow.head_anchor_id !== loadedPack.main_base_anchor_id
+          !headDiffersOnlyByLocatorAnchors(store, mainRow.head_anchor_id, loadedPack.main_base_anchor_id)
         ) {
           throw new ReconcileDriftError(
             `Main stream ${mainRow.stream_id} advanced from ${loadedPack.main_base_anchor_id ?? 'none'} to ${mainRow.head_anchor_id ?? 'none'} since pack ${loadedPack.envelope_id}; re-run packReconcile`,
@@ -1472,7 +1494,7 @@ export class ThreadPassService {
               `Packed source stream ${ps.stream_id} entered health=${sRow.health}; resolve and re-pack`,
             );
           }
-          if (sRow.head_anchor_id !== ps.anchor_id) {
+          if (!headDiffersOnlyByLocatorAnchors(store, sRow.head_anchor_id, ps.anchor_id)) {
             throw new ReconcileDriftError(
               `Source stream ${ps.stream_id} drifted from packed anchor ${ps.anchor_id} to ${sRow.head_anchor_id ?? 'none'}; re-run packReconcile`,
             );
@@ -1909,7 +1931,7 @@ export class ThreadPassService {
       transcriptContext: this.getTranscriptFormatContext(params.projectId, params.threadId),
       goalOverride: params.goalOverride,
       summaryHeadEventIds,
-      locateMarker: transcriptLocateMarker(params.threadId, targetStreamId),
+      locateMarker: transcriptLocateMarker(params.projectId, params.threadId, targetStreamId),
       locateCommand: transcriptLocateCommand(params.projectId, params.threadId, targetStreamId),
       budget: params.budget,
     });
@@ -2001,7 +2023,10 @@ export class ThreadPassService {
           `Structured checkpoint ingest on stream ${params.streamId} requires base_anchor_id (in checkpoint JSON or via --base-anchor / expectedBaseAnchorId) matching current head ${headAnchorId}`,
         );
       }
-      if (effectiveBaseAnchor && effectiveBaseAnchor !== headAnchorId) {
+      if (
+        effectiveBaseAnchor &&
+        !headDiffersOnlyByLocatorAnchors(store, headAnchorId, effectiveBaseAnchor)
+      ) {
         throw new StaleCheckpointBaselineError(
           `Checkpoint base_anchor_id (${effectiveBaseAnchor}) does not match current stream ${params.streamId} head (${headAnchorId ?? 'none'}); stream has advanced — re-pack handoff or reconcile instead of appending stale context`,
         );
@@ -2597,6 +2622,7 @@ export class ThreadPassService {
     missing_roots: string[];
     files_scanned: number;
     truncated: boolean;
+    skipped_threadpass_bundles: string[];
     matches: Array<Omit<TranscriptMarkerMatch, 'conversations'> & { conversations?: MarkedConversationInfo[] }>;
     recorded: boolean;
     txn_id?: string;
@@ -2626,7 +2652,7 @@ export class ThreadPassService {
       store.close();
     }
 
-    const marker = transcriptLocateMarker(params.threadId, streamId);
+    const marker = transcriptLocateMarker(params.projectId, params.threadId, streamId);
     const roots = params.roots && params.roots.length > 0 ? [...params.roots] : defaultTranscriptRoots();
     for (const r of roots) {
       if (hasUnsafeControlChars(r)) throw new Error('Transcript root paths must not contain control characters');
@@ -2637,6 +2663,8 @@ export class ThreadPassService {
       excludeDirs: [this.engine.homeDir],
     });
     const mach = this.engine.machine;
+    const singleLine = (v: string) =>
+      this.engine.redactor.sanitizeText(v.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ')).sanitized;
     const base = {
       stream_id: streamId,
       locate_marker: marker,
@@ -2644,7 +2672,13 @@ export class ThreadPassService {
       matches: scan.matches.map(({ conversations, ...m }) => ({
         ...m,
         ...(conversations
-          ? { conversations: conversations.map(({ json: _json, ...info }) => info) }
+          ? {
+              conversations: conversations.map(({ json: _json, ...info }) => ({
+                ...info,
+                conversation_id: singleLine(info.conversation_id),
+                ...(info.title ? { title: singleLine(info.title) } : {}),
+              })),
+            }
           : {}),
       })),
       machine_hostname: mach.hostname,
@@ -2663,6 +2697,7 @@ export class ThreadPassService {
       workspace_manifest: headAnchor.workspace_manifest,
       summary: headAnchor.summary,
       head_event_ids: [],
+      control_only_kind: 'transcript_locator',
       created_at: nowIso,
     };
     const common = {
@@ -2679,8 +2714,6 @@ export class ThreadPassService {
       locate_marker: marker,
       recorded_at: nowIso,
     };
-    const singleLine = (v: string) =>
-      this.engine.redactor.sanitizeText(v.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ')).sanitized;
     const locators: HostTranscriptLocator[] = [];
     const blobs: Record<string, StagedBlobInput> = {};
     for (const m of scan.matches) {

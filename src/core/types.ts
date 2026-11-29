@@ -168,6 +168,8 @@ export interface LineageAnchor {
   head_event_ids: string[];
   input_dependency_refs?: string[];
   provenance_refs?: string[];
+  /** Set on anchors that only append transcript locators; staleness checks treat them as no-ops. */
+  control_only_kind?: 'transcript_locator';
   created_at: string;
 }
 
