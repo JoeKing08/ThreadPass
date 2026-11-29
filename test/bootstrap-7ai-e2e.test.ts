@@ -721,7 +721,7 @@ test('Security regressions: unsafe identifiers blocked (XSS/traversal), Web UI a
     const htmlText = await htmlRes.text();
     assert.equal(htmlText.includes('div.innerHTML ='), false);
 
-    // 3. Non-TTY CLI `reconcile commit --authorize` MUST exit non-zero (even with legacy --confirm-interactive)
+    // 3. Non-TTY CLI `reconcile commit --authorize` MUST exit non-zero
     const adopted = svc.adoptExternal({
       projectId: 'proj_sec',
       threadId: 'thr_sec',
@@ -758,7 +758,6 @@ test('Security regressions: unsafe identifiers blocked (XSS/traversal), Web UI a
         '--text',
         receiptJson,
         '--authorize',
-        '--confirm-interactive',
       ],
       {
         env: { ...process.env, THREADPASS_HOME: home },

@@ -12,7 +12,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "test": "node --test dist/test/core-state-machine.test.js dist/test/fault-injection-and-fsck.test.js dist/test/bootstrap-7ai-e2e.test.js"
+    "test": "node --test dist/test/core-state-machine.test.js dist/test/fault-injection-and-fsck.test.js dist/test/bootstrap-7ai-e2e.test.js dist/test/shell-hardening.test.js"
   },
   "dependencies": {},
   "devDependencies": {

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { sha256Hex } from '../core/canonical.js';
+import { loadTrustedDeviceKeys } from '../profile/local-offline/crypto-keys.js';
 import { DEFAULT_HOST_BUDGET, type HostBudgetSpec } from './budget.js';
 import { ThreadPassService, type TranscriptInputOptions } from './service.js';
 import { normalizeConfirmationText } from './trust.js';
@@ -25,7 +26,83 @@ const BOOLEAN_FLAGS = new Set([
   'act-as-main',
   'rebuild',
   'can-redelegate',
+  'confirm-all',
+  'no-confirm-conflicts',
 ]);
+
+const TRANSCRIPT_FLAGS = [
+  'transcript-file',
+  'machine',
+  'machine-fingerprint',
+  'cloud-host',
+  'remote-uri',
+  'host-session-id',
+  'upload-transcript',
+];
+const INPUT_FLAGS = ['file', 'text'];
+const PACK_FLAGS = ['workspace', 'limit', 'attachment', 'attachment-parts'];
+
+const COMMAND_FLAGS: Record<string, readonly string[]> = {
+  init: ['project', 'thread', 'main', 'workspace', 'summary', 'authorize', ...TRANSCRIPT_FLAGS],
+  status: ['project', 'thread'],
+  'prompt adopt-extract': ['source'],
+  'prompt checkpoint': ['project', 'thread', 'stream'],
+  adopt: ['project', 'thread', 'source', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
+  'reconcile pack': ['project', 'thread', 'sources', 'goal', ...PACK_FLAGS],
+  'reconcile commit': [
+    'project',
+    'thread',
+    'pack',
+    'sources',
+    'authorize',
+    'confirm-topics',
+    'confirm-all',
+    'no-confirm-conflicts',
+    'workspace',
+    ...INPUT_FLAGS,
+    ...TRANSCRIPT_FLAGS,
+  ],
+  'handoff pack': ['project', 'thread', 'stream', 'goal', ...PACK_FLAGS],
+  ingest: [
+    'project',
+    'thread',
+    'stream',
+    'base-anchor',
+    'authorize',
+    'ack-batch',
+    'ack-msgs',
+    'workspace',
+    ...INPUT_FLAGS,
+    ...TRANSCRIPT_FLAGS,
+  ],
+  fork: [
+    'project',
+    'thread',
+    'task',
+    'origin',
+    'source-anchor',
+    'worker',
+    'authorize',
+    'act-as-main',
+    'require-disaster-redundant',
+    'disaster-verified',
+    ...PACK_FLAGS,
+    ...TRANSCRIPT_FLAGS,
+  ],
+  'grant issue': ['project', 'thread', 'grantee', 'max-spawns', 'issuer', 'parent-grant', 'max-depth', 'can-redelegate'],
+  'grant revoke': ['project', 'thread', 'grant', 'reason'],
+  'mailbox send': ['project', 'thread', 'from', 'to', 'authorize', ...INPUT_FLAGS],
+  peek: ['project', 'thread', 'stream'],
+  fsck: ['project', 'thread', 'rebuild'],
+  gc: ['project', 'thread', 'grace-ms'],
+  'device show': [],
+  'device pin': ['project', 'device', 'pubkey', 'thread'],
+  'device revoke': ['project', 'device'],
+  'device retire': ['project', 'device'],
+  web: ['project', 'thread', 'idle-ms'],
+};
+
+const KNOWN_FLAGS = new Set<string>(['help', ...Object.values(COMMAND_FLAGS).flat()]);
 
 function parseCliArgs(argv: string[]): ParsedArgs {
   const positional: string[] = [];
@@ -35,27 +112,47 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     const arg = argv[i];
     if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
+      const key = eq > 2 ? arg.slice(2, eq) : arg.slice(2);
+      if (!KNOWN_FLAGS.has(key)) {
+        throw new Error(`Unknown option --${key} (see \`thp help\`)`);
+      }
       if (eq > 2) {
-        const key = arg.slice(2, eq);
+        if (BOOLEAN_FLAGS.has(key)) {
+          throw new Error(`Option --${key} is a switch and does not take a value`);
+        }
         const val = arg.slice(eq + 1);
         flags[key] = val;
         if (key === 'file') files.push(val);
+      } else if (BOOLEAN_FLAGS.has(key)) {
+        flags[key] = true;
       } else {
-        const key = arg.slice(2);
         const next = argv[i + 1];
-        if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith('--')) {
-          flags[key] = next;
-          if (key === 'file') files.push(next);
-          i += 1;
-        } else {
-          flags[key] = true;
+        // A following token is this option's value unless it is itself a known option;
+        // use --key=value for values that collide with an option name.
+        const nextIsOption =
+          next !== undefined && next.startsWith('--') && KNOWN_FLAGS.has(next.slice(2).split('=')[0]);
+        if (next === undefined || nextIsOption) {
+          throw new Error(`Option --${key} requires a value`);
         }
+        flags[key] = next;
+        if (key === 'file') files.push(next);
+        i += 1;
       }
     } else {
       positional.push(arg);
     }
   }
   return { positional, flags, files };
+}
+
+function assertFlagsAllowed(commandKey: string, flags: Record<string, string | boolean>): void {
+  const allowed = COMMAND_FLAGS[commandKey];
+  if (!allowed) return;
+  for (const key of Object.keys(flags)) {
+    if (key !== 'help' && !allowed.includes(key)) {
+      throw new Error(`Option --${key} is not supported by \`thp ${commandKey}\``);
+    }
+  }
 }
 
 function strFlag(flags: Record<string, string | boolean>, name: string): string | undefined {
@@ -177,13 +274,13 @@ Usage:
   thp prompt checkpoint --project <id> --thread <id> [--stream <id>]
   thp adopt --project <id> --thread <id> --source <label> (--file <path>... | --text <str>) [--authorize] [--foreign-canonical] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp reconcile pack --project <id> --thread <id> [--sources s1,s2,...] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
-  thp reconcile commit --project <id> --thread <id> [--pack <envelope_id>] [--sources s1,s2,...] (--file <path>... | --text <str>) [--authorize] [--confirm-topics <t1,t2>] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
+  thp reconcile commit --project <id> --thread <id> [--pack <envelope_id>] [--sources s1,s2,...] (--file <path>... | --text <str>) [--authorize] [--confirm-topics <t1,t2> | --confirm-all | --no-confirm-conflicts] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp handoff pack --project <id> --thread <id> [--stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--disaster-verified] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate]
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>]
-  thp mailbox send --project <id> --thread <id> --from <stream> --to <stream> --text <msg> [--authorize]
+  thp mailbox send --project <id> --thread <id> --from <stream> --to <stream> (--text <msg> | --file <path> | stdin) [--authorize]
   thp peek --project <id> --thread <id> --stream <id>
   thp fsck --project <id> --thread <id> [--rebuild]
   thp gc --project <id> --thread <id> [--grace-ms <ms>]
@@ -200,9 +297,15 @@ async function main(): Promise<void> {
     return;
   }
 
-  const svc = new ThreadPassService();
   const cmd = positional[0];
   const sub = positional[1];
+  const commandKey = COMMAND_FLAGS[`${cmd} ${sub}`] ? `${cmd} ${sub}` : cmd;
+  assertFlagsAllowed(commandKey, flags);
+  if (flags['confirm-all'] === true && flags['no-confirm-conflicts'] === true) {
+    throw new Error('--confirm-all and --no-confirm-conflicts are mutually exclusive');
+  }
+
+  const svc = new ThreadPassService();
 
   if (cmd === 'init') {
     const tOpts = readTranscriptOptions(flags);
@@ -292,6 +395,8 @@ async function main(): Promise<void> {
       confirmedConflictTopics: confirmTopicsStr
         ? confirmTopicsStr.split(',').map((s) => s.trim()).filter(Boolean)
         : undefined,
+      confirmAllConflicts:
+        flags['confirm-all'] === true ? true : flags['no-confirm-conflicts'] === true ? false : undefined,
       confirmationProof: proof,
       workspaceDir: strFlag(flags, 'workspace'),
       ...tOpts,
@@ -407,7 +512,8 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'mailbox' && sub === 'send') {
-    const msgText = reqFlag(flags, 'text');
+    const msgText = readInputText(parsed);
+    if (!msgText.trim()) throw new Error('Mailbox message text must not be empty');
     const proof = await maybeIssueCliConfirmationProof(svc, flags, msgText);
     const out = svc.sendMailboxMessage({
       projectId: reqFlag(flags, 'project'),
@@ -450,6 +556,7 @@ async function main(): Promise<void> {
             fingerprint_source: svc.engine.machine.fingerprint_source,
             public_key_spki_b64: svc.engine.identity.public_key_spki_b64,
             home_dir: svc.engine.homeDir,
+            trusted_keys: loadTrustedDeviceKeys(svc.engine.homeDir).keys,
           },
           null,
           2,
@@ -488,9 +595,7 @@ async function main(): Promise<void> {
     });
     console.log(`ThreadPass temporary local Web shell running (ephemeral, NOT a daemon):`);
     console.log(`  URL: ${handle.url}`);
-    console.log(`  Content SHA-256 note: bound to 127.0.0.1:${handle.port}, closes on idle or Quit.`);
-    // Suppress unused import check while keeping sha256Hex handy if needed
-    void sha256Hex;
+    console.log(`  Bound to 127.0.0.1:${handle.port}; closes on idle or Quit.`);
     return;
   }
 

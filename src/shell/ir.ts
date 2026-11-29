@@ -604,6 +604,25 @@ function normalizeStringArray(val: unknown): string[] {
   return out;
 }
 
+/** Example strings from the adopt-extract / checkpoint JSON templates in prompts.ts; a model echoing them verbatim carries no information. */
+export const TEMPLATE_PLACEHOLDER_TEXTS: ReadonlySet<string> = new Set([
+  '...',
+  'Concise summary of problem statement, architecture/conclusions reached, and current progress',
+  'Locked decision + short rationale (so the next AI does not re-litigate settled choices)',
+  'Exact file path, symbol, commit SHA, or verified test/command result observed in this chat',
+  'Key verbatim user constraints or acceptance criteria from this chat',
+  'Exact remaining tasks in priority order',
+  'Hard blockers or failing checks',
+  'Unresolved design questions needing coordinator/human decision',
+  'Relevant unfixed error messages',
+  'Exact progress summary since base_anchor_id and current verification status',
+  'New decisions locked in this phase + rationale',
+  'Files modified/inspected, symbols, or test commands & observed counts',
+  'Latest user goal/direction',
+  'Key verified results and decisions',
+  'Next concrete steps',
+]);
+
 /**
  * Parses either a structured `model_authored` adopt-extract block OR raw pasted conversation text
  * (`evidence_based` fallback). Never elevates self-claimed `user:` labels to `human_authority`.
@@ -627,7 +646,14 @@ export function parseExternalConversationInput(
     const assembled = assembleMultipartObjects(extracted.objects);
     const parts = assembled.parts;
 
-    const dedupPush = (target: string[], seen: Set<string>, items: readonly string[]) => {
+    let placeholderEchoes = 0;
+    const isPlaceholderEcho = (text: string): boolean => {
+      if (!TEMPLATE_PLACEHOLDER_TEXTS.has(text.trim())) return false;
+      placeholderEchoes += 1;
+      return true;
+    };
+    const dedupPush = (target: string[], seen: Set<string>, rawItems: readonly string[]) => {
+      const items = rawItems.filter((item) => !isPlaceholderEcho(item));
       for (const s of items) {
         if (!seen.has(s)) {
           seen.add(s);
@@ -719,7 +745,7 @@ export function parseExternalConversationInput(
       remoteUri ??= normalizeOptionalMetaString(obj.remote_uri);
 
       const rawSummary = String(obj.summary_text ?? obj.summary ?? '').trim();
-      if (rawSummary && !seenSummaries.has(rawSummary)) {
+      if (rawSummary && !isPlaceholderEcho(rawSummary) && !seenSummaries.has(rawSummary)) {
         seenSummaries.add(rawSummary);
         summaries.push(rawSummary);
       }
@@ -734,7 +760,7 @@ export function parseExternalConversationInput(
           const text = String(t?.text ?? t?.content ?? '');
           const sourceRef = String(t?.source_ref ?? `turn_${turns.length + 1}`);
           const dedupKey = `${role}|${sourceRef}|${text}`;
-          if (!seenTurnKeys.has(dedupKey)) {
+          if (!isPlaceholderEcho(text) && !seenTurnKeys.has(dedupKey)) {
             seenTurnKeys.add(dedupKey);
             turns.push({ role, text, source_ref: sourceRef });
           }
@@ -771,6 +797,12 @@ export function parseExternalConversationInput(
           }
         }
       }
+    }
+
+    if (placeholderEchoes > 0) {
+      parseWarnings.push(
+        `Dropped ${placeholderEchoes} field value(s) copied verbatim from the prompt template examples.`,
+      );
     }
 
     if (transcriptFilePath) {

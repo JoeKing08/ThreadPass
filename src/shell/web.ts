@@ -265,6 +265,9 @@ function renderHtmlPage(
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="recConfirm" type="checkbox" /> 人工审阅确认合并裁决并绑定内容哈希
       </label>
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+        <input id="recNoConfirmConflicts" type="checkbox" /> 授权回执但不确认任何冲突
+      </label>
       <button onclick="runUiAction('recOut', commitReconcile)">落盘 Reconciliation & 更新 Main</button>
     </div>
     <pre id="recOut"></pre>
@@ -819,6 +822,7 @@ async function commitReconcile() {
     ? confirmTopicsRaw.split(',').map(s => s.trim()).filter(Boolean)
     : undefined;
   const confirmAuthorize = document.getElementById('recConfirm').checked;
+  const confirmAllConflicts = document.getElementById('recNoConfirmConflicts').checked ? false : undefined;
   const authFields = confirmAuthorize ? await prepareWebAuthChallenge(receiptRawText) : {};
   const workspaceDir = valOrUndef('recCommitWorkspace') || valOrUndef('recWorkspace');
   const transcriptFilePath = valOrUndef('recTranscriptPath');
@@ -830,7 +834,7 @@ async function commitReconcile() {
   const upload = await readOptionalUpload('recUploadFile');
   const res = await api('/api/reconcile/commit', {
     projectId, threadId, sourceStreamIds: selected, receiptRawText, packEnvelopeId,
-    confirmedConflictTopics, workspaceDir, ...authFields,
+    confirmedConflictTopics, confirmAllConflicts, workspaceDir, ...authFields,
     transcriptFilePath, cloudProvider, hostSessionId, machineHostname, machineFingerprint, remoteUri, ...upload
   });
   document.getElementById('recOut').textContent = JSON.stringify(res, null, 2);
@@ -921,7 +925,8 @@ async function doFork() {
   const writePartAttachments = Boolean(document.getElementById('forkWriteParts').checked);
   const requireDisasterRedundant = Boolean(document.getElementById('forkRequireDisaster').checked);
   const disasterVerified = Boolean(document.getElementById('forkDisasterVerified').checked);
-  const authFields = confirmFork ? await prepareWebAuthChallenge(taskBrief.trim() || 'Execute scoped subtask') : {};
+  if (!taskBrief.trim()) throw new Error('请填写子任务简述 (taskBrief)');
+  const authFields = confirmFork ? await prepareWebAuthChallenge(taskBrief.trim()) : {};
   const transcriptFilePath = valOrUndef('forkTranscriptPath');
   const cloudProvider = valOrUndef('forkCloudHost');
   const hostSessionId = valOrUndef('forkHostSess');
@@ -1224,7 +1229,7 @@ export async function startThreadPassWeb(
             res,
             200,
             svc.initThread({
-              projectId: trimStr(body.projectId) ?? 'threadpass-bootstrap',
+              projectId: reqBodyStr(body, 'projectId'),
               threadId: trimStr(body.threadId),
               mainStreamId: trimStr(body.mainStreamId),
               summary,
@@ -1420,7 +1425,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/fork') {
-          const taskBrief = trimStr(body.taskBrief) ?? 'Execute scoped subtask';
+          const taskBrief = reqBodyStr(body, 'taskBrief');
           const proof = consumeWebChallengeProof(svc, body, taskBrief);
           sendJson(
             res,
