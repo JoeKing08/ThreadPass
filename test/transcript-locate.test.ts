@@ -222,3 +222,67 @@ test('Marker split across read chunks still yields a prefix-stable session_file_
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('thp locate extracts only the marked conversation from an account-wide export and tracks re-exports', () => {
+  const home = tmp('export-home');
+  const root = tmp('export-root');
+  try {
+    const marker = transcriptLocateMarker('thr_loc', 'strm_main');
+    const conv = (id: string, title: string, texts: string[]) => ({
+      id,
+      title,
+      mapping: Object.fromEntries(texts.map((t, i) => [`m${i}`, { message: { content: { parts: [t] } } }])),
+    });
+    const exportFile = path.join(root, 'chatgpt-export', 'conversations.json');
+    fs.mkdirSync(path.dirname(exportFile), { recursive: true });
+    const writeExport = (target: string[]) =>
+      fs.writeFileSync(
+        exportFile,
+        JSON.stringify([
+          conv('c-other-1', 'Recipes', ['how to cook rice', 'sk-ant-api03-SECRETSECRETSECRETSECRETSECRET']),
+          conv('c-target', 'ThreadPass handoff\nline2', target),
+          conv('c-other-2', 'Travel', ['visa questions']),
+        ]),
+      );
+    writeExport([`pasted handoff ${marker}`, 'ok, continuing']);
+    // A single-session JSON array of messages must not be split into conversations.
+    fs.writeFileSync(path.join(root, 'session.json'), JSON.stringify([{ role: 'user', text: marker }, { role: 'assistant', text: 'hi' }]));
+
+    const svc = initThread(home);
+    const first = svc.locateTranscript({ projectId: 'proj_loc', threadId: 'thr_loc', roots: [root] });
+    assert.equal(first.recorded, true);
+    const exportMatch = first.matches.find((m) => m.file_path === exportFile);
+    assert.ok(exportMatch?.conversations);
+    assert.deepEqual(exportMatch.conversations.map((c) => c.conversation_id), ['c-target']);
+    assert.equal('json' in exportMatch.conversations[0], false);
+    assert.equal(first.matches.find((m) => m.file_path.endsWith('session.json'))?.conversations, undefined);
+
+    const md = svc.packHandoff({ projectId: 'proj_loc', threadId: 'thr_loc' }).full_markdown;
+    const blobLine = md.split('\n').find((l) => l.includes('conversation_id=c-target'));
+    assert.ok(blobLine);
+    assert.match(blobLine, /\[UPLOADED_TRANSCRIPT_BLOB on /);
+    assert.ok(blobLine.includes(`session_file=${exportMatch.conversations[0].session_file_id}`));
+    assert.ok(blobLine.includes('conversation title: ThreadPass handoff line2'));
+    const blobPath = blobLine.match(/-> "([^"]+)"/)![1];
+    const blobText = fs.readFileSync(blobPath, 'utf8');
+    assert.ok(blobText.includes(marker));
+    assert.equal(blobText.includes('Recipes'), false);
+    assert.equal(blobText.includes('visa questions'), false);
+
+    // Re-export after the conversation grew: new blob, same session_file_id, old copy superseded.
+    writeExport([`pasted handoff ${marker}`, 'ok, continuing', 'more work done']);
+    const second = svc.locateTranscript({ projectId: 'proj_loc', threadId: 'thr_loc', roots: [root] });
+    const conv2 = second.matches.find((m) => m.file_path === exportFile)!.conversations![0];
+    assert.equal(conv2.session_file_id, exportMatch.conversations[0].session_file_id);
+    const md2 = svc.packHandoff({ projectId: 'proj_loc', threadId: 'thr_loc' }).full_markdown;
+    const convLines = md2.split('\n').filter((l) => l.includes('conversation_id=c-target'));
+    assert.equal(convLines.length, 2);
+    assert.equal(convLines.filter((l) => l.includes('[SUPERSEDED_LOCATION')).length, 1);
+    assert.equal(convLines.filter((l) => l.includes('[UPLOADED_TRANSCRIPT_BLOB')).length, 1);
+    const newest = convLines.find((l) => l.includes('[UPLOADED_TRANSCRIPT_BLOB'))!;
+    assert.ok(fs.readFileSync(newest.match(/-> "([^"]+)"/)![1], 'utf8').includes('more work done'));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

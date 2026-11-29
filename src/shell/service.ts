@@ -82,6 +82,7 @@ import {
   defaultTranscriptRoots,
   hasUnsafeControlChars,
   scanTranscriptRootsForMarker,
+  type MarkedConversationInfo,
   transcriptLocateCommand,
   transcriptLocateMarker,
   type TranscriptMarkerMatch,
@@ -2596,7 +2597,7 @@ export class ThreadPassService {
     missing_roots: string[];
     files_scanned: number;
     truncated: boolean;
-    matches: TranscriptMarkerMatch[];
+    matches: Array<Omit<TranscriptMarkerMatch, 'conversations'> & { conversations?: MarkedConversationInfo[] }>;
     recorded: boolean;
     txn_id?: string;
     machine_hostname: string;
@@ -2640,6 +2641,12 @@ export class ThreadPassService {
       stream_id: streamId,
       locate_marker: marker,
       ...scan,
+      matches: scan.matches.map(({ conversations, ...m }) => ({
+        ...m,
+        ...(conversations
+          ? { conversations: conversations.map(({ json: _json, ...info }) => info) }
+          : {}),
+      })),
       machine_hostname: mach.hostname,
       machine_fingerprint: mach.machine_fingerprint,
     };
@@ -2658,38 +2665,74 @@ export class ThreadPassService {
       head_event_ids: [],
       created_at: nowIso,
     };
-    const controls: ControlRecord[] = scan.matches.map((m) => {
-      const locator: HostTranscriptLocator = {
-        locator_id: newId('tloc', 8),
-        stream_id: streamId,
-        anchor_id: nextAnchor.anchor_id,
-        source_label: 'thp_locate',
-        host_kind: 'local_file',
-        locator_origin: 'operator_verified',
-        machine_hostname: mach.hostname,
-        machine_device_id: this.engine.identity.device_id,
-        machine_fingerprint: mach.machine_fingerprint,
-        recorded_by_hostname: mach.hostname,
-        recorded_by_device_id: this.engine.identity.device_id,
-        recorded_by_machine_fingerprint: mach.machine_fingerprint,
-        file_path: this.engine.redactor.sanitizeText(m.file_path).sanitized,
-        session_file_id: m.session_file_id,
-        locate_marker: marker,
-        file_sha256: m.file_sha256,
-        file_size: m.file_size,
-        file_mtime: m.file_mtime,
-        recorded_at: nowIso,
-      };
-      return {
-        schema_version: SCHEMA_VERSION,
-        kind: 'control',
-        control_id: newId('ctrl', 8),
-        stream_id: streamId,
-        commit_txn_id: 'pending',
-        created_at: nowIso,
-        payload: { type: 'transcript_locator', locator },
-      };
-    });
+    const common = {
+      stream_id: streamId,
+      anchor_id: nextAnchor.anchor_id,
+      source_label: 'thp_locate',
+      locator_origin: 'operator_verified' as const,
+      machine_hostname: mach.hostname,
+      machine_device_id: this.engine.identity.device_id,
+      machine_fingerprint: mach.machine_fingerprint,
+      recorded_by_hostname: mach.hostname,
+      recorded_by_device_id: this.engine.identity.device_id,
+      recorded_by_machine_fingerprint: mach.machine_fingerprint,
+      locate_marker: marker,
+      recorded_at: nowIso,
+    };
+    const singleLine = (v: string) =>
+      this.engine.redactor.sanitizeText(v.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ')).sanitized;
+    const locators: HostTranscriptLocator[] = [];
+    const blobs: Record<string, StagedBlobInput> = {};
+    for (const m of scan.matches) {
+      const filePath = this.engine.redactor.sanitizeText(m.file_path).sanitized;
+      if (!m.conversations) {
+        locators.push({
+          ...common,
+          locator_id: newId('tloc', 8),
+          host_kind: 'local_file',
+          file_path: filePath,
+          session_file_id: m.session_file_id,
+          file_sha256: m.file_sha256,
+          file_size: m.file_size,
+          file_mtime: m.file_mtime,
+        });
+        continue;
+      }
+      // Account-wide export: keep only the marked conversation(s) as sanitized blobs.
+      for (const conv of m.conversations) {
+        const sanitized = this.engine.redactor.sanitizeText(conv.json).sanitized;
+        const blobSha = sha256Hex(Buffer.from(sanitized, 'utf8'));
+        blobs[`locate_conversation_${blobSha.slice(0, 16)}`] = {
+          bytes: sanitized,
+          sync_policy: 'approved',
+          media_type: 'application/json',
+        };
+        locators.push({
+          ...common,
+          locator_id: newId('tloc', 8),
+          host_kind: 'web_uploaded_blob',
+          file_path: filePath,
+          host_session_id: singleLine(conv.conversation_id),
+          session_file_id: conv.session_file_id,
+          uploaded_blob_sha256: blobSha,
+          uploaded_blob_rel: path.posix.join('blobs', 'objects', blobSha.slice(0, 2), blobSha),
+          uploaded_filename: singleLine(`${path.basename(m.file_path)}#${conv.conversation_id}`),
+          ...(conv.title ? { note: `conversation title: ${singleLine(conv.title)}` } : {}),
+          file_sha256: m.file_sha256,
+          file_size: conv.bytes,
+          file_mtime: m.file_mtime,
+        });
+      }
+    }
+    const controls: ControlRecord[] = locators.map((locator) => ({
+      schema_version: SCHEMA_VERSION,
+      kind: 'control',
+      control_id: newId('ctrl', 8),
+      stream_id: streamId,
+      commit_txn_id: 'pending',
+      created_at: nowIso,
+      payload: { type: 'transcript_locator', locator },
+    }));
     const res = this.engine.executeTransaction(params.projectId, {
       thread_id: params.threadId,
       affected_streams: [
@@ -2701,6 +2744,7 @@ export class ThreadPassService {
           controls,
         },
       ],
+      ...(Object.keys(blobs).length > 0 ? { blobs } : {}),
     });
     return { ...base, recorded: true, txn_id: res.txn_id };
   }

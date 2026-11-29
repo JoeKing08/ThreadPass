@@ -55,6 +55,21 @@ export interface TranscriptMarkerMatch {
   file_sha256: string;
   file_size: number;
   file_mtime: string;
+  /** Set when the file is a multi-conversation account export (e.g. ChatGPT/Claude `conversations.json`). */
+  conversations?: MarkedConversation[];
+}
+
+export interface MarkedConversationInfo {
+  conversation_index: number;
+  conversation_id: string;
+  title?: string;
+  /** `sfid_` + hash of the provider conversation id; stable across re-exports as the chat grows. */
+  session_file_id: string;
+  bytes: number;
+}
+
+export interface MarkedConversation extends MarkedConversationInfo {
+  json: string;
 }
 
 export interface TranscriptMarkerScanResult {
@@ -108,6 +123,58 @@ function scanFile(filePath: string, marker: Buffer): Omit<TranscriptMarkerMatch,
   }
 }
 
+const CONVERSATION_ID_KEYS = ['conversation_id', 'uuid', 'id'] as const;
+const CONVERSATION_TITLE_KEYS = ['title', 'name'] as const;
+const CONVERSATION_BODY_KEYS = ['mapping', 'chat_messages', 'messages'] as const;
+
+function pickString(obj: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return undefined;
+}
+
+function isConversationRecord(v: unknown): v is Record<string, unknown> {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const obj = v as Record<string, unknown>;
+  return (
+    pickString(obj, CONVERSATION_ID_KEYS) !== undefined &&
+    CONVERSATION_BODY_KEYS.some((k) => obj[k] !== null && typeof obj[k] === 'object')
+  );
+}
+
+/**
+ * Splits an account-wide export (a top-level JSON array of conversation objects, each with an id and a
+ * `mapping` / `chat_messages` / `messages` body) and returns only the conversations containing `marker`.
+ * Returns null when the text is not such an export, so single-session files are never split.
+ */
+export function extractMarkedConversations(text: string, marker: string): MarkedConversation[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0 || !parsed.every(isConversationRecord)) return null;
+  const out: MarkedConversation[] = [];
+  parsed.forEach((conv, index) => {
+    const json = JSON.stringify(conv, null, 2);
+    if (!json.includes(marker)) return;
+    const conversationId = pickString(conv, CONVERSATION_ID_KEYS)!;
+    const title = pickString(conv, CONVERSATION_TITLE_KEYS);
+    out.push({
+      conversation_index: index,
+      conversation_id: conversationId,
+      ...(title ? { title } : {}),
+      session_file_id: `sfid_${sha256Hex(`conversation|${conversationId}`).slice(0, 32)}`,
+      bytes: Buffer.byteLength(json, 'utf8'),
+      json,
+    });
+  });
+  return out;
+}
+
 /** Read-only walk of `roots` (no symlink following) for transcript files containing `marker`. */
 export function scanTranscriptRootsForMarker(params: {
   marker: string;
@@ -159,7 +226,14 @@ export function scanTranscriptRootsForMarker(params: {
       filesScanned += 1;
       try {
         const hit = scanFile(full, markerBuf);
-        if (hit) matches.push({ file_path: full, ...hit, file_mtime: st.mtime.toISOString() });
+        if (hit) {
+          const match: TranscriptMarkerMatch = { file_path: full, ...hit, file_mtime: st.mtime.toISOString() };
+          if (path.extname(full).toLowerCase() === '.json') {
+            const conversations = extractMarkedConversations(fs.readFileSync(full, 'utf8'), params.marker);
+            if (conversations && conversations.length > 0) match.conversations = conversations;
+          }
+          matches.push(match);
+        }
       } catch {
         // unreadable file: skip
       }

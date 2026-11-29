@@ -59,6 +59,7 @@ node dist/src/shell/cli.js prompt checkpoint --project ThreadPass --thread main_
 node dist/src/shell/cli.js ingest --project ThreadPass --thread main_dev --stream <main_stream_id> --base-anchor <anchor_id> --file ckpt.json --authorize --workspace .
 # 在 AI 所在机器上定位其宿主会话文件：搜索 Prompt 中的 thp-loc-… 标记，命中即登记为 operator_verified 并记录 session_file_id（换机器/换路径后仍识别为同一会话文件）
 node dist/src/shell/cli.js locate --project ThreadPass --thread main_dev --stream <stream_id> [--roots <dir1>:<dir2>] [--dry-run]
+# 网页 AI（ChatGPT / Claude.ai 等）：把账号导出的 zip 解压到 --roots 指向的目录，locate 只会把含标记的那一条对话切出来存成脱敏 blob（以平台对话 ID 作为 session_file_id，重新导出后仍识别为同一会话）
 
 # 5. 原子派发独立 Subagent（同样支持 --limit / --attachment / --attachment-parts）与 Escrow 授权管理
 node dist/src/shell/cli.js fork --project ThreadPass --thread main_dev --worker sub_a --task "Subtask A" --workspace ./wt-a --attachment-parts

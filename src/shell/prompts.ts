@@ -275,11 +275,14 @@ export function formatTranscriptLocatorsSection(params: {
 
   // One host session file may be observed at several (machine, path) locations over time,
   // e.g. after a cloud VM swap. Keep one current location per session_file_id.
+  const isUploadedBlob = (loc: HostTranscriptLocator): boolean =>
+    loc.host_kind === 'web_uploaded_blob' && Boolean(loc.uploaded_blob_rel);
   const currentLocationBySession = new Map<string, HostTranscriptLocator>();
   for (const loc of locators) {
-    if (!isVerifiedLocal(loc) || !loc.session_file_id) continue;
+    if (!(isVerifiedLocal(loc) || isUploadedBlob(loc)) || !loc.session_file_id) continue;
     const prev = currentLocationBySession.get(loc.session_file_id);
-    const readable = (l: HostTranscriptLocator) => isOnCurrentDevice(l) && existsFn(l.file_path!);
+    const readable = (l: HostTranscriptLocator) =>
+      isUploadedBlob(l) ? existsFn(resolveRel(l.uploaded_blob_rel!)) : isOnCurrentDevice(l) && existsFn(l.file_path!);
     if (
       !prev ||
       (readable(loc) && !readable(prev)) ||
@@ -348,7 +351,11 @@ export function formatTranscriptLocatorsSection(params: {
       }
     } else if (loc.host_kind === 'web_uploaded_blob' && loc.uploaded_blob_rel) {
       const absBlobPath = resolveRel(loc.uploaded_blob_rel);
-      if (existsFn(absBlobPath)) {
+      const current = loc.session_file_id ? currentLocationBySession.get(loc.session_file_id) : undefined;
+      if (current && current !== loc) {
+        superseded += 1;
+        tag = `SUPERSEDED_LOCATION on ${context.currentHostname}`;
+      } else if (existsFn(absBlobPath)) {
         uploadedBlobs += 1;
         tag = `UPLOADED_TRANSCRIPT_BLOB on ${context.currentHostname}`;
       } else {
@@ -356,7 +363,12 @@ export function formatTranscriptLocatorsSection(params: {
         tag = `UPLOADED_BLOB_MISSING on ${context.currentHostname}`;
       }
       const fname = loc.uploaded_filename ? ` (sanitized copy of "${inl(loc.uploaded_filename)}")` : ' (sanitized copy)';
-      detail = `"${inl(absBlobPath)}"${fname}`;
+      const convNote = loc.session_file_id
+        ? ` (session_file=${inl(loc.session_file_id)}${loc.host_session_id ? `; conversation_id=${inl(loc.host_session_id)}` : ''}${
+            loc.note ? `; ${inl(loc.note)}` : ''
+          }${loc.locate_marker ? '; extracted from account export by thp locate marker match' : ''})`
+        : '';
+      detail = `"${inl(absBlobPath)}"${fname}${convNote}`;
     } else if (loc.host_kind === 'cloud_remote') {
       cloudOnly += 1;
       const parts = [
