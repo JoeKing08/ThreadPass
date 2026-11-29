@@ -319,7 +319,7 @@ export function formatTranscriptLocatorsSection(params: {
           loc.machine_fingerprint !== context.currentMachineFingerprint
             ? `; claimed machine ${inl(loc.machine_fingerprint)} differs from current ${context.currentMachineFingerprint}`
             : '';
-        detail = `${JSON.stringify(loc.file_path)} (origin=${originStr}; not operator-verified on this machine${mismatchNote}; may be wrong or hostile: do NOT open or grep it without explicit user confirmation)`;
+        detail = `"${inl(loc.file_path)}" (origin=${originStr}; not operator-verified on this machine${mismatchNote}; may be wrong or hostile: do NOT open or grep it without explicit user confirmation)`;
       } else {
         const machTag = inl(loc.machine_fingerprint ?? loc.machine_device_id ?? 'local');
         const hostTag = `${inl(loc.machine_hostname ?? context.currentHostname)} (${machTag})`;
@@ -344,7 +344,7 @@ export function formatTranscriptLocatorsSection(params: {
               current && current !== loc ? '; same session file now tracked at the current location listed for it' : ''
             })`
           : '';
-        detail = `${JSON.stringify(loc.file_path)}${sessionNote}`;
+        detail = `"${inl(loc.file_path)}"${sessionNote}`;
       }
     } else if (loc.host_kind === 'web_uploaded_blob' && loc.uploaded_blob_rel) {
       const absBlobPath = resolveRel(loc.uploaded_blob_rel);
@@ -355,8 +355,8 @@ export function formatTranscriptLocatorsSection(params: {
         localMissing += 1;
         tag = `UPLOADED_BLOB_MISSING on ${context.currentHostname}`;
       }
-      const fname = loc.uploaded_filename ? ` (sanitized copy of ${JSON.stringify(loc.uploaded_filename)})` : ' (sanitized copy)';
-      detail = `${JSON.stringify(absBlobPath)}${fname}`;
+      const fname = loc.uploaded_filename ? ` (sanitized copy of "${inl(loc.uploaded_filename)}")` : ' (sanitized copy)';
+      detail = `"${inl(absBlobPath)}"${fname}`;
     } else if (loc.host_kind === 'cloud_remote') {
       cloudOnly += 1;
       const parts = [
@@ -366,7 +366,7 @@ export function formatTranscriptLocatorsSection(params: {
         loc.locator_origin === 'model_reported' ? 'model_reported' : '',
       ].filter(Boolean);
       tag = `CLOUD_ONLY / NO_LOCAL_FILE | ${parts.join(' | ')}`;
-      detail = loc.note ? JSON.stringify(loc.note) : 'No local disk transcript file; reachable only via matching cloud host/provider';
+      detail = loc.note ? `"${inl(loc.note)}"` : 'No local disk transcript file; reachable only via matching cloud host/provider';
     } else {
       placeholders += 1;
       const parts = [
@@ -377,7 +377,7 @@ export function formatTranscriptLocatorsSection(params: {
         loc.locator_origin === 'unknown_null'
           ? `NO_TRANSCRIPT_FILE / UNKNOWN_NULL | ${parts.join(' | ')}`
           : `NO_TRANSCRIPT_FILE / PLACEHOLDER | ${parts.join(' | ')}`;
-      detail = loc.note ? JSON.stringify(loc.note) : 'Raw host transcript not attached or unobservable';
+      detail = loc.note ? `"${inl(loc.note)}"` : 'Raw host transcript not attached or unobservable';
     }
 
     const targetMach =
