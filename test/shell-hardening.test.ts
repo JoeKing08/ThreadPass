@@ -60,8 +60,10 @@ test('Handoff pack keeps untrusted adopted summary and tool errors out of active
       }
     }
     assert.match(md, /- \*\*summary:\*\* \n<archived_reference_[0-9a-f]{8} source="anchor_summary"/);
-    const errOccurrences = md.split('err_unique_marker').length - 1;
-    assert.equal(errOccurrences, 1, 'tool error text should appear once');
+    const errorsStart = md.indexOf('- **recent_errors:**');
+    const errorsSection = md.slice(errorsStart, md.indexOf('\n#', errorsStart));
+    assert.equal(errorsSection.split('err_unique_marker').length - 1, 1, 'tool error listed once in recent_errors');
+    assert.match(errorsSection, /<archived_reference_[0-9a-f]{8} source="tool_result"[^>]*>\n[\s\S]*err_unique_marker/);
 
     const overridden = svc.packHandoff({
       projectId: 'proj_ht',

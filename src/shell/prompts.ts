@@ -715,7 +715,6 @@ export function packHandoffEnvelope(params: {
   const maxRecentEvents = 8;
   const omittedEvents = Math.max(0, events.length - maxRecentEvents);
   const recent = events.slice(-maxRecentEvents);
-  const recentIds = new Set(recent.map((e) => e.event_id));
   const seenErrorTexts = new Set<string>();
   const toolErrorEntries: string[] = [];
   for (const e of [...events].reverse()) {
@@ -725,14 +724,12 @@ export function packHandoffEnvelope(params: {
     if (!text || seenErrorTexts.has(text)) continue;
     seenErrorTexts.add(text);
     toolErrorEntries.unshift(
-      recentIds.has(e.event_id)
-        ? `see \`${e.event_id}\` under Recent Canonical Events`
-        : renderNonInstructionFence({
-            sourceLabel: 'tool_result',
-            trustTier: 'untrusted_observation',
-            anchorOrRef: e.event_id,
-            bodyText: text.length > 400 ? `${text.slice(0, 400)}...` : text,
-          }),
+      renderNonInstructionFence({
+        sourceLabel: 'tool_result',
+        trustTier: 'untrusted_observation',
+        anchorOrRef: e.event_id,
+        bodyText: text.length > 400 ? `${text.slice(0, 400)}...` : text,
+      }),
     );
   }
 
