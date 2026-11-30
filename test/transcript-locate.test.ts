@@ -5,12 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { HostTranscriptLocator } from '../src/core/types.js';
-import { parseExternalConversationInput } from '../src/shell/ir.js';
-import { expandHomeDir, transcriptLocateMarker } from '../src/shell/locate.js';
-import { formatTranscriptLocatorsSection } from '../src/shell/prompts.js';
-import { ThreadPassService } from '../src/shell/service.js';
+import { parseExternalConversationInput } from '../src/apps/threadpass/shell/ir.js';
+import { expandHomeDir, transcriptLocateMarker } from '../src/apps/threadpass/shell/locate.js';
+import { formatTranscriptLocatorsSection } from '../src/apps/threadpass/shell/prompts.js';
+import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 
-const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'shell', 'cli.js');
+const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
 
 function tmp(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-locate-${label}-`));
@@ -205,7 +205,7 @@ test('CLI locate supports --roots and --dry-run', () => {
 });
 
 test('Marker split across read chunks still yields a prefix-stable session_file_id', async () => {
-  const { scanTranscriptRootsForMarker } = await import('../src/shell/locate.js');
+  const { scanTranscriptRootsForMarker } = await import('../src/apps/threadpass/shell/locate.js');
   const root = tmp('chunk');
   try {
     const marker = transcriptLocateMarker('proj_loc', 'thr_loc', 'strm_main');

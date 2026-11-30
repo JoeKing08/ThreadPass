@@ -1,6 +1,6 @@
-import { newId } from '../core/canonical.js';
-import type { ArbiterPort, ArbitrationRequest } from '../core/ports.js';
-import type { ArbitrationCertificate, ConfirmationProof, ConflictReceipt } from '../core/types.js';
+import { newId } from '../../../core/canonical.js';
+import type { ArbiterPort, ArbitrationRequest } from '../../../core/ports.js';
+import type { ArbitrationCertificate, ConfirmationProof, ConflictReceipt } from '../../../core/types.js';
 
 /**
  * `ArbiterPort` backed by an explicit human `ConfirmationProof` over the request's

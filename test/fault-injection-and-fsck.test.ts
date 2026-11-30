@@ -35,8 +35,8 @@ import {
   SimulatedCrashError,
   manifestDigestPayload,
 } from '../src/profile/local-offline/txn-engine.js';
-import { ThreadPassService, ForeignCanonicalDetectedError } from '../src/shell/service.js';
-import { captureWorkspaceManifest } from '../src/shell/workspace.js';
+import { ThreadPassService, ForeignCanonicalDetectedError } from '../src/apps/threadpass/shell/service.js';
+import { captureWorkspaceManifest } from '../src/apps/threadpass/shell/workspace.js';
 
 function makeTempHome(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-test-${label}-`));

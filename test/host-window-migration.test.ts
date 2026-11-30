@@ -11,8 +11,8 @@ import {
   operationPolicy,
   UndeclaredOperationPolicyError,
 } from '../src/core/consistency.js';
-import { HumanArbiter, isArbitrationCertificate } from '../src/shell/arbiters.js';
-import { ThreadPassService } from '../src/shell/service.js';
+import { HumanArbiter, isArbitrationCertificate } from '../src/apps/threadpass/shell/arbiters.js';
+import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 
 function tmp(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-hw-${label}-`));

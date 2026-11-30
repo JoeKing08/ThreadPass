@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { sha256Hex } from '../core/canonical.js';
-import { SCHEMA_VERSION, type WorkspaceManifest } from '../core/types.js';
-import { redactRemoteUrlCredentials } from '../profile/local-offline/redaction.js';
+import { sha256Hex } from '../../../core/canonical.js';
+import { SCHEMA_VERSION, type WorkspaceManifest } from '../../../core/types.js';
+import { redactRemoteUrlCredentials } from '../../../profile/local-offline/redaction.js';
 
 /**
  * Collects a three-state `Workspace State Manifest` (`git_repo | plain_dir | none`).

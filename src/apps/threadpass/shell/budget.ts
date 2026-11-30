@@ -1,4 +1,4 @@
-import { sha256Hex } from '../core/canonical.js';
+import { sha256Hex } from '../../../core/canonical.js';
 
 export interface HostBudgetSpec {
   effective_context_budget: number; // chars/tokens conservative ceiling

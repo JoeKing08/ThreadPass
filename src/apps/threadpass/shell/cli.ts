@@ -2,8 +2,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { sha256Hex } from '../core/canonical.js';
-import { loadTrustedDeviceKeys } from '../profile/local-offline/crypto-keys.js';
+import { sha256Hex } from '../../../core/canonical.js';
+import { loadTrustedDeviceKeys } from '../../../profile/local-offline/crypto-keys.js';
 import { splitRootList } from './locate.js';
 import { DEFAULT_HOST_BUDGET, type HostBudgetSpec } from './budget.js';
 import { ThreadPassService, type TranscriptInputOptions } from './service.js';

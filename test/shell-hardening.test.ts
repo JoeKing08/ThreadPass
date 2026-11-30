@@ -4,12 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { parseExternalConversationInput, TEMPLATE_PLACEHOLDER_TEXTS } from '../src/shell/ir.js';
-import { renderAdoptExtractPrompt, renderCheckpointPrompt } from '../src/shell/prompts.js';
-import { ThreadPassService } from '../src/shell/service.js';
-import { startThreadPassWeb } from '../src/shell/web.js';
+import { parseExternalConversationInput, TEMPLATE_PLACEHOLDER_TEXTS } from '../src/apps/threadpass/shell/ir.js';
+import { renderAdoptExtractPrompt, renderCheckpointPrompt } from '../src/apps/threadpass/shell/prompts.js';
+import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 
-const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'shell', 'cli.js');
+const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
 
 function makeTempHome(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-shell-${label}-`));

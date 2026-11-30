@@ -8,12 +8,12 @@ import {
   deterministicEventId,
   newId,
   sha256Hex,
-} from '../core/canonical.js';
+} from '../../../core/canonical.js';
 import {
   analyzeCommonAncestors,
   projectJournalState,
   verifyMailboxReceiptAck,
-} from '../core/state-machine.js';
+} from '../../../core/state-machine.js';
 import {
   SCHEMA_VERSION,
   type ArbitrationCertificate,
@@ -37,23 +37,23 @@ import {
   type ReconciliationRecord,
   type StreamShardLine,
   type TrustTier,
-} from '../core/types.js';
-import { ensureExclusiveAcl, publishImmutable } from '../profile/local-offline/acl-and-fs.js';
+} from '../../../core/types.js';
+import { ensureExclusiveAcl, publishImmutable } from '../../../profile/local-offline/acl-and-fs.js';
 import {
   loadTrustedDeviceKeys,
   pinTrustedDeviceKey,
   updateTrustedDeviceKeyStatus,
-} from '../profile/local-offline/crypto-keys.js';
+} from '../../../profile/local-offline/crypto-keys.js';
 import {
   assertOutboundEgressSafe,
   redactRemoteUrlCredentials,
-} from '../profile/local-offline/redaction.js';
-import { StateStore } from '../profile/local-offline/state-store.js';
+} from '../../../profile/local-offline/redaction.js';
+import { StateStore } from '../../../profile/local-offline/state-store.js';
 import {
   LocalOfflineEngine,
   type FsckReport,
   type StagedBlobInput,
-} from '../profile/local-offline/txn-engine.js';
+} from '../../../profile/local-offline/txn-engine.js';
 import {
   DEFAULT_HOST_BUDGET,
   splitMarkdownIntoEnvelopeParts,
@@ -90,8 +90,8 @@ import {
   transcriptLocateMarker,
   type TranscriptMarkerMatch,
 } from './locate.js';
-import { getHostWindow, listTranscriptLocators, lookupHostBinding } from '../apps/threadpass/projections.js';
-import { hostBindingControl, threadpassEngineOptions } from '../apps/threadpass/registry.js';
+import { getHostWindow, listTranscriptLocators, lookupHostBinding } from '../projections.js';
+import { hostBindingControl, threadpassEngineOptions } from '../registry.js';
 import { HumanArbiter, isArbitrationCertificate } from './arbiters.js';
 import {
   computeTrustTier,

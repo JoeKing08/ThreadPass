@@ -8,28 +8,28 @@ import { getHostWindow, listTranscriptLocators, lookupHostBinding, projectHostWi
 import { threadpassEngineOptions } from '../src/apps/threadpass/registry.js';
 import vm from 'node:vm';
 import { sha256Hex } from '../src/core/canonical.js';
-import { BudgetExceededError, packBudgetedEnvelope, splitIntoLineAwareChunks } from '../src/shell/budget.js';
+import { BudgetExceededError, packBudgetedEnvelope, splitIntoLineAwareChunks } from '../src/apps/threadpass/shell/budget.js';
 import {
   buildEventsFromAdoptedPackage,
   extractStructuredJsonObject,
   IncompleteMultipartOutputError,
   parseExternalConversationInput,
-} from '../src/shell/ir.js';
-import { parseReconcileReceipt } from '../src/shell/prompts.js';
+} from '../src/apps/threadpass/shell/ir.js';
+import { parseReconcileReceipt } from '../src/apps/threadpass/shell/prompts.js';
 import {
   DuplicateAdoptionError,
   ForeignCanonicalDetectedError,
   ReconcileDriftError,
   StaleCheckpointBaselineError,
   ThreadPassService,
-} from '../src/shell/service.js';
+} from '../src/apps/threadpass/shell/service.js';
 import {
   issueConfirmationProof,
   normalizeConfirmationText,
   renderNonInstructionFence,
   sanitizeXmlAttr,
-} from '../src/shell/trust.js';
-import { startThreadPassWeb } from '../src/shell/web.js';
+} from '../src/apps/threadpass/shell/trust.js';
+import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 
 function makeTempHome(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-e2e-${label}-`));
@@ -742,7 +742,7 @@ test('Security regressions: unsafe identifiers blocked (XSS/traversal), Web UI a
       conflicts: [],
       synthesis_summary: 'Attempt non-interactive escalation',
     });
-    const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'shell', 'cli.js');
+    const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
     const cliRun = spawnSync(
       process.execPath,
       [
@@ -818,7 +818,7 @@ test('Real-world LLM regressions: structured state survival, placeholder host_se
         host_session_id: 'optional-host-session-id-if-known',
         summary_text: 'Completed parser design with secret ghp_12345678901234567890123456789012.',
         decisions_made: [{ decision: 'Use SQLite WAL + Certificate-as-Commit', rationale: 'Zero external DB daemon' }],
-        files_and_artifacts: ['src/shell/ir.ts#extractStructuredJsonObject'],
+        files_and_artifacts: ['src/apps/threadpass/shell/ir.ts#extractStructuredJsonObject'],
         claimed_user_quotes: ['不能丢失 pending_tasks'],
         recent_turns: [
           { role: 'assistant', text: 'Snippet:\n```ts\nconst x = 1;\n```\nReady to test.', source_ref: 't1' },
@@ -1414,7 +1414,7 @@ test('Multipart model output assembly: out-of-order adopt, open-ended ingest, re
       is_final: false,
       summary_text: 'Part 2 details modules C and D.',
       decisions_made: ['Use XML reference blocks'],
-      files_and_artifacts: ['src/shell/trust.ts'],
+      files_and_artifacts: ['src/apps/threadpass/shell/trust.ts'],
       recent_turns: [{ role: 'assistant', text: 'Middle analysis block', source_ref: 'mp_2' }],
     });
     const part3 = JSON.stringify({
@@ -1484,7 +1484,7 @@ test('Multipart model output assembly: out-of-order adopt, open-ended ingest, re
         total_parts: null,
         is_final: false,
         summary_text: 'Checkpoint chunk 1.',
-        files_and_artifacts: ['src/shell/ir.ts'],
+        files_and_artifacts: ['src/apps/threadpass/shell/ir.ts'],
       }) +
       '\n```';
     const ingP2 =
@@ -1634,7 +1634,7 @@ test('Multipart model output assembly: out-of-order adopt, open-ended ingest, re
     const cliRes = spawnSync(
       process.execPath,
       [
-        path.resolve('dist/src/shell/cli.js'),
+        path.resolve('dist/src/apps/threadpass/shell/cli.js'),
         'adopt',
         '--project',
         'proj_mp',
@@ -2751,7 +2751,7 @@ test('Regression checks for continuation filter, adversarial XML attr escaping, 
         }),
       /Target stream strm_nonexistent_target not found/,
     );
-    const cliDistPath = path.resolve('dist', 'src', 'shell', 'cli.js');
+    const cliDistPath = path.resolve('dist', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
     const badGc = spawnSync(
       process.execPath,
       [cliDistPath, 'gc', '--project', 'proj_topics_guard', '--thread', 'thr_topics_guard', '--grace-ms', 'abc'],
@@ -3404,7 +3404,7 @@ test('4-tier locator origins (operator_verified / system_prompt_provided / model
     try {
       assert.notEqual(svcOther.engine.machine.machine_fingerprint, svcA.engine.machine.machine_fingerprint);
       // Same-machine cross-device check (matching machine_fingerprint, different device_id) -> LOCAL_GREPPABLE
-      const samePcRendered = (await import('../src/shell/prompts.js')).formatTranscriptLocatorsSection({
+      const samePcRendered = (await import('../src/apps/threadpass/shell/prompts.js')).formatTranscriptLocatorsSection({
         locators: sameMachineCrossDev.filter((l) => l.stream_id === 'strm_op'),
         context: {
           currentHostname: svcB.engine.machine.hostname,
@@ -3418,7 +3418,7 @@ test('4-tier locator origins (operator_verified / system_prompt_provided / model
       assert.ok(samePcRendered.includes('[LOCAL_GREPPABLE on'));
 
       // Different physical machine_fingerprint (even same hostname) -> OTHER_MACHINE
-      const otherPcRendered = (await import('../src/shell/prompts.js')).formatTranscriptLocatorsSection({
+      const otherPcRendered = (await import('../src/apps/threadpass/shell/prompts.js')).formatTranscriptLocatorsSection({
         locators: sameMachineCrossDev.filter((l) => l.stream_id === 'strm_op'),
         context: {
           currentHostname: svcOther.engine.machine.hostname,
@@ -3465,7 +3465,7 @@ test('Split .md attachment export, multi-.md import, and full Web/CLI parity', a
   const svc = new ThreadPassService({ homeDir: home });
   const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
   const hdrs = { 'Content-Type': 'application/json', 'X-ThreadPass-Token': web.token };
-  const cliPath = path.resolve(import.meta.dirname, '..', 'src', 'shell', 'cli.js');
+  const cliPath = path.resolve(import.meta.dirname, '..', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
   const longDetail = 'Detailed verification evidence block across heterogeneous hosts. '.repeat(25);
 
   try {

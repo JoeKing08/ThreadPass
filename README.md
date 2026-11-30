@@ -15,7 +15,7 @@
 
 - `src/core/` — **无偏向纯核心（`Pure Core`）**：三层 IR 类型、规范化 JSON 与 SHA-256、抽象端口、CALM 单调/冲突 Journal 投影、`Escrow` 配额与不可逆撤销、因果生命周期投影、三态异步信箱、祖先预分析（严禁导入 `node:fs` / `node:sqlite` / `node:http` 或上层模块）。
 - `src/profile/local-offline/` — **默认离线配置档（`Local-Offline Profile`）**：跨平台独占 ACL（POSIX `0700`/`0600` 与 Windows `icacls`）、硬链接启动探针、`PublishImmutable`（同盘临时文件 + `fsync` + `no-replace` `fs.linkSync`）、`node:sqlite`（`WAL` + `BEGIN IMMEDIATE`）、Ed25519 `trusted_device_keys`、跨块滑动窗口脱敏与出站门禁、5 步事务引擎（证书即提交）、4 步 `fsck` 校验与删库重建（含 `divergent_heads` 检测）。
-- `src/shell/` — **ThreadPass 应用薄壳（`thp` CLI + `thp web`）**：三层 IR 导入解析、来源信任分级与哈希绑定确认凭证、三态 `Workspace State Manifest`（Git 严格可选）、双层预算与分片投喂、`Current Role Briefing` 身份重框定、`adopt` / `reconcile` / `handoff` / `ingest` / `fork` / `mailbox` / `fsck` 全链路，以及仅监听 `127.0.0.1` 的临时本机交互网页 `thp web`。
+- `src/apps/threadpass/shell/` — **ThreadPass 应用薄壳（`thp` CLI + `thp web`）**：三层 IR 导入解析、来源信任分级与哈希绑定确认凭证、三态 `Workspace State Manifest`（Git 严格可选）、双层预算与分片投喂、`Current Role Briefing` 身份重框定、`adopt` / `reconcile` / `handoff` / `ingest` / `fork` / `mailbox` / `fsck` 全链路，以及仅监听 `127.0.0.1` 的临时本机交互网页 `thp web`。
 - `test/` — 核心状态机、故障注入与 `fsck` 恢复、7-AI 合并与三阶段 `thp web` 端到端测试。
 
 ## 环境要求与构建测试
@@ -28,7 +28,7 @@ npm install
 npm run typecheck
 npm run build
 npm test
-node dist/src/shell/cli.js --help
+node dist/src/apps/threadpass/shell/cli.js --help
 ```
 
 ## 快速用法（7-AI 合并 → 备份回 Main → 拆 Subagent）
@@ -36,38 +36,38 @@ node dist/src/shell/cli.js --help
 启动按需本机临时交互台（仅监听 `127.0.0.1`、带一次性高熵 Token、无后台守护进程）：
 
 ```bash
-node dist/src/shell/cli.js web --project ThreadPass --thread main_dev
+node dist/src/apps/threadpass/shell/cli.js web --project ThreadPass --thread main_dev
 ```
 
 或使用纯 CLI：
 
 ```bash
 # 1. 初始化项目与 Main（可选 --authorize 需在交互式终端手动确认目标）
-node dist/src/shell/cli.js init --project ThreadPass --thread main_dev --workspace .
+node dist/src/apps/threadpass/shell/cli.js init --project ThreadPass --thread main_dev --workspace .
 
 # 2. 复制提取模板并收编外部 AI（亦支持重复 --file 传入多份分片 .md 或直接粘贴原始对话兜底）
-node dist/src/shell/cli.js prompt adopt-extract --source ai_1
-node dist/src/shell/cli.js adopt --project ThreadPass --thread main_dev --source ai_1 --file ai_1.part1.md --file ai_1.part2.md --transcript-file /path/to/log.jsonl
+node dist/src/apps/threadpass/shell/cli.js prompt adopt-extract --source ai_1
+node dist/src/apps/threadpass/shell/cli.js adopt --project ThreadPass --thread main_dev --source ai_1 --file ai_1.part1.md --file ai_1.part2.md --transcript-file /path/to/log.jsonl
 
 # 3. 多源 Reconcile 打包（可按 --limit 切分完整/分片 .md）与回执落盘
-node dist/src/shell/cli.js reconcile pack --project ThreadPass --thread main_dev --limit 12000 --attachment --attachment-parts
-node dist/src/shell/cli.js reconcile commit --project ThreadPass --thread main_dev --pack <env_id> --file receipt.json --authorize
+node dist/src/apps/threadpass/shell/cli.js reconcile pack --project ThreadPass --thread main_dev --limit 12000 --attachment --attachment-parts
+node dist/src/apps/threadpass/shell/cli.js reconcile commit --project ThreadPass --thread main_dev --pack <env_id> --file receipt.json --authorize
 
 # 4. 跨宿主续聊打包与阶段备份回 Main（结构化 checkpoint 强制携带 --base-anchor 或 payload.base_anchor_id）
-node dist/src/shell/cli.js handoff pack --project ThreadPass --thread main_dev --limit 12000 --attachment --attachment-parts
-node dist/src/shell/cli.js prompt checkpoint --project ThreadPass --thread main_dev
-node dist/src/shell/cli.js ingest --project ThreadPass --thread main_dev --stream <main_stream_id> --base-anchor <anchor_id> --file ckpt.json --authorize --workspace .
+node dist/src/apps/threadpass/shell/cli.js handoff pack --project ThreadPass --thread main_dev --limit 12000 --attachment --attachment-parts
+node dist/src/apps/threadpass/shell/cli.js prompt checkpoint --project ThreadPass --thread main_dev
+node dist/src/apps/threadpass/shell/cli.js ingest --project ThreadPass --thread main_dev --stream <main_stream_id> --base-anchor <anchor_id> --file ckpt.json --authorize --workspace .
 # 在 AI 所在机器上定位其宿主会话文件：搜索 Prompt 中的 thp-loc-… 标记，命中即登记为 operator_verified 并记录 session_file_id（换机器/换路径后仍识别为同一会话文件）
-node dist/src/shell/cli.js locate --project ThreadPass --thread main_dev --stream <stream_id> [--roots <dir1>:<dir2>] [--dry-run]
+node dist/src/apps/threadpass/shell/cli.js locate --project ThreadPass --thread main_dev --stream <stream_id> [--roots <dir1>:<dir2>] [--dry-run]
 # 网页 AI（ChatGPT / Claude.ai 等）：把账号导出的 zip 解压到 --roots 指向的目录，locate 只会把含标记的那一条对话切出来存成脱敏 blob（以平台对话 ID 作为 session_file_id，重新导出后仍识别为同一会话）
 
 # 5. 原子派发独立 Subagent（同样支持 --limit / --attachment / --attachment-parts）与 Escrow 授权管理
-node dist/src/shell/cli.js fork --project ThreadPass --thread main_dev --worker sub_a --task "Subtask A" --workspace ./wt-a --attachment-parts
-node dist/src/shell/cli.js grant issue --project ThreadPass --thread main_dev --grantee sub_a --max-spawns 2
+node dist/src/apps/threadpass/shell/cli.js fork --project ThreadPass --thread main_dev --worker sub_a --task "Subtask A" --workspace ./wt-a --attachment-parts
+node dist/src/apps/threadpass/shell/cli.js grant issue --project ThreadPass --thread main_dev --grantee sub_a --max-spawns 2
 
 # 6. 只读查阅、设备密钥管理、清理与四步校验重建
-node dist/src/shell/cli.js peek --project ThreadPass --thread main_dev --stream <main_stream_id>
-node dist/src/shell/cli.js device show
-node dist/src/shell/cli.js gc --project ThreadPass --thread main_dev --grace-ms 0
-node dist/src/shell/cli.js fsck --project ThreadPass --thread main_dev --rebuild
+node dist/src/apps/threadpass/shell/cli.js peek --project ThreadPass --thread main_dev --stream <main_stream_id>
+node dist/src/apps/threadpass/shell/cli.js device show
+node dist/src/apps/threadpass/shell/cli.js gc --project ThreadPass --thread main_dev --grace-ms 0
+node dist/src/apps/threadpass/shell/cli.js fsck --project ThreadPass --thread main_dev --rebuild
 ```

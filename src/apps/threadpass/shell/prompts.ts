@@ -1,4 +1,4 @@
-import { canonicalJson, newHighEntropyToken, newId, sha256Hex } from '../core/canonical.js';
+import { canonicalJson, newHighEntropyToken, newId, sha256Hex } from '../../../core/canonical.js';
 import type {
   ContinuityLevel,
   EventRecord,
@@ -9,7 +9,7 @@ import type {
   StreamShardLine,
   TrustTier,
   WorkspaceManifest,
-} from '../core/types.js';
+} from '../../../core/types.js';
 import {
   DEFAULT_HOST_BUDGET,
   packBudgetedEnvelope,

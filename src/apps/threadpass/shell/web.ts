@@ -1,7 +1,7 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { newHighEntropyToken, sha256Hex } from '../core/canonical.js';
-import { loadTrustedDeviceKeys } from '../profile/local-offline/crypto-keys.js';
+import { newHighEntropyToken, sha256Hex } from '../../../core/canonical.js';
+import { loadTrustedDeviceKeys } from '../../../profile/local-offline/crypto-keys.js';
 import { splitRootList } from './locate.js';
 import type { ThreadPassService } from './service.js';
 import { normalizeConfirmationText } from './trust.js';

@@ -1,4 +1,4 @@
-import { canonicalJson, deterministicEventId, newId, sha256Hex } from '../core/canonical.js';
+import { canonicalJson, deterministicEventId, newId, sha256Hex } from '../../../core/canonical.js';
 import {
   SCHEMA_VERSION,
   type ContinuityLevel,
@@ -8,7 +8,7 @@ import {
   type InvocationRecord,
   type ProvenanceChain,
   type TrustTier,
-} from '../core/types.js';
+} from '../../../core/types.js';
 import { hasUnsafeControlChars } from './locate.js';
 
 export interface ParsedTurnMessage {
