@@ -1228,6 +1228,65 @@ test('fsck quarantines malformed shard and journal JSONL instead of throwing', (
   }
 });
 
+test('read and sync paths enforce required input dependency closure', () => {
+  const home = makeTempHome('read-sync-input-closure');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_input_closure', threadId: 'thr_input_closure' });
+    const missingSha = 'f'.repeat(64);
+    const child = svc.engine.executeTransaction('proj_input_closure', {
+      space_id: 'thr_input_closure',
+      affected_lineages: [
+        {
+          lineage_id: init.main_stream_id,
+          expected_parent_head: init.anchor_id,
+          anchor: {
+            anchor_id: 'anc_input_closure_child',
+            space_id: 'thr_input_closure',
+            lineage_id: init.main_stream_id,
+            parents: [init.anchor_id],
+            workspace_manifest: captureWorkspaceManifest(),
+            summary: 'child with missing required dependency',
+            head_event_ids: [],
+            created_at: new Date().toISOString(),
+          },
+          events: [],
+        },
+      ],
+      input_dependency_manifests: [{
+        input_dependency_id: 'dep_missing_blob',
+        items: [{
+          id: 'dep_item_missing_blob',
+          ref_type: 'blob',
+          target_id: missingSha,
+          sha256: missingSha,
+          observability: 'exact',
+          required_for_recovery: true,
+        }],
+      }],
+    });
+
+    const activeLines = svc.engine.readCommittedLineageLines('proj_input_closure', 'thr_input_closure', init.main_stream_id);
+    assert.equal(
+      activeLines.some((line) => line.commit_txn_id === child.txn_id),
+      false,
+      'transaction with an unrecoverable required input dependency must not activate',
+    );
+    const fsck = svc.engine.runFsck('proj_input_closure', 'thr_input_closure');
+    assert.equal(fsck.txn_reports.find((r) => r.txn_id === child.txn_id)?.status, 'broken_dependency_closure');
+    const whitelist = svc.engine.collectSyncableWhitelist('proj_input_closure', 'thr_input_closure');
+    assert.ok(!whitelist.files.some((rel) => rel.includes(child.txn_id)));
+    assert.ok(whitelist.excludedInvalidTxns.includes(child.txn_id));
+    assert.equal(
+      svc.engine.createCorePorts('proj_input_closure', 'thr_input_closure').collectSyncableWhitelist('thr_input_closure')
+        .manifests.some((m) => m.txn_id === child.txn_id),
+      false,
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('read and sync paths enforce causal anchor closure before activating child artifacts', () => {
   const home = makeTempHome('read-sync-anchor-closure');
   try {

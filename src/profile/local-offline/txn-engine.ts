@@ -283,12 +283,19 @@ function existingRegularFileInsideRoot(rootDir: string, relativePath: string): s
 
 /** Returns the subset whose anchor parent chain is fully present, propagating closure failures iteratively. */
 function filterAnchorClosureVerifiedTxns<
-  T extends { manifest: TransactionManifest; anchors: LineageAnchor[]; journalEvents?: JournalEventRecord[] },
+  T extends {
+    manifest: TransactionManifest;
+    anchors: LineageAnchor[];
+    journalEvents?: JournalEventRecord[];
+    shardLinesByLineage?: Map<string, LineageShardLine[]>;
+  },
 >(txns: readonly T[]): T[] {
   const anchorToTxn = new Map<string, string>();
   const anchorCounts = new Map<string, number>();
   const journalToTxn = new Map<string, string>();
   const journalCounts = new Map<string, number>();
+  const verifiedBlobSet = new Set<string>();
+  const localOnlyBlobSet = new Set<string>();
   for (const txn of txns) {
     for (const anchor of txn.anchors) {
       anchorToTxn.set(anchor.anchor_id, txn.manifest.txn_id);
@@ -301,7 +308,22 @@ function filterAnchorClosureVerifiedTxns<
         (journalCounts.get(journalEvent.journal_event_id) ?? 0) + 1,
       );
     }
+    for (const blob of txn.manifest.blobs) {
+      if (blob.manifest.sync_policy === 'approved') verifiedBlobSet.add(blob.manifest.sha256);
+      else localOnlyBlobSet.add(blob.manifest.sha256);
+    }
   }
+  const inputDependenciesOf = (txn: T): InputDependencyManifest[] => {
+    const deps: InputDependencyManifest[] = [];
+    for (const lines of txn.shardLinesByLineage?.values() ?? []) {
+      for (const line of lines) {
+        if (line.kind === 'control' && line.payload.type === 'core:input_dependency_manifest') {
+          deps.push((line.payload as Extract<CoreControlPayload, { type: 'core:input_dependency_manifest' }>).manifest);
+        }
+      }
+    }
+    return deps;
+  };
   const broken = new Set<string>();
   let changed = true;
   while (changed) {
@@ -329,7 +351,30 @@ function filterAnchorClosureVerifiedTxns<
           );
         }),
       );
-      if (hasDuplicateAnchor || missingParent || hasDuplicateJournal || missingJournalPredecessor) {
+      const missingInputDependency = inputDependenciesOf(txn).some((dep) =>
+        dep.items.some((item) => {
+          if (!item.required_for_recovery) return false;
+          if (item.ref_type === 'anchor') {
+            const depTxn = anchorToTxn.get(item.target_id);
+            return !depTxn || (anchorCounts.get(item.target_id) ?? 0) !== 1 || broken.has(depTxn);
+          }
+          if (item.ref_type === 'journal_event') {
+            const depTxn = journalToTxn.get(item.target_id);
+            return !depTxn || (journalCounts.get(item.target_id) ?? 0) !== 1 || broken.has(depTxn);
+          }
+          if (item.ref_type === 'blob' || item.ref_type === 'artifact') {
+            return !verifiedBlobSet.has(item.sha256) && !localOnlyBlobSet.has(item.sha256);
+          }
+          return false;
+        }),
+      );
+      if (
+        hasDuplicateAnchor ||
+        missingParent ||
+        hasDuplicateJournal ||
+        missingJournalPredecessor ||
+        missingInputDependency
+      ) {
         broken.add(txnId);
         changed = true;
       }
@@ -831,6 +876,8 @@ export class LocalOfflineEngine {
           cert: TransactionFinalizationCertificate;
           manifest: TransactionManifest;
           anchors: LineageAnchor[];
+          journalEvents: JournalEventRecord[];
+          shardLinesByLineage: Map<string, LineageShardLine[]>;
         }> = [];
         for (const f of fs.readdirSync(layout.txnsCommittedDir).sort()) {
           if (!f.endsWith('.manifest.json')) continue;
@@ -3192,6 +3239,7 @@ export class LocalOfflineEngine {
       manifest: TransactionManifest;
       anchors: LineageAnchor[];
       journalEvents: JournalEventRecord[];
+      shardLinesByLineage: Map<string, LineageShardLine[]>;
     }> = [];
     for (const f of fs.readdirSync(layout.txnsCommittedDir).sort()) {
       if (!f.endsWith('.manifest.json')) continue;
