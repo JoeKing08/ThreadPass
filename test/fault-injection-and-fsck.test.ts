@@ -45,6 +45,38 @@ function makeTempHome(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-test-${label}-`));
 }
 
+function mutateAndResignCommittedTxn(
+  svc: ThreadPassService,
+  namespaceId: string,
+  spaceId: string,
+  txnId: string,
+  mutate: (manifest: TransactionManifest) => void,
+): void {
+  const layout = svc.engine.getLayout(namespaceId, spaceId);
+  const manifestPath = path.join(layout.txnsCommittedDir, `${txnId}.manifest.json`);
+  const certPath = path.join(layout.txnsCommittedDir, `${txnId}.finalized.json`);
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest;
+  const cert = JSON.parse(fs.readFileSync(certPath, 'utf8')) as TransactionFinalizationCertificate;
+  mutate(manifest);
+  const { manifest_hash: _oldHash, ...unsignedManifest } = manifest;
+  const mutatedHash = manifestDigestPayload(unsignedManifest);
+  manifest.manifest_hash = mutatedHash;
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
+  cert.manifest_hash = mutatedHash;
+  cert.commit_intent_proof = signCommitIntentProof(svc.engine.identity, {
+    txn_id: txnId,
+    namespace_id: namespaceId,
+    space_id: spaceId,
+    manifest_hash: mutatedHash,
+    expected_parent_heads: manifest.expected_parent_heads,
+    expected_journal_head: manifest.expected_journal_head,
+    fencing_epoch: cert.commit_intent_proof.fencing_epoch,
+    issued_at: cert.commit_intent_proof.issued_at,
+  });
+  cert.publication_closure_proof = { ...cert.publication_closure_proof, manifest_hash: mutatedHash };
+  fs.writeFileSync(certPath, JSON.stringify(cert), 'utf8');
+}
+
 class MockClock implements ClockPort {
   public domain = 'clk_test';
   public epoch = 'boot_1';
@@ -1117,6 +1149,80 @@ test('sync whitelist rejects canonical-path escape and malformed artifacts witho
     const descriptor = svc.engine.createCorePorts('proj_sw', 'thr_sw').collectSyncableWhitelist('thr_sw');
     assert.ok(!descriptor.manifests.some((m) => m.txn_id === committed.txn_id));
     assert.ok(descriptor.manifests.some((m) => m.txn_id === init.txn_id));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+
+test('fsck quarantines malformed shard and journal JSONL instead of throwing', () => {
+  const home = makeTempHome('fsck-malformed-jsonl');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_mj', threadId: 'thr_mj' });
+    const store = svc.engine.openStore('proj_mj', 'thr_mj');
+    const lineage = store.getLineage(init.main_stream_id)!;
+    const journalHead = store.getSpace('thr_mj')!.journal_head_id;
+    store.close();
+
+    const shardTxn = svc.engine.executeTransaction('proj_mj', {
+      space_id: 'thr_mj',
+      affected_lineages: [{
+        lineage_id: init.main_stream_id,
+        expected_parent_head: lineage.head_anchor_id,
+        anchor: {
+          anchor_id: 'anc_malformed_jsonl_base',
+          space_id: 'thr_mj',
+          lineage_id: init.main_stream_id,
+          parents: [lineage.head_anchor_id!],
+          workspace_manifest: captureWorkspaceManifest(),
+          summary: 'valid before malformed jsonl mutation',
+          head_event_ids: [],
+          created_at: new Date().toISOString(),
+        },
+        events: [],
+      }],
+    });
+    const layout = svc.engine.getLayout('proj_mj', 'thr_mj');
+    mutateAndResignCommittedTxn(svc, 'proj_mj', 'thr_mj', shardTxn.txn_id, (manifest) => {
+      const shard = manifest.shards[0];
+      const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
+      fs.writeFileSync(shardPath, '{malformed jsonl\n', 'utf8');
+      shard.sha256 = sha256Hex('{malformed jsonl\n');
+    });
+
+    const journalTxn = svc.engine.executeTransaction('proj_mj', {
+      space_id: 'thr_mj',
+      expected_journal_head: journalHead,
+      affected_lineages: [],
+      journal_events: [{
+        schema_version: SCHEMA_VERSION,
+        journal_event_id: 'je_malformed_jsonl_base',
+        space_id: 'thr_mj',
+        coordinator_lineage_id: init.main_stream_id,
+        event_type: 'core:coordinator_designated',
+        actor_lineage_id: init.main_stream_id,
+        causal_predecessors: journalHead ? [journalHead] : [],
+        commit_txn_id: 'pending',
+        coordinator_epoch: 2,
+        created_at: new Date().toISOString(),
+        data: { coordinator_lineage_id: init.main_stream_id },
+      }],
+    });
+    mutateAndResignCommittedTxn(svc, 'proj_mj', 'thr_mj', journalTxn.txn_id, (manifest) => {
+      const journal = manifest.journal_shard!;
+      const journalPath = path.join(layout.rootDir, ...journal.relative_path.split('/'));
+      fs.writeFileSync(journalPath, '{malformed journal\n', 'utf8');
+      journal.sha256 = sha256Hex('{malformed journal\n');
+    });
+
+    const report = svc.engine.runFsck('proj_mj', 'thr_mj');
+    const shardReport = report.txn_reports.find((r) => r.txn_id === shardTxn.txn_id)!;
+    const journalReport = report.txn_reports.find((r) => r.txn_id === journalTxn.txn_id)!;
+    assert.equal(shardReport.status, 'incomplete_unverified_txn');
+    assert.match(shardReport.reason ?? '', /Malformed JSONL in shard/);
+    assert.equal(journalReport.status, 'incomplete_unverified_txn');
+    assert.match(journalReport.reason ?? '', /Malformed JSONL in journal shard/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

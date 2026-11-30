@@ -2419,11 +2419,16 @@ export class LocalOfflineEngine {
           incompleteReason = `SHA-256 mismatch on shard ${s.relative_path}`;
           break;
         }
-        const lines = bytes
-          .toString('utf8')
-          .split(/\r?\n/)
-          .filter((l) => l.trim().length > 0)
-          .map((l) => JSON.parse(l) as LineageShardLine);
+        const lines: LineageShardLine[] = [];
+        for (const row of bytes.toString('utf8').split(/\r?\n/)) {
+          if (!row.trim()) continue;
+          try {
+            lines.push(JSON.parse(row) as LineageShardLine);
+          } catch (error) {
+            incompleteReason = `Malformed JSONL in shard ${s.relative_path}: ${(error as Error).message}`;
+            break;
+          }
+        }
         let shardAnchorCount = 0;
         for (const rec of lines) {
           if (rec.lineage_id !== s.lineage_id) {
@@ -2485,7 +2490,13 @@ export class LocalOfflineEngine {
             } else {
               for (const l of jBytes.toString('utf8').split(/\r?\n/)) {
                 if (!l.trim()) continue;
-                const journalEvent = JSON.parse(l) as JournalEventRecord;
+                let journalEvent: JournalEventRecord;
+                try {
+                  journalEvent = JSON.parse(l) as JournalEventRecord;
+                } catch (error) {
+                  incompleteReason = `Malformed JSONL in journal shard: ${(error as Error).message}`;
+                  break;
+                }
                 if (journalEvent.space_id !== spaceId) {
                   incompleteReason = `Journal event ${journalEvent.journal_event_id} belongs to foreign space ${journalEvent.space_id}`;
                   break;
