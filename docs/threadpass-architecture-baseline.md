@@ -143,15 +143,50 @@ ThreadPass 架构宪章分为三个规范性设计层级：
 
 #### 0.1.2.5 `Pure Core` 业务无关化硬要求与通用性验收门槛
 
-- `Pure Core` 类型与状态机不得包含任何应用概念，如 thread / stream / handoff / prompt / `HostTranscriptLocator` / 宿主会话。应用概念由应用壳以带类型负载的形式在 `Canonical Event Registry` 中注册。现有代码中位于 `src/core/` 的会话专用类型须迁出，属于已知偏差。
+- `Pure Core` 类型与状态机不得包含任何应用概念，如 thread / stream / handoff / prompt / `HostTranscriptLocator` / 宿主会话。应用概念一律按 0.1.3 的应用注册契约以命名空间化记录类型注册；`src/core/` 中现存的会话专用类型与 Profile 中按应用类型分支的逻辑均须迁出（实施顺序见第 10 章第 9 步）。
 - **通用性主张的成立门槛：** 在 `Pure Core` 零改动的前提下，至少三种异构应用 / Profile 通过同一套 Core DST 与 `Profile Conformance` 测试，包括按每种一致性策略注入网络分区、仲裁者失联、旧 epoch 复活与重配置的场景。三种应用为：ThreadPass（`Local-Offline` + `HumanArbiter`）、WaveVM 所有权 / 故障切换模型（`OwnerLease` / `Quorum` + 证明摊销）、PASM Authority Cell 与持久化模型。达成前，文档与对外表述只能称“目标通用框架”，不得宣称已通用。
 
+### 0.1.3 Core 通用词汇、应用注册契约与通用投影
+
+为落实 0.1.2.5 的业务无关化硬要求，`Pure Core` 与 `Pluggable Profile` 的代码、记录字段与磁盘布局一律使用下表的**通用名**。应用层名只出现在应用壳（CLI / Web / Prompt / 应用文档）中。本文第 1–7 章描述 ThreadPass 应用时沿用应用层名，与通用名一一对应：
+
+| Core 通用名 | ThreadPass 应用层名 | 含义 |
+| --- | --- | --- |
+| `namespace_id` | `project_id` | 一组协作空间所在的命名空间 |
+| `space_id` | `thread_id` | 一个独立协作空间（拥有自己的锚点 DAG、Journal 与协调权威） |
+| `lineage_id` | `stream_id` | 空间内一条规范谱系（ThreadPass 中即一条规范会话流） |
+| `anchor_id` | `anchor_id` | 谱系上的已发布状态锚点 |
+| `coordinator_lineage_id` / `coordinator_designated` | `main_stream_id` / `main_designated` | 空间内被指定为最高协调权威的谱系及其创世事实 |
+| `record` / `record_type` | `event` / `invocation` / `control` 三类 IR 及其 `type` | 通用自证明记录；类型由应用注册 |
+| `merge_receipt` | `reconciliation_record` | 多来源合并回执框架；回执内容由应用定义 |
+| `external_binding` / `binding_epoch` | `host_session_id` 绑定 / `host_window_epoch` | 外部工作副本的单一活跃绑定及其 fencing 世代 |
+
+跨谱系信箱、`Capability + Escrow` 授权链、Coordinator Journal、事务清单与终结证书、一致性策略表与 `ArbiterPort` 属于通用原语，留在 `Pure Core`。
+
+**应用注册契约（Record Type Registration）：** 每个应用以命名空间化的类型名（如 `threadpass.user_turn`、`threadpass.transcript_locator`、`wavevm.page_ownership`、`pasm.cell_authority`）向 `Pure Core` 注册其全部记录类型。每个类型必须声明以下六项：
+1. **结构校验：** 负载的确定性校验函数。
+2. **一致性策略：** 按 0.1.2.1 第 3 条声明的 `OperationPolicy`。
+3. **脱敏器：** 入库前对负载执行的脱敏或规范化。
+4. **证据提取：** 从负载中取出需原子消耗的 `ConfirmationProof` nonce 和需校验的 `ArbitrationCertificate`。
+5. **投影器：** 见下文“通用投影”。
+6. **可选渲染器：** 供应用壳展示。
+
+未注册类型的本地写入一律拒绝。来自其他设备的未知类型记录按 `unknown` 保真留存，但永不投影、永不授信。
+
+**通用投影（Generic Projection）：** Profile 只提供一个通用投影库，键为 `(space_id, projection_name, key)`，值为确定性 JSON。投影器是纯函数，输入为记录与该键当前值，输出为对投影键的写入或删除。约束如下：
+- **重建即重放：** `fsck` 重建按因果序重放全部已认证记录。
+- **结果与重放顺序无关：** `monotonic` 类型的投影必须满足交换律、结合律与幂等。`certified` 类型的投影必须按记录携带的 epoch 与证书裁决，不得以重放先后决定结果。同一资源出现相同 epoch 的两份不同证书时，判为冲突并隔离，不得静默忽略任一份。
+- **Profile 内不得出现任何按应用类型分支的逻辑：** 例如对 `transcript_locator`、`host_binding`、`workspace_manifest`、信箱投影的专门处理，均须迁入应用注册的脱敏器、证据提取与投影器。
+
+**代码布局：** `src/core/`（通用内核）、`src/profile/<profile>/`（通用存储与传输）、`src/apps/threadpass/`（ThreadPass 的类型、注册、投影器、服务与壳）。其他应用置于 `src/apps/<app>/`，或在独立仓库中以依赖包方式引用 `Pure Core`。
+
+**破坏性切换，不兼容旧数据：** 本次通用化直接改变记录字段名与磁盘布局，不提供升级或迁移代码。存储根目录记录**格式指纹**（取存储格式定义的哈希，而非版本号）；指纹不符时，程序拒绝打开并提示用户重新 `init` / `adopt`，严禁静默读写旧布局。
 ### 0.2 逻辑模块边界、三层单向解耦与运行时基线
 
 每个子系统须声明其职责、非职责、公开接口、允许的实现依赖以及私有状态。**内核与上层应用强制实行严格的三层单向解耦（`Pure Core ← Pluggable Profile ← Application Shell`）：**
 - **`Pure Core`（事件型通用分布式状态与协调内核）：** 零业务领域耦合，同时零具体磁盘、网络拓扑或常驻守护进程假设；仅面向与其抽象契约相容的事件型、历史可追溯、允许异步分叉系统，定义不可变事件与三关系正交图、CALM/`I-Confluence` 守卫、Capability + `Escrow` 授权链、三态信箱状态机、接缝原语与状态契约（Visibility Barrier / Fencing Token / Lease / Advisory Hint / Honest State Contract）及 `StoragePort` / `Sync/TransportPort` / `Coordination/ConsensusPort` 抽象端口。
 - **`Pluggable Profile`（有偏向可插拔物理配置档）：** 依据目标场景实现上述抽象端口并显式声明自身物理偏向、端口契约满足边界与并发/持久化约束，禁止将任一具体 Profile 的部署限制（如单机 SQLite 或离线手工对账）反向写死进 `Pure Core`。
-- **上层 ThreadPass 应用薄壳（`Application Shell`）：** 首个挂载在 `Pure Core + Local-Offline Profile` 之上的参考应用薄壳，仅通过公开契约接口交互，负责将 AI 协同领域概念（Canonical IR、统一粘贴 Prompt 往返模板、`Current Role Briefing` 认知简报、信任围栏与宿主预算）映射为内核状态操作；所有源适配器与目标适配器之间通过 Canonical Session IR 及显式宿主描述符交互，禁止新增绕过规范 IR 的私有直转路径或模块间依赖环。
+- **上层 ThreadPass 应用薄壳（`Application Shell`）：** 首个挂载在 `Pure Core + Local-Offline Profile` 之上的参考应用薄壳，仅通过公开契约接口交互，负责将 AI 协同领域概念（Canonical IR、统一粘贴 Prompt 往返模板、`Current Role Briefing` 认知简报、信任围栏与宿主预算）映射为内核状态操作；所有源适配器与目标适配器之间通过 Canonical Session IR 及显式宿主描述符交互，禁止新增绕过规范 IR 的私有直转路径或模块间依赖环。应用壳仅通过 0.1.3 的应用注册契约挂载自身记录类型，不得在 Core 或 Profile 中留下应用专属代码。
 
 **三层验证与确定性仿真门禁（Core DST / Profile Conformance / Fault Integration）：** 仿真测试与真实物理存储/进程的失效模式不同，内核与配置档须依次通过三层验证后方可放行：
 1. **Core DST + 关键协议状态空间探索：** `Pure Core` 配套单机可重放随机种子的确定性故障仿真（DST）及关键状态机协议的模型检查/状态空间探索，在给定端口契约下证明核心状态机在分区、并发头、乱序、撤销与权威重建下的 Safety 不变量。
@@ -184,7 +219,7 @@ ThreadPass 架构宪章分为三个规范性设计层级：
   - 当工作流跨越多个同机 AI 工具（共用本机文件系统、需要 `grep` 原始历史明细）、跨设备离线同步、Web 上传导出记录及仅存于云端沙箱的 Agent（如无本机盘会话文件的云端 Agent）时，收编、检查点备份、合并提交与派发均可附带 `HostTranscriptLocator` 控制记录并持久化进不可变分片、`state.sqlite` 及派生只读索引 `transcript-index.json`（与 `lineage.json` 同级，支持 `thp fsck --rebuild` 完整重建）。
   - 定位符须**强制携带可靠机器标记与机器归属**：`LocalOfflineEngine` 基于 OS 安装级唯一标识单向 SHA-256 截断派生稳定硬件/系统指纹 **`machine_fingerprint`**（`mach_<12hex>`，Windows 取 `MachineGuid`、Linux 取 `/etc/machine-id`、macOS 取 `IOPlatformUUID`），确保同一台物理机在不同 `THREADPASS_HOME` 目录下保持一致、且不随客户端应用缓存漂移；每条定位符入库均强制打上 `recorded_by_machine_fingerprint` + `recorded_by_hostname` + `recorded_by_device_id`，本地文件路径同时绑定 `machine_fingerprint` + `machine_hostname` + `machine_device_id` + `file_path`（同物理机跨隔离目录通过 `machine_fingerprint` 仍可识别为 `LOCAL_GREPPABLE`，异机则明确标 `OTHER_MACHINE`）。支持 Web 会话**可选上传原始会话文件文本**（先全量流式脱敏再内容寻址存入 `blobs/objects/`）；对纯云端或缺失本地文件的来源，保留 `cloud_remote`（记录 `cloud_provider` / `host_session_id` / 脱敏 `remote_uri`）或 `placeholder_unavailable`（区分 `UNKNOWN_NULL` 与 `PLACEHOLDER`），严禁静默伪造本地路径。
   - 生成 Reconcile / Handoff / Fork 信封时，系统按当前宿主机器环境动态标注每条定位符的**实际可达性**（`LOCAL_GREPPABLE` / `LOCAL_FILE_MISSING` / `OTHER_MACHINE` / `UPLOADED_TRANSCRIPT_BLOB` / `CLOUD_ONLY / NO_LOCAL_FILE` / `NO_TRANSCRIPT_FILE / PLACEHOLDER`），并明确提醒接手 AI 其对全量原始会话日志的可见性是否完整（例如本地接手 AI 可 `grep` 全部同机本地日志，但无法触及 `CLOUD_ONLY` 云端副会话；反之兼容云端宿主若可访问对应提供商 `host_session_id` 则可自行反查），同时按主机预算对信封内联条目数设硬上限（默认 12 条，溢出指向完整 `transcript-index.json`），防止定位符清单随会话增长撑爆上下文窗口。
-  - **会话身份与位置分离（locate 标记）：** 生成的 checkpoint / handoff 信封嵌入确定性标记 `thp-loc-<20hex>`（由 `project_id` + `thread_id` + `stream_id` 派生）。宿主会话文件必然记录该标记，`thp locate` 在本机已知转录目录中搜索命中后，记为 `operator_verified` 定位符，并记录 `session_file_id`（由文件开头到首个标记为止的前缀哈希派生，宿主继续追加内容也不变）、全文件哈希、大小、mtime 与当前机器指纹。云端宿主换云电脑、路径变化时，同一 `session_file_id` 追加新的位置观察，旧观察标为 `SUPERSEDED_LOCATION`。**机器指纹只用于可达性判定、VM 克隆检测与共享目录路径映射，不参与“是否同一会话”的判定。** 网页 AI 的账号级导出（如 `conversations.json`）只抽取含标记的单条对话，存为脱敏 Blob；ThreadPass 自身生成的已下载信封不得被当作宿主转录。会话导出由宿主或用户执行，不交给模型逐字复述（复述既耗尽输出 Token 又不保真）。
+  - **会话身份与位置分离（locate 标记）：** 生成的 checkpoint / handoff 信封嵌入确定性标记 `thp-loc-<20hex>`（由 `project_id` + `thread_id` + `stream_id` 派生）。宿主会话文件必然记录该标记，`thp locate` 在本机已知转录目录中搜索命中后，记为 `operator_verified` 定位符，并记录 `session_file_id`（由文件开头到首个标记为止的前缀哈希派生，宿主继续追加内容也不变）、全文件哈希、大小、mtime 与当前机器指纹。云端宿主换云电脑、路径变化时，同一 `session_file_id` 追加新的位置观察，旧观察标为 `SUPERSEDED_LOCATION`。**机器指纹只用于可达性判定、VM 克隆检测与共享目录路径映射，不参与“是否同一会话”的判定。** 网页 AI 的账号级导出（如 `conversations.json`）只抽取含标记的单条对话，存为脱敏 Blob；ThreadPass 自身生成的已下载信封不得被当作宿主转录：ThreadPass 须为每份外发信封、分片与 checkpoint prompt 记录内容哈希台账，`thp locate` 仅跳过与台账精确匹配的文件；严禁仅凭文件开头字样或章节标题等启发式规则跳过，以免误伤开头恰好是粘贴 prompt 的真实 `.txt` / `.log` 转录。会话导出由宿主或用户执行，不交给模型逐字复述（复述既耗尽输出 Token 又不保真）。
   - **分片方向与决策权：** ThreadPass 发往模型的信封按宿主预算由 ThreadPass 分片；模型回传的 checkpoint / receipt 是否分片由模型依据自身单轮输出上限自行决定，按 `part_group_id` / `part_index` / `total_parts` / `is_final` 输出完整的独立 JSON 片段，由 ingest 统一重组。直接粘贴与 `.md` 文件上传、CLI 与 Web 走同一重组路径。
 - 宿主工作副本产生的新增交互，只有在来源验证、凭证脱敏、事务级分片暂存刷盘、SQLite 提交意图登记、Blob/历史分片发布及最终头指针激活全部完成后，方可成为规范谱系中的可见新状态；协调操作还须在同一提交协议中落入 Coordinator Journal。
 
@@ -550,6 +585,8 @@ ThreadPass 架构宪章分为三个规范性设计层级：
 | `reconciliation_record` | `reconciliation_committed` | `coordination/journal/committed/` + 输出流锚点 | 非单调互斥与多来源重协调裁决，强制留证。 |
 | `baton_handoff`（`active_writer_hint`） | `baton_handoff` | 同步元数据 / Journal 建议性记录 | **Advisory Hint**：仅作防误写建议提示，不构成硬 Fencing Token 或锁。 |
 
+上表与本文第 1–7 章使用 ThreadPass 应用层名；它们均为 ThreadPass 按 0.1.3 注册的记录类型，在 `Pure Core` / Profile 中使用对应的通用名，并各自声明一致性策略、脱敏器、证据提取与投影器。
+
 ### 6.2 信任来源认证链（Trust Provenance Chain）
 
 **`human_authority` 不得由导入内容或模型输出自行声明**，而必须由本地受信任适配器依据可验证来源证明统一计算并落盘：
@@ -796,6 +833,12 @@ Coordinator Journal 是协作空间级的不可变协调事实日志，与 Main 
 - **迁移是 `certified` 操作：** 显式迁移把 `S` 的 `host_window_epoch` 提升一档，记录新窗口的 `host_session_id` 绑定（旧绑定保留为已被取代的历史观察，不删除），并把新 epoch 嵌入交棒信封。此后携带旧 epoch 的 checkpoint 一律立即拒绝，即使其 `base_anchor_id` 仍匹配，也不得等到两端都提交后才发现撞车。普通（非迁移）`handoff pack` 只读，不改变 epoch。
 - **目标窗口已承载其他流时先收割：** 若目标窗口已绑定流 `T` 且有未收割的对话，迁移前必须先把该窗口的增量 checkpoint 进 `T`（或由人显式放弃），必要时再经 reconcile 把 `T` 的新进展并入 `S`；禁止把 `T` 的未收割内容混进 `S` 的 checkpoint，从而绕过 reconcile 的来源分离。
 - **同一宿主会话文件可含多个流的标记：** 会话身份以 locate 标记派生的 `session_file_id` 为准（见 0.3 宿主定位符条款），机器指纹与路径只是位置观察。同一文件含多个流的标记时，各流的定位符分别记录；接手方 grep 应限定在本流标记之后的区段。
+- **跨空间单一活跃绑定：** 迁移前须在同一命名空间内的全部空间中反查目标外部会话的活跃绑定（与 7.2 的 `adopt` 三层反查一致）。目标会话已是其他空间的活跃绑定时，拒绝迁移，不得在两个空间同时成立活跃绑定。
+- **绑定归属按世代裁决：** 每个外部会话自身维护单调的 `binding_epoch`。活跃归属取最高世代的已认证迁移，与 `fsck` 重放顺序无关。两条谱系轮流使用同一窗口时，重建后的归属必须与提交时一致。
+- **被取走窗口的谱系同步隔离：** 迁移若从谱系 `T` 取走其活跃窗口，必须在同一认证事务内同时提升 `T` 的窗口世代（`T` 失去活跃窗口），使该窗口里 `T` 的旧 checkpoint 一律被拒，不能仅凭 `base_anchor_id` 仍匹配就被接受。
+- **世代 CAS 在提交锁内完成：** 迁移事务须携带期望的当前世代，并在提交锁内与权威值比对。不一致时报 `CommitConflictError`，不得读写分离地拼出“旧世代 + 新头”，也不得在投影阶段静默丢弃重复世代后对外报告成功。
+- **先校验、后提交：** 新窗口所需的交棒信封（含分片与出站复核门禁）必须在迁移提交前按预定的新锚点与新世代生成并通过校验。提交后再次 `handoff pack` 必须幂等地给出同一世代的信封。任何失败都不得留下“旧窗口已被隔离、新窗口却拿不到 prompt”的状态。
+- **授权模型：** 迁移属于 `certified` 操作，由 `HumanArbiter` 依据 `ConfirmationProof` 签发证书。Web 端沿用全部授权操作的同一信任边界：仅限持有一次性本机 token 的操作者，并经内容哈希绑定的 challenge 确认。
 
 ## 8. 系统不变量
 
@@ -827,6 +870,7 @@ Coordinator Journal 是协作空间级的不可变协调事实日志，与 Main 
 - Main 的协调权威不等于真人操作授权；Journal 中的协调委派不得替代外部副作用、凭证与工作区访问的独立权限检查。
 - 每个操作类 / 资源类必须在 `Canonical Event Registry` 中声明一致性策略（`monotonic` / `certified` / `provisional` / `escrow`）与连通期延迟档；安全性不得依赖传输的顺序、路径或次数；非单调结果只能以 `ArbiterPort` 签发的 `Arbitration Certificate` 或 `Conflict Receipt` 落地；`Pure Core` 不得包含应用概念（见 0.1.2）。
 - 机器指纹与路径只是会话文件的位置观察，不构成会话身份；会话身份以 locate 标记派生的 `session_file_id` 或宿主 `host_session_id` 为准；规范流的活跃宿主窗口迁移须提升 `host_window_epoch` 并拒绝旧 epoch 写入（见 7.5.9）。
+- `Pure Core` 与 `Pluggable Profile` 只使用 0.1.3 的通用名，不得包含任何按应用类型分支的代码；一切记录类型须经应用注册（结构校验、一致性策略、脱敏器、证据提取、投影器）方可写入；投影器为确定性纯函数，`fsck` 重放结果不得依赖重放顺序，`certified` 投影按 epoch 与证书裁决，同 epoch 冲突证书须隔离而非静默忽略。
 - 所有持久化记录携带 `schema_version`，未知扩展经 `unknown` 保真留存且默认非授信。
 
 ## 9. 与外部参考设计的关系
@@ -862,6 +906,10 @@ Coordinator Journal 是协作空间级的不可变协调事实日志，与 Main 
 6. **【应用与内核协同】多来源重协调模型实证与契约固化：** 依据 `7.3.5` 与 `9.3` 节候选模型与场景反例矩阵（普通分叉、部分采纳、部分共享祖先、野生收编、含语义冲突的多路归并等），完成理论比较与场景契约测试并固化最终 `reconciliation_record` 归并契约。
 7. **【可选外挂】五维宿主描述符、本地原生日志 `harvest` 与只读旁路采集触手：** 落地结构化五维 `Host Descriptor` 路由框架、面向受支持本地客户端的增量日志 `harvest`（含分页空洞检测）与 CLI/Skill `load` 快捷入口，以及严守“只旁听不插嘴、只读不抢锁、事件驱动低频增量同步”红线的框架 Hook / 浏览器旁路增量采集外挂。
 8. **【可选外挂】本地原生投影直写与辅助交互层：** 在严格通过版本校验、CAS 事务、宿主预算预检与运行态锁冲突门禁的前提下，按需接入本地宿主 `Native Resume` 投影写入与轻量辅助交互界面。
-9. **【通用化】`Pure Core` 业务无关化、一致性策略与 `ArbiterPort`、异构 Profile 验证：** 把会话专用类型迁出 `src/core/`；在 `Canonical Event Registry` 落地按操作类的一致性策略声明与校验；定义 `ArbiterPort` 并以 `HumanArbiter` 重构现有人工裁决；随后以 WaveVM 所有权 / 故障切换模型和 PASM Authority Cell 模型作为第二、第三个异构应用，在 `Pure Core` 零改动前提下通过 0.1.2.5 的通用性验收门槛。
+9. **【通用化】`Pure Core` 业务无关化、应用注册与异构应用验证（破坏性，不兼容旧数据）：**
+   1. 按 0.1.3 落地通用记录格式、类型注册表与格式指纹。
+   2. 落地通用投影库与投影器接口，把 Profile 中按应用类型分支的逻辑（脱敏、nonce 提取、locator / binding / workspace / 信箱投影）迁入注册项。
+   3. 把 ThreadPass 全部类型、服务与壳迁至 `src/apps/threadpass/`，Core 与 Profile 改用通用名；同时按 7.5.9 修正窗口迁移的跨空间反查、世代裁决、被取走谱系隔离、提交锁内 CAS 与先校验后提交。
+   4. 以 WaveVM 页所有权 / 故障切换模型和 PASM Authority Cell 模型作为第二、第三个应用，在 `Pure Core` 零改动前提下通过 0.1.2.5 的通用性验收门槛。
 
 规范约束每个实现步骤；撰写规范、盘点历史脚本或搭建空接口骨架均不构成运行时阶段完成证据。
