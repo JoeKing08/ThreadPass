@@ -83,6 +83,7 @@ import {
 import {
   defaultTranscriptRoots,
   hasUnsafeControlChars,
+  emittedArtifactSha256,
   scanTranscriptRootsForMarker,
   type MarkedConversationInfo,
   transcriptLocateCommand,
@@ -327,6 +328,51 @@ export class ThreadPassService {
         return { accepted: r.proofAccepted, warning: r.warning };
       },
     });
+  }
+
+  /** Active binding of `hostSessionId` in another thread of the same project, if any. */
+  private findForeignHostBinding(
+    projectId: string,
+    threadId: string,
+    hostSessionId: string,
+  ): { thread_id: string; stream_id: string } | null {
+    const threadsRoot = path.join(this.engine.homeDir, 'projects', projectId, 'threads');
+    if (!fs.existsSync(threadsRoot)) return null;
+    for (const otherTid of fs.readdirSync(threadsRoot)) {
+      if (otherTid === threadId) continue;
+      const otherDb = path.join(threadsRoot, otherTid, 'state.sqlite');
+      if (!fs.existsSync(otherDb)) continue;
+      const otherStore = new StateStore(otherDb);
+      try {
+        const hb = otherStore.lookupHostBinding(hostSessionId);
+        if (hb) return { thread_id: hb.thread_id, stream_id: hb.stream_id };
+      } finally {
+        otherStore.close();
+      }
+    }
+    return null;
+  }
+
+  private get emittedArtifactsPath(): string {
+    return path.join(this.engine.homeDir, 'emitted-artifacts.jsonl');
+  }
+
+  private loadEmittedArtifacts(): Set<string> {
+    const out = new Set<string>();
+    if (!fs.existsSync(this.emittedArtifactsPath)) return out;
+    for (const line of fs.readFileSync(this.emittedArtifactsPath, 'utf8').split('\n')) {
+      if (/^[0-9a-f]{64}$/.test(line)) out.add(line);
+    }
+    return out;
+  }
+
+  /** Records exact hashes of emitted prompts/bundles so `thp locate` can skip saved copies of them. */
+  private recordEmittedArtifacts(texts: readonly string[]): void {
+    const known = this.loadEmittedArtifacts();
+    const fresh = [...new Set(texts.map(emittedArtifactSha256))].filter((h) => !known.has(h));
+    if (fresh.length === 0) return;
+    fs.mkdirSync(this.engine.homeDir, { recursive: true });
+    fs.appendFileSync(this.emittedArtifactsPath, `${fresh.join('\n')}\n`, { mode: 0o600 });
   }
 
   private readHostWindowEpoch(projectId: string, threadId: string, streamId: string): number {
@@ -818,6 +864,7 @@ export class ThreadPassService {
       hostWindowEpoch: this.readHostWindowEpoch(projectId, threadId, targetStreamId) || undefined,
     });
 
+    this.recordEmittedArtifacts([prompt]);
     return {
       prompt,
       locate_marker: transcriptLocateMarker(projectId, threadId, targetStreamId),
@@ -1335,6 +1382,7 @@ export class ThreadPassService {
 
     // Enforce Outbound Egress Gate
     assertOutboundEgressSafe(this.engine.redactor, packed.full_markdown);
+    this.recordEmittedArtifacts([packed.full_markdown, ...packed.parts.map((p) => p.text)]);
 
     const layout = this.engine.getLayout(params.projectId, params.threadId);
     ensureExclusiveAcl(layout.reconcilePacksDir, 'dir');
@@ -1842,6 +1890,14 @@ export class ThreadPassService {
     assertSafeIdentifier('thread_id', params.threadId);
     const hostSessionId = normalizeHostSessionId(params.hostSessionId);
     if (!hostSessionId) throw new Error('Host window migration requires a valid hostSessionId');
+    const foreign = this.findForeignHostBinding(params.projectId, params.threadId, hostSessionId);
+    if (foreign) {
+      throw new ForeignCanonicalDetectedError(
+        `host_session_id ${hostSessionId} is the active window of thread ${foreign.thread_id} (${foreign.stream_id}); harvest it there instead of migrating it into thread ${params.threadId}`,
+        foreign.thread_id,
+        foreign.stream_id,
+      );
+    }
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
     let streamId: string;
     let epoch: number;
@@ -1852,7 +1908,7 @@ export class ThreadPassService {
       if (!store.getStream(streamId)?.head_anchor_id) {
         throw new Error(`Stream ${streamId} has no published head anchor`);
       }
-      epoch = store.getHostWindow(streamId)?.epoch ?? 0;
+      epoch = store.currentResourceEpoch(`host_window:${streamId}`);
     } finally {
       store.close();
     }
@@ -1895,10 +1951,22 @@ export class ThreadPassService {
   } {
     const desc = this.describeHostWindowMigration(params);
     const contentSha = sha256Hex(normalizeConfirmationText(desc.confirmation_text));
+    // Validate the new window's handoff (budget, outbound gates) before fencing the old window.
+    this.packHandoff({
+      projectId: params.projectId,
+      threadId: params.threadId,
+      streamId: desc.stream_id,
+      goalOverride: params.goalOverride,
+      workspaceDir: params.workspaceDir,
+      budget: params.budget,
+      hostWindowEpochOverride: desc.next_epoch,
+    });
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
     let headAnchor: LineageAnchor;
     let previousHost: string | undefined;
     let targetPreviousStream: string | undefined;
+    let displaced: HostWindowMigrationRecord['displaced_stream'];
+    let bindingEpoch: number;
     let verdict: ReturnType<HumanArbiter['arbitrate']>;
     try {
       const sRow = store.getStream(desc.stream_id);
@@ -1918,7 +1986,15 @@ export class ThreadPassService {
           );
         }
         targetPreviousStream = hb.stream_id;
+        const tw = store.getHostWindow(hb.stream_id);
+        if (!tw || tw.host_session_id === desc.host_session_id) {
+          displaced = {
+            stream_id: hb.stream_id,
+            host_window_epoch: store.currentResourceEpoch(`host_window:${hb.stream_id}`) + 1,
+          };
+        }
       }
+      bindingEpoch = store.currentResourceEpoch(`host_binding:${desc.host_session_id}`) + 1;
       verdict = this.humanArbiter(store, params.projectId, params.threadId).arbitrate(
         {
           resource_id: `host_window:${desc.stream_id}`,
@@ -1943,8 +2019,9 @@ export class ThreadPassService {
       stream_id: desc.stream_id,
       host_session_id: desc.host_session_id,
       host_window_epoch: desc.next_epoch,
+      binding_epoch: bindingEpoch,
       ...(previousHost ? { previous_host_session_id: previousHost } : {}),
-      ...(targetPreviousStream ? { target_previous_stream_id: targetPreviousStream } : {}),
+      ...(displaced ? { displaced_stream: displaced } : {}),
       confirmation_proof: params.confirmationProof,
       certificate: verdict,
       migrated_at: nowIso,
@@ -1961,6 +2038,13 @@ export class ThreadPassService {
     };
     const res = this.engine.executeTransaction(params.projectId, {
       thread_id: params.threadId,
+      resource_epoch_claims: [
+        { resource_id: `host_window:${desc.stream_id}`, expected_epoch: desc.next_epoch - 1 },
+        { resource_id: `host_binding:${desc.host_session_id}`, expected_epoch: bindingEpoch - 1 },
+        ...(displaced
+          ? [{ resource_id: `host_window:${displaced.stream_id}`, expected_epoch: displaced.host_window_epoch - 1 }]
+          : []),
+      ],
       affected_streams: [
         {
           stream_id: desc.stream_id,
@@ -2009,6 +2093,8 @@ export class ThreadPassService {
     budget?: HostBudgetSpec;
     writeAttachment?: boolean;
     writePartAttachments?: boolean;
+    /** Planned epoch for validating a migration's handoff before it commits. */
+    hostWindowEpochOverride?: number;
   }): PackedEnvelopeResult & {
     stream_id: string;
     anchor_id: string;
@@ -2186,11 +2272,13 @@ export class ThreadPassService {
       locateMarker: transcriptLocateMarker(params.projectId, params.threadId, targetStreamId),
       locateCommand: transcriptLocateCommand(params.projectId, params.threadId, targetStreamId),
       hostWindowEpoch:
-        this.readHostWindowEpoch(params.projectId, params.threadId, targetStreamId) || undefined,
+        params.hostWindowEpochOverride ??
+        (this.readHostWindowEpoch(params.projectId, params.threadId, targetStreamId) || undefined),
       budget: params.budget,
     });
 
     assertOutboundEgressSafe(this.engine.redactor, packed.full_markdown);
+    this.recordEmittedArtifacts([packed.full_markdown, ...packed.parts.map((p) => p.text)]);
 
     const att = this.writeEnvelopeAttachments({
       projectId: params.projectId,
@@ -2274,7 +2362,13 @@ export class ThreadPassService {
       }
       headAnchorId = sRow.head_anchor_id;
       lastSeq = sRow.last_seq;
-      const expectedEpoch = store.getHostWindow(params.streamId)?.epoch ?? 0;
+      const hostWindow = store.getHostWindow(params.streamId);
+      if (hostWindow && hostWindow.host_session_id === '') {
+        throw new StaleHostWindowError(
+          `Stream ${params.streamId} lost its active host window to a migration (epoch ${hostWindow.epoch}); migrate a window to it before checkpointing`,
+        );
+      }
+      const expectedEpoch = hostWindow?.epoch ?? 0;
       const claimedEpoch = pkg.host_window_epoch ?? params.hostWindowEpoch;
       if (
         params.hostWindowEpoch !== undefined &&
@@ -2929,10 +3023,12 @@ export class ThreadPassService {
     for (const r of roots) {
       if (hasUnsafeControlChars(r)) throw new Error('Transcript root paths must not contain control characters');
     }
+    const emitted = this.loadEmittedArtifacts();
     const scan = scanTranscriptRootsForMarker({
       marker,
       roots,
       excludeDirs: [this.engine.homeDir],
+      isEmittedArtifact: (sha) => emitted.has(sha),
     });
     const mach = this.engine.machine;
     const singleLine = (v: string) =>

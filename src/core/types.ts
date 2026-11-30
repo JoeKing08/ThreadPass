@@ -429,8 +429,10 @@ export interface HostWindowMigrationRecord {
   host_session_id: string;
   host_window_epoch: number;
   previous_host_session_id?: string;
-  /** Stream the target host session was bound to before this migration, if any. */
-  target_previous_stream_id?: string;
+  /** Per-host-session monotonic ownership generation; the highest certified one owns the session. */
+  binding_epoch: number;
+  /** Stream whose active window is taken by this migration; fenced at the given epoch with no window. */
+  displaced_stream?: { stream_id: string; host_window_epoch: number };
   confirmation_proof: ConfirmationProof;
   certificate: ArbitrationCertificate;
   migrated_at: string;

@@ -294,7 +294,7 @@ test('locate marker is project-scoped and ~ roots expand to the home directory',
   assert.equal(expandHomeDir('/abs/~x', '/h/u'), '/abs/~x');
 });
 
-test('locate skips saved ThreadPass bundles and does not invalidate an in-flight checkpoint', () => {
+test('locate skips exact saved ThreadPass artifacts only, not pasted transcripts', () => {
   const home = tmp('ckpt');
   const root = tmp('ckptroot');
   try {
@@ -302,22 +302,21 @@ test('locate skips saved ThreadPass bundles and does not invalidate an in-flight
     const init = svc.initThread({ projectId: 'proj_loc', threadId: 'thr_loc', mainStreamId: 'strm_main' });
     const ckpt = svc.getCheckpointPrompt('proj_loc', 'thr_loc');
     const packed = svc.packHandoff({ projectId: 'proj_loc', threadId: 'thr_loc' });
-    fs.writeFileSync(path.join(root, 'handoff.md'), packed.full_markdown);
-    fs.writeFileSync(path.join(root, 'checkpoint-prompt.txt'), `\uFEFF${ckpt.prompt}`);
-    fs.writeFileSync(
-      path.join(root, 'handoff.part2.md'),
-      `[ThreadPass Part 2/3 | env=env_x | sha256=abc]\r\n- **transcript_locate_marker:** \`${ckpt.locate_marker}\`\r\n`,
-    );
+    fs.writeFileSync(path.join(root, 'handoff.md'), packed.full_markdown.replace(/\n/g, '\r\n'));
+    fs.writeFileSync(path.join(root, 'checkpoint-prompt.txt'), `\uFEFF${ckpt.prompt}\n`);
+    fs.writeFileSync(path.join(root, 'pasted-session.txt'), `${ckpt.prompt}\n\nASSISTANT: here is the checkpoint\n`);
     fs.writeFileSync(
       path.join(root, 'session.jsonl'),
       `${JSON.stringify({ role: 'user', text: `pasted ${ckpt.locate_marker}` })}\n`,
     );
     const res = svc.locateTranscript({ projectId: 'proj_loc', threadId: 'thr_loc', roots: [root] });
-    assert.equal(res.matches.length, 1);
-    assert.ok(res.matches[0].file_path.endsWith('session.jsonl'));
+    assert.deepEqual(
+      res.matches.map((m) => path.basename(m.file_path)).sort(),
+      ['pasted-session.txt', 'session.jsonl'],
+    );
     assert.deepEqual(
       [...res.skipped_threadpass_bundles].sort(),
-      ['checkpoint-prompt.txt', 'handoff.md', 'handoff.part2.md'].map((f) => path.join(root, f)),
+      ['checkpoint-prompt.txt', 'handoff.md'].map((f) => path.join(root, f)),
     );
     assert.equal(res.recorded, true);
     const ing = svc.ingestReply({

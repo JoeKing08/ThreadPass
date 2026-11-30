@@ -228,7 +228,16 @@ export class StateStore {
         project_id TEXT NOT NULL,
         thread_id TEXT NOT NULL,
         stream_id TEXT NOT NULL,
+        binding_epoch INTEGER NOT NULL DEFAULT 0,
         bound_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS resource_epochs (
+        resource_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        txn_id TEXT NOT NULL,
+        claimed_at TEXT NOT NULL,
+        PRIMARY KEY (resource_id, epoch)
       );
 
       CREATE TABLE IF NOT EXISTS host_windows (
@@ -425,26 +434,64 @@ export class StateStore {
     return row ? { epoch: Number(row.epoch), host_session_id: row.host_session_id } : null;
   }
 
-  /** Projects a certified active-host-window migration: highest epoch wins, binding moves to the stream. */
-  applyHostWindowMigration(projectId: string, threadId: string, m: HostWindowMigrationRecord): void {
-    const cur = this.getHostWindow(m.stream_id);
-    if (cur && cur.epoch >= m.host_window_epoch) return;
-    this.db
+  /** Highest claimed generation of a fenced resource (0 when never claimed). */
+  currentResourceEpoch(resourceId: string): number {
+    const row = this.db
+      .prepare('SELECT MAX(epoch) AS e FROM resource_epochs WHERE resource_id = ?')
+      .get(resourceId) as { e: number | null } | undefined;
+    return Number(row?.e ?? 0);
+  }
+
+  /** Claims `epoch` for `resourceId`; false when another transaction already holds it. */
+  claimResourceEpoch(resourceId: string, epoch: number, txnId: string, claimedAt: string): boolean {
+    const r = this.db
       .prepare(
-        `INSERT INTO host_windows(stream_id, thread_id, epoch, host_session_id, migrated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(stream_id) DO UPDATE SET epoch = excluded.epoch,
-           host_session_id = excluded.host_session_id, migrated_at = excluded.migrated_at`,
+        'INSERT OR IGNORE INTO resource_epochs(resource_id, epoch, txn_id, claimed_at) VALUES (?, ?, ?, ?)',
       )
-      .run(m.stream_id, threadId, m.host_window_epoch, m.host_session_id, m.migrated_at);
+      .run(resourceId, epoch, txnId, claimedAt);
+    return Number(r.changes) > 0;
+  }
+
+  /**
+   * Projects a certified active-host-window migration. Every write is gated on its own epoch, so the
+   * rebuilt state is the same for any replay order: the highest window epoch per stream and the
+   * highest binding epoch per host session win.
+   */
+  applyHostWindowMigration(
+    projectId: string,
+    threadId: string,
+    m: HostWindowMigrationRecord,
+    txnId: string,
+  ): void {
+    const upsertWindow = this.db.prepare(
+      `INSERT INTO host_windows(stream_id, thread_id, epoch, host_session_id, migrated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(stream_id) DO UPDATE SET epoch = excluded.epoch,
+         host_session_id = excluded.host_session_id, migrated_at = excluded.migrated_at
+       WHERE excluded.epoch > host_windows.epoch`,
+    );
+    upsertWindow.run(m.stream_id, threadId, m.host_window_epoch, m.host_session_id, m.migrated_at);
+    this.claimResourceEpoch(`host_window:${m.stream_id}`, m.host_window_epoch, txnId, m.migrated_at);
+    if (m.displaced_stream) {
+      upsertWindow.run(m.displaced_stream.stream_id, threadId, m.displaced_stream.host_window_epoch, '', m.migrated_at);
+      this.claimResourceEpoch(
+        `host_window:${m.displaced_stream.stream_id}`,
+        m.displaced_stream.host_window_epoch,
+        txnId,
+        m.migrated_at,
+      );
+    }
     this.db
       .prepare(
-        `INSERT INTO host_bindings(host_session_id, project_id, thread_id, stream_id, bound_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO host_bindings(host_session_id, project_id, thread_id, stream_id, binding_epoch, bound_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(host_session_id) DO UPDATE SET project_id = excluded.project_id,
-           thread_id = excluded.thread_id, stream_id = excluded.stream_id, bound_at = excluded.bound_at`,
+           thread_id = excluded.thread_id, stream_id = excluded.stream_id,
+           binding_epoch = excluded.binding_epoch, bound_at = excluded.bound_at
+         WHERE excluded.binding_epoch > host_bindings.binding_epoch`,
       )
-      .run(m.host_session_id, projectId, threadId, m.stream_id, m.migrated_at);
+      .run(m.host_session_id, projectId, threadId, m.stream_id, m.binding_epoch, m.migrated_at);
+    this.claimResourceEpoch(`host_binding:${m.host_session_id}`, m.binding_epoch, txnId, m.migrated_at);
   }
 
   lookupHostBinding(hostSessionId: string): {

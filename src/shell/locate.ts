@@ -183,22 +183,9 @@ export function extractMarkedConversations(text: string, marker: string): Marked
   return out;
 }
 
-/**
- * A saved ThreadPass bundle (.md/.txt) carries the marker as a raw multi-line section. Host transcripts
- * stored as JSON/JSONL escape newlines, so they never match this.
- */
-const THREADPASS_ARTIFACT_PREFIXES = [
-  '## Session Handoff Overview',
-  '[ThreadPass Part ',
-  'Please generate a ThreadPass checkpoint JSON block',
-];
-
-function isDownloadedThreadPassBundle(filePath: string, marker: string): boolean {
-  if (!['.md', '.txt', '.log'].includes(path.extname(filePath).toLowerCase())) return false;
-  const text = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
-  const head = text.trimStart();
-  if (THREADPASS_ARTIFACT_PREFIXES.some((p) => head.startsWith(p))) return true;
-  return text.includes(`## Transcript Locate Marker\n\n- **transcript_locate_marker:** \`${marker}\``);
+/** Hash of an emitted ThreadPass artifact as saved by a user: BOM, CRLF and outer whitespace ignored. */
+export function emittedArtifactSha256(text: string): string {
+  return sha256Hex(text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim());
 }
 
 /** Read-only walk of `roots` (no symlink following) for transcript files containing `marker`. */
@@ -208,6 +195,8 @@ export function scanTranscriptRootsForMarker(params: {
   excludeDirs?: readonly string[];
   maxFiles?: number;
   maxFileBytes?: number;
+  /** Exact-hash ledger of prompts/bundles ThreadPass emitted; only identical files are skipped. */
+  isEmittedArtifact?: (sha256: string) => boolean;
 }): TranscriptMarkerScanResult {
   const markerBuf = Buffer.from(params.marker, 'utf8');
   const exclude = (params.excludeDirs ?? []).map((d) => path.resolve(d));
@@ -253,7 +242,10 @@ export function scanTranscriptRootsForMarker(params: {
       filesScanned += 1;
       try {
         const hit = scanFile(full, markerBuf);
-        if (hit && isDownloadedThreadPassBundle(full, params.marker)) {
+        if (
+          hit &&
+          params.isEmittedArtifact?.(emittedArtifactSha256(fs.readFileSync(full, 'utf8')))
+        ) {
           skippedBundles.push(full);
         } else if (hit) {
           const match: TranscriptMarkerMatch = { file_path: full, ...hit, file_mtime: st.mtime.toISOString() };

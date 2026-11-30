@@ -108,6 +108,8 @@ export interface TransactionSpec {
   input_dependency_manifests?: InputDependencyManifest[];
   provenance_refs?: string[];
   host_bindings?: Array<{ host_session_id: string; stream_id: string }>;
+  /** Fencing-generation CAS checked and claimed under the commit lock: each resource moves expected -> expected+1. */
+  resource_epoch_claims?: Array<{ resource_id: string; expected_epoch: number }>;
 }
 
 export interface PreparedTxnContext {
@@ -191,6 +193,19 @@ function assertSpecOperationPolicies(spec: TransactionSpec): void {
         );
       }
       const m = ctrl.payload.migration;
+      const claims = spec.resource_epoch_claims ?? [];
+      const claimed = (resource: string, epoch: number) =>
+        claims.some((c) => c.resource_id === resource && c.expected_epoch + 1 === epoch);
+      if (
+        !claimed(`host_window:${m.stream_id}`, m.host_window_epoch) ||
+        !claimed(`host_binding:${m.host_session_id}`, m.binding_epoch) ||
+        (m.displaced_stream &&
+          !claimed(`host_window:${m.displaced_stream.stream_id}`, m.displaced_stream.host_window_epoch))
+      ) {
+        throw new CommitConflictError(
+          `host_window_migration for stream ${m.stream_id} must claim every epoch it advances (resource_epoch_claims)`,
+        );
+      }
       const cert = m.certificate;
       if (
         cert?.kind !== 'arbitration_certificate' ||
@@ -1230,6 +1245,18 @@ export class LocalOfflineEngine {
         );
       }
 
+      for (const c of ctx.spec.resource_epoch_claims ?? []) {
+        const actual = store.currentResourceEpoch(c.resource_id);
+        if (
+          actual !== c.expected_epoch ||
+          !store.claimResourceEpoch(c.resource_id, c.expected_epoch + 1, ctx.txn_id, nowIso)
+        ) {
+          throw new CommitConflictError(
+            `Epoch CAS mismatch on ${c.resource_id}: expected=${c.expected_epoch} actual=${actual}`,
+          );
+        }
+      }
+
       // Atomically claim any single-use confirmation proof nonces inside BOTH thread-local SQLite
       // (`BEGIN IMMEDIATE` + strict PK insert) AND device-wide `confirmation-nonces.sqlite`
       // to eliminate both intra-thread concurrent TOCTOU races and cross-thread/project replays.
@@ -1676,7 +1703,12 @@ export class LocalOfflineEngine {
             const proof = rec.payload.migration.confirmation_proof;
             store.consumeConfirmationNonce(proof, rec.created_at);
             shardConfirmationProofs.push({ proof, consumedAt: rec.created_at });
-            store.applyHostWindowMigration(manifest.project_id, manifest.thread_id, rec.payload.migration);
+            store.applyHostWindowMigration(
+              manifest.project_id,
+              manifest.thread_id,
+              rec.payload.migration,
+              rec.commit_txn_id,
+            );
           } else if (rec.payload.type === 'host_binding') {
             store.db
               .prepare(
