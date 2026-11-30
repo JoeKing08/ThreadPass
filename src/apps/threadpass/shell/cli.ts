@@ -254,7 +254,7 @@ async function maybeIssueCliConfirmationProof(
   } finally {
     rl.close();
   }
-  return svc.issueLocalConfirmationProof(normalized, 'authorize_instruction', 'local_cli');
+  return svc.issueConfirmationProofForTrustedChannel(normalized, 'authorize_instruction', 'local_cli');
 }
 
 function readTranscriptOptions(

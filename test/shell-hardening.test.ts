@@ -87,7 +87,7 @@ test('Mailbox offer anchors keep the human-confirmed summary as task_goal', () =
       threadId: 'thr_mb',
       mainStreamId: 'strm_main',
       summary: goal,
-      confirmationProof: svc.issueLocalConfirmationProof(goal, 'authorize_instruction', 'local_cli'),
+      confirmationProof: svc.issueConfirmationProofForTrustedChannel(goal, 'authorize_instruction', 'local_cli'),
     });
     const goalLine = (md: string) => md.split('\n').find((l) => l.startsWith('- **task_goal:**'));
     const before = svc.packHandoff({ projectId: 'proj_mb', threadId: 'thr_mb' });

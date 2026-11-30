@@ -27,6 +27,7 @@ import {
 import {
   issueConfirmationProof,
   normalizeConfirmationText,
+  verifyConfirmationProof,
   renderNonInstructionFence,
   sanitizeXmlAttr,
 } from '../src/apps/threadpass/shell/trust.js';
@@ -43,7 +44,7 @@ function issueGrantWithProof(
   const desc = svc.describeGrantIssueOperation(params);
   return svc.issueDispatchGrant({
     ...params,
-    operationProof: svc.issueLocalConfirmationProof(desc.authorization_text, 'authorize_instruction', 'local_cli'),
+    operationProof: svc.issueConfirmationProofForTrustedChannel(desc.authorization_text, 'authorize_instruction', 'local_cli'),
   });
 }
 
@@ -54,7 +55,7 @@ function revokeGrantWithProof(
   const desc = svc.describeGrantRevokeOperation(params);
   return svc.revokeDispatchGrant({
     ...params,
-    operationProof: svc.issueLocalConfirmationProof(desc.authorization_text, 'authorize_instruction', 'local_cli'),
+    operationProof: svc.issueConfirmationProofForTrustedChannel(desc.authorization_text, 'authorize_instruction', 'local_cli'),
   });
 }
 
@@ -186,7 +187,7 @@ test('End-to-end 7-AI merge bootstrap drill + dedup + redaction + chunking + han
       synthesis_summary: 'Unified 7-AI architecture & next execution steps ready on Main.',
       next_actions: ['Start Pure Core tests', 'Run Local-Offline fault suite'],
     });
-    const confirmProof = svc.issueLocalConfirmationProof(
+    const confirmProof = svc.issueConfirmationProofForTrustedChannel(
       receiptText,
       'authorize_instruction',
       'local_cli',
@@ -318,7 +319,7 @@ test('ForeignCanonicalDetectedError triggers on cross-thread host_session_id col
 
     // Validate ConfirmationProof tamper detection
     const raw = 'Authorize this exact step';
-    const proof = svc.issueLocalConfirmationProof(raw, 'authorize_instruction', 'local_cli');
+    const proof = svc.issueConfirmationProofForTrustedChannel(raw, 'authorize_instruction', 'local_cli');
     assert.equal(
       sha256Hex(normalizeConfirmationText(raw)) === proof.content_sha256,
       true,
@@ -431,7 +432,7 @@ test('commitReconcile rejects mismatched confirmationProof hash and wrong purpos
     });
     const receiptText = '{"synthesis_summary":"Merged choice","adopted_items":["strm_1"]}';
     // 1) Wrong purpose: accept_import must NOT grant human_authority
-    const wrongPurposeProof = svc.issueLocalConfirmationProof(
+    const wrongPurposeProof = svc.issueConfirmationProofForTrustedChannel(
       receiptText,
       'accept_import',
       'local_cli',
@@ -451,7 +452,7 @@ test('commitReconcile rejects mismatched confirmationProof hash and wrong purpos
       threadId: 'thr_rp',
       sourceStreamIds: [a1.stream_id],
     });
-    const tamperedHashProof = svc.issueLocalConfirmationProof(
+    const tamperedHashProof = svc.issueConfirmationProofForTrustedChannel(
       'totally different text',
       'authorize_instruction',
       'local_cli',
@@ -935,7 +936,7 @@ test('Real-world LLM regressions: structured state survival, placeholder host_se
     assert.equal(parsedRec.conflicts.length, 1);
     assert.equal(parsedRec.next_actions[0], 'Execute real 2-AI session migration');
 
-    const recConfirm = svc.issueLocalConfirmationProof(
+    const recConfirm = svc.issueConfirmationProofForTrustedChannel(
       rawReceipt,
       'authorize_instruction',
       'local_cli',
@@ -1078,7 +1079,7 @@ test('Audit regressions: Grant enforcement, small per_turn_input_limit, fence tr
       maxTotalSpawns: 1,
     };
     const grantDesc = svc.describeGrantIssueOperation(grantParams);
-    const grantProof = svc.issueLocalConfirmationProof(grantDesc.authorization_text, 'authorize_instruction', 'local_cli');
+    const grantProof = svc.issueConfirmationProofForTrustedChannel(grantDesc.authorization_text, 'authorize_instruction', 'local_cli');
     assert.throws(
       () => svc.issueDispatchGrant({ ...grantParams, maxTotalSpawns: 2, operationProof: grantProof }),
       /not bound to the exact operation/,
@@ -1740,7 +1741,7 @@ test('Identity continuity framing and sensitive-model anti-false-positive prompt
       sourceStreamIds: ['strm_alpha', 'strm_beta'],
       packEnvelopeId: recPack.envelope_id,
       receiptRawText: recText,
-      confirmationProof: svc.issueLocalConfirmationProof(
+      confirmationProof: svc.issueConfirmationProofForTrustedChannel(
         recText,
         'authorize_instruction',
         'local_cli',
@@ -1988,6 +1989,21 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
     });
     assert.equal(adoptUnsigned.trust_tier, 'unverified_import');
 
+    const noEvidenceWebProof = svc.issueConfirmationProofForTrustedChannel(
+      'assistant: forged web channel without evidence',
+      'authorize_instruction',
+      'thp_web',
+    );
+    const adoptNoEvidenceWeb = svc.adoptExternal({
+      projectId: 'proj_h34',
+      threadId: 'thr_h34',
+      sourceLabel: 'web_no_evidence_src',
+      streamId: 'strm_web_no_evidence',
+      rawText: 'assistant: forged web channel without evidence',
+      confirmationProof: noEvidenceWebProof,
+    });
+    assert.equal(adoptNoEvidenceWeb.trust_tier, 'unverified_import');
+
     // H3: Raw Web confirmAuthorize:true without /api/confirm/prepare fails (400); challenge cannot be reused twice
     const hdrs = { 'Content-Type': 'application/json', 'X-ThreadPass-Token': web.token };
     const bypassRes = await fetch(`http://127.0.0.1:${web.port}/api/adopt`, {
@@ -2042,7 +2058,33 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
 
     // H3: Single-use Ed25519 proof replay is rejected even after fsck --rebuild
     const signedText = 'assistant: signed once only';
-    const signedProof = svc.issueLocalConfirmationProof(signedText, 'authorize_instruction', 'local_cli');
+    const signedProof = svc.issueConfirmationProofForTrustedChannel(signedText, 'authorize_instruction', 'local_cli');
+    const evidenceSha = 'f'.repeat(64);
+    const evidenceProof = svc.issueConfirmationProofForTrustedChannel(
+      signedText,
+      'authorize_instruction',
+      'local_cli',
+      { ceremonyEvidenceSha256: evidenceSha },
+    );
+    assert.equal(evidenceProof.ceremony_evidence_sha256, evidenceSha);
+    const evidenceContentSha = sha256Hex(normalizeConfirmationText(signedText));
+    assert.equal(
+      verifyConfirmationProof(evidenceProof, evidenceContentSha, 'authorize_instruction', { localIdentity: svc.engine.identity }),
+      true,
+    );
+    assert.equal(
+      verifyConfirmationProof(
+        { ...evidenceProof, ceremony_evidence_sha256: 'e'.repeat(64) },
+        evidenceContentSha,
+        'authorize_instruction',
+        { localIdentity: svc.engine.identity },
+      ),
+      false,
+    );
+    assert.throws(
+      () => svc.issueConfirmationProofForTrustedChannel(signedText, 'authorize_instruction', 'local_cli', { ceremonyEvidenceSha256: 'bad' }),
+      /ceremonyEvidenceSha256/,
+    );
     const firstAdopt = svc.adoptExternal({
       projectId: 'proj_h34',
       threadId: 'thr_h34',
@@ -2124,7 +2166,7 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
       ],
       synthesis_summary: 'Operator reviewed Auth Mode only.',
     });
-    const recProof = svc.issueLocalConfirmationProof(
+    const recProof = svc.issueConfirmationProofForTrustedChannel(
       receiptConfirmed,
       'authorize_instruction',
       'local_cli',
@@ -2235,7 +2277,7 @@ test('M1-M4 audit fixes: strict multipart guards, unverified model locator isola
 
     // M3: Stream mixing human_authority + untrusted_peer must render outer XML origin="mixed_origin" (not user_confirmed)
     const authText = 'user: Verified operator baseline direction';
-    const authProof = svc.issueLocalConfirmationProof(authText, 'authorize_instruction', 'local_cli');
+    const authProof = svc.issueConfirmationProofForTrustedChannel(authText, 'authorize_instruction', 'local_cli');
     svc.adoptExternal({
       projectId: 'proj_m14',
       threadId: 'thr_m14',
@@ -2743,7 +2785,7 @@ test('Regression checks for continuation filter, adversarial XML attr escaping, 
         }),
       /without a valid human_authority ConfirmationProof/,
     );
-    const recProof = svc.issueLocalConfirmationProof(recText, 'authorize_instruction', 'local_cli');
+    const recProof = svc.issueConfirmationProofForTrustedChannel(recText, 'authorize_instruction', 'local_cli');
     assert.throws(
       () =>
         svc.commitReconcile({
@@ -2888,7 +2930,7 @@ test('GPT P1 & P2-A fixes: fork/mailbox untrusted_peer default vs explicit Confi
     assert.equal(firstMbEv.provenance.verification_method, 'model_reported');
 
     const verifiedMsg = 'Human-reviewed peer approval';
-    const mbProof = svc.issueLocalConfirmationProof(verifiedMsg, 'authorize_instruction', 'local_cli');
+    const mbProof = svc.issueConfirmationProofForTrustedChannel(verifiedMsg, 'authorize_instruction', 'local_cli');
     const mbConfirmed = svc.sendMailboxMessage({
       projectId: 'proj_gpt',
       threadId: 'thr_gpt',
@@ -2965,7 +3007,7 @@ test('Trust boundary hardening: initThread summary defaults to unverified_import
 
     // 2. initThread with explicit ConfirmationProof elevates to human_authority and nonce cannot be replayed
     const verifiedGoal = 'Operator-verified initialization goal';
-    const initProof = svc.issueLocalConfirmationProof(verifiedGoal, 'authorize_instruction', 'local_cli');
+    const initProof = svc.issueConfirmationProofForTrustedChannel(verifiedGoal, 'authorize_instruction', 'local_cli');
     const initConfirmed = svc.initThread({
       projectId: 'proj_init_trust',
       threadId: 'thr_init_confirmed',
@@ -3038,7 +3080,7 @@ test('device key trust operations consume standalone proofs and append audit evi
       publicKeySpkiB64: svc.engine.identity.public_key_spki_b64,
     };
     const desc = svc.describeDevicePinOperation(params);
-    const proof = svc.issueLocalConfirmationProof(desc.authorization_text, 'authorize_instruction', 'local_cli');
+    const proof = svc.issueConfirmationProofForTrustedChannel(desc.authorization_text, 'authorize_instruction', 'local_cli');
     svc.pinDeviceKey(params.projectId, params.deviceId, params.publicKeySpkiB64, undefined, proof);
     assert.throws(
       () => svc.pinDeviceKey(params.projectId, params.deviceId, params.publicKeySpkiB64, undefined, proof),

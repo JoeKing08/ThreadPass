@@ -4,6 +4,7 @@ export const wavevmPageStatusType = {
   domain: 'event' as const,
   type: 'wavevm:page_status',
   namespace: 'wavevm',
+  contract_version: 'wavevm.fixture.1',
   policy: { policy: 'monotonic' as const, latency: 'sync' as const },
   validate(payload: { page_id?: unknown; state?: unknown }) {
     if (typeof payload.page_id !== 'string' || !payload.page_id) throw new Error('page_id required');
@@ -11,6 +12,9 @@ export const wavevmPageStatusType = {
   },
   sanitize(payload: { note?: string }, scrub: (text: string) => string) {
     return { ...payload, note: payload.note ? scrub(payload.note) : payload.note };
+  },
+  requiredBlobRefs(payload: { snapshot_blob_ref?: string }) {
+    return payload.snapshot_blob_ref ? [payload.snapshot_blob_ref] : [];
   },
   project(payload: { page_id: string; state: string }, ctx: ProjectionContext) {
     ctx.store.put('wavevm.page_state', payload.page_id, { state: payload.state });
@@ -21,6 +25,7 @@ export const pasmCellObservationType = {
   domain: 'event' as const,
   type: 'pasm:cell_observation',
   namespace: 'pasm',
+  contract_version: 'pasm.fixture.1',
   policy: { policy: 'monotonic' as const, latency: 'sync' as const },
   validate(payload: { cell_id?: unknown; tick?: unknown }) {
     if (typeof payload.cell_id !== 'string' || !payload.cell_id) throw new Error('cell_id required');

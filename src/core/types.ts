@@ -19,6 +19,8 @@ export interface ConfirmationProof {
   /** Application-defined confirmation channel (for example a CLI or web shell); opaque to Core. */
   channel: string;
   confirmed_at: string;
+  /** Optional hash of channel-specific ceremony evidence (for example a verified WebAuthn assertion), covered by the proof signature/HMAC. */
+  ceremony_evidence_sha256?: string;
   signer_device_id?: string;
   public_key_spki_b64?: string;
   signature_b64?: string;
@@ -336,7 +338,7 @@ export type LineageShardLine<E extends OpenPayload = EventPayload, C extends Ope
   | InvocationRecord
   | ControlRecord<C>;
 
-export type JournalEventType =
+export type CoreJournalEventType =
   | 'core:coordinator_designated'
   | 'core:dispatch_committed'
   | 'core:grant_issued'
@@ -410,7 +412,8 @@ export interface JournalEventRecord {
   journal_event_id: string;
   space_id: string;
   coordinator_lineage_id: string;
-  event_type: JournalEventType;
+  /** Registry-controlled journal type. Core interprets `core:*` semantics; application types remain opaque facts. */
+  event_type: string;
   actor_lineage_id: string;
   causal_predecessors: string[];
   commit_txn_id: string;

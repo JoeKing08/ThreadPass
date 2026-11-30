@@ -1,13 +1,16 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { newHighEntropyToken, sha256Hex } from '../../../core/canonical.js';
+import { canonicalJson, newHighEntropyToken, sha256Hex } from '../../../core/canonical.js';
 import { loadTrustedDeviceKeys } from '../../../profile/local-offline/crypto-keys.js';
 import { splitRootList } from './locate.js';
 import type { ThreadPassService } from './service.js';
+import { renderOperationAuthorization } from './operation-auth.js';
 import { normalizeConfirmationText } from './trust.js';
 import {
+  loadWebAuthnCredentials,
   prepareWebAuthnAuthentication,
   prepareWebAuthnRegistration,
+  revokeWebAuthnCredential,
   verifyWebAuthnAuthentication,
   verifyWebAuthnRegistration,
   type WebAuthnAuthenticationResponse,
@@ -124,6 +127,10 @@ function renderHtmlPage(
   .file-label { font-size: 12px; color: var(--acc); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
   details.adv { margin-top: 8px; background: #0b1220; border: 1px solid #334155; border-radius: 6px; padding: 6px 10px; }
   details.adv > summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; }
+  .modal-backdrop { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(2, 6, 23, 0.86); z-index: 20; padding: 24px; }
+  .modal-card { width: min(920px, 96vw); max-height: 92vh; display: flex; flex-direction: column; background: var(--card); border: 1px solid #64748b; border-radius: 10px; padding: 16px; box-shadow: 0 20px 60px rgba(0,0,0,.45); }
+  .review-text { flex: 1; min-height: 220px; max-height: 62vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .review-meta { color: var(--muted); font-size: 12px; margin: 8px 0; }
 </style>
 </head>
 <body>
@@ -136,6 +143,17 @@ function renderHtmlPage(
     <button class="danger" onclick="shutdownServer()">退出并关闭服务</button>
   </div>
 </header>
+<div id="reviewModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="reviewTitle">
+  <div class="modal-card">
+    <h3 id="reviewTitle" style="margin-top:0;">人工授权审阅</h3>
+    <div id="reviewMeta" class="review-meta"></div>
+    <pre id="reviewText" class="review-text" tabindex="0"></pre>
+    <div class="row" style="justify-content:flex-end;margin-top:12px;">
+      <button id="reviewCancel" class="sec" type="button">取消</button>
+      <button id="reviewApprove" type="button">我已审阅完整内容，继续验证</button>
+    </div>
+  </div>
+</div>
 <main>
   <datalist id="streamIdsList"></datalist>
   <div id="uiAlert" class="alert" role="status"></div>
@@ -502,6 +520,15 @@ function renderHtmlPage(
       <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('fsckOut', doDeviceRevoke)">更新设备状态 (Revoke / Retire)</button></div>
     </div>
 
+    <hr style="border-color:#334155;margin:16px 0;" />
+    <h3>E. Passkey / WebAuthn 凭证生命周期</h3>
+    <div class="row">
+      <button class="sec" onclick="runUiAction('fsckOut', doWebAuthnCredentialList)">列出已注册 Passkey</button>
+      <div style="flex:2;"><label>吊销 Credential ID</label><input id="waCredRevokeId" type="text" placeholder="credential id" /></div>
+      <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('fsckOut', doWebAuthnCredentialRevoke)">吊销 Passkey</button></div>
+    </div>
+    <p style="color:#94a3b8;font-size:12px;margin:6px 0 0;">轮换流程：先注册新 Passkey，再吊销旧 Credential ID。吊销最后一把 Passkey 后，本 shell 会要求重新进行首次注册。</p>
+
     <pre id="fsckOut" style="margin-top:12px;"></pre>
   </section>
 </main>
@@ -820,7 +847,17 @@ async function registerWebAuthnPasskey() {
   if (!window.PublicKeyCredential || !navigator.credentials) {
     throw new Error('此浏览器不支持 WebAuthn/Passkey，无法签发 human_authority 凭证。');
   }
-  const prep = await api('/api/webauthn/register/prepare', {});
+  const existing = await api('/api/webauthn/credentials/list', {});
+  let registrationAuth = {};
+  if ((existing.credentials || []).length > 0) {
+    const desc = await api('/api/webauthn/register/describe', {});
+    const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
+    registrationAuth = {
+      operationConfirmChallengeId: operationChallenge.confirmChallengeId,
+      operationConfirmContentSha256: operationChallenge.confirmContentSha256,
+    };
+  }
+  const prep = await api('/api/webauthn/register/prepare', registrationAuth);
   const credential = await navigator.credentials.create({ publicKey: webauthnCreationOptions(prep.options) });
   if (!credential) throw new Error('WebAuthn credential creation returned no credential.');
   await api('/api/webauthn/register/verify', {
@@ -829,14 +866,39 @@ async function registerWebAuthnPasskey() {
   });
 }
 
+function exactConfirmationText(rawText) {
+  return String(rawText).replace(/\\r\\n/g, '\\n').trim();
+}
+
+function reviewAuthorizationContent(rawText, challenge) {
+  return new Promise((resolve) => {
+    const modal = document.getElementById('reviewModal');
+    const text = document.getElementById('reviewText');
+    const meta = document.getElementById('reviewMeta');
+    const approve = document.getElementById('reviewApprove');
+    const cancel = document.getElementById('reviewCancel');
+    text.textContent = exactConfirmationText(rawText);
+    meta.textContent =
+      (WEBAUTHN_REQUIRED ? '审阅完整内容后需要 Passkey/WebAuthn 真人验证。' : '审阅完整内容后签发一次性 human_authority 授权凭证。') +
+      ' SHA-256: ' + challenge.content_sha256 +
+      ' | 字节数: ' + challenge.byte_length +
+      ' | 校验码: ' + challenge.review_code;
+    modal.style.display = 'flex';
+    text.focus();
+    const finish = (accepted) => {
+      approve.onclick = null;
+      cancel.onclick = null;
+      modal.style.display = 'none';
+      resolve(accepted);
+    };
+    approve.onclick = () => finish(true);
+    cancel.onclick = () => finish(false);
+  });
+}
+
 async function prepareWebAuthChallenge(rawText) {
   let ch = await api('/api/confirm/prepare', { contentText: rawText, purpose: 'authorize_instruction' });
-  const ok = window.confirm(
-    (WEBAUTHN_REQUIRED ? '请审查内容；随后需要 Passkey/WebAuthn 真人验证。\\n' : '确认签发一次性 human_authority 授权凭证？\\n') +
-    'SHA-256: ' + ch.content_sha256 + '\\n' +
-    '字节数: ' + ch.byte_length + '\\n' +
-    '内容预览: ' + ch.preview
-  );
+  const ok = await reviewAuthorizationContent(rawText, ch);
   if (!ok) throw new Error('Operator declined human authorization review.');
   if (!WEBAUTHN_REQUIRED) {
     return { confirmChallengeId: ch.challenge_id, confirmContentSha256: ch.content_sha256 };
@@ -1271,6 +1333,25 @@ async function doDeviceRevoke() {
   showAlert('已更新设备 ' + deviceId + ' 状态为 ' + status, 'ok');
 }
 
+async function doWebAuthnCredentialList() {
+  const res = await api('/api/webauthn/credentials/list', {});
+  document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
+}
+
+async function doWebAuthnCredentialRevoke() {
+  const credentialId = document.getElementById('waCredRevokeId').value.trim();
+  if (!credentialId) throw new Error('请输入要吊销的 Credential ID');
+  const desc = await api('/api/webauthn/credentials/describe-revoke', { credentialId });
+  const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
+  const res = await api('/api/webauthn/credentials/revoke', {
+    credentialId,
+    operationConfirmChallengeId: operationChallenge.confirmChallengeId,
+    operationConfirmContentSha256: operationChallenge.confirmContentSha256,
+  });
+  document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
+  showAlert('已吊销 Passkey credential ' + credentialId, 'ok');
+}
+
 async function shutdownServer() {
   await api('/api/shutdown', {});
   document.body.textContent = '';
@@ -1313,9 +1394,19 @@ export async function startThreadPassWeb(
       webauthn_challenge?: string;
       webauthn_verified?: boolean;
       webauthn_credential_id?: string;
+      webauthn_assertion_sha256?: string;
     }
   >();
   const pendingWebAuthnRegistrations = new Map<string, { challenge: string; expires_at: number }>();
+  const pruneExpiredChallenges = () => {
+    const now = Date.now();
+    for (const [key, entry] of pendingChallenges.entries()) {
+      if (entry.expires_at < now) pendingChallenges.delete(key);
+    }
+    for (const [key, entry] of pendingWebAuthnRegistrations.entries()) {
+      if (entry.expires_at < now) pendingWebAuthnRegistrations.delete(key);
+    }
+  };
 
   const consumeWebChallengeProof = (
     svc: ThreadPassService,
@@ -1349,7 +1440,17 @@ export async function startThreadPassWeb(
       ) {
         throw new Error(`Human confirmation ${contentShaField} mismatch`);
       }
-      return svc.issueLocalConfirmationProof(rawText, entry.purpose, 'thp_web');
+      const ceremonyEvidenceSha256 =
+        entry.webauthn_assertion_sha256 ??
+        sha256Hex(canonicalJson({
+          threadpass_web_confirmation_challenge: true,
+          challenge_id: challengeId,
+          content_sha256: entry.content_sha256,
+          mode: confirmationMode,
+        }));
+      return svc.issueConfirmationProofForTrustedChannel(rawText, entry.purpose, 'thp_web', {
+        ceremonyEvidenceSha256,
+      });
     }
     if (body.confirmAuthorize) {
       throw new Error(
@@ -1508,7 +1609,33 @@ export async function startThreadPassWeb(
           );
           return;
         }
+        if (reqUrl.pathname === '/api/webauthn/register/describe') {
+          sendJson(res, 200, {
+            authorization_text: renderOperationAuthorization({
+              operation: 'webauthn_credential_register',
+              device_id: svc.engine.identity.device_id,
+            }),
+          });
+          return;
+        }
         if (reqUrl.pathname === '/api/webauthn/register/prepare') {
+          pruneExpiredChallenges();
+          if (loadWebAuthnCredentials(svc.engine.homeDir).length > 0) {
+            const authorizationText = renderOperationAuthorization({
+              operation: 'webauthn_credential_register',
+              device_id: svc.engine.identity.device_id,
+            });
+            const proof = consumeWebChallengeProof(
+              svc,
+              body,
+              authorizationText,
+              'operationConfirmChallengeId',
+              'operationConfirmContentSha256',
+            );
+            if (!proof) {
+              throw new Error('Registering an additional WebAuthn credential requires a verified operation confirmation challenge');
+            }
+          }
           const registrationId = `wreg_${newHighEntropyToken(16)}`;
           const prepared = await prepareWebAuthnRegistration(
             svc.engine.homeDir,
@@ -1525,6 +1652,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/webauthn/register/verify') {
+          pruneExpiredChallenges();
           const registrationId = reqBodyStr(body, 'registrationId');
           const entry = pendingWebAuthnRegistrations.get(registrationId);
           pendingWebAuthnRegistrations.delete(registrationId);
@@ -1540,7 +1668,51 @@ export async function startThreadPassWeb(
           sendJson(res, 200, verified);
           return;
         }
+        if (reqUrl.pathname === '/api/webauthn/credentials/list') {
+          const credentials = loadWebAuthnCredentials(svc.engine.homeDir).map((credential) => ({
+            id: credential.id,
+            counter: credential.counter,
+            transports: credential.transports,
+            device_type: credential.device_type,
+            backed_up: credential.backed_up,
+            created_at: credential.created_at,
+          }));
+          sendJson(res, 200, { credentials });
+          return;
+        }
+        if (reqUrl.pathname === '/api/webauthn/credentials/describe-revoke') {
+          const credentialId = reqBodyStr(body, 'credentialId');
+          sendJson(res, 200, {
+            authorization_text: renderOperationAuthorization({
+              operation: 'webauthn_credential_revoke',
+              credential_id: credentialId,
+              device_id: svc.engine.identity.device_id,
+            }),
+          });
+          return;
+        }
+        if (reqUrl.pathname === '/api/webauthn/credentials/revoke') {
+          const credentialId = reqBodyStr(body, 'credentialId');
+          const authorizationText = renderOperationAuthorization({
+            operation: 'webauthn_credential_revoke',
+            credential_id: credentialId,
+            device_id: svc.engine.identity.device_id,
+          });
+          const proof = consumeWebChallengeProof(
+            svc,
+            body,
+            authorizationText,
+            'operationConfirmChallengeId',
+            'operationConfirmContentSha256',
+          );
+          if (!proof) {
+            throw new Error('WebAuthn credential revoke requires a verified operation confirmation challenge');
+          }
+          sendJson(res, 200, await revokeWebAuthnCredential(svc.engine.homeDir, credentialId));
+          return;
+        }
         if (reqUrl.pathname === '/api/confirm/prepare') {
+          pruneExpiredChallenges();
           const contentText = String(body.contentText ?? '');
           if (!contentText.trim()) {
             throw new Error('confirm/prepare requires non-empty contentText');
@@ -1610,6 +1782,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/confirm/verify') {
+          pruneExpiredChallenges();
           if (confirmationMode !== 'webauthn') {
             throw new Error('confirm/verify is unavailable in legacy_test confirmation mode');
           }
@@ -1626,6 +1799,11 @@ export async function startThreadPassWeb(
           );
           entry.webauthn_verified = true;
           entry.webauthn_credential_id = verified.credential_id;
+          entry.webauthn_assertion_sha256 = sha256Hex(canonicalJson({
+            threadpass_webauthn_assertion: true,
+            credential_id: verified.credential_id,
+            response: body.response,
+          }));
           sendJson(res, 200, { verified: true, credential_id: verified.credential_id });
           return;
         }

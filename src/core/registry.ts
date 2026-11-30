@@ -30,9 +30,12 @@ export interface EpochClaim {
 /** Everything the Core and Profile need to know about one application record type (baseline §0.1.3). */
 export interface RecordTypeDefinition<P = any> {
   domain: RecordDomain;
+  /** Canonical wire type; new registrations must use `namespace:type`. */
   type: string;
   /** Owning application, e.g. `core` or `threadpass`. */
   namespace: string;
+  /** Explicit semantic contract revision; bump when validation, projection, evidence, or recovery behavior changes. */
+  contract_version: string;
   policy: OperationPolicy;
   sanitize?(payload: P, scrub: (s: string) => string): P;
   /** Single-use confirmation proofs that must be consumed atomically with the record. */
@@ -58,20 +61,44 @@ export class RecordTypeRegistry {
     return `${domain}:${namespace}:${type}`;
   }
 
+  private static readonly NAME_RE = /^[a-z0-9][a-z0-9_.-]*$/;
+
+  static isCanonicalQualifiedType(type: string): boolean {
+    const idx = type.indexOf(':');
+    if (idx <= 0 || idx !== type.lastIndexOf(':')) return false;
+    return (
+      RecordTypeRegistry.NAME_RE.test(type.slice(0, idx)) &&
+      RecordTypeRegistry.NAME_RE.test(type.slice(idx + 1))
+    );
+  }
+
   private static splitQualifiedType(type: string): { namespace?: string; type: string } {
     const idx = type.indexOf(':');
     if (idx <= 0) return { type };
     return { namespace: type.slice(0, idx), type: type.slice(idx + 1) };
   }
 
-  register(def: RecordTypeDefinition): this {
-    if (!def.namespace.trim()) throw new Error(`Record type ${def.type} has an empty namespace`);
+  private static assertValidDefinition(def: RecordTypeDefinition): void {
+    if (!RecordTypeRegistry.NAME_RE.test(def.namespace)) {
+      throw new Error(`Record namespace ${JSON.stringify(def.namespace)} must match ${RecordTypeRegistry.NAME_RE}`);
+    }
+    if (!def.contract_version.trim()) {
+      throw new Error(`Record type ${def.type} has an empty contract_version`);
+    }
+    if (!RecordTypeRegistry.isCanonicalQualifiedType(def.type)) {
+      throw new Error(`Record type ${def.type} must use canonical namespace:type wire format`);
+    }
     const qualified = RecordTypeRegistry.splitQualifiedType(def.type);
-    if (qualified.namespace && qualified.namespace !== def.namespace) {
+    if (qualified.namespace !== def.namespace) {
       throw new Error(
         `Record type ${def.type} is qualified as ${qualified.namespace} but registered under ${def.namespace}`,
       );
     }
+  }
+
+  register(def: RecordTypeDefinition): this {
+    RecordTypeRegistry.assertValidDefinition(def);
+    const qualified = RecordTypeRegistry.splitQualifiedType(def.type);
     const k = RecordTypeRegistry.key(def.domain, def.namespace, qualified.type);
     if (this.defs.has(k)) throw new Error(`Record type ${k} is already registered`);
     this.defs.set(k, def);

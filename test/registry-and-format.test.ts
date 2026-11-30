@@ -41,13 +41,26 @@ test('record registry rejects unregistered and duplicate types; apps extend the 
 test('record type identity includes namespace and ambiguous bare names fail closed', () => {
   const policy = { policy: 'monotonic', latency: 'sync' } as const;
   const registry = new RecordTypeRegistry([
-    { domain: 'event', type: 'status', namespace: 'threadpass', policy },
-    { domain: 'event', type: 'status', namespace: 'wavevm', policy },
+    { domain: 'event', type: 'threadpass:status', namespace: 'threadpass', contract_version: 'test.1', policy },
+    { domain: 'event', type: 'wavevm:status', namespace: 'wavevm', contract_version: 'test.1', policy },
   ]);
   assert.equal(registry.get('event', 'threadpass:status').namespace, 'threadpass');
   assert.equal(registry.get('event', 'wavevm:status').namespace, 'wavevm');
   assert.equal(registry.get('event', 'status', 'wavevm').namespace, 'wavevm');
   assert.throws(() => registry.get('event', 'status'), /ambiguous across namespaces/);
+});
+
+
+test('registry rejects non-canonical type grammar and requires contract versions', () => {
+  const policy = { policy: 'monotonic', latency: 'sync' } as const;
+  const base = { domain: 'event' as const, namespace: 'wavevm', contract_version: 'test.1', policy };
+  assert.throws(() => new RecordTypeRegistry([{ ...base, type: 'status' }]), /canonical namespace:type/);
+  assert.throws(() => new RecordTypeRegistry([{ ...base, type: 'wavevm:bad:name' }]), /canonical namespace:type/);
+  assert.throws(() => new RecordTypeRegistry([{ ...base, namespace: 'bad:ns', type: 'bad:ns:status' }]), /Record namespace/);
+  assert.throws(
+    () => new RecordTypeRegistry([{ ...base, type: 'wavevm:status', contract_version: '' }]),
+    /contract_version/,
+  );
 });
 
 test('projection store is space-scoped; writes need a space and a transaction', () => {
@@ -97,9 +110,11 @@ test('format fingerprint covers registered record semantics and new writes use q
   assert.notEqual(coreOnly, withThreadPass);
   const extended = new RecordTypeRegistry([
     ...coreRecordTypes(),
-    { domain: 'event', type: 'status', namespace: 'wavevm', policy: { policy: 'monotonic', latency: 'sync' } },
+    { domain: 'event', type: 'wavevm:status', namespace: 'wavevm', contract_version: 'test.1', policy: { policy: 'monotonic', latency: 'sync' } },
   ]);
   assert.notEqual(coreOnly, recordRegistryFormatFingerprint(extended));
+  const changedContract = new RecordTypeRegistry(extended.list().map((def) => def.type === 'wavevm:status' ? { ...def, contract_version: 'test.2' } : def));
+  assert.notEqual(recordRegistryFormatFingerprint(extended), recordRegistryFormatFingerprint(changedContract));
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-qualified-wire-'));
   try {

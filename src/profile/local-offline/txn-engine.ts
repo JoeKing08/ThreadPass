@@ -27,6 +27,7 @@ import {
   type ControlRecord,
   type CoreControlPayload,
   type CoreEventPayload,
+  type EventPayload,
   type EventRecord,
   type FsckTxnStatus,
   type InputDependencyManifest,
@@ -100,6 +101,7 @@ export function recordRegistryFormatFingerprint(registry: RecordTypeRegistry): s
       domain: def.domain,
       namespace: def.namespace,
       type: def.type,
+      contract_version: def.contract_version,
       policy: def.policy,
       requires_certificate: Boolean(def.policy.requires_certificate),
       has_validate: Boolean(def.validate),
@@ -230,15 +232,26 @@ export function isPidAlive(pid: number): boolean {
 }
 
 /** Every record must be a registered type; certificate-carrying ones must verify against their epoch claims. */
+function assertCanonicalWireType(domain: 'journal' | 'control' | 'event', type: string): void {
+  if (!RecordTypeRegistry.isCanonicalQualifiedType(type)) {
+    throw new UndeclaredOperationPolicyError(
+      `${domain} record type ${JSON.stringify(type)} must use canonical namespace:type wire format for new writes`,
+    );
+  }
+}
+
 function assertSpecOperationPolicies(registry: RecordTypeRegistry, spec: TransactionSpec): void {
   for (const je of spec.journal_events ?? []) {
+    assertCanonicalWireType('journal', je.event_type);
     registry.get('journal', je.event_type).validate?.(je.data);
   }
   for (const sInput of spec.affected_lineages) {
     for (const ev of sInput.events) {
+      assertCanonicalWireType('event', ev.payload.type);
       registry.get('event', ev.payload.type).validate?.(ev.payload);
     }
     for (const ctrl of sInput.controls ?? []) {
+      assertCanonicalWireType('control', ctrl.payload.type);
       const def = registry.get('control', ctrl.payload.type);
       def.validate?.(ctrl.payload);
       if (!def.policy.requires_certificate) continue;
@@ -2248,7 +2261,11 @@ export class LocalOfflineEngine {
           .filter((l) => l.trim().length > 0)
           .map((l) => JSON.parse(l) as LineageShardLine);
         for (const rec of lines) {
-          if (rec.kind === 'control') {
+          if (rec.kind === 'event') {
+            const ep = rec.payload as EventPayload;
+            const def = this.registry.find('event', ep.type);
+            entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(ep) ?? []));
+          } else if (rec.kind === 'control') {
             const cp = rec.payload as CoreControlPayload;
             if (cp.type === 'core:anchor') {
               entry.anchors.push(cp.anchor);
@@ -2274,7 +2291,10 @@ export class LocalOfflineEngine {
           } else {
             for (const l of jBytes.toString('utf8').split(/\r?\n/)) {
               if (!l.trim()) continue;
-              entry.journalEvents.push(JSON.parse(l) as JournalEventRecord);
+              const journalEvent = JSON.parse(l) as JournalEventRecord;
+              entry.journalEvents.push(journalEvent);
+              const def = this.registry.find('journal', journalEvent.event_type);
+              entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(journalEvent.data) ?? []));
             }
           }
         }

@@ -77,7 +77,7 @@ test('migrating the active host window fences checkpoints from the old window', 
       () => svc.migrateHostWindow({ projectId: 'p', threadId: 't', hostSessionId: 'host-A', targetHarvested: true }),
       /not certified/,
     );
-    const proof = svc.issueLocalConfirmationProof(desc.confirmation_text, 'authorize_instruction', 'local_cli');
+    const proof = svc.issueConfirmationProofForTrustedChannel(desc.confirmation_text, 'authorize_instruction', 'local_cli');
     assert.throws(
       () => svc.migrateHostWindow({ projectId: 'p', threadId: 't', hostSessionId: 'host-A', confirmationProof: proof }),
       /checkpoint that window/,
@@ -131,7 +131,7 @@ test('migrating the active host window fences checkpoints from the old window', 
 
 function migrate(svc: ThreadPassService, threadId: string, hostSessionId: string, streamId?: string) {
   const desc = svc.describeHostWindowMigration({ projectId: 'p', threadId, hostSessionId, streamId });
-  const proof = svc.issueLocalConfirmationProof(desc.confirmation_text, 'authorize_instruction', 'local_cli');
+  const proof = svc.issueConfirmationProofForTrustedChannel(desc.confirmation_text, 'authorize_instruction', 'local_cli');
   return svc.migrateHostWindow({
     projectId: 'p',
     threadId,
@@ -257,7 +257,7 @@ test('epoch CAS is checked under the commit lock and a failed handoff pack commi
     svc.initThread({ projectId: 'p', threadId: 't', mainStreamId: 'm', hostSessionId: 'host-C' });
 
     const desc = svc.describeHostWindowMigration({ projectId: 'p', threadId: 't', hostSessionId: 'host-N' });
-    const proof = svc.issueLocalConfirmationProof(desc.confirmation_text, 'authorize_instruction', 'local_cli');
+    const proof = svc.issueConfirmationProofForTrustedChannel(desc.confirmation_text, 'authorize_instruction', 'local_cli');
     const realPack = svc.packHandoff.bind(svc);
     svc.packHandoff = () => {
       throw new Error('pack failed');

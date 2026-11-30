@@ -103,6 +103,7 @@ export interface RecordTypeDefinition<P = any> {
   domain: 'journal' | 'control' | 'event';
   type: string;
   namespace: string;
+  contract_version: string;
   policy: OperationPolicy;
   sanitize?(payload: P, scrub: (s: string) => string): P;
   evidence?(payload: P): ConfirmationProof[];
@@ -113,13 +114,18 @@ export interface RecordTypeDefinition<P = any> {
 }
 ```
 
-- 类型身份为 `(domain, namespace, type)`。新写入的 Journal、Control 与 Event 记录必须使用 `namespace:type` 全限定线格式；查询仍可接受裸类型名以读取兼容输入，但同一裸名被多个命名空间注册时必须 fail-closed。
+- 类型身份为 `(domain, namespace, type)`。新注册定义与新写入的 Journal、Control 与 Event 记录必须使用 `namespace:type` 全限定线格式，且 namespace/type 均不得再含 `:`；查询仍可接受裸类型名以读取兼容输入，但同一裸名被多个命名空间注册时必须 fail-closed。
+- 每个注册类型必须声明显式 `contract_version`；验证、脱敏、投影、证据提取、证书校验或恢复依赖语义变化时必须递增/变更，并将其纳入存储格式指纹。不得试图用函数源码哈希替代显式契约版本。
 - 重复注册同一 `(domain, namespace, type)` 抛出错误；本地写入未注册类型在提交前抛出 `UndeclaredOperationPolicyError`。
 - 注册类型可提供确定性 `validate` 结构校验；事务预检在证书检查前执行它， malformed record 不得进入提交路径。
-- 注册类型可通过 `requiredBlobRefs` 声明完整恢复所需 Blob；Profile/fsck 只依赖该钩子，不得硬编码应用载荷形状。
+- 注册类型可通过 `requiredBlobRefs` 声明完整恢复所需 Blob；Profile/fsck 必须对 Event、Control 与 Journal 三个 domain 统一消费该钩子，只依赖注册钩子，不得硬编码应用载荷形状。
 - event 与 control 的 `project` 钩子都必须由事务引擎统一执行；应用不得要求 Profile 特判其记录形状。
 - 当 `policy.requires_certificate` 为真时，类型定义必须提供 `verifyCertificate` 并在提交锁内校验对应 `EpochClaim` 与 `ArbitrationCertificate`；证书至少绑定 `resource_id`、`epoch`、`outcome`、目标事实集合与确认凭证 nonce/content hash。
 - 来自远端设备的未知类型以 `control.payload.type = 'core:unknown'` 保真归档，永不投影、永不授信。
+
+### 5.1.1 Journal 类型开放性
+
+`JournalEventRecord.event_type` 在线格式上是开放字符串并由 Registry 管控。Core 只解释 `core:*` Journal 的协调语义（Coordinator 指定、grant、dispatch、result decision 等）；应用可注册自己的 `namespace:type` Journal fact，用于审计或恢复依赖，但这些事实不会隐式参与 Core 的 coordinator/grant/mutex 投影，除非 Core 明确新增通用语义。这样保持 Journal 可扩展，同时避免应用事实污染 Core 共识规则。
 
 ### 5.2 通用投影存储（`ProjectionStore`）
 

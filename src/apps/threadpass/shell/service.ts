@@ -332,16 +332,19 @@ export class ThreadPassService {
   }
 
   /**
-   * Issues an Ed25519 device-signed ConfirmationProof bound to the local operator's device key.
+   * Trusted-channel adapter capability for issuing an Ed25519 device-signed ConfirmationProof.
+   * This is intentionally explicit because the service cannot prove after the fact that a CLI TTY
+   * review happened; Web channels must attach independent ceremony evidence when available.
    */
-  issueLocalConfirmationProof(
+  issueConfirmationProofForTrustedChannel(
     rawText: string,
     purpose: ConfirmationPurpose,
     channel: 'local_cli' | 'thp_web',
+    options: { ceremonyEvidenceSha256?: string } = {},
   ): ConfirmationProof {
     return issueConfirmationProof(rawText, purpose, channel, {
       identity: this.engine.identity,
-    });
+    }, options);
   }
 
   private evaluateConfirmationProof(
@@ -364,6 +367,14 @@ export class ThreadPassService {
         trustTier: computeTrustTier(stripped, exactSha),
         proofAccepted: false,
         warning: `Confirmation proof nonce ${proof.nonce} was already consumed (replay rejected); downgraded trust.`,
+      };
+    }
+    if (proof.channel === 'thp_web' && !/^[0-9a-f]{64}$/.test(proof.ceremony_evidence_sha256 ?? '')) {
+      const stripped = { ...provenance, confirmation_proof: undefined };
+      return {
+        trustTier: computeTrustTier(stripped, exactSha),
+        proofAccepted: false,
+        warning: 'thp_web ConfirmationProof lacks channel ceremony evidence; downgraded trust.',
       };
     }
     const verifier: ConfirmationVerifier = {

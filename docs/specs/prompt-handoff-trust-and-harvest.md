@@ -39,7 +39,9 @@ export interface ConfirmationProof {
 - **内容与用途强绑定**：签发凭证前由系统对实际待确认内容的规范化载荷计算 `content_sha256`，并绑定明确 `purpose`（`accept_import` 用于收编/归并/导入确认，`authorize_instruction` 用于授权指令与窗口迁移）。内容哈希或用途任一不匹配即拒签/降级。
 - **本机交互式两步确认**：
   - CLI（`--authorize`）要求在真实交互式终端展示目标摘要与哈希并等待人工确认，禁止静默绕过。
-  - `thp web` 通过 WebAuthn 绑定挑战签发凭证：`/api/confirm/prepare` 生成绑定内容哈希、挑战 ID 与服务端随机数的 WebAuthn challenge；用户审阅确切内容后必须用已注册 Passkey 完成 `user_verification` 真人手势，`/api/confirm/verify` 服务端验签并更新 credential counter 后，才允许本机 Ed25519 设备私钥签发一次性 `ConfirmationProof`。未完成 WebAuthn 验签的 challenge 不得授权任何 mutation。
+  - `thp web` 通过 WebAuthn 绑定挑战签发凭证：`/api/confirm/prepare` 生成绑定内容哈希、挑战 ID 与服务端随机数的 WebAuthn challenge；用户在可滚动审阅框中看到完整规范化授权文本后，必须用已注册 Passkey 完成 `user_verification` 真人手势，`/api/confirm/verify` 服务端验签并更新 credential counter 后，才允许本机 Ed25519 设备私钥签发一次性 `ConfirmationProof`。未完成 WebAuthn 验签的 challenge 不得授权任何 mutation。WebAuthn 模式的 proof 必须携带 `ceremony_evidence_sha256`，该字段哈希绑定服务端收到的验证通过 assertion，并被设备签名/HMAC 覆盖；它用于审计关联，不假装 CLI TTY 或进程内调用本身能产生事后密码学真人证明。
+
+- **确认通道边界不得夸大**：`ConfirmationProof.channel` 是受信适配器写入的审计元数据，本身不是密码学证明。CLI TTY 的“人工输入 yes/code”无法被事后加密验证；进程内调用方若已能读取设备私钥，也总能绕过 JavaScript API 边界。因此服务层签发入口命名/文档必须明确它是 trusted-channel capability，而不是独立授权门禁。强证据只能来自 WebAuthn 这类外部 authenticator assertion 或其哈希绑定。
 - **全局单次消费防重放**：提交事务时在 SQLite `BEGIN IMMEDIATE` 锁内同时写入空间级 `consumed_confirmation_nonces` 与设备级 `GlobalConfirmationNonceStore`（`<homeDir>/confirmation-nonces.sqlite`），任一重复 nonce 跨事务、跨空间或跨命名空间均原子阻断。
 - **冲突确认由系统派生**：`reconciliation_record` 中各冲突条目的 `human_confirmed` 字段绝不信任模型 JSON 自填的 `true`，仅当本机人工审阅流程显式确认该冲突主题并绑定有效 `ConfirmationProof` 时，才由系统置为 `true`。
 
@@ -86,4 +88,7 @@ export interface ConfirmationProof {
 2. **高熵 Token 与请求头校验**：每次启动生成 256-bit 随机会话 Token，强制校验 `Host` 与 `Origin` 防 CSRF 与 DNS Rebinding；前端渲染禁止使用 `innerHTML` 防 XSS。
 3. **按需唤起、用完即退**：随终端退出或显式关闭结束，不驻留后台守护进程，不持有独立状态权威。
 4. **WebAuthn 真人确认边界**：首次使用须在本机 `localhost` RP 下注册 Passkey；注册与授权断言均要求 `user_verification`，credential public key/counter 存于 `<homeDir>/webauthn-credentials.json` 并加独占 ACL。浏览器不支持 WebAuthn、未注册 Passkey、断言验签失败或 challenge 未 verified 时必须 fail-closed。内部 API 测试可使用显式 `legacy_test` 模式，但生产 CLI 不得启用。
+   - 当前实现使用 `attestationType: none`：它证明“已注册 credential 的持有者完成了 user verification”，**不**声称证明具体 authenticator 硬件型号或平台身份。
+   - 首次注册是明确的本机 TOFU（trust-on-first-use）边界；已有 credential 后追加新 Passkey 必须先用既有 Passkey 完成一次绑定 `webauthn_credential_register` 操作的确认挑战；轮换流程是先注册新 credential，再通过本机 shell 的 credential lifecycle 面板用确认挑战吊销旧 credential。丢失所有 Passkey 时，运维恢复路径是删除/重建 `<homeDir>/webauthn-credentials.json` 并重新执行首次注册。
+   - credential store 的所有注册/断言 counter 更新与吊销都必须经过 `<homeDir>/webauthn-credentials.json.lock` 跨进程互斥锁和原子 rename 写入；不得直接半增量改写 JSON 文件。过期 registration/confirmation challenge 必须定期修剪且只能一次性消费。
 5. **全量功能齐平**：与 `thp` CLI 保持参数级齐平，完整覆盖 `init` / `status` / `adopt` / `reconcile` / `handoff` / `ingest` / `fork` / `mailbox` / `grant` / `peek` / `gc` / `device` / `fsck` 及双向 `.md` 完整/分片导入导出。

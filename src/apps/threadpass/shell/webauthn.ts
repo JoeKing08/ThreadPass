@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import {
   generateAuthenticationOptions,
@@ -44,11 +45,62 @@ export function loadWebAuthnCredentials(homeDir: string): StoredWebAuthnCredenti
 function saveWebAuthnCredentials(homeDir: string, credentials: StoredWebAuthnCredential[]): void {
   const file = credentialFilePath(homeDir);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${process.pid}`;
+  const tmp = `${file}.tmp-${process.pid}-${newHighEntropyToken(6)}`;
   const payload: WebAuthnCredentialFile = { schema_version: 'threadpass-webauthn-credentials-v1', credentials };
   fs.writeFileSync(tmp, `${canonicalJson(payload)}\n`, 'utf8');
   fs.renameSync(tmp, file);
   ensureExclusiveAcl(file, 'file');
+}
+
+function credentialLockPath(homeDir: string): string {
+  return `${credentialFilePath(homeDir)}.lock`;
+}
+
+async function acquireCredentialStoreLock(homeDir: string): Promise<() => void> {
+  fs.mkdirSync(homeDir, { recursive: true });
+  const lockPath = credentialLockPath(homeDir);
+  const started = Date.now();
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      try {
+        fs.writeSync(fd, canonicalJson({ pid: process.pid, acquired_at: new Date().toISOString() }));
+      } finally {
+        fs.closeSync(fd);
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {
+          // Best-effort lock cleanup; a stale lock expires by age.
+        }
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      try {
+        const ageMs = Date.now() - fs.statSync(lockPath).mtimeMs;
+        if (ageMs > 30_000) fs.unlinkSync(lockPath);
+      } catch {
+        // Another process may have released or replaced the lock concurrently.
+      }
+      if (Date.now() - started > 10_000) {
+        throw new Error('Timed out waiting for WebAuthn credential store lock');
+      }
+      await delay(10);
+    }
+  }
+}
+
+async function withCredentialStoreLock<T>(homeDir: string, operation: () => Promise<T>): Promise<T> {
+  const release = await acquireCredentialStoreLock(homeDir);
+  try {
+    return await operation();
+  } finally {
+    release();
+  }
 }
 
 function toLibraryCredential(credential: StoredWebAuthnCredential) {
@@ -102,6 +154,7 @@ export async function verifyWebAuthnRegistration(
   expectedChallenge: string,
   expectedOrigin: string,
 ): Promise<{ credential_id: string }> {
+  return withCredentialStoreLock(homeDir, async () => {
   const verification = await verifyRegistrationResponse({
     response,
     expectedChallenge,
@@ -126,6 +179,7 @@ export async function verifyWebAuthnRegistration(
   });
   saveWebAuthnCredentials(homeDir, credentials);
   return { credential_id: info.credential.id };
+  });
 }
 
 export async function prepareWebAuthnAuthentication(
@@ -154,12 +208,28 @@ export async function prepareWebAuthnAuthentication(
   };
 }
 
+
+export async function revokeWebAuthnCredential(homeDir: string, credentialId: string): Promise<{ revoked: true }> {
+  return withCredentialStoreLock(homeDir, async () => {
+    const credentials = loadWebAuthnCredentials(homeDir);
+    if (!credentials.some((credential) => credential.id === credentialId)) {
+      throw new Error(`WebAuthn credential ${credentialId} is not registered for this ThreadPass home`);
+    }
+    saveWebAuthnCredentials(
+      homeDir,
+      credentials.filter((credential) => credential.id !== credentialId),
+    );
+    return { revoked: true as const };
+  });
+}
+
 export async function verifyWebAuthnAuthentication(
   homeDir: string,
   response: WebAuthnAuthenticationResponse,
   expectedChallenge: string,
   expectedOrigin: string,
 ): Promise<{ credential_id: string; user_verified: boolean }> {
+  return withCredentialStoreLock(homeDir, async () => {
   const credentials = loadWebAuthnCredentials(homeDir);
   const stored = credentials.find((credential) => credential.id === response.id);
   if (!stored) {
@@ -182,4 +252,5 @@ export async function verifyWebAuthnAuthentication(
     credential_id: verification.authenticationInfo.credentialID,
     user_verified: verification.authenticationInfo.userVerified,
   };
+  });
 }

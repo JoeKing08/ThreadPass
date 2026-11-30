@@ -1,7 +1,7 @@
 import type {
   ConsistencyPolicy,
   CoreControlPayload,
-  JournalEventType,
+  CoreJournalEventType,
   OperationPolicy,
 } from './types.js';
 
@@ -11,9 +11,9 @@ const ownerCertified: OperationPolicy = { policy: 'certified', latency: 'sync', 
 
 /**
  * Consistency policy of every Coordinator Journal event type (baseline §0.1.2).
- * `Record<JournalEventType, …>` keeps the table exhaustive at compile time.
+ * `Record<CoreJournalEventType, …>` keeps the table exhaustive at compile time.
  */
-export const JOURNAL_EVENT_POLICIES: Readonly<Record<JournalEventType, OperationPolicy>> = {
+export const JOURNAL_EVENT_POLICIES: Readonly<Record<CoreJournalEventType, OperationPolicy>> = {
   'core:coordinator_designated': { policy: 'certified', latency: 'sync', arbiter: 'deterministic_rule' },
   'core:dispatch_committed': { policy: 'escrow', latency: 'sync', arbiter: 'owner_lease' },
   'core:grant_issued': ownerCertified,

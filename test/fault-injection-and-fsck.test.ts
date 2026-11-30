@@ -471,7 +471,7 @@ test('revoked device keys verify only checkpoint-pinned historical transactions'
       pinParams.deviceId,
       pinParams.publicKeySpkiB64,
       undefined,
-      svcA.issueLocalConfirmationProof(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+      svcA.issueConfirmationProofForTrustedChannel(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'),
     );
 
     const syncBToA = () => {
@@ -506,7 +506,7 @@ test('revoked device keys verify only checkpoint-pinned historical transactions'
       revokeParams.deviceId,
       revokeParams.status,
       revokeParams.pinnedTxnIds,
-      svcA.issueLocalConfirmationProof(revokeDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+      svcA.issueConfirmationProofForTrustedChannel(revokeDesc.authorization_text, 'authorize_instruction', 'local_cli'),
     );
 
     const afterRevoke = svcB.ingestReply({
@@ -647,7 +647,7 @@ test('runFsck detects offline divergent heads on same stream_id without silent w
     {
       const pinParams = { projectId: 'proj_div', deviceId: svcB.engine.identity.device_id, publicKeySpkiB64: svcB.engine.identity.public_key_spki_b64 };
       const pinDesc = svcA.describeDevicePinOperation(pinParams);
-      svcA.pinDeviceKey(pinParams.projectId, pinParams.deviceId, pinParams.publicKeySpkiB64, undefined, svcA.issueLocalConfirmationProof(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'));
+      svcA.pinDeviceKey(pinParams.projectId, pinParams.deviceId, pinParams.publicKeySpkiB64, undefined, svcA.issueConfirmationProofForTrustedChannel(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'));
     }
 
     // Device A offline commit from initial head
@@ -893,12 +893,12 @@ test('runFsck detects offline Coordinator Journal divergence across synced devic
     {
       const pinParams = { projectId: 'proj_jd', deviceId: svcB.engine.identity.device_id, publicKeySpkiB64: svcB.engine.identity.public_key_spki_b64 };
       const pinDesc = svcA.describeDevicePinOperation(pinParams);
-      svcA.pinDeviceKey(pinParams.projectId, pinParams.deviceId, pinParams.publicKeySpkiB64, undefined, svcA.issueLocalConfirmationProof(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'));
+      svcA.pinDeviceKey(pinParams.projectId, pinParams.deviceId, pinParams.publicKeySpkiB64, undefined, svcA.issueConfirmationProofForTrustedChannel(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'));
     }
     {
       const pinParams = { projectId: 'proj_jd', deviceId: svcA.engine.identity.device_id, publicKeySpkiB64: svcA.engine.identity.public_key_spki_b64 };
       const pinDesc = svcB.describeDevicePinOperation(pinParams);
-      svcB.pinDeviceKey(pinParams.projectId, pinParams.deviceId, pinParams.publicKeySpkiB64, undefined, svcB.issueLocalConfirmationProof(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'));
+      svcB.pinDeviceKey(pinParams.projectId, pinParams.deviceId, pinParams.publicKeySpkiB64, undefined, svcB.issueConfirmationProofForTrustedChannel(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'));
     }
 
     // Offline adopt journal divergence on two devices without mutual sync
@@ -1129,7 +1129,7 @@ test('commitIntentTransaction atomically blocks duplicate confirmation_proof non
     svc.initThread({ projectId: 'proj_nonce', threadId: 'thr_nonce', mainStreamId: 'strm_main' });
 
     const text = 'assistant: authorize once atomically';
-    const proof = svc.issueLocalConfirmationProof(text, 'authorize_instruction', 'local_cli');
+    const proof = svc.issueConfirmationProofForTrustedChannel(text, 'authorize_instruction', 'local_cli');
 
     const makeRawTxn = (streamId: string) => {
       const nowIso = new Date().toISOString();
@@ -1185,7 +1185,7 @@ test('commitIntentTransaction atomically blocks duplicate confirmation_proof non
     );
 
     // Stream strm_nonce_2 lease must also be cleanly released after CommitConflictError so immediate retry works
-    const freshProof = svc.issueLocalConfirmationProof(text, 'authorize_instruction', 'local_cli');
+    const freshProof = svc.issueConfirmationProofForTrustedChannel(text, 'authorize_instruction', 'local_cli');
     const retryAdopt = svc.adoptExternal({
       projectId: 'proj_nonce',
       threadId: 'thr_nonce',
@@ -1537,7 +1537,7 @@ test('GPT P2-B fix: confirmation_proof nonce is globally single-use across threa
     svc.initThread({ projectId: 'proj_b', threadId: 'thr_3', mainStreamId: 'strm_main' });
 
     const text = 'assistant: Authorize this exact instruction once globally';
-    const proof = svc.issueLocalConfirmationProof(text, 'authorize_instruction', 'local_cli');
+    const proof = svc.issueConfirmationProofForTrustedChannel(text, 'authorize_instruction', 'local_cli');
 
     // 1. Consume in proj_a / thr_1
     const first = svc.adoptExternal({

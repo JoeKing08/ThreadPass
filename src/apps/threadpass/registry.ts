@@ -54,11 +54,12 @@ const validateControl = (type: string, required: Record<string, 'string' | 'numb
 
 const control = <T extends ThpControlType>(
   type: T,
-  def: Omit<RecordTypeDefinition<Ctrl<T>>, 'domain' | 'type' | 'namespace' | 'policy'>,
+  def: Omit<RecordTypeDefinition<Ctrl<T>>, 'domain' | 'type' | 'namespace' | 'policy' | 'contract_version'>,
 ): RecordTypeDefinition<Ctrl<T>> => ({
   domain: 'control',
   type,
   namespace: 'threadpass',
+  contract_version: 'threadpass.record.1',
   policy: THREADPASS_CONTROL_POLICIES[type],
   ...def,
 });
@@ -67,7 +68,7 @@ const event = <T extends ThreadPassEventPayload['type']>(
   type: T,
   sanitize: RecordTypeDefinition<Ev<T>>['sanitize'],
   validate: RecordTypeDefinition<Ev<T>>['validate'],
-): RecordTypeDefinition<Ev<T>> => ({ domain: 'event', type, namespace: 'threadpass', policy: monotonic, sanitize, validate });
+): RecordTypeDefinition<Ev<T>> => ({ domain: 'event', type, namespace: 'threadpass', contract_version: 'threadpass.record.1', policy: monotonic, sanitize, validate });
 
 /** ThreadPass session-continuity record types (baseline §0.1.3 application registration). */
 export const THREADPASS_RECORD_TYPES: readonly RecordTypeDefinition[] = [

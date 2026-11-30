@@ -97,6 +97,7 @@ export function issueConfirmationProof(
   purpose: ConfirmationPurpose,
   channel: 'local_cli' | 'thp_web',
   credential: ConfirmationCredential | string,
+  options: { ceremonyEvidenceSha256?: string } = {},
 ): ConfirmationProof {
   const cred: ConfirmationCredential | undefined =
     typeof credential === 'string'
@@ -113,6 +114,12 @@ export function issueConfirmationProof(
     throw new Error('issueConfirmationProof requires a non-empty HMAC secret');
   }
 
+  if (
+    options.ceremonyEvidenceSha256 !== undefined &&
+    !/^[0-9a-f]{64}$/.test(options.ceremonyEvidenceSha256)
+  ) {
+    throw new Error('ceremonyEvidenceSha256 must be a lowercase SHA-256 hex digest');
+  }
   const contentSha = sha256Hex(normalizeConfirmationText(contentText));
   const baseProof: ConfirmationProof = {
     nonce: newHighEntropyToken(16),
@@ -120,6 +127,7 @@ export function issueConfirmationProof(
     purpose,
     channel,
     confirmed_at: new Date().toISOString(),
+    ...(options.ceremonyEvidenceSha256 ? { ceremony_evidence_sha256: options.ceremonyEvidenceSha256 } : {}),
   };
 
   if ('identity' in cred) {

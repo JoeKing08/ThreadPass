@@ -5,13 +5,27 @@ import path from 'node:path';
 import test from 'node:test';
 import { threadpassRegistry } from '../src/apps/threadpass/registry.js';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
-import { SCHEMA_VERSION } from '../src/core/types.js';
+import { SCHEMA_VERSION, type JournalEventRecord } from '../src/core/types.js';
 import { pasmCellObservationType, wavevmPageStatusType } from './fixtures/heterogeneous-records.js';
+
+const wavevmSnapshotJournalType = {
+  domain: 'journal' as const,
+  type: 'wavevm:snapshot_committed',
+  namespace: 'wavevm',
+  contract_version: 'wavevm.fixture.1',
+  policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+  requiredBlobRefs(data: { snapshot_blob_ref?: string }) {
+    return data.snapshot_blob_ref ? [data.snapshot_blob_ref] : [];
+  },
+};
 
 function engineFor(home: string) {
   return new LocalOfflineEngine({
     homeDir: home,
-    registry: threadpassRegistry().register(wavevmPageStatusType).register(pasmCellObservationType),
+    registry: threadpassRegistry()
+      .register(wavevmPageStatusType)
+      .register(pasmCellObservationType)
+      .register(wavevmSnapshotJournalType),
   });
 }
 
@@ -60,4 +74,43 @@ test('heterogeneous conformance: validation, sanitization, projection, and fsck 
       assert.deepEqual(store.projections().get('pasm.cell_tick', 'cell_1'), { tick: 7 });
     } finally { store.close(); }
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+
+test('heterogeneous conformance: fsck consumes requiredBlobRefs for event and journal domains', () => {
+  const missingBlob = 'a'.repeat(64);
+  for (const mode of ['event', 'journal'] as const) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), `thp-hetero-blob-${mode}-`));
+    try {
+      const engine = engineFor(home);
+      const now = new Date().toISOString();
+      const txSpec = spec(
+        mode === 'event'
+          ? [{ type: 'wavevm:page_status', page_id: 'page_missing', state: 'clean', snapshot_blob_ref: missingBlob }]
+          : [{ type: 'wavevm:page_status', page_id: 'page_base', state: 'clean' }],
+      );
+      if (mode === 'journal') {
+        txSpec.journal_events = [{
+          schema_version: SCHEMA_VERSION,
+          journal_event_id: 'je_missing_blob',
+          space_id: 'space_wavevm',
+          coordinator_lineage_id: 'page_lineage_1',
+          event_type: 'wavevm:snapshot_committed',
+          actor_lineage_id: 'page_lineage_1',
+          causal_predecessors: [],
+          commit_txn_id: 'pending',
+          coordinator_epoch: 1,
+          created_at: now,
+          data: { snapshot_blob_ref: missingBlob },
+        } satisfies JournalEventRecord];
+      }
+      engine.executeTransaction('wavevm_pages', txSpec);
+      const fsck = engine.runFsck('wavevm_pages', 'space_wavevm', { requireTrustedSignature: false });
+      assert.equal(fsck.ok, false);
+      assert.equal(fsck.txn_reports[0]?.status, 'broken_dependency_closure');
+      assert.match(fsck.txn_reports[0]?.reason ?? '', new RegExp(`Missing required snapshot/capsule blob ${missingBlob}`));
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
 });

@@ -104,6 +104,51 @@ test('web confirmation defaults to WebAuthn: passkey registration is required an
     });
     assert.equal(unverifiedMutation.status, 400);
     assert.match(String(unverifiedMutation.json.error), /verified WebAuthn user gesture/);
+
+    const list = await post('/api/webauthn/credentials/list', {});
+    assert.equal(list.status, 200);
+    assert.equal((list.json.credentials as unknown[]).length, 1);
+    const directRevoke = await post('/api/webauthn/credentials/revoke', {
+      credentialId: 'dGVzdC1jcmVkZW50aWFs',
+    });
+    assert.equal(directRevoke.status, 400);
+  } finally {
+    await web.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+
+test('webauthn credential lifecycle revocation requires a consumed confirmation challenge', async () => {
+  const home = makeTempHome('webauthn-lifecycle');
+  const svc = new ThreadPassService({ homeDir: home });
+  fs.writeFileSync(
+    path.join(home, 'webauthn-credentials.json'),
+    JSON.stringify({
+      schema_version: 'threadpass-webauthn-credentials-v1',
+      credentials: [{ id: 'cred-1', public_key_b64url: Buffer.alloc(32, 1).toString('base64url'), counter: 0, created_at: new Date().toISOString() }],
+    }),
+  );
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
+  const headers = { 'Content-Type': 'application/json', 'X-ThreadPass-Token': web.token };
+  const post = async (endpoint: string, body: Record<string, unknown>) => {
+    const res = await fetch(`http://127.0.0.1:${web.port}${endpoint}`, { method: 'POST', headers, body: JSON.stringify(body) });
+    return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+  };
+  try {
+    const desc = await post('/api/webauthn/credentials/describe-revoke', { credentialId: 'cred-1' });
+    assert.equal(desc.status, 200);
+    const authText = String(desc.json.authorization_text);
+    const prep = await post('/api/confirm/prepare', { contentText: authText, purpose: 'authorize_instruction' });
+    assert.equal(prep.status, 200);
+    const revoke = await post('/api/webauthn/credentials/revoke', {
+      credentialId: 'cred-1',
+      operationConfirmChallengeId: prep.json.challenge_id,
+      operationConfirmContentSha256: prep.json.content_sha256,
+    });
+    assert.equal(revoke.status, 200);
+    const list = await post('/api/webauthn/credentials/list', {});
+    assert.equal((list.json.credentials as unknown[]).length, 0);
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });
