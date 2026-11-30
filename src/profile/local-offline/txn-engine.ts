@@ -62,7 +62,7 @@ import { isOpaqueBinary, SlidingWindowRedactor } from './redaction.js';
 import { GlobalConfirmationNonceStore, STATE_SCHEMA_DDL, StateStore, SystemClock } from './state-store.js';
 import { UndeclaredOperationPolicyError } from '../../core/consistency.js';
 import { coreRecordTypes } from '../../core/core-types.js';
-import { CommitConflictError } from '../../core/errors.js';
+import { CommitConflictError, TransactionContractError } from '../../core/errors.js';
 import { type ProjectionContext, RecordTypeRegistry } from '../../core/registry.js';
 
 
@@ -83,7 +83,7 @@ export class FencingViolationError extends Error {
   }
 }
 
-export { CommitConflictError };
+export { CommitConflictError, TransactionContractError };
 
 export class SimulatedCrashError extends Error {
   constructor(message: string) {
@@ -148,6 +148,81 @@ export interface TransactionSpec {
   provenance_refs?: string[];
   /** Fencing-generation CAS checked and claimed under the commit lock: each resource moves expected -> expected+1. */
   resource_epoch_claims?: Array<{ resource_id: string; expected_epoch: number }>;
+}
+
+function assertRecordInStagedLineage(
+  kind: string,
+  recordLineageId: string,
+  stagedLineageId: string,
+): void {
+  if (recordLineageId !== stagedLineageId) {
+    throw new TransactionContractError(
+      `${kind} lineage_id ${JSON.stringify(recordLineageId)} does not match staged lineage ${JSON.stringify(stagedLineageId)}`,
+    );
+  }
+}
+
+/**
+ * Enforces the transaction/lineage contract before any object is staged:
+ * a shard may only mutate the lineage it is leased under, an anchor must belong
+ * to the transaction's space, and an existing lineage's replacement head must
+ * causally include the expected parent head it compare-and-swapped against.
+ */
+function assertStagedTransactionContracts(spec: TransactionSpec): void {
+  const seenLineages = new Set<string>();
+  for (const sInput of spec.affected_lineages) {
+    if (seenLineages.has(sInput.lineage_id)) {
+      throw new TransactionContractError(
+        `Duplicate affected lineage ${JSON.stringify(sInput.lineage_id)} in transaction`,
+      );
+    }
+    seenLineages.add(sInput.lineage_id);
+
+    if (sInput.anchor.space_id !== spec.space_id) {
+      throw new TransactionContractError(
+        `Anchor ${sInput.anchor.anchor_id} space_id ${JSON.stringify(sInput.anchor.space_id)} does not match transaction space ${JSON.stringify(spec.space_id)}`,
+      );
+    }
+    if (sInput.anchor.lineage_id !== sInput.lineage_id) {
+      throw new TransactionContractError(
+        `Anchor ${sInput.anchor.anchor_id} lineage_id ${JSON.stringify(sInput.anchor.lineage_id)} does not match staged lineage ${JSON.stringify(sInput.lineage_id)}`,
+      );
+    }
+    if (
+      sInput.expected_parent_head !== null &&
+      !sInput.anchor.parents.includes(sInput.expected_parent_head)
+    ) {
+      throw new TransactionContractError(
+        `Anchor ${sInput.anchor.anchor_id} does not causally include expected parent head ${sInput.expected_parent_head} for lineage ${sInput.lineage_id}`,
+      );
+    }
+
+    for (const ev of sInput.events) {
+      assertRecordInStagedLineage('event', ev.lineage_id, sInput.lineage_id);
+    }
+    for (const inv of sInput.invocations ?? []) {
+      assertRecordInStagedLineage('invocation', inv.lineage_id, sInput.lineage_id);
+    }
+    for (const ctrl of sInput.controls ?? []) {
+      assertRecordInStagedLineage('control', ctrl.lineage_id, sInput.lineage_id);
+      if (ctrl.payload.type === 'core:anchor') {
+        const embedded = (ctrl.payload as Extract<CoreControlPayload, { type: 'core:anchor' }>).anchor;
+        if (embedded.space_id !== spec.space_id || embedded.lineage_id !== sInput.lineage_id) {
+          throw new TransactionContractError(
+            `Embedded anchor control ${embedded.anchor_id} does not match transaction space/staged lineage`,
+          );
+        }
+      }
+    }
+  }
+
+  for (const je of spec.journal_events ?? []) {
+    if (je.space_id !== spec.space_id) {
+      throw new TransactionContractError(
+        `Journal event ${je.journal_event_id} space_id ${JSON.stringify(je.space_id)} does not match transaction space ${JSON.stringify(spec.space_id)}`,
+      );
+    }
+  }
 }
 
 export interface PreparedTxnContext {
@@ -241,6 +316,7 @@ function assertCanonicalWireType(domain: 'journal' | 'control' | 'event', type: 
 }
 
 function assertSpecOperationPolicies(registry: RecordTypeRegistry, spec: TransactionSpec): void {
+  assertStagedTransactionContracts(spec);
   for (const je of spec.journal_events ?? []) {
     assertCanonicalWireType('journal', je.event_type);
     registry.get('journal', je.event_type).validate?.(je.data);
@@ -678,6 +754,7 @@ export class LocalOfflineEngine {
     spec: TransactionSpec,
     leaseTtlMs = 30000,
   ): PreparedTxnContext {
+    assertStagedTransactionContracts(spec);
     const txnId = newId('txn', 10);
     const ownerToken = newId('own', 12);
     const nowIso = this.clock.wallIso();
@@ -908,6 +985,7 @@ export class LocalOfflineEngine {
    * Step 2: Prepare sanitized blobs, stream shards, journal shards, and Transaction Manifest in staging.
    */
   prepareTransaction(store: StateStore, ctx: PreparedTxnContext): void {
+    assertStagedTransactionContracts(ctx.spec);
     const layout = this.getLayout(ctx.manifest.namespace_id, ctx.space_id);
     const txnId = ctx.txn_id;
     const nowIso = this.clock.wallIso();
@@ -2242,9 +2320,34 @@ export class LocalOfflineEngine {
         continue;
       }
 
-      // Step 3: Verify shards, journal shard, and blobs
+      // Step 3: Verify shards, journal shard, and blobs. Besides object hashes,
+      // committed artifacts must satisfy the same lineage contract as new writes;
+      // otherwise a malformed synced shard could mutate an unleased stream during rebuild.
       let incompleteReason: string | undefined;
+      const affectedLineageSet = new Set(manifest.affected_lineages);
+      if (affectedLineageSet.size !== manifest.affected_lineages.length) {
+        incompleteReason = 'Duplicate affected lineage in transaction manifest';
+      }
+      const seenShardLineages = new Set<string>();
       for (const s of manifest.shards) {
+        if (incompleteReason) break;
+        if (!s.lineage_id) {
+          incompleteReason = `Shard ${s.relative_path} is missing lineage_id`;
+          break;
+        }
+        if (!affectedLineageSet.has(s.lineage_id)) {
+          incompleteReason = `Shard lineage ${s.lineage_id} is not listed in affected_lineages`;
+          break;
+        }
+        if (seenShardLineages.has(s.lineage_id)) {
+          incompleteReason = `Duplicate shard for affected lineage ${s.lineage_id}`;
+          break;
+        }
+        seenShardLineages.add(s.lineage_id);
+        if (!Object.hasOwn(manifest.expected_parent_heads, s.lineage_id)) {
+          incompleteReason = `Manifest missing expected parent head for shard lineage ${s.lineage_id}`;
+          break;
+        }
         const sp = path.join(layout.rootDir, ...s.relative_path.split('/'));
         if (!fs.existsSync(sp)) {
           incompleteReason = `Missing shard ${s.relative_path}`;
@@ -2260,7 +2363,12 @@ export class LocalOfflineEngine {
           .split(/\r?\n/)
           .filter((l) => l.trim().length > 0)
           .map((l) => JSON.parse(l) as LineageShardLine);
+        let shardAnchorCount = 0;
         for (const rec of lines) {
+          if (rec.lineage_id !== s.lineage_id) {
+            incompleteReason = `Shard ${s.relative_path} contains ${rec.kind} for unleased lineage ${rec.lineage_id}`;
+            break;
+          }
           if (rec.kind === 'event') {
             const ep = rec.payload as EventPayload;
             const def = this.registry.find('event', ep.type);
@@ -2268,6 +2376,16 @@ export class LocalOfflineEngine {
           } else if (rec.kind === 'control') {
             const cp = rec.payload as CoreControlPayload;
             if (cp.type === 'core:anchor') {
+              shardAnchorCount += 1;
+              const expectedParent = manifest.expected_parent_heads[s.lineage_id];
+              if (cp.anchor.space_id !== spaceId || cp.anchor.lineage_id !== s.lineage_id) {
+                incompleteReason = `Shard ${s.relative_path} anchor does not match transaction space/lineage`;
+                break;
+              }
+              if (expectedParent !== null && !cp.anchor.parents.includes(expectedParent)) {
+                incompleteReason = `Shard ${s.relative_path} anchor omits expected parent head ${expectedParent}`;
+                break;
+              }
               entry.anchors.push(cp.anchor);
             } else if (cp.type === 'core:input_dependency_manifest') {
               entry.requiredInputDeps.push(cp.manifest);
@@ -2276,6 +2394,18 @@ export class LocalOfflineEngine {
             }
             const def = this.registry.find('control', cp.type);
             entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(cp) ?? []));
+          }
+        }
+        if (!incompleteReason && shardAnchorCount !== 1) {
+          incompleteReason = `Shard ${s.relative_path} contains ${shardAnchorCount} anchor controls instead of exactly one`;
+          break;
+        }
+      }
+      if (!incompleteReason) {
+        for (const sid of affectedLineageSet) {
+          if (!seenShardLineages.has(sid)) {
+            incompleteReason = `Manifest affected lineage ${sid} has no committed shard`;
+            break;
           }
         }
       }
@@ -2292,6 +2422,10 @@ export class LocalOfflineEngine {
             for (const l of jBytes.toString('utf8').split(/\r?\n/)) {
               if (!l.trim()) continue;
               const journalEvent = JSON.parse(l) as JournalEventRecord;
+              if (journalEvent.space_id !== spaceId) {
+                incompleteReason = `Journal event ${journalEvent.journal_event_id} belongs to foreign space ${journalEvent.space_id}`;
+                break;
+              }
               entry.journalEvents.push(journalEvent);
               const def = this.registry.find('journal', journalEvent.event_type);
               entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(journalEvent.data) ?? []));

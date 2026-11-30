@@ -14,6 +14,7 @@ import {
   type EventRecord,
   type InvocationRecord,
   type LineageAnchor,
+  type LineageShardLine,
   type NotifyReceiptRecord,
   type TransactionFinalizationCertificate,
   type TransactionManifest,
@@ -32,6 +33,7 @@ import { redactRemoteUrlCredentials } from '../src/apps/threadpass/redaction.js'
 import {
   FencingViolationError,
   CommitConflictError,
+  TransactionContractError,
   LocalOfflineEngine,
   SimulatedCrashError,
   manifestDigestPayload,
@@ -851,6 +853,181 @@ test('reserveTransaction refuses to steal an unknown lease of a live owner and c
       FencingViolationError,
     );
     store.close();
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('transaction contract blocks shard escape into an unleased lineage', () => {
+  const home = makeTempHome('lineage-contract-escape');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_lc', threadId: 'thr_lc' });
+    const store = svc.engine.openStore('proj_lc', 'thr_lc');
+    const head = store.getLineage(init.main_stream_id)!.head_anchor_id!;
+    store.close();
+
+    assert.throws(
+      () =>
+        svc.engine.executeTransaction('proj_lc', {
+          space_id: 'thr_lc',
+          affected_lineages: [
+            {
+              lineage_id: init.main_stream_id,
+              expected_parent_head: head,
+              anchor: {
+                anchor_id: 'anc_unleased_escape',
+                space_id: 'thr_lc',
+                lineage_id: 'strm_unleased',
+                parents: [head],
+                workspace_manifest: captureWorkspaceManifest(),
+                summary: 'malformed cross-lineage anchor',
+                head_event_ids: [],
+                created_at: new Date().toISOString(),
+              },
+              events: [],
+            },
+          ],
+        }),
+      TransactionContractError,
+    );
+
+    const after = svc.engine.openStore('proj_lc', 'thr_lc');
+    assert.equal(after.getLineage('strm_unleased'), null);
+    assert.equal(after.getLineage(init.main_stream_id)!.head_anchor_id, head);
+    after.close();
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('transaction contract requires replacement anchors to include the CAS parent head', () => {
+  const home = makeTempHome('cas-parent-contract');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_pc', threadId: 'thr_pc' });
+    const store = svc.engine.openStore('proj_pc', 'thr_pc');
+    const head = store.getLineage(init.main_stream_id)!.head_anchor_id!;
+    store.close();
+
+    assert.throws(
+      () =>
+        svc.engine.executeTransaction('proj_pc', {
+          space_id: 'thr_pc',
+          affected_lineages: [
+            {
+              lineage_id: init.main_stream_id,
+              expected_parent_head: head,
+              anchor: {
+                anchor_id: 'anc_detached_head',
+                space_id: 'thr_pc',
+                lineage_id: init.main_stream_id,
+                parents: [],
+                workspace_manifest: captureWorkspaceManifest(),
+                summary: 'detached replacement head',
+                head_event_ids: [],
+                created_at: new Date().toISOString(),
+              },
+              events: [],
+            },
+          ],
+        }),
+      /does not causally include expected parent head/,
+    );
+
+    const after = svc.engine.openStore('proj_pc', 'thr_pc');
+    assert.equal(after.getLineage(init.main_stream_id)!.head_anchor_id, head);
+    after.close();
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('fsck quarantines a signed but lineage-invalid committed shard instead of rebuilding it', () => {
+  const home = makeTempHome('fsck-lineage-contract');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_fc', threadId: 'thr_fc' });
+    const store = svc.engine.openStore('proj_fc', 'thr_fc');
+    const head = store.getLineage(init.main_stream_id)!.head_anchor_id!;
+    store.close();
+
+    const committed = svc.engine.executeTransaction('proj_fc', {
+      space_id: 'thr_fc',
+      affected_lineages: [
+        {
+          lineage_id: init.main_stream_id,
+          expected_parent_head: head,
+          anchor: {
+            anchor_id: 'anc_contract_base',
+            space_id: 'thr_fc',
+            lineage_id: init.main_stream_id,
+            parents: [head],
+            workspace_manifest: captureWorkspaceManifest(),
+            summary: 'valid before artifact tampering',
+            head_event_ids: [],
+            created_at: new Date().toISOString(),
+          },
+          events: [],
+        },
+      ],
+    });
+
+    const layout = svc.engine.getLayout('proj_fc', 'thr_fc');
+    const shard = committed.manifest.shards[0];
+    const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
+    const rows = fs
+      .readFileSync(shardPath, 'utf8')
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0)
+      .map((l) => JSON.parse(l) as LineageShardLine);
+    const anchorRow = rows.find(
+      (r): r is ControlRecord => r.kind === 'control' && r.payload.type === 'core:anchor',
+    )!;
+    (anchorRow.payload as { type: 'core:anchor'; anchor: LineageAnchor }).anchor.lineage_id =
+      'strm_unleased';
+    const mutatedShardText = `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`;
+    fs.writeFileSync(shardPath, mutatedShardText, 'utf8');
+    const mutatedShardSha = sha256Hex(mutatedShardText);
+
+    const manifestPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.manifest.json`);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest;
+    manifest.shards[0].sha256 = mutatedShardSha;
+    const { manifest_hash: _oldHash, ...unsignedManifest } = manifest;
+    const mutatedManifestHash = manifestDigestPayload(unsignedManifest);
+    manifest.manifest_hash = mutatedManifestHash;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
+
+    const certPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.finalized.json`);
+    const cert = JSON.parse(fs.readFileSync(certPath, 'utf8')) as TransactionFinalizationCertificate;
+    const identity = loadOrCreateDeviceIdentity(home);
+    cert.manifest_hash = mutatedManifestHash;
+    cert.commit_intent_proof = signCommitIntentProof(identity, {
+      txn_id: committed.txn_id,
+      namespace_id: 'proj_fc',
+      space_id: 'thr_fc',
+      manifest_hash: mutatedManifestHash,
+      expected_parent_heads: manifest.expected_parent_heads,
+      expected_journal_head: manifest.expected_journal_head,
+      fencing_epoch: cert.commit_intent_proof.fencing_epoch,
+      issued_at: cert.commit_intent_proof.issued_at,
+    });
+    cert.publication_closure_proof = {
+      ...cert.publication_closure_proof,
+      manifest_hash: mutatedManifestHash,
+      closure_digest: sha256Hex(mutatedShardSha),
+    };
+    fs.writeFileSync(certPath, JSON.stringify(cert), 'utf8');
+
+    const report = svc.engine.runFsck('proj_fc', 'thr_fc', { rebuildSqlite: true });
+    const badTxn = report.txn_reports.find((r) => r.txn_id === committed.txn_id)!;
+    assert.equal(badTxn.status, 'incomplete_unverified_txn');
+    assert.match(badTxn.reason ?? '', /anchor does not match transaction space\/lineage/);
+
+    const rebuilt = svc.engine.openStore('proj_fc', 'thr_fc');
+    assert.equal(rebuilt.getLineage('strm_unleased'), null);
+    assert.equal(rebuilt.getLineage(init.main_stream_id)!.head_anchor_id, head);
+    rebuilt.close();
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
