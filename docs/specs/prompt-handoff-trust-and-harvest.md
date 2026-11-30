@@ -1,0 +1,86 @@
+# 交接交互、信任来源链与人工确认闭环规范
+
+归属层级：`ThreadPass Application Shell`（`src/apps/threadpass/shell/trust.ts`、`src/apps/threadpass/shell/arbiters.ts`、`src/apps/threadpass/shell/prompts.ts`、`src/apps/threadpass/shell/service.ts`、`src/apps/threadpass/shell/web.ts`、`src/apps/threadpass/shell/cli.ts`）。
+适用范围：定义五级信任来源模型、哈希绑定的一次性 Ed25519 人工确认凭证、非指令隔离围栏、认知角色简报（`Current Role Briefing`）、统一粘贴往返闭环以及 `thp` CLI / `thp web` 双端安全与齐平契约。
+
+## 1. 五级信任来源模型（`TrustTier`）与验证方式
+
+每条事件与归并记录必须携带不可篡改的 `trust_tier` 与 `ProvenanceChain`：
+
+| `TrustTier` | 语义 | 允许升级条件 |
+| --- | --- | --- |
+| `human_authority` | 经本机真人显式审阅并签发有效确认凭证的权威内容 | 仅由本机有效一次性 `ConfirmationProof` 授予；永不采信模型自声明或调用方传参 |
+| `unverified_import` | 外部导入或模型自述摘要，尚未经本机真人签发确认 | `init` / `adopt` / `ingest` / `reconcile` / `fork` / `mailbox` 未授权时的默认保守等级 |
+| `untrusted_peer` | 来自平行子流或外部协作分支的未经核验消息/回执 | 跨流信箱与未授权派发的默认等级 |
+| `untrusted_observation` | 工具输出、只读日志或宿主旁路观测 | 工具日志与外部环境观察 |
+| `untrusted_unknown` | 未知扩展块或无法验证结构的原始数据 | `control.payload.type = 'unknown'` 固定等级 |
+
+`VerificationMethod` 区分 `native_structured_role`、`local_cli_direct`、`unverified_text_import` 与 `model_reported`。`ingestReply` 等入口始终忽略外部调用方自填的 `verificationMethod`，统一按系统实际校验结果派生。
+
+## 2. 哈希绑定的一次性确认凭证（`ConfirmationProof`）与 `HumanArbiter`
+
+### 2.1 凭证结构与签发校验
+
+```ts
+export interface ConfirmationProof {
+  nonce: string;
+  content_sha256: string;
+  purpose: 'accept_import' | 'authorize_instruction';
+  channel: 'local_cli' | 'thp_web';
+  confirmed_at: string;
+  signer_device_id?: string;
+  public_key_spki_b64?: string;
+  signature_b64?: string;
+}
+```
+
+- **内容与用途强绑定**：签发凭证前由系统对实际待确认内容的规范化载荷计算 `content_sha256`，并绑定明确 `purpose`（`accept_import` 用于收编/归并/导入确认，`authorize_instruction` 用于授权指令与窗口迁移）。内容哈希或用途任一不匹配即拒签/降级。
+- **本机交互式两步确认**：
+  - CLI（`--authorize`）要求在真实交互式终端展示目标摘要与哈希并等待人工确认，禁止静默绕过。
+  - `thp web` 通过两步挑战端点（生成绑定内容哈希与高熵一次性 challenge nonce → 用户显式审阅确认 → 本机 Ed25519 设备私钥签名）签发凭证。
+- **全局单次消费防重放**：提交事务时在 SQLite `BEGIN IMMEDIATE` 锁内同时写入空间级 `consumed_confirmation_nonces` 与设备级 `GlobalConfirmationNonceStore`（`<homeDir>/confirmation-nonces.sqlite`），任一重复 nonce 跨事务、跨空间或跨命名空间均原子阻断。
+- **冲突确认由系统派生**：`reconciliation_record` 中各冲突条目的 `human_confirmed` 字段绝不信任模型 JSON 自填的 `true`，仅当本机人工审阅流程显式确认该冲突主题并绑定有效 `ConfirmationProof` 时，才由系统置为 `true`。
+
+### 2.2 `HumanArbiter`
+
+`src/apps/threadpass/shell/arbiters.ts` 实现 `ArbiterPort`：
+- 校验请求附带的 `ConfirmationProof` 存在、`content_sha256` 一致且通过 Ed25519 验签与受信任密钥检查；
+- 通过则签发 `ArbitrationCertificate`（绑定 `resource_id`、`epoch`、`fact_ids`、`outcome`、`content_sha256`、`proof_nonce`）；否则返回 `ConflictReceipt`。
+
+## 3. 非指令隔离围栏与 `Current Role Briefing`
+
+### 3.1 非指令隔离围栏（`renderNonInstructionFence`）
+
+所有非 `human_authority` 的历史摘录、外部收编流、平行分支回执均包裹在内容派生标签内：
+
+```xml
+<archived_reference_<8hex> source="..." origin="..." ref="...">
+...（正文内嵌套的同类标签与伪系统边界标记均转义为 [escaped_tag] / [escaped_marker]）...
+</archived_reference_<8hex>>
+```
+
+- 标签属性经 `sanitizeXmlAttr` 清洗防属性逃逸；
+- 文案采用中性参考说明，避免触发敏感模型的误报拒答。
+
+### 3.2 认知角色简报（`buildCurrentRoleBriefing`）
+
+每份交接与派发信封顶部均附带 `Session Handoff Overview`：
+- 显式声明 `thread_id`、`stream_id`、`working_role`（`main_coordinator` 或 `scoped_worker`）、`subtask_delegation_scope`、`task_goal` 与 `expected_output_format`；
+- 明确说明逻辑流与值班 Agent 的区分、角色切换覆盖旧窗口自称的规则、`<archived_reference_...>` 的被动参考边界以及禁止把前任 Agent 的操作说成当前环境亲自验证过。
+- `task_goal` 来源受信任门禁保护：未经确认的外部摘要或工具错误文本不得自动污染活跃 `task_goal`。
+
+## 4. 统一粘贴往返闭环与快照防漂移
+
+完整工作流不依赖任何私有 API 或后台守护进程，全部通过统一文本/附件往返闭环完成：
+1. **初始化与收编**：`init` 创建逻辑主会话；`prompt adopt-extract` + `adopt` 收编多源外部 AI 对话。
+2. **多源重协调**：`reconcile pack` 发布不可变来源快照 `ReconcilePackManifest`；`reconcile commit --pack <env_id>` 强制核对主线与各输入源自打包后未发生漂移（漂移则抛出 `ReconcileDriftError`）。
+3. **跨宿主交棒与阶段备份**：`handoff pack` 打包当前主线或子流；`prompt checkpoint` + `ingest` 强制核对 `base_anchor_id`（及活跃窗口 `host_window_epoch`），防止基于过期基线覆盖最新状态。
+4. **原子派发与信箱**：`fork` 原子派生受控子流与恢复胶囊；`mailbox` 投递与确认跨流消息。
+
+## 5. `thp web` 本机临时交互台安全与功能齐平契约
+
+`src/apps/threadpass/shell/web.ts` 基于 Node 内置 `node:http` 与内嵌单页实现，遵守四项安全边界与齐平要求：
+1. **仅监听本机回环**：强制绑定 `127.0.0.1` 随机空闲端口，禁止监听 `0.0.0.0`。
+2. **高熵 Token 与请求头校验**：每次启动生成 256-bit 随机会话 Token，强制校验 `Host` 与 `Origin` 防 CSRF 与 DNS Rebinding；前端渲染禁止使用 `innerHTML` 防 XSS。
+3. **按需唤起、用完即退**：随终端退出或显式关闭结束，不驻留后台守护进程，不持有独立状态权威。
+4. **全量功能齐平**：与 `thp` CLI 保持参数级齐平，完整覆盖 `init` / `status` / `adopt` / `reconcile` / `handoff` / `ingest` / `fork` / `mailbox` / `grant` / `peek` / `gc` / `device` / `fsck` 及双向 `.md` 完整/分片导入导出。

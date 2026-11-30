@@ -1,0 +1,71 @@
+# ThreadPass 架构演进与实施路线图
+
+本文档对应架构宪章第二层，定义 `Pure Core ← Pluggable Profile ← Application Shell` 的分阶段实施依赖顺序、当前已落地的基线状态、各阶段验收门禁及架构变更管理要求。
+
+架构目标、通用分布式模型与系统不变量见 `docs/threadpass-architecture-baseline.md`；各子系统的精确 Schema、状态机与契约测试见 `docs/specs/*.md`。
+
+## 1. 文档治理层级与分工
+
+| 层级 | 文档 | 职责 |
+| --- | --- | --- |
+| 第一层（宪章与边界） | `docs/threadpass-architecture-baseline.md` | 三层解耦定位、PACELC 可调策略空间、核心不变量、跨子系统归属表 |
+| 第二层（实施与门禁） | `docs/threadpass-refactor-roadmap.md`（本文档） | 依赖顺序、里程碑现状、验收门禁、架构变更流程 |
+| 第三层（子系统规范） | `docs/specs/universal-distributed-kernel.md` | 纯核心原语、端口契约、PACELC 策略表、`ArbiterPort`、应用注册与通用投影 |
+| 第三层（子系统规范） | `docs/specs/lineage-dag-transactions-and-mailbox.md` | 谱系 DAG、5 步事务提交、终结证书、崩溃恢复、重协调、三态信箱 |
+| 第三层（子系统规范） | `docs/specs/redaction-acl-and-blob-store.md` | 滑动窗口脱敏、出站门禁、跨平台独占 ACL、内容寻址 Blob 与 GC、离线同步白名单 |
+| 第三层（子系统规范） | `docs/specs/session-lifecycle-and-disaster-recovery.md` | Main 角色指定、Coordinator Journal、Escrow 授权链、野生收编、窗口迁移与灾备恢复 |
+| 第三层（子系统规范） | `docs/specs/canonical-session-ir.md` | ThreadPass 三层会话 IR、工作区清单、事件去重与未知块隔离 |
+| 第三层（子系统规范） | `docs/specs/completeness-floor-and-host-budget.md` | 五要素完整性下限、保守 Token 计量、双层宿主预算与分片协议 |
+| 第三层（子系统规范） | `docs/specs/prompt-handoff-trust-and-harvest.md` | 信任来源分级、一次性 Ed25519 确认凭证、统一粘贴往返闭环与角色简报 |
+| 第三层（子系统规范） | `docs/specs/host-descriptors-and-adapters.md` | 五维宿主描述符、能力路由、`thp locate` 会话定位与可选外挂门禁 |
+
+## 2. 分阶段实施顺序与当前状态
+
+所有阶段遵循**内核优先、契约门禁先行**的依赖顺序；前置门禁未通过前，不跨越至上层特性堆砌。
+
+### 阶段 1：纯核心状态机与抽象端口（已完成）
+
+- **交付内容**：`src/core/` 零运行时依赖纯模块（`canonical.ts`、`types.ts`、`consistency.ts`、`core-types.ts`、`ports.ts`、`registry.ts`、`state-machine.ts`、`errors.ts`）。
+- **核心能力**：通用词汇（`namespace_id` / `space_id` / `lineage_id` / `coordinator_lineage_id` / `coordinator_designated`）、开放式泛型载荷 `OpenPayload`、`RecordTypeRegistry`、`ProjectionStore`、CALM/`I-Confluence` Journal 投影、`Escrow` 配额守恒与不可逆撤销、因果生命周期投影、三态信箱与祖先预分析。
+- **验收测试**：`test/core-state-machine.test.ts`（含种子置换模糊测试 Core DST）、`test/registry-and-format.test.ts`。
+
+### 阶段 2：`Local-Offline Profile` 事务底盘与故障恢复（已完成）
+
+- **交付内容**：`src/profile/local-offline/`（`acl-and-fs.ts`、`crypto-keys.ts`、`redaction.ts`、`state-store.ts`、`txn-engine.ts`）。
+- **核心能力**：跨平台独占 ACL、硬链接探针、`PublishImmutable`（同盘临时文件 + `fsync` + `no-replace` 硬链接）、`node:sqlite`（`WAL` + `BEGIN IMMEDIATE` + 结构格式指纹 `STATE_FORMAT_FINGERPRINT`）、Ed25519 设备信任密钥、全局与空间级一次性确认 nonce 防重放、5 步事务引擎（证书即提交）、4 步 `fsck` 校验与删库重建（含并发头检测）、滑动窗口脱敏与出站门禁、孤儿 Blob 宽限期 GC。
+- **验收测试**：`test/fault-injection-and-fsck.test.ts`、`test/registry-and-format.test.ts`。
+
+### 阶段 3：ThreadPass 参考应用薄壳（CLI + `thp web`）（已完成）
+
+- **交付内容**：`src/apps/threadpass/`（`types.ts`、`registry.ts`、`projections.ts`、`shell/*`）。
+- **核心能力**：三层会话 IR 与多片 JSON 重组、来源信任分级与本机两步确认签发、三态 `WorkspaceManifest`（Git 可选）、双层预算与分片 `.md` 双向导入导出、`Current Role Briefing` 身份重框定、`thp locate` 会话身份与位置分离、活跃宿主窗口迁移与 epoch 隔离、`thp` CLI 与仅监听 `127.0.0.1` 的临时本机网页 `thp web` 全量齐平。
+- **验收测试**：`test/bootstrap-7ai-e2e.test.ts`、`test/shell-hardening.test.ts`、`test/transcript-locate.test.ts`、`test/host-window-migration.test.ts`。
+
+### 阶段 4：通用投影冲突隔离与多应用通用性验收（进行中）
+
+- **待落地项**：
+  1. **通用投影同 epoch 冲突证书隔离**：当前应用投影器在同 epoch 写入时保留先到记录，需升级为按 `(resource_id, epoch)` 检测同 epoch 不同证书并显式隔离冲突。
+  2. **第二与第三异构应用靶标验证**：在 `Pure Core` 零改动前提下，落地 WaveVM 页/vCPU 所有权与故障切换模型（`OwnerLeaseArbiter` / `QuorumArbiter` + 证明摊销）及 PASM Authority Cell 与持久化模型，三应用通过同一套 Core DST 与 `Profile Conformance` 测试。
+  3. **多源重协调模型实证**：覆盖普通分叉、部分采纳、部分共享祖先、野生收编、含语义冲突的多路归并场景矩阵。
+
+### 阶段 5：可选演进 Profile 与宿主外挂（规划中）
+
+- **演进 Profile**：`Shared-Log / Cloud-Object Profile`（云端条件写共享日志）、`Online-Consensus Profile`（在线多节点强定序）、`Low-Latency Directory Profile`（热路径证明摊销）。
+- **可选宿主外挂**：只读旁路采集外挂、通过宿主版本与运行态锁冲突门禁的原生写回（`Native Resume`）适配器。
+
+## 3. 持续验证门禁（CI 与本地）
+
+每次合入 `main` 必须同时满足：
+
+1. **零运行时依赖与纯核心隔离**：`package.json` 的 `dependencies` 为空；`src/core/` 不得导入 `node:fs`、`node:sqlite`、`node:http` 或上层目录；`src/core/` 与 `src/profile/` 不得引用 `src/apps/`。
+2. **静态类型与构建**：`npm run typecheck`（`tsc --noEmit`）与 `npm run build`（`tsc`）零错误；CLI 入口保持 LF 行尾 shebang。
+3. **跨平台多版本矩阵测试**：在 Windows、macOS、Linux 上覆盖 Node `22.18.0`、`22.x`、`24.x`、`26.x` 全部受支持 LTS 主线，运行 `npm test`（`package.json` 中显式列出的全部 `dist/test/*.test.js`）。新增测试文件须同步加入 `package.json` 的 `test` 脚本。
+4. **CLI 冒烟**：`node dist/src/apps/threadpass/shell/cli.js --help` 正常退出。
+
+## 4. 架构变更管理
+
+涉及三层边界、持久化布局、一致性策略或信任模型的变更须按以下顺序推进：
+
+1. 先更新归属的 `docs/specs/*.md`（若涉及顶层原则或不变量，同步更新基线文档）。
+2. 若持久化 SQLite 表结构变更，`STATE_FORMAT_FINGERPRINT` 会自动随 DDL 哈希变化，拒绝打开不匹配布局的库。
+3. 在同一提交或紧邻提交中补充对应的单元、故障注入或端到端契约测试，确保测试矩阵全绿。
