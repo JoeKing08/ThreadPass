@@ -282,15 +282,24 @@ function existingRegularFileInsideRoot(rootDir: string, relativePath: string): s
 }
 
 /** Returns the subset whose anchor parent chain is fully present, propagating closure failures iteratively. */
-function filterAnchorClosureVerifiedTxns<T extends { manifest: TransactionManifest; anchors: LineageAnchor[] }>(
-  txns: readonly T[],
-): T[] {
+function filterAnchorClosureVerifiedTxns<
+  T extends { manifest: TransactionManifest; anchors: LineageAnchor[]; journalEvents?: JournalEventRecord[] },
+>(txns: readonly T[]): T[] {
   const anchorToTxn = new Map<string, string>();
   const anchorCounts = new Map<string, number>();
+  const journalToTxn = new Map<string, string>();
+  const journalCounts = new Map<string, number>();
   for (const txn of txns) {
     for (const anchor of txn.anchors) {
       anchorToTxn.set(anchor.anchor_id, txn.manifest.txn_id);
       anchorCounts.set(anchor.anchor_id, (anchorCounts.get(anchor.anchor_id) ?? 0) + 1);
+    }
+    for (const journalEvent of txn.journalEvents ?? []) {
+      journalToTxn.set(journalEvent.journal_event_id, txn.manifest.txn_id);
+      journalCounts.set(
+        journalEvent.journal_event_id,
+        (journalCounts.get(journalEvent.journal_event_id) ?? 0) + 1,
+      );
     }
   }
   const broken = new Set<string>();
@@ -307,7 +316,20 @@ function filterAnchorClosureVerifiedTxns<T extends { manifest: TransactionManife
           return !parentTxn || (anchorCounts.get(parentId) ?? 0) !== 1 || broken.has(parentTxn);
         }),
       );
-      if (hasDuplicateAnchor || missingParent) {
+      const hasDuplicateJournal = (txn.journalEvents ?? []).some(
+        (journalEvent) => (journalCounts.get(journalEvent.journal_event_id) ?? 0) !== 1,
+      );
+      const missingJournalPredecessor = (txn.journalEvents ?? []).some((journalEvent) =>
+        journalEvent.causal_predecessors.some((predecessorId) => {
+          const predecessorTxn = journalToTxn.get(predecessorId);
+          return (
+            !predecessorTxn ||
+            (journalCounts.get(predecessorId) ?? 0) !== 1 ||
+            broken.has(predecessorTxn)
+          );
+        }),
+      );
+      if (hasDuplicateAnchor || missingParent || hasDuplicateJournal || missingJournalPredecessor) {
         broken.add(txnId);
         changed = true;
       }
@@ -2916,6 +2938,7 @@ export class LocalOfflineEngine {
     manifest: TransactionManifest;
     shardLinesByLineage: Map<string, LineageShardLine[]>;
     anchors: LineageAnchor[];
+    journalEvents: JournalEventRecord[];
   } | null {
     if (!isSafeTxnComponent(txnId)) return null;
     const committedDir = layout.txnsCommittedDir;
@@ -2953,6 +2976,7 @@ export class LocalOfflineEngine {
     const seenShardLineages = new Set<string>();
     const shardLinesByLineage = new Map<string, LineageShardLine[]>();
     const anchors: LineageAnchor[] = [];
+    const journalEvents: JournalEventRecord[] = [];
 
     for (const shard of manifest.shards) {
       if (!shard.lineage_id || !affectedLineageSet.has(shard.lineage_id)) return null;
@@ -3003,6 +3027,7 @@ export class LocalOfflineEngine {
         try {
           const journalEvent = JSON.parse(row) as JournalEventRecord;
           if (journalEvent.space_id !== spaceId) return null;
+          journalEvents.push(journalEvent);
         } catch {
           return null;
         }
@@ -3018,7 +3043,7 @@ export class LocalOfflineEngine {
       }
     }
 
-    return { cert, manifest, shardLinesByLineage, anchors };
+    return { cert, manifest, shardLinesByLineage, anchors, journalEvents };
   }
 
   /** Active-context reads additionally require an out-of-band trusted device key. */
@@ -3031,6 +3056,7 @@ export class LocalOfflineEngine {
     manifest: TransactionManifest;
     shardLinesByLineage: Map<string, LineageShardLine[]>;
     anchors: LineageAnchor[];
+    journalEvents: JournalEventRecord[];
   } | null {
     const artifact = this.loadStructurallyValidCommittedTxn(layout, namespaceId, spaceId, txnId);
     if (!artifact) return null;
@@ -3046,6 +3072,7 @@ export class LocalOfflineEngine {
       manifest: artifact.manifest,
       shardLinesByLineage: artifact.shardLinesByLineage,
       anchors: artifact.anchors,
+      journalEvents: artifact.journalEvents,
     };
   }
 
@@ -3065,6 +3092,7 @@ export class LocalOfflineEngine {
       manifest: TransactionManifest;
       shardLinesByLineage: Map<string, LineageShardLine[]>;
       anchors: LineageAnchor[];
+      journalEvents: JournalEventRecord[];
     }> = [];
 
     for (const f of entries) {
@@ -3163,6 +3191,7 @@ export class LocalOfflineEngine {
     const structurallyValidArtifacts: Array<{
       manifest: TransactionManifest;
       anchors: LineageAnchor[];
+      journalEvents: JournalEventRecord[];
     }> = [];
     for (const f of fs.readdirSync(layout.txnsCommittedDir).sort()) {
       if (!f.endsWith('.manifest.json')) continue;

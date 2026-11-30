@@ -1305,6 +1305,104 @@ test('read and sync paths enforce causal anchor closure before activating child 
   }
 });
 
+
+test('read and sync enforce journal predecessor closure before activating child transactions', () => {
+  const home = makeTempHome('journal-closure-read-sync');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_jc', threadId: 'thr_jc' });
+    const now = new Date().toISOString();
+    const initialStore = svc.engine.openStore('proj_jc', 'thr_jc');
+    const initialJournalHead = initialStore.getSpace('thr_jc')!.journal_head_id;
+    initialStore.close();
+    const parentTxn = svc.engine.executeTransaction('proj_jc', {
+      space_id: 'thr_jc',
+      expected_journal_head: initialJournalHead,
+      affected_lineages: [],
+      journal_events: [{
+        schema_version: SCHEMA_VERSION,
+        journal_event_id: 'je_parent_receipt',
+        space_id: 'thr_jc',
+        coordinator_lineage_id: init.main_stream_id,
+        event_type: 'core:result_receipt_recorded',
+        actor_lineage_id: init.main_stream_id,
+        causal_predecessors: initialJournalHead ? [initialJournalHead] : [],
+        commit_txn_id: 'pending',
+        coordinator_epoch: 1,
+        created_at: now,
+        data: {
+          receipt_id: 'receipt_parent',
+          target_id: 'target_parent',
+          source_lineage_id: init.main_stream_id,
+          source_anchor_id: 'anc_parent',
+          summary: 'parent receipt',
+          artifact_refs: [],
+        },
+      }],
+    });
+    assert.ok(parentTxn.certificate);
+    let store = svc.engine.openStore('proj_jc', 'thr_jc');
+    const lineageHead = store.getLineage(init.main_stream_id)!.head_anchor_id!;
+    assert.equal(store.getSpace('thr_jc')!.journal_head_id, 'je_parent_receipt');
+    store.close();
+
+    const childTxn = svc.engine.executeTransaction('proj_jc', {
+      space_id: 'thr_jc',
+      expected_journal_head: 'je_parent_receipt',
+      affected_lineages: [{
+        lineage_id: init.main_stream_id,
+        expected_parent_head: lineageHead,
+        anchor: {
+          anchor_id: 'anc_journal_closure_child',
+          space_id: 'thr_jc',
+          lineage_id: init.main_stream_id,
+          parents: [lineageHead],
+          workspace_manifest: captureWorkspaceManifest(),
+          summary: 'child depends on journal predecessor',
+          head_event_ids: [],
+          created_at: now,
+        },
+        events: [],
+      }],
+      journal_events: [{
+        schema_version: SCHEMA_VERSION,
+        journal_event_id: 'je_child_receipt',
+        space_id: 'thr_jc',
+        coordinator_lineage_id: init.main_stream_id,
+        event_type: 'core:result_receipt_recorded',
+        actor_lineage_id: init.main_stream_id,
+        causal_predecessors: ['je_parent_receipt'],
+        commit_txn_id: 'pending',
+        coordinator_epoch: 2,
+        created_at: now,
+        data: {
+          receipt_id: 'receipt_child',
+          target_id: 'target_child',
+          source_lineage_id: init.main_stream_id,
+          source_anchor_id: 'anc_journal_closure_child',
+          summary: 'child receipt',
+          artifact_refs: [],
+        },
+      }],
+    });
+
+    const layout = svc.engine.getLayout('proj_jc', 'thr_jc');
+    fs.unlinkSync(path.join(layout.txnsCommittedDir, `${parentTxn.txn_id}.manifest.json`));
+
+    const lines = svc.engine.readCommittedLineageLines('proj_jc', 'thr_jc', init.main_stream_id);
+    assert.equal(
+      lines.some((line) => line.commit_txn_id === childTxn.txn_id),
+      false,
+      'child shard must not activate when its journal predecessor artifact is missing',
+    );
+    const whitelist = svc.engine.collectSyncableWhitelist('proj_jc', 'thr_jc');
+    assert.ok(whitelist.excludedInvalidTxns.includes(childTxn.txn_id));
+    assert.ok(!whitelist.files.some((file) => file.includes(childTxn.txn_id)));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('renamed committed transaction artifacts fail scope validation instead of replaying', () => {
   const home = makeTempHome('txn-scope-rename');
   try {
