@@ -9,7 +9,7 @@ ThreadPass 架构宪章分为三个规范性设计层级：
 
 1. 本基线定义**三层架构定位（`Pure Core ← Pluggable Profile ← Application Shell`）**、通用分布式架构元模型、统一目标架构、语义权威以及各类决策的归属组件。
 2. `threadpass-refactor-roadmap.md` 定义内核优先与确定性故障仿真门禁、应用薄壳 MVP 及可选外挂的分阶段实现依赖顺序、验收门禁及架构变更管理要求。
-3. 子系统规范定义精确的数据结构、序列化版本迁移、统一粘贴交接模板、预算与归并算法、事务崩溃恢复协议与可执行契约测试。
+3. 子系统规范定义精确的数据结构、序列化格式、统一粘贴交接模板、预算与归并算法、事务崩溃恢复协议与可执行契约测试。
 
 对对应核心路径进行实质性重写前，以下子系统规范须按三层归属就绪：
 
@@ -60,19 +60,19 @@ ThreadPass 架构宪章分为三个规范性设计层级：
 1. **定义语义与正确性：** 明确状态不变量、操作语义、Safety（绝不违背的边界）、Liveness（最终推进条件）以及消费方允许观察到的中间/终结状态。
 2. **建立物理与故障模型：** 明确节点规模、网络拓扑、延迟与带宽预算、时钟可信度、网络分区、崩溃失联及恶意/不可信主体边界。
 3. **分析状态与操作性质：** 识别单调性、可交换性、幂等性、集合可合并性、不变量合流性（`I-Confluence`）、热点竞争度与因果依赖；是否可免协调取决于具体业务不变量与争用分布，须按实际操作性质分析，不得凭经验比例预设。
-4. **分配所有权与协调责任：** 决定哪些状态可无协调单调累积，哪些由单写者所有权局部加速，哪些通过 `Escrow` 预切额度在分区内安全运行，哪些互斥核必须经过同步共识或事后显式裁决。**事后显式裁决（Post-hoc Reconciliation）适用铁律：** 仅当离线操作保持 `provisional` 待定状态、不产生受保护的不可逆外部副作用，或其副作用具备经验证的幂等性或确定性补偿机制时，方允许离线推进并留待事后裁决；对无法补偿的唯一性、全局资源守恒与不可逆外部副作用，**必须在副作用执行前**通过同步协调、`Escrow` 预切额度或目标资源自身的原子条件检查守住不变量。
+4. **分配所有权与协调责任：** 决定哪些状态可无协调单调累积，哪些由单写者所有权局部加速，哪些通过 `Escrow` 预切额度在分区内安全运行，哪些互斥核必须经过同步共识或事后显式裁决。**事后显式裁决（Post-hoc Reconciliation）适用前提：** 仅当离线操作保持 `provisional` 待定状态、不产生受保护的不可逆外部副作用，或其副作用具备经验证的幂等性或确定性补偿机制时，方允许离线推进并留待事后裁决；对无法补偿的唯一性、全局资源守恒与不可逆外部副作用，**必须在副作用执行前**通过同步协调、`Escrow` 预切额度或目标资源自身的原子条件检查守住不变量。
 5. **选择物理底盘与多路径执行架构：** 同一架构可依据差异可达十余个数量级的时间预算，显式分层承载**快速执行路径**（微秒~毫秒级本地或低延迟执行）、**持久化与复制路径**（异步日志、提交意图与独立副本校验）与**恢复与协调路径**（离线重构、并发分叉检测、授权核验与语义裁决）。
 6. **推演故障、恢复与重配置：** 检验半写崩溃、网络分区、并发头、数据丢失、权限撤销与成员变更时是否仍死守第 1 步全部 Safety 不变量，否则回退调整前序步骤。
 
 **跨路径接缝原语与契约（Cross-Path Seams & Contracts）：** 多时间预算执行路径并行存在时，致命正确性缺陷通常源于路径接缝。`docs/specs/universal-distributed-kernel.md` 必须为下列每项定义精确的前置条件、保证、失效行为与契约测试，严禁混淆不同隔离强度的机制：
 
 1. **可见性与释放栅栏（Visibility & Release Barrier）：** 明确何时候选写操作才对活跃读路径或外部执行端可见，防止未完成持久化或未经独立证书校验的中间状态提前外泄（对应 `committed_pending_publish →` 独立可验证的 `Transaction Manifest` + `Transaction Finalization Certificate`〔含 `commit_intent_proof` 与 `publication_closure_proof`〕及外部投喂门禁 `Release Gate`）。
-2. **单调代次栅栏（Fencing Token）：** 单调递增代次凭证（如 `fencing_epoch`、局部 `coordinator_epoch`）。**铁律：Fencing Token 仅在被保护的目标资源实际校验并拒绝小于当前代次的写入时才提供硬隔离**，绝不单独跨无共识离线多副本提供全局防分叉保证；若底层介质本身不校验代次（如普通操作系统文件系统创建/重命名操作不识别 `fencing_epoch`），Profile 必须以**内容寻址/事务作用域的不可变首次创建独占写 + 可变权威库内 Fencing CAS 校验**闭合隔离，而不得假定数据库代次自动保护了文件创建。
-3. **有界租约（Lease）：** 带有效期的临时所有权（如流写入预留、信箱重投租约），**显式依赖单调时钟有界假设、续租机制与过期安全回收规则**；契约须显式携带 **`clock_domain_id`**（所属时钟域）与 **`boot_epoch`**（用以识别系统重启导致的单调时钟基准重置）。系统挂起/休眠不改变 `boot_epoch` 且各操作系统单调时钟在挂起期间行为不一（部分暂停、部分继续推进），因此挂起恢复后时钟连续性无法判定时须将旧租约保守降级为 `unknown`，要求原所有者回权威库复验 `fencing_epoch`（严禁跨重启直接比较新旧单调时钟与遗留 `lease_until`，亦不依赖无守护进程跨平台不可得的虚构挂起计数器）。**核心铁律：`Lease` 只能在具有共同可信时钟域与明确仲裁权威的范围内提供过期判定，绝不能升级为跨离线设备的全局租约**；跨设备离线授权继续使用 `Escrow` 切分、不可变事实与冲突对账。
+2. **单调代次栅栏（Fencing Token）：** 单调递增代次凭证（如 `fencing_epoch`、局部 `coordinator_epoch`）。**边界：Fencing Token 仅在被保护的目标资源实际校验并拒绝小于当前代次的写入时才提供硬隔离**，绝不单独跨无共识离线多副本提供全局防分叉保证；若底层介质本身不校验代次（如普通操作系统文件系统创建/重命名操作不识别 `fencing_epoch`），Profile 必须以**内容寻址/事务作用域的不可变首次创建独占写 + 可变权威库内 Fencing CAS 校验**闭合隔离，而不得假定数据库代次自动保护了文件创建。
+3. **有界租约（Lease）：** 带有效期的临时所有权（如流写入预留、信箱重投租约），**显式依赖单调时钟有界假设、续租机制与过期安全回收规则**；契约须显式携带 **`clock_domain_id`**（所属时钟域）与 **`boot_epoch`**（用以识别系统重启导致的单调时钟基准重置）。系统挂起/休眠不改变 `boot_epoch` 且各操作系统单调时钟在挂起期间行为不一（部分暂停、部分继续推进），因此挂起恢复后时钟连续性无法判定时须将旧租约保守降级为 `unknown`，要求原所有者回权威库复验 `fencing_epoch`（严禁跨重启直接比较新旧单调时钟与遗留 `lease_until`）。**边界：`Lease` 仅在具有共同可信时钟域与明确仲裁权威的范围内提供过期判定，不作为跨离线设备的全局租约**；跨设备离线授权继续使用 `Escrow` 切分、不可变事实与冲突对账。
 4. **建议性写者提示（Advisory Hint）：** 如 `active_writer_hint` / `baton_handoff`，明确属于 UX 防呆线索而非硬性隔离原语，自身不构成分布式锁或 Fencing Token。
 5. **跨路径失步诚实状态契约（Honest State & Degradation Contract）：** 协议层状态类型必须显式区分未决、降级、并发与未校验态，不得将中间态呈现为已终结一致（如 `local_committed` vs `disaster_redundant`、`incomplete_unverified_txn` / `untrusted_unverified_txn` / `broken_dependency_closure` / `partial_blobs_local_only` vs 完整已认证 `finalized`、`Lifecycle Observations` vs 可含 `concurrent`/`unknown` 的 `Lifecycle Projection`、`human_authority` vs `unverified_import`）。
 
-**CAP / CALM / I-Confluence / PACELC 术语铁律：**
+**PACELC / CAP / CALM / I-Confluence 术语边界：**
 
 - **CAP** 仅刻画网络发生分区（`P`）那一刻在**线性一致性（Linearizability）**与**可用性（Availability）**之间的刚性边界；无分区正常连通时性能延迟（`L`）与一致性（`C`）的权衡须使用 **PACELC** 精确表述，不得混入 CAP。
 - **CALM 定理边界：** 纯单调逻辑可在满足消息传播等模型前提时实现协调自由的**汇合计算（Confluent Computation）**；若具体数据类型采用 CRDT 实现，须另行验证其**强最终一致（Strong Eventual Consistency, SEC）**契约与副本传播前提。上述保证均**绝不等同于 CAP 线性一致性（Linearizability）**（分区期间节点 A 仍无法当场读到孤岛 B 的未同步写入）。
@@ -85,66 +85,64 @@ ThreadPass 架构宪章分为三个规范性设计层级：
   - **`Shared-Log / Cloud-Object Profile`（可选演进方向）：** 无状态计算 + 共享分布式日志或云端对象存储条件写（CAS）作为主持久化与定序后端，适合弹性云原生协同与跨端实时同步。
   - **`Online-Consensus Profile`（可选演进方向）：** 常驻多节点控制面 + 共识组 + 活跃租约自动选主，面向在线低延迟强定序与自动容错切换服务。
 - **低延迟紧耦合 Profile（共享同一 `Pure Core` 语义与记录格式，热路径证明摊销）：**
-  - **`Low-Latency Directory Profile`：** 面向微秒级高局部性内存目录 / 硬件共享状态系统（如 WaveVM）。热路径使用内存页目录、单一信任域内本地定序与按 epoch 边界的批量证书，所有权、成员、迁移与故障切换以 `certified` 事实进入同一 `Pure Core`（见 0.1.2.2）。热路径延迟预算须实测验证，不得预设可达。
+  - **`Low-Latency Directory Profile`：** 面向微秒级高局部性内存目录 / 硬件共享状态系统（如 WaveVM）。热路径使用内存页目录、单一信任域内本地定序与按 epoch 边界的批量证书，所有权、成员、迁移与故障切换以 `certified` 事实进入同一 `Pure Core`（见 0.1.2.2）。热路径延迟预算须以各目标场景实测为准。
 
-### 0.1.2 架构选型无关的通用分布式框架：传播无关正确性、按操作一致性策略与可插拔仲裁者
+### 0.1.2 架构选型无关的通用分布式框架：PACELC 可调策略空间与可插拔仲裁者
 
-**目标陈述：** `Pure Core` 的终极目标是成为一套**架构选型无关的通用分布式框架**。工业界五类主流架构从“必须整体选定的系统骨架”降级为“可按资源局部选用的 Profile 实现手段”，因此 ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目只需组合或调整 Profile 即可落地，不必重选骨架。五类架构为：
+**目标陈述：** `Pure Core` 的目标是提供一套**架构选型无关的通用分布式框架**。传统分布式系统往往在起步阶段就必须全局选定一种固定骨架（例如选定强一致共识、无主 Gossip 或共享日志），该流派的长板与短板随之锁死在整个系统上，后续调整权衡通常意味着重写骨架与迁移数据。
 
-1. **小控制面 + 大数据面**（K8s / Kafka / Ceph）；
-2. **Multi-Raft + 自动分片**（Spanner / TiDB / CockroachDB）；
-3. **存算分离 + 共享日志 / 对象存储**（Aurora / Neon / SlateDB / WarpStream）；
-4. **无主 Gossip + Quorum**（Dynamo / Cassandra / ScyllaDB）；
-5. **分层联邦 / 多 Cell 隔离**。
+本框架将“固定骨架选型”拆解为**按操作类 / 资源类可调的 PACELC 策略空间**（PACELC 完整涵盖分区期 `P → C/A` 与正常连通期 `E → L/C` 两个维度，天然包含 CAP）：
+- 同一套系统内，不同操作与资源可以独立调节分区侧重（`certified` 偏 C、`provisional` / `monotonic` 偏 A、`escrow` 预切额度）与连通期延迟档（`sync` 偏 C、`async_bounded` 偏 L），并按需组合仲裁者与传播通道；
+- 所有侧重产出**同一种自证明记录格式**（区别仅在于是否附带仲裁证书），因此调整权衡只需改策略配置或替换 Profile，无需更换骨架或迁移数据。
 
-**“C、A、P 兼得”的精确含义（不违背 CAP）：** 同一操作在分区期间不可能同时获得线性一致性与可用性。本框架的“兼得”是指：一致性侧重按**操作类 / 资源**逐一声明，同一系统可混合多种侧重；所有侧重产出**同一种自证明记录格式**，二者只差是否附带仲裁证书。因此调整侧重只改策略配置，不迁移数据，也不更换架构。正常连通期的延迟与一致性权衡同样按操作类声明（PACELC）。
+ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可直接在这一策略空间中按业务需要组合策略与 Profile。
 
 #### 0.1.2.1 五条结构性原则
 
-1. **传播无关正确性（Propagation-Agnostic Correctness）：** 每条记录自证明，至少携带内容哈希、签名主体（设备 / 节点密钥）、因果前驱、适用的 `fencing_epoch` 与（若有）仲裁证书引用。接收方离线即可独立校验与幂等并合（按内容寻址去重）。安全性不得依赖投递顺序、投递路径或投递次数。Gossip、直推、拉取、Relay Tree、共享文件夹、可移动介质、RDMA 均只是 `Sync/TransportPort` 的实现，只影响活性（多快收敛），不影响安全性。**由此 Gossip 从“成员与状态收敛的必需机制”降级为可选传播手段。**
-2. **控制事实与数据事实同一验证路径：** 授权、撤销、`fencing_epoch`、租约、成员变更、仲裁证书与业务数据事件使用同一追加记录格式和同一校验规则。Profile 可为性能把热数据走独立物理通道，但不得引入第二套语义，也不得绕过校验。**由此“控制面 / 数据面分离”从语义分层降级为物理路由优化。**
-3. **按操作类声明一致性策略（Consistency Policy）：** `Canonical Event Registry` 中每个操作类或资源类必须声明以下策略之一，未声明则拒绝入库：
+1. **传播无关正确性（Propagation-Agnostic Correctness）：** 每条记录自证明，至少携带内容哈希、签名主体（设备 / 节点密钥）、因果前驱、适用的 `fencing_epoch` 与（若有）仲裁证书引用。接收方离线即可独立校验与幂等并合（按内容寻址去重），安全性不依赖投递顺序、路径或次数。Gossip、直推、拉取、Relay Tree、共享文件夹、可移动介质、RDMA 都是 `Sync/TransportPort` 的可选实现，只决定收敛速度，不影响安全性。
+2. **控制事实与数据事实同一验证路径：** 授权、撤销、`fencing_epoch`、租约、成员变更、仲裁证书与业务数据事件使用同一追加记录格式和同一校验规则。Profile 可为性能将热数据走独立物理通道，但不引入第二套语义或绕过校验。
+3. **按操作类声明 PACELC 一致性策略（Consistency Policy）：** `Canonical Event Registry` 中每个操作类或资源类必须声明以下分区侧重之一，未声明则拒绝入库：
    - **`monotonic`：** 满足 CALM / `I-Confluence` 的单调事实。免协调，分区期间可写，恢复后自动汇合。
-   - **`certified`（侧重 C）：** 仅当附带该资源当前 epoch 仲裁者签发的 **`Arbitration Certificate`** 时才生效。分区期间无法联络仲裁者的一侧对该操作 `fail-closed`（不可用），只有策略显式允许时才降级为 `provisional`。
-   - **`provisional`（侧重 A）：** 先以诚实标注的 `provisional` 事实接受并对读方可见。恢复后由仲裁者补发证书，或生成 `Conflict Receipt` 进入裁决。须遵守 0.1.1 第 4 步“事后显式裁决适用铁律”：不得产生不可补偿的不可逆外部副作用。
+   - **`certified`（分区期侧重 C）：** 仅当附带该资源当前 epoch 仲裁者签发的 **`Arbitration Certificate`** 时才生效；分区期间无法联络仲裁者的一侧按 `fail-closed` 拒写（仅在策略显式允许时降级为 `provisional`）。
+   - **`provisional`（分区期侧重 A）：** 先以明确标注的 `provisional` 事实接受并对读方可见，恢复后由仲裁者补发证书或生成 `Conflict Receipt` 进入裁决；适用前提是该操作不产生不可补偿的不可逆外部副作用。
    - **`escrow`：** 预切有界额度。分区内可在额度内本地推进，超出额度即转为 `certified`。
 
-   每个策略另须声明连通期的延迟档：`sync`（先取证书再生效）或 `async_bounded`（先本地生效、在声明的时间窗内补齐证书，超时按策略回滚或补偿）。
-4. **可插拔仲裁者（`ArbiterPort`）：** `Pure Core` 只定义仲裁者接口，不内置具体裁决方式。接口输入为待定 / 冲突事实集与资源当前 epoch；输出只能是签名的 `Arbitration Certificate`（覆盖事实 ID、所选结果、epoch、仲裁者身份）或 `Conflict Receipt`。参考实现由 Profile 提供：
-   - **`HumanArbiter`**：经 `ConfirmationProof` 的真人授权，是 ThreadPass 的默认实现；
-   - **`OwnerLeaseArbiter`**：持有当前 `fencing_epoch` 与租约的单一所有者，适用于 WaveVM 页 / vCPU 所有权和 PASM 的 Authority Cell Primary；
-   - **`QuorumArbiter`**：k-of-n 签名门限证书，按资源组建，不要求全集群常驻 Leader；
-   - **`DeterministicRuleArbiter`**：确定性合并规则（如基于 HLC 的确定性排序），仅限经证明 `I-Confluent` 的域。
+   同时为正常连通期声明延迟档：`sync`（先取证书再生效，侧重 C）或 `async_bounded`（先本地生效、在声明的时间窗内补齐证书，超时按策略回滚或补偿，侧重 L）。
+4. **可插拔仲裁者（`ArbiterPort`）：** `Pure Core` 只定义仲裁者接口，不绑定具体裁决方式。接口输入为待定 / 冲突事实集与资源当前 epoch，输出为签名的 `Arbitration Certificate` 或 `Conflict Receipt`。Profile 可按资源选用或组合：
+   - **`HumanArbiter`**：经 `ConfirmationProof` 的真人授权（ThreadPass 默认实现）；
+   - **`OwnerLeaseArbiter`**：持有当前 `fencing_epoch` 与租约的单一所有者（适用于 WaveVM 页 / vCPU 所有权、PASM 的 Authority Cell Primary）；
+   - **`QuorumArbiter`**：按资源组建的 k-of-n 签名门限证书，不要求全集群常驻 Leader；
+   - **`DeterministicRuleArbiter`**：确定性合并规则（如基于 HLC 的确定性排序），适用于经证明满足 `I-Confluence` 的域。
 
-   仲裁者成员、密钥与门限本身也是记录在日志中的 `certified` 事实；重配置须由旧 epoch 的仲裁者签发证书。**由此 Multi-Raft 的“常驻共识组 + 硬切分片”降级为“按资源选用 `QuorumArbiter`”，不再是全局骨架。**
-5. **作用域递归代替固定分层联邦：** 每个资源 / 命名空间各有其仲裁者与策略，委派通过 `Capability + Escrow` 授权链表达。层级只是仲裁作用域与授权链自然嵌套形成的结果，不预设固定层数或 Cell 拓扑。**由此“分层联邦 / 多 Cell 隔离”降级为授权链的一种组织形态。**
+   仲裁者成员、密钥与门限本身也是日志中的 `certified` 事实，重配置由旧 epoch 的仲裁者签发证书。
+5. **作用域递归与授权链组合：** 每个资源 / 命名空间拥有各自的仲裁者与策略，委派通过 `Capability + Escrow` 授权链表达；多层组织或故障域隔离由仲裁作用域与授权链自然组合而成，无需预设固定层数或拓扑。
 
 #### 0.1.2.2 延迟分层与证明摊销（覆盖微秒级紧耦合系统）
 
-对 WaveVM 页一致性、PASM 实时物理这类微秒~毫秒级热路径，Profile 不必逐条签名或逐条持久化。允许的摊销手段有：批量 Merkle 证明、按 tick / epoch 边界的检查点证书、单一信任域内（同一进程 / 内核模块 / 硬件）的本地顺序加边界背书。**硬约束：** 任何跨信任域可见、或会进入持久化 / 外部副作用的状态，必须在某个 epoch 边界被证书覆盖，并经可见性与释放栅栏放行；热路径未覆盖的中间态须按诚实状态契约标为非终结。热路径能否满足各项目的延迟预算须实测验证，不得预设。
+对 WaveVM 页一致性、PASM 实时物理这类微秒~毫秒级热路径，Profile 无需逐条签名或逐条持久化，可采用批量 Merkle 证明、按 tick / epoch 边界的检查点证书，或在单一信任域内（同一进程 / 内核模块 / 硬件）本地定序并由边界背书。任何跨信任域可见、进入持久化或触发外部副作用的状态，必须在 epoch 边界被证书覆盖并经可见性与释放栅栏放行；尚未被证书覆盖的热路径中间态按诚实状态契约标记为非终结。
 
-#### 0.1.2.3 五类架构的降级映射（规范性）
+#### 0.1.2.3 常见架构模式在策略空间中的对应落点（示例）
 
-| 主流架构 | 在本框架中的位置 | 何时仍需选用其物理实现 |
+固定架构流派本质上是上述策略、仲裁者与物理通道的一组全局预设。以下仅举几种常见模式为例，说明它们在本框架中如何作为局部可调组合出现，而不再是必须整体二选一的系统骨架（不限于此五例，主从复制、Actor 模型、事件溯源、纯 CRDT 等同理）：
+
+| 常见架构模式（示例） | 在本框架策略空间中的对应组合 | 适用其专用物理 Profile 的场景 |
 | --- | --- | --- |
-| ① 小控制面 + 大数据面 | 原则 2：同一记录与校验，物理路由可分 | 数据量或吞吐要求独立数据通道时，由 Profile 分流 |
-| ② Multi-Raft + 自动分片 | 原则 4：按资源 `QuorumArbiter` + `certified` | 任意跨行随机事务无法拆为单调规则或 Escrow 时，Profile 可接入在线共识（即 `Online-Consensus Profile`） |
-| ③ 存算分离 + 共享日志 | 不可变分片 + 内容寻址 + `StoragePort`（CAS） | 在线高吞吐场景使用云端共享日志 / 对象存储后端 |
-| ④ 无主 Gossip + Quorum | 原则 1 + `QuorumArbiter`；以显式多前驱与 `Conflict Receipt` 取代静默 LWW 覆盖 | 需要一致性哈希自动扩缩容的在线 KV 规模时，由传输与放置 Profile 实现 |
-| ⑤ 分层联邦 / 多 Cell | 原则 5：仲裁作用域与授权链递归 | 合规或故障域隔离要求物理隔离时，以独立仲裁作用域加独立存储部署 |
-
-上表只说明“不再是必需骨架”，不宣称在任意规模下性能优于对应工业系统；性能结论须经各 Profile 实测。
+| 小控制面 + 大数据面（如 K8s / Kafka / Ceph） | 原则 2：同一记录与校验路径，物理通道按吞吐分流 | 数据量或带宽要求独立高速数据通道时，由 Profile 分流 |
+| Multi-Raft + 自动分片（如 Spanner / TiDB / CockroachDB） | 原则 4：按资源选用 `QuorumArbiter` + `certified` | 需要任意跨行强一致事务且无法拆为单调规则或 Escrow 时，接入 `Online-Consensus Profile` |
+| 存算分离 + 共享日志（如 Aurora / Neon / SlateDB） | 不可变分片 + 内容寻址 + `StoragePort`（CAS） | 在线高吞吐或弹性云端协同场景使用 `Shared-Log / Cloud-Object Profile` |
+| 无主 Gossip + Quorum（如 Dynamo / Cassandra / ScyllaDB） | 原则 1 + `QuorumArbiter`；以显式多前驱与 `Conflict Receipt` 替代静默 LWW 覆盖 | 需要大规模一致性哈希自动扩缩容时，由传输与放置 Profile 实现 |
+| 分层联邦 / 多 Cell 隔离 | 原则 5：仲裁作用域与授权链递归组合 | 合规或故障域隔离要求物理边界时，按独立仲裁作用域加独立存储部署 |
 
 #### 0.1.2.4 参考应用映射（验收靶标）
 
-- **ThreadPass：** 会话事件大多为 `monotonic`；`main_designated` 与冲突裁决为 `certified`（`HumanArbiter`）；默认 `Local-Offline Profile`。
+- **ThreadPass：** 会话事件大多为 `monotonic`；`coordinator_designated` 与冲突裁决为 `certified`（`HumanArbiter`）；默认 `Local-Offline Profile`。
 - **WaveVM：** manifest、成员、页 / vCPU 所有权 epoch、迁移与故障切换走 `certified`（`OwnerLeaseArbiter` / `QuorumArbiter`）；热路径走 0.1.2.2 的证明摊销。
 - **PASM：** Authority Cell 的 Primary + Epoch + Lease 对应 `OwnerLeaseArbiter`；Persistent Chunk 条件写入对应 `certified`（CAS）；跨 Cell 普通交互对应带唯一事件 ID 的 `monotonic` / `provisional`；永久资产与所有权转移对应 `certified` + Durable 确认；多 Chunk 地形修改对应可恢复 Saga（`provisional` → 证书或补偿）；实时物理与弹道走证明摊销。
 
-#### 0.1.2.5 `Pure Core` 业务无关化硬要求与通用性验收门槛
+#### 0.1.2.5 `Pure Core` 业务无关化要求与通用性验收标准
 
-- `Pure Core` 类型与状态机不得包含任何应用概念，如 thread / stream / handoff / prompt / `HostTranscriptLocator` / 宿主会话。应用概念一律按 0.1.3 的应用注册契约以命名空间化记录类型注册；`src/core/` 中现存的会话专用类型与 Profile 中按应用类型分支的逻辑均须迁出（实施顺序见第 10 章第 9 步）。
-- **通用性主张的成立门槛：** 在 `Pure Core` 零改动的前提下，至少三种异构应用 / Profile 通过同一套 Core DST 与 `Profile Conformance` 测试，包括按每种一致性策略注入网络分区、仲裁者失联、旧 epoch 复活与重配置的场景。三种应用为：ThreadPass（`Local-Offline` + `HumanArbiter`）、WaveVM 所有权 / 故障切换模型（`OwnerLease` / `Quorum` + 证明摊销）、PASM Authority Cell 与持久化模型。达成前，文档与对外表述只能称“目标通用框架”，不得宣称已通用。
+- `Pure Core` 的类型与状态机不包含具体应用概念；各应用通过 0.1.3 的应用注册契约挂载命名空间化记录类型，Profile 中不保留按应用类型分支的逻辑。
+- **通用性验收标准：** 在 `Pure Core` 零改动的前提下，至少三种异构应用 / Profile 通过同一套 Core DST 与 `Profile Conformance` 测试（覆盖各一致性策略下的网络分区、仲裁者失联、旧 epoch 复活与重配置），即 ThreadPass（`Local-Offline` + `HumanArbiter`）、WaveVM 所有权与故障切换模型（`OwnerLease` / `Quorum` + 证明摊销）、PASM Authority Cell 与持久化模型。
 
 ### 0.1.3 Core 通用词汇、应用注册契约与通用投影
 
@@ -180,7 +178,7 @@ ThreadPass 架构宪章分为三个规范性设计层级：
 
 **代码布局：** `src/core/`（通用内核）、`src/profile/<profile>/`（通用存储与传输）、`src/apps/threadpass/`（ThreadPass 的类型、注册、投影器、服务与壳）。其他应用置于 `src/apps/<app>/`，或在独立仓库中以依赖包方式引用 `Pure Core`。
 
-**破坏性切换，不兼容旧数据：** 本次通用化直接改变记录字段名与磁盘布局，不提供升级或迁移代码。存储根目录记录**格式指纹**（取存储格式定义的哈希，而非版本号）；指纹不符时，程序拒绝打开并提示用户重新 `init` / `adopt`，严禁静默读写旧布局。
+**存储格式指纹：** 存储根目录记录当前存储结构定义的哈希作为格式指纹；指纹不符时，程序拒绝打开并提示在干净目录重新 `init` / `adopt`。
 ### 0.2 逻辑模块边界、三层单向解耦与运行时基线
 
 每个子系统须声明其职责、非职责、公开接口、允许的实现依赖以及私有状态。**内核与上层应用强制实行严格的三层单向解耦（`Pure Core ← Pluggable Profile ← Application Shell`）：**
@@ -460,7 +458,7 @@ ThreadPass 架构宪章分为三个规范性设计层级：
 ### 4.2 规范 IR、信任核验与宿主预算引擎
 
 职责：
-- 校验带 `schema_version` 与确定性 `event_id` 的 `event / invocation / control` 三层记录及跨版本兼容迁移；核验 Invocation 的事件覆盖范围、输入投影精度和可观测请求摘要。
+- 校验带 `schema_version` 与确定性 `event_id` 的 `event / invocation / control` 三层记录；核验 Invocation 的事件覆盖范围、输入投影精度和可观测请求摘要。
 - 执行**信任来源核验**，依据适配器提交的来源证据及哈希绑定的人类确认凭证，而非自声明字段计算 `trust_tier`，并将一切非 `human_authority` 内容封装于显式非指令隔离围栏内。
 - 校验 `model_authored`（检查必填槽位及其引用的历史 `anchor_id / event_id` 存在性）与 `evidence_based` 两类交接包头，按三尺度计量与宿主有效预算上限执行确定性降级折叠或闭环拒收。
 

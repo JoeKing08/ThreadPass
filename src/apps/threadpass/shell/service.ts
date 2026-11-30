@@ -17,16 +17,14 @@ import {
 import {
   SCHEMA_VERSION,
   type ArbitrationCertificate,
-  type HostWindowMigrationRecord,
   type AdoptedSourceManifest,
   type ConfirmationProof,
   type ConfirmationPurpose,
   type ControlRecord,
+  type CoreControlPayload,
   type DispatchRecoveryCapsule,
   type EventRecord,
   type GrantIssuedData,
-  type HostTranscriptLocator,
-  type HostTranscriptSourceOrigin,
   type InputDependencyManifest,
   type JournalEventRecord,
   type LineageAnchor,
@@ -35,9 +33,10 @@ import {
   type ReconcilePackManifest,
   type ReconcilePackSourceSnapshot,
   type ReconciliationRecord,
-  type StreamShardLine,
+  type LineageShardLine,
   type TrustTier,
 } from '../../../core/types.js';
+import type { HostTranscriptLocator, HostTranscriptSourceOrigin, HostWindowMigrationRecord, ThreadPassAnchor, ThreadPassControlRecord, ThreadPassEventRecord, ThreadPassShardLine, WorkspaceManifest } from '../types.js';
 import { ensureExclusiveAcl, publishImmutable } from '../../../profile/local-offline/acl-and-fs.js';
 import {
   loadTrustedDeviceKeys,
@@ -338,7 +337,7 @@ export class ThreadPassService {
     threadId: string,
     hostSessionId: string,
   ): { thread_id: string; stream_id: string } | null {
-    const threadsRoot = path.join(this.engine.homeDir, 'projects', projectId, 'threads');
+    const threadsRoot = path.join(this.engine.homeDir, 'namespaces', projectId, 'spaces');
     if (!fs.existsSync(threadsRoot)) return null;
     for (const otherTid of fs.readdirSync(threadsRoot)) {
       if (otherTid === threadId) continue;
@@ -424,7 +423,7 @@ export class ThreadPassService {
     locators: HostTranscriptLocator[];
     redactedCount: number;
   } {
-    const controls: ControlRecord[] = [];
+    const controls: ThreadPassControlRecord[] = [];
     const blobs: Record<string, StagedBlobInput> = {};
     const locators: HostTranscriptLocator[] = [];
     let redactedCount = 0;
@@ -482,7 +481,7 @@ export class ThreadPassService {
         schema_version: SCHEMA_VERSION,
         kind: 'control',
         control_id: newId('ctrl', 8),
-        stream_id: params.streamId,
+        lineage_id: params.streamId,
         commit_txn_id: 'pending',
         created_at: params.nowIso,
         payload: { type: 'transcript_locator', locator: stamped },
@@ -674,8 +673,8 @@ export class ThreadPassService {
 
     const anchor: LineageAnchor = {
       anchor_id: anchorId,
-      thread_id: threadId,
-      stream_id: mainStreamId,
+      space_id: threadId,
+      lineage_id: mainStreamId,
       parents: [],
       workspace_manifest: ws,
       summary: params.summary ?? 'ThreadPass Main stream initialized',
@@ -683,11 +682,11 @@ export class ThreadPassService {
       created_at: nowIso,
     };
 
-    const initEvent: EventRecord = {
+    const initEvent: ThreadPassEventRecord = {
       schema_version: SCHEMA_VERSION,
       kind: 'event',
       event_id: initEventId,
-      stream_id: mainStreamId,
+      lineage_id: mainStreamId,
       seq: 1,
       commit_txn_id: 'pending',
       trust_tier: initProofEval.trustTier,
@@ -710,15 +709,15 @@ export class ThreadPassService {
     const mainDesigEvent: JournalEventRecord = {
       schema_version: SCHEMA_VERSION,
       journal_event_id: newId('je', 8),
-      thread_id: threadId,
-      main_stream_id: mainStreamId,
-      event_type: 'main_designated',
-      actor_stream_id: mainStreamId,
+      space_id: threadId,
+      coordinator_lineage_id: mainStreamId,
+      event_type: 'coordinator_designated',
+      actor_lineage_id: mainStreamId,
       causal_predecessors: [],
       commit_txn_id: 'pending',
       coordinator_epoch: 1,
       created_at: nowIso,
-      data: { main_stream_id: mainStreamId },
+      data: { coordinator_lineage_id: mainStreamId },
     };
 
     const safeHostSessionId = normalizeHostSessionId(params.hostSessionId);
@@ -732,15 +731,15 @@ export class ThreadPassService {
     });
 
     const res = this.engine.executeTransaction(params.projectId, {
-      thread_id: threadId,
-      is_new_thread: true,
-      main_stream_id: mainStreamId,
+      space_id: threadId,
+      is_new_space: true,
+      coordinator_lineage_id: mainStreamId,
       expected_journal_head: null,
-      affected_streams: [
+      affected_lineages: [
         {
-          stream_id: mainStreamId,
+          lineage_id: mainStreamId,
           expected_parent_head: null,
-          anchor,
+          anchor: anchor as ThreadPassAnchor,
           events: [initEvent],
           controls: [
             ...transcriptArtifacts.controls,
@@ -766,8 +765,26 @@ export class ThreadPassService {
   getStatus(projectId: string, threadId: string) {
     const store = this.engine.openExistingStore(projectId, threadId);
     try {
-      const thread = store.getThread(threadId);
-      const streams = store.listStreams(threadId);
+      const spaceRow = store.getSpace(threadId);
+      const thread = spaceRow
+        ? {
+            thread_id: spaceRow.space_id,
+            project_id: spaceRow.namespace_id,
+            main_stream_id: spaceRow.coordinator_lineage_id,
+            coordinator_epoch: spaceRow.coordinator_epoch,
+            journal_head_id: spaceRow.journal_head_id,
+            journal_last_seq: spaceRow.journal_last_seq,
+          }
+        : null;
+      const streams = store.listLineages(threadId).map((row) => ({
+        stream_id: row.lineage_id,
+        thread_id: row.space_id,
+        head_anchor_id: row.head_anchor_id,
+        last_seq: row.last_seq,
+        health: row.health,
+        is_main: row.is_coordinator,
+        created_at: row.created_at,
+      }));
       const anchors = store.listAnchors(threadId);
       const journal = store.listJournalEvents(threadId);
       const quarantined = store.listQuarantined();
@@ -822,19 +839,19 @@ export class ThreadPassService {
     let pendingMessageIds: string[] | undefined;
 
     try {
-      const threadRow = store.getThread(threadId);
+      const threadRow = store.getSpace(threadId);
       if (!threadRow) throw new Error(`Thread ${threadId} not found`);
-      targetStreamId = streamId ?? threadRow.main_stream_id;
-      const sRow = store.getStream(targetStreamId);
+      targetStreamId = streamId ?? threadRow.coordinator_lineage_id;
+      const sRow = store.getLineage(targetStreamId);
       if (!sRow || !sRow.head_anchor_id) {
         throw new Error(`Stream ${targetStreamId} has no published head anchor`);
       }
       headAnchorId = sRow.head_anchor_id;
-      isMain = sRow.is_main === 1 || targetStreamId === threadRow.main_stream_id;
+      isMain = sRow.is_coordinator === 1 || targetStreamId === threadRow.coordinator_lineage_id;
 
       const offeredRows = store.db
         .prepare(
-          `SELECT message_id, batch_id FROM mailbox_proj WHERE target_stream_id = ? AND status = 'offered'`,
+          `SELECT message_id, batch_id FROM mailbox_proj WHERE target_lineage_id = ? AND status = 'offered'`,
         )
         .all(targetStreamId) as Array<{ message_id: string; batch_id: string | null }>;
       if (offeredRows.length > 0 && offeredRows[0].batch_id) {
@@ -847,9 +864,9 @@ export class ThreadPassService {
       store.close();
     }
 
-    const lines = this.engine.readCommittedStreamLines(projectId, threadId, targetStreamId);
+    const lines = this.engine.readCommittedLineageLines(projectId, threadId, targetStreamId) as ThreadPassShardLine[];
     const recentEventIds = lines
-      .filter((l): l is EventRecord => l.kind === 'event')
+      .filter((l): l is ThreadPassEventRecord => l.kind === 'event')
       .slice(-6)
       .map((e) => e.event_id);
 
@@ -952,8 +969,8 @@ export class ThreadPassService {
 
     // 3-layer pre-ingestion lookup across SQLite & confirmation proof replay/signature verification
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
-    let threadRow: ReturnType<typeof store.getThread>;
-    let existingStream: ReturnType<typeof store.getStream>;
+    let threadRow: ReturnType<typeof store.getSpace>;
+    let existingStream: ReturnType<typeof store.getLineage>;
     let trustTier: TrustTier;
     let effectiveProvenance: ProvenanceChain;
     let events: EventRecord[];
@@ -985,7 +1002,7 @@ export class ThreadPassService {
       events = built.events;
       invocation = built.invocation;
 
-      threadRow = store.getThread(params.threadId);
+      threadRow = store.getSpace(params.threadId);
       if (!threadRow) {
         throw new Error(`Thread ${params.threadId} is not initialized in project ${params.projectId}`);
       }
@@ -995,7 +1012,7 @@ export class ThreadPassService {
           `Thread ${params.threadId} has unresolved divergent Coordinator Journal heads; run reconcile commit before adopting new streams`,
         );
       }
-      existingStream = store.getStream(streamId);
+      existingStream = store.getLineage(streamId);
       if (existingStream) {
         throw new DuplicateAdoptionError(
           `Stream ${streamId} already exists in thread ${params.threadId}; use save/harvest/reconcile instead of duplicate adopt`,
@@ -1013,16 +1030,16 @@ export class ThreadPassService {
 
       const fpHits = store.lookupEventFingerprints(events.map((e) => e.event_id));
       if (fpHits.length > 0) {
-        const same = fpHits.find((h) => h.thread_id === params.threadId);
+        const same = fpHits.find((h) => h.space_id === params.threadId);
         if (same) {
           throw new DuplicateAdoptionError(
-            `Events already exist in same thread ${params.threadId} (stream ${same.stream_id}); duplicate wild adopt rejected`,
+            `Events already exist in same thread ${params.threadId} (stream ${same.lineage_id}); duplicate wild adopt rejected`,
           );
         }
       }
 
       // Cross-thread lookup across other threads under the same project
-      const threadsRoot = path.join(this.engine.homeDir, 'projects', params.projectId, 'threads');
+      const threadsRoot = path.join(this.engine.homeDir, 'namespaces', params.projectId, 'spaces');
       if (fs.existsSync(threadsRoot)) {
         for (const otherTid of fs.readdirSync(threadsRoot)) {
           if (otherTid === params.threadId) continue;
@@ -1046,9 +1063,9 @@ export class ThreadPassService {
             if (otherFpHits.length > 0 && !params.allowForeignCanonical) {
               const foreign = otherFpHits[0];
               throw new ForeignCanonicalDetectedError(
-                `Events match existing canonical stream ${foreign.stream_id} in thread ${foreign.thread_id}`,
-                foreign.thread_id,
-                foreign.stream_id,
+                `Events match existing canonical stream ${foreign.lineage_id} in thread ${foreign.space_id}`,
+                foreign.space_id,
+                foreign.lineage_id,
               );
             }
           } finally {
@@ -1080,9 +1097,9 @@ export class ThreadPassService {
       sources: [
         {
           source_kind: params.allowForeignCanonical ? 'foreign_canonical' : 'unmanaged_external',
-          source_project_id: params.projectId,
-          source_thread_id: params.threadId,
-          source_stream_id: streamId,
+          source_namespace_id: params.projectId,
+          source_space_id: params.threadId,
+          source_lineage_id: streamId,
           source_anchor_id: anchorId,
           ancestor_ids: [],
           snapshot_blob_ref: snapshotSha,
@@ -1095,8 +1112,8 @@ export class ThreadPassService {
 
     const anchor: LineageAnchor = {
       anchor_id: anchorId,
-      thread_id: params.threadId,
-      stream_id: streamId,
+      space_id: params.threadId,
+      lineage_id: streamId,
       parents: [], // Independent wild root stream
       workspace_manifest: ws,
       summary: safePkg.summary_text || `Adopted ${label} (${safePkg.continuity_level})`,
@@ -1108,7 +1125,7 @@ export class ThreadPassService {
       schema_version: SCHEMA_VERSION,
       kind: 'control',
       control_id: newId('ctrl', 8),
-      stream_id: streamId,
+      lineage_id: streamId,
       commit_txn_id: 'pending',
       created_at: nowIso,
       payload: {
@@ -1120,10 +1137,10 @@ export class ThreadPassService {
     const journalEv: JournalEventRecord = {
       schema_version: SCHEMA_VERSION,
       journal_event_id: newId('je', 8),
-      thread_id: params.threadId,
-      main_stream_id: threadRow!.main_stream_id,
+      space_id: params.threadId,
+      coordinator_lineage_id: threadRow!.coordinator_lineage_id,
       event_type: 'adoption_committed',
-      actor_stream_id: threadRow!.main_stream_id,
+      actor_lineage_id: threadRow!.coordinator_lineage_id,
       causal_predecessors: threadRow!.journal_head_id ? [threadRow!.journal_head_id] : [],
       commit_txn_id: 'pending',
       coordinator_epoch: threadRow!.coordinator_epoch + 1,
@@ -1159,11 +1176,11 @@ export class ThreadPassService {
     });
 
     const res = this.engine.executeTransaction(params.projectId, {
-      thread_id: params.threadId,
+      space_id: params.threadId,
       expected_journal_head: threadRow!.journal_head_id,
-      affected_streams: [
+      affected_lineages: [
         {
-          stream_id: streamId,
+          lineage_id: streamId,
           expected_parent_head: null,
           anchor,
           events,
@@ -1280,7 +1297,7 @@ export class ThreadPassService {
     part_attachment_paths?: string[];
   } {
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
-    let threadRow: ReturnType<typeof store.getThread>;
+    let threadRow: ReturnType<typeof store.getSpace>;
     let mainBaseAnchorId: string | null = null;
     let sources: ReconcileSourceInput[];
     let sourceSnapshots: ReconcilePackSourceSnapshot[] = [];
@@ -1288,24 +1305,24 @@ export class ThreadPassService {
     let transcriptLocators: HostTranscriptLocator[] = [];
 
     try {
-      threadRow = store.getThread(params.threadId);
+      threadRow = store.getSpace(params.threadId);
       if (!threadRow) {
         throw new Error(`Thread ${params.threadId} not found`);
       }
-      const mainStreamRow = store.getStream(threadRow.main_stream_id);
+      const mainStreamRow = store.getLineage(threadRow.coordinator_lineage_id);
       if (mainStreamRow?.health === 'quarantined') {
         throw new Error(
-          `Main stream ${threadRow.main_stream_id} has health=quarantined; resolve fsck before packing reconcile`,
+          `Main stream ${threadRow.coordinator_lineage_id} has health=quarantined; resolve fsck before packing reconcile`,
         );
       }
       mainBaseAnchorId = mainStreamRow?.head_anchor_id ?? null;
-      const allStreams = store.listStreams(params.threadId);
+      const allStreams = store.listLineages(params.threadId);
       const selectedIds =
         params.sourceStreamIds && params.sourceStreamIds.length > 0
           ? params.sourceStreamIds
           : allStreams
-              .filter((s) => s.stream_id !== threadRow!.main_stream_id)
-              .map((s) => s.stream_id);
+              .filter((s) => s.lineage_id !== threadRow!.coordinator_lineage_id)
+              .map((s) => s.lineage_id);
 
       if (selectedIds.length === 0) {
         throw new Error('No source streams available to reconcile');
@@ -1313,7 +1330,7 @@ export class ThreadPassService {
 
       sources = [];
       for (const sid of selectedIds) {
-        const sRow = store.getStream(sid);
+        const sRow = store.getLineage(sid);
         if (!sRow) {
           throw new Error(`Source stream ${sid} not found`);
         }
@@ -1329,12 +1346,12 @@ export class ThreadPassService {
         if (!anchor) {
           throw new Error(`Head anchor ${sRow.head_anchor_id} not found for ${sid}`);
         }
-        const lines = this.engine.readCommittedStreamLines(
+        const lines = this.engine.readCommittedLineageLines(
           params.projectId,
           params.threadId,
           sid,
-        );
-        const events = lines.filter((l): l is EventRecord => l.kind === 'event');
+        ) as ThreadPassShardLine[];
+        const events = lines.filter((l): l is ThreadPassEventRecord => l.kind === 'event');
         const distinctTiers = new Set(events.map((e) => e.trust_tier));
         const originSummary: ReferenceOriginSummary =
           distinctTiers.size === 0
@@ -1344,14 +1361,14 @@ export class ThreadPassService {
               : 'mixed_origin';
 
         sourceSnapshots.push({
-          stream_id: sid,
+          lineage_id: sid,
           anchor_id: anchor.anchor_id,
           anchor_sha256: canonicalSha256(anchor),
           completeness: sRow.health,
         });
         sources.push({
           streamId: sid,
-          anchor,
+          anchor: anchor as ThreadPassAnchor,
           events,
           trustTier: originSummary,
           completeness: sRow.health,
@@ -1372,7 +1389,7 @@ export class ThreadPassService {
     const targetWs = captureWorkspaceManifest(params.workspaceDir);
     const packed = packReconcileEnvelope({
       threadId: params.threadId,
-      mainStreamId: threadRow.main_stream_id,
+      mainStreamId: threadRow.coordinator_lineage_id,
       sources,
       mainGoal:
         params.mainGoal ??
@@ -1393,9 +1410,9 @@ export class ThreadPassService {
     const unsignedManifest: Omit<ReconcilePackManifest, 'pack_manifest_hash'> = {
       schema_version: SCHEMA_VERSION,
       envelope_id: packed.envelope_id,
-      project_id: params.projectId,
-      thread_id: params.threadId,
-      main_stream_id: threadRow.main_stream_id,
+      namespace_id: params.projectId,
+      space_id: params.threadId,
+      coordinator_lineage_id: threadRow.coordinator_lineage_id,
       main_base_anchor_id: mainBaseAnchorId,
       sources: sourceSnapshots,
       prompt_manifest_hash: packed.manifest_hash,
@@ -1497,19 +1514,19 @@ export class ThreadPassService {
         );
       }
       if (
-        loadedPack.project_id !== params.projectId ||
-        loadedPack.thread_id !== params.threadId
+        loadedPack.namespace_id !== params.projectId ||
+        loadedPack.space_id !== params.threadId
       ) {
         throw new ReconcileDriftError(
-          `Reconcile pack ${resolvedPackId} belongs to ${loadedPack.project_id}/${loadedPack.thread_id}`,
+          `Reconcile pack ${resolvedPackId} belongs to ${loadedPack.namespace_id}/${loadedPack.space_id}`,
         );
       }
     }
 
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
 
-    let threadRow: ReturnType<typeof store.getThread>;
-    let mainRow: ReturnType<typeof store.getStream>;
+    let threadRow: ReturnType<typeof store.getSpace>;
+    let mainRow: ReturnType<typeof store.getLineage>;
     let inputSources: ReconciliationRecord['input_sources'] = [];
     let depItems: InputDependencyManifest['items'] = [];
     let journalCausalPreds: string[] = [];
@@ -1526,20 +1543,20 @@ export class ThreadPassService {
     };
 
     try {
-      threadRow = store.getThread(params.threadId);
+      threadRow = store.getSpace(params.threadId);
       if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
-      mainRow = store.getStream(threadRow.main_stream_id);
-      if (!mainRow) throw new Error(`Main stream ${threadRow.main_stream_id} not found`);
+      mainRow = store.getLineage(threadRow.coordinator_lineage_id);
+      if (!mainRow) throw new Error(`Main stream ${threadRow.coordinator_lineage_id} not found`);
       if (mainRow.health === 'quarantined') {
         throw new Error(
-          `Main stream ${mainRow.stream_id} has health=quarantined; resolve fsck before reconciling`,
+          `Main stream ${mainRow.lineage_id} has health=quarantined; resolve fsck before reconciling`,
         );
       }
 
       if (mainRow.health === 'divergent_heads') {
         const mainAnchors = store
           .listAnchors(params.threadId)
-          .filter((a) => a.stream_id === mainRow!.stream_id);
+          .filter((a) => a.lineage_id === mainRow!.lineage_id);
         const mainPredIds = new Set<string>();
         for (const ma of mainAnchors) {
           for (const p of ma.parents) mainPredIds.add(p);
@@ -1571,9 +1588,9 @@ export class ThreadPassService {
       }
 
       if (loadedPack) {
-        if (loadedPack.main_stream_id !== threadRow.main_stream_id) {
+        if (loadedPack.coordinator_lineage_id !== threadRow.coordinator_lineage_id) {
           throw new ReconcileDriftError(
-            `Reconcile pack ${loadedPack.envelope_id} targets main=${loadedPack.main_stream_id}, current=${threadRow.main_stream_id}`,
+            `Reconcile pack ${loadedPack.envelope_id} targets main=${loadedPack.coordinator_lineage_id}, current=${threadRow.coordinator_lineage_id}`,
           );
         }
         if (
@@ -1581,12 +1598,12 @@ export class ThreadPassService {
           !headDiffersOnlyByLocatorAnchors(store, mainRow.head_anchor_id, loadedPack.main_base_anchor_id)
         ) {
           throw new ReconcileDriftError(
-            `Main stream ${mainRow.stream_id} advanced from ${loadedPack.main_base_anchor_id ?? 'none'} to ${mainRow.head_anchor_id ?? 'none'} since pack ${loadedPack.envelope_id}; re-run packReconcile`,
+            `Main stream ${mainRow.lineage_id} advanced from ${loadedPack.main_base_anchor_id ?? 'none'} to ${mainRow.head_anchor_id ?? 'none'} since pack ${loadedPack.envelope_id}; re-run packReconcile`,
           );
         }
         if (params.sourceStreamIds.length > 0) {
           const requestedSorted = [...new Set(params.sourceStreamIds)].sort();
-          const packSorted = [...new Set(loadedPack.sources.map((s) => s.stream_id))].sort();
+          const packSorted = [...new Set(loadedPack.sources.map((s) => s.lineage_id))].sort();
           if (
             requestedSorted.length !== packSorted.length ||
             requestedSorted.some((sid, idx) => sid !== packSorted[idx])
@@ -1597,18 +1614,18 @@ export class ThreadPassService {
           }
         }
         for (const ps of loadedPack.sources) {
-          const sRow = store.getStream(ps.stream_id);
+          const sRow = store.getLineage(ps.lineage_id);
           if (!sRow) {
-            throw new ReconcileDriftError(`Packed source stream ${ps.stream_id} no longer exists`);
+            throw new ReconcileDriftError(`Packed source stream ${ps.lineage_id} no longer exists`);
           }
           if (sRow.health === 'quarantined' || sRow.health === 'divergent_heads') {
             throw new ReconcileDriftError(
-              `Packed source stream ${ps.stream_id} entered health=${sRow.health}; resolve and re-pack`,
+              `Packed source stream ${ps.lineage_id} entered health=${sRow.health}; resolve and re-pack`,
             );
           }
           if (!headDiffersOnlyByLocatorAnchors(store, sRow.head_anchor_id, ps.anchor_id)) {
             throw new ReconcileDriftError(
-              `Source stream ${ps.stream_id} drifted from packed anchor ${ps.anchor_id} to ${sRow.head_anchor_id ?? 'none'}; re-run packReconcile`,
+              `Source stream ${ps.lineage_id} drifted from packed anchor ${ps.anchor_id} to ${sRow.head_anchor_id ?? 'none'}; re-run packReconcile`,
             );
           }
           const a = store.getAnchor(ps.anchor_id);
@@ -1622,7 +1639,7 @@ export class ThreadPassService {
             );
           }
           inputSources.push({
-            stream_id: ps.stream_id,
+            lineage_id: ps.lineage_id,
             anchor_id: ps.anchor_id,
             completeness: sRow.health,
           });
@@ -1630,8 +1647,8 @@ export class ThreadPassService {
             id: newId('dep', 6),
             ref_type: 'anchor',
             target_id: ps.anchor_id,
-            stream_id: ps.stream_id,
-            thread_id: params.threadId,
+            lineage_id: ps.lineage_id,
+            space_id: params.threadId,
             sha256: ps.anchor_sha256,
             observability: 'exact',
             required_for_recovery: true,
@@ -1726,7 +1743,7 @@ export class ThreadPassService {
         verify: () => ({ accepted: true }),
       }).arbitrate(
         {
-          resource_id: `reconcile:${threadRow.main_stream_id}`,
+          resource_id: `reconcile:${threadRow.coordinator_lineage_id}`,
           epoch: 0,
           fact_ids: confirmedTopics,
           outcome: 'conflicts_confirmed',
@@ -1740,8 +1757,8 @@ export class ThreadPassService {
 
     const recRecord: ReconciliationRecord = {
       reconciliation_id: reconciliationId,
-      thread_id: params.threadId,
-      output_stream_id: threadRow.main_stream_id,
+      space_id: params.threadId,
+      output_lineage_id: threadRow.coordinator_lineage_id,
       output_anchor_id: newAnchorId,
       input_sources: inputSources,
       adopted_items: sanitizedAdopted,
@@ -1766,7 +1783,7 @@ export class ThreadPassService {
 
     const nextSeq = mainRow.last_seq + 1;
     const injectEventId = deterministicEventId(
-      threadRow.main_stream_id,
+      threadRow.coordinator_lineage_id,
       `reconcile|${reconciliationId}`,
     );
 
@@ -1778,11 +1795,11 @@ export class ThreadPassService {
       confirmation_proof: proofAccepted ? params.confirmationProof : undefined,
     };
 
-    const injectEvent: EventRecord = {
+    const injectEvent: ThreadPassEventRecord = {
       schema_version: SCHEMA_VERSION,
       kind: 'event',
       event_id: injectEventId,
-      stream_id: threadRow.main_stream_id,
+      lineage_id: threadRow.coordinator_lineage_id,
       seq: nextSeq,
       commit_txn_id: 'pending',
       trust_tier: reconcileTrustTier,
@@ -1800,8 +1817,8 @@ export class ThreadPassService {
 
     const anchor: LineageAnchor = {
       anchor_id: newAnchorId,
-      thread_id: params.threadId,
-      stream_id: threadRow.main_stream_id,
+      space_id: params.threadId,
+      lineage_id: threadRow.coordinator_lineage_id,
       parents: mainAnchorParents,
       workspace_manifest: ws,
       reconciliation_record_ref: reconciliationId,
@@ -1816,7 +1833,7 @@ export class ThreadPassService {
       schema_version: SCHEMA_VERSION,
       kind: 'control',
       control_id: newId('ctrl', 8),
-      stream_id: threadRow.main_stream_id,
+      lineage_id: threadRow.coordinator_lineage_id,
       commit_txn_id: 'pending',
       created_at: nowIso,
       payload: { type: 'reconciliation_record', record: recRecord },
@@ -1825,10 +1842,10 @@ export class ThreadPassService {
     const journalEv: JournalEventRecord = {
       schema_version: SCHEMA_VERSION,
       journal_event_id: newId('je', 8),
-      thread_id: params.threadId,
-      main_stream_id: threadRow.main_stream_id,
+      space_id: params.threadId,
+      coordinator_lineage_id: threadRow.coordinator_lineage_id,
       event_type: 'reconciliation_committed',
-      actor_stream_id: threadRow.main_stream_id,
+      actor_lineage_id: threadRow.coordinator_lineage_id,
       causal_predecessors: journalCausalPreds,
       commit_txn_id: 'pending',
       coordinator_epoch: threadRow.coordinator_epoch + 1,
@@ -1842,22 +1859,22 @@ export class ThreadPassService {
     };
 
     const transcriptArtifacts = this.prepareTranscriptArtifacts({
-      streamId: threadRow.main_stream_id,
+      streamId: threadRow.coordinator_lineage_id,
       anchorId: newAnchorId,
-      sourceLabel: threadRow.main_stream_id,
+      sourceLabel: threadRow.coordinator_lineage_id,
       nowIso,
       operatorOptions: params,
       requirePlaceholderIfEmpty: false,
     });
 
     const res = this.engine.executeTransaction(params.projectId, {
-      thread_id: params.threadId,
+      space_id: params.threadId,
       expected_journal_head: threadRow.journal_head_id,
-      affected_streams: [
+      affected_lineages: [
         {
-          stream_id: threadRow.main_stream_id,
+          lineage_id: threadRow.coordinator_lineage_id,
           expected_parent_head: mainRow.head_anchor_id,
-          anchor,
+          anchor: anchor as ThreadPassAnchor,
           events: [injectEvent],
           controls: [recControl, ...transcriptArtifacts.controls],
         },
@@ -1870,7 +1887,7 @@ export class ThreadPassService {
 
     return {
       reconciliation_id: reconciliationId,
-      main_stream_id: threadRow.main_stream_id,
+      main_stream_id: threadRow.coordinator_lineage_id,
       anchor_id: newAnchorId,
       txn_id: res.txn_id,
       conflicts_count: sanitizedConflicts.length,
@@ -1905,10 +1922,10 @@ export class ThreadPassService {
     let streamId: string;
     let epoch: number;
     try {
-      const threadRow = store.getThread(params.threadId);
+      const threadRow = store.getSpace(params.threadId);
       if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
-      streamId = params.streamId ?? threadRow.main_stream_id;
-      if (!store.getStream(streamId)?.head_anchor_id) {
+      streamId = params.streamId ?? threadRow.coordinator_lineage_id;
+      if (!store.getLineage(streamId)?.head_anchor_id) {
         throw new Error(`Stream ${streamId} has no published head anchor`);
       }
       epoch = store.currentResourceEpoch(`host_window:${streamId}`);
@@ -1972,7 +1989,7 @@ export class ThreadPassService {
     let bindingEpoch: number;
     let verdict: ReturnType<HumanArbiter['arbitrate']>;
     try {
-      const sRow = store.getStream(desc.stream_id);
+      const sRow = store.getLineage(desc.stream_id);
       if (!sRow?.head_anchor_id) throw new Error(`Stream ${desc.stream_id} has no published head anchor`);
       if (sRow.health === 'quarantined' || sRow.health === 'divergent_heads') {
         throw new Error(`Stream ${desc.stream_id} has health=${sRow.health}; resolve before migrating`);
@@ -2031,8 +2048,8 @@ export class ThreadPassService {
     };
     const nextAnchor: LineageAnchor = {
       anchor_id: newId('anc', 8),
-      thread_id: params.threadId,
-      stream_id: desc.stream_id,
+      space_id: params.threadId,
+      lineage_id: desc.stream_id,
       parents: [headAnchor.anchor_id],
       workspace_manifest: headAnchor.workspace_manifest,
       summary: headAnchor.summary,
@@ -2040,7 +2057,7 @@ export class ThreadPassService {
       created_at: nowIso,
     };
     const res = this.engine.executeTransaction(params.projectId, {
-      thread_id: params.threadId,
+      space_id: params.threadId,
       resource_epoch_claims: [
         { resource_id: `host_window:${desc.stream_id}`, expected_epoch: desc.next_epoch - 1 },
         { resource_id: `host_binding:${desc.host_session_id}`, expected_epoch: bindingEpoch - 1 },
@@ -2048,9 +2065,9 @@ export class ThreadPassService {
           ? [{ resource_id: `host_window:${displaced.stream_id}`, expected_epoch: displaced.host_window_epoch - 1 }]
           : []),
       ],
-      affected_streams: [
+      affected_lineages: [
         {
-          stream_id: desc.stream_id,
+          lineage_id: desc.stream_id,
           expected_parent_head: headAnchor.anchor_id,
           anchor: nextAnchor,
           events: [],
@@ -2059,10 +2076,10 @@ export class ThreadPassService {
               schema_version: SCHEMA_VERSION,
               kind: 'control',
               control_id: newId('ctrl', 8),
-              stream_id: desc.stream_id,
+              lineage_id: desc.stream_id,
               commit_txn_id: 'pending',
               created_at: nowIso,
-              payload: { type: 'host_window_migration', migration },
+              payload: { type: 'host_window_migration', migration } as ThreadPassControlRecord['payload'],
             },
           ],
         },
@@ -2121,10 +2138,10 @@ export class ThreadPassService {
     }> = [];
 
     try {
-      const threadRow = store.getThread(params.threadId);
+      const threadRow = store.getSpace(params.threadId);
       if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
-      targetStreamId = params.streamId ?? threadRow.main_stream_id;
-      const sRow = store.getStream(targetStreamId);
+      targetStreamId = params.streamId ?? threadRow.coordinator_lineage_id;
+      const sRow = store.getLineage(targetStreamId);
       if (!sRow) {
         throw new Error(`Stream ${targetStreamId} not found`);
       }
@@ -2146,12 +2163,12 @@ export class ThreadPassService {
         summarySource = parent;
       }
       summaryHeadEventIds = summarySource.head_event_ids;
-      isMain = sRow.is_main === 1 || targetStreamId === threadRow.main_stream_id;
+      isMain = sRow.is_coordinator === 1 || targetStreamId === threadRow.coordinator_lineage_id;
 
       pendingMsgs = store.db
         .prepare(
-          `SELECT message_id, from_stream_id, status, batch_id, lease_until_mono_ns, payload_json FROM mailbox_proj
-           WHERE target_stream_id = ? AND status IN ('pending', 'offered')`,
+          `SELECT message_id, from_lineage_id AS from_stream_id, status, batch_id, lease_until_mono_ns, payload_json FROM mailbox_proj
+           WHERE target_lineage_id = ? AND status IN ('pending', 'offered')`,
         )
         .all(targetStreamId) as typeof pendingMsgs;
       transcriptLocators = listTranscriptLocators(store.projections(params.threadId));
@@ -2200,7 +2217,7 @@ export class ThreadPassService {
         const offeredReceipt: NotifyReceiptRecord = {
           receipt_type: 'offered',
           batch_id: batchId,
-          target_stream_id: targetStreamId,
+          target_lineage_id: targetStreamId,
           target_base_anchor_id: headAnchor.anchor_id,
           message_ids: msgIds,
           lease_until_mono_ns: (nowMono + 60_000_000_000n).toString(),
@@ -2209,28 +2226,28 @@ export class ThreadPassService {
         const newAnchorId = newId('anc', 8);
         const nextAnchor: LineageAnchor = {
           anchor_id: newAnchorId,
-          thread_id: params.threadId,
-          stream_id: targetStreamId,
+          space_id: params.threadId,
+          lineage_id: targetStreamId,
           parents: [headAnchor.anchor_id],
           workspace_manifest: headAnchor.workspace_manifest,
           summary: headAnchor.summary,
           head_event_ids: [],
           created_at: nowIso,
         };
-        const ctrl: ControlRecord = {
+        const ctrl: ThreadPassControlRecord = {
           schema_version: SCHEMA_VERSION,
           kind: 'control',
           control_id: newId('ctrl', 8),
-          stream_id: targetStreamId,
+          lineage_id: targetStreamId,
           commit_txn_id: 'pending',
           created_at: nowIso,
           payload: { type: 'notify_receipt', receipt: offeredReceipt },
         };
         this.engine.executeTransaction(params.projectId, {
-          thread_id: params.threadId,
-          affected_streams: [
+          space_id: params.threadId,
+          affected_lineages: [
             {
-              stream_id: targetStreamId,
+              lineage_id: targetStreamId,
               expected_parent_head: headAnchor.anchor_id,
               anchor: nextAnchor,
               events: [],
@@ -2253,17 +2270,17 @@ export class ThreadPassService {
       }
     }
 
-    const lines = this.engine.readCommittedStreamLines(
+    const lines = this.engine.readCommittedLineageLines(
       params.projectId,
       params.threadId,
       targetStreamId,
-    );
+    ) as ThreadPassShardLine[];
     const ws = captureWorkspaceManifest(params.workspaceDir);
     const packed = packHandoffEnvelope({
       threadId: params.threadId,
       streamId: targetStreamId,
       role: isMain ? 'main_coordinator' : 'scoped_worker',
-      anchor: headAnchor,
+      anchor: headAnchor as ThreadPassAnchor,
       lines,
       continuityLevel: 'Prompt Reconstruction',
       workspace: ws,
@@ -2356,7 +2373,7 @@ export class ThreadPassService {
     let trustTier: TrustTier;
     let effectiveProvenance: ProvenanceChain;
     try {
-      const sRow = store.getStream(params.streamId);
+      const sRow = store.getLineage(params.streamId);
       if (!sRow) throw new Error(`Stream ${params.streamId} not found`);
       if (sRow.health === 'quarantined' || sRow.health === 'divergent_heads') {
         throw new Error(
@@ -2419,7 +2436,7 @@ export class ThreadPassService {
       store.close();
     }
 
-    const lines = this.engine.readCommittedStreamLines(
+    const lines = this.engine.readCommittedLineageLines(
       params.projectId,
       params.threadId,
       params.streamId,
@@ -2432,14 +2449,14 @@ export class ThreadPassService {
         : pkg.mailbox_ack?.message_ids;
 
     const acceptedMailboxIds: string[] = [];
-    const controls: ControlRecord[] = [];
+    const controls: ThreadPassControlRecord[] = [];
     const nowIso = this.engine.clock.wallIso();
 
     if (effectiveAckBatch && effectiveAckMsgs && effectiveAckMsgs.length > 0) {
       const targetReceipts: NotifyReceiptRecord[] = [];
       for (const l of lines) {
         if (l.kind === 'control' && l.payload.type === 'notify_receipt') {
-          targetReceipts.push(l.payload.receipt);
+          targetReceipts.push((l.payload as Extract<CoreControlPayload, { type: "notify_receipt" }>).receipt);
         }
       }
       const ackCheck = verifyMailboxReceiptAck(
@@ -2456,7 +2473,7 @@ export class ThreadPassService {
         schema_version: SCHEMA_VERSION,
         kind: 'control',
         control_id: newId('ctrl', 8),
-        stream_id: params.streamId,
+        lineage_id: params.streamId,
         commit_txn_id: 'pending',
         created_at: nowIso,
         payload: {
@@ -2464,7 +2481,7 @@ export class ThreadPassService {
           receipt: {
             receipt_type: 'committed_receipt',
             batch_id: effectiveAckBatch,
-            target_stream_id: params.streamId,
+            target_lineage_id: params.streamId,
             target_base_anchor_id: headAnchorId ?? '',
             message_ids: ackCheck.acceptedMessageIds,
             recorded_at: nowIso,
@@ -2494,8 +2511,8 @@ export class ThreadPassService {
     const newAnchorId = newId('anc', 8);
     const anchor: LineageAnchor = {
       anchor_id: newAnchorId,
-      thread_id: params.threadId,
-      stream_id: params.streamId,
+      space_id: params.threadId,
+      lineage_id: params.streamId,
       parents: headAnchorId ? [headAnchorId] : [],
       workspace_manifest: captureWorkspaceManifest(params.workspaceDir),
       summary: safePkg.summary_text || `Ingested reply onto ${params.streamId}`,
@@ -2535,10 +2552,10 @@ export class ThreadPassService {
     };
 
     const res = this.engine.executeTransaction(params.projectId, {
-      thread_id: params.threadId,
-      affected_streams: [
+      space_id: params.threadId,
+      affected_lineages: [
         {
-          stream_id: params.streamId,
+          lineage_id: params.streamId,
           expected_parent_head: headAnchorId,
           anchor,
           events,
@@ -2616,7 +2633,7 @@ export class ThreadPassService {
       confirmation_proof: params.confirmationProof,
     };
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
-    let threadRow: ReturnType<typeof store.getThread>;
+    let threadRow: ReturnType<typeof store.getSpace>;
     let sourceAnchor: LineageAnchor;
     let coordSnapshotText: string;
     let originSid: string;
@@ -2627,10 +2644,10 @@ export class ThreadPassService {
     let forkWarning: string | undefined;
 
     try {
-      threadRow = store.getThread(params.threadId);
+      threadRow = store.getSpace(params.threadId);
       if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
-      originSid = params.originStreamId ?? threadRow.main_stream_id;
-      const originStream = store.getStream(originSid);
+      originSid = params.originStreamId ?? threadRow.coordinator_lineage_id;
+      const originStream = store.getLineage(originSid);
       if (!originStream) {
         throw new Error(`Origin stream ${originSid} not found in thread ${params.threadId}`);
       }
@@ -2639,16 +2656,16 @@ export class ThreadPassService {
           `Origin stream ${originSid} has health=${originStream.health}; resolve before dispatching`,
         );
       }
-      if (store.getStream(workerStreamId)) {
+      if (store.getLineage(workerStreamId)) {
         throw new Error(`Target worker stream ${workerStreamId} already exists in thread ${params.threadId}`);
       }
       const resolvedAnchorId = params.sourceAnchorId ?? originStream.head_anchor_id;
       if (!resolvedAnchorId) throw new Error(`Origin stream ${originSid} has no published anchor`);
       const anc = store.getAnchor(resolvedAnchorId);
       if (!anc) throw new Error(`Source anchor ${resolvedAnchorId} not found`);
-      if (anc.stream_id !== originSid) {
+      if (anc.lineage_id !== originSid) {
         throw new Error(
-          `Source anchor ${resolvedAnchorId} belongs to stream ${anc.stream_id}, not origin stream ${originSid}`,
+          `Source anchor ${resolvedAnchorId} belongs to stream ${anc.lineage_id}, not origin stream ${originSid}`,
         );
       }
       sourceAnchor = anc;
@@ -2666,12 +2683,12 @@ export class ThreadPassService {
         );
       }
 
-      if (originSid !== threadRow.main_stream_id && !params.actAsMain) {
+      if (originSid !== threadRow.coordinator_lineage_id && !params.actAsMain) {
         const nowMs = Date.now();
         const validGrant = [...jProj.grants.values()].find(
           (g) =>
             !g.revoked &&
-            g.grant.grantee_stream_id === originSid &&
+            g.grant.grantee_lineage_id === originSid &&
             g.grant.allowed_actions.includes('fork') &&
             g.remaining_spawns >= 1 &&
             (!g.grant.expires_at || Date.parse(g.grant.expires_at) > nowMs) &&
@@ -2688,10 +2705,10 @@ export class ThreadPassService {
 
       const snapshotObj = {
         thread_id: params.threadId,
-        main_stream_id: threadRow.main_stream_id,
+        main_stream_id: threadRow.coordinator_lineage_id,
         coordinator_epoch: threadRow.coordinator_epoch + 1,
-        streams: store.listStreams(params.threadId).map((s) => ({
-          stream_id: s.stream_id,
+        streams: store.listLineages(params.threadId).map((s) => ({
+          stream_id: s.lineage_id,
           head_anchor_id: s.head_anchor_id,
           health: s.health,
         })),
@@ -2725,8 +2742,8 @@ export class ThreadPassService {
 
     const capsule: DispatchRecoveryCapsule = {
       capsule_id: newId('cap', 8),
-      origin_main_stream_id: threadRow.main_stream_id,
-      origin_thread_id: params.threadId,
+      origin_coordinator_lineage_id: threadRow.coordinator_lineage_id,
+      origin_space_id: params.threadId,
       source_anchor_id: sourceAnchor.anchor_id,
       dispatch_id: dispatchId,
       coordinator_epoch: nextCoordEpoch,
@@ -2742,11 +2759,11 @@ export class ThreadPassService {
     };
 
     const childEventId = deterministicEventId(workerStreamId, `dispatch|${dispatchId}`);
-    const childInjectEvent: EventRecord = {
+    const childInjectEvent: ThreadPassEventRecord = {
       schema_version: SCHEMA_VERSION,
       kind: 'event',
       event_id: childEventId,
-      stream_id: workerStreamId,
+      lineage_id: workerStreamId,
       seq: 1,
       commit_txn_id: 'pending',
       trust_tier: forkTrustTier,
@@ -2771,8 +2788,8 @@ export class ThreadPassService {
 
     const workerAnchor: LineageAnchor = {
       anchor_id: workerAnchorId,
-      thread_id: params.threadId,
-      stream_id: workerStreamId,
+      space_id: params.threadId,
+      lineage_id: workerStreamId,
       parents: [sourceAnchor.anchor_id],
       workspace_manifest: ws,
       summary: sanitizedBrief.slice(0, 240),
@@ -2784,7 +2801,7 @@ export class ThreadPassService {
       schema_version: SCHEMA_VERSION,
       kind: 'control',
       control_id: newId('ctrl', 8),
-      stream_id: workerStreamId,
+      lineage_id: workerStreamId,
       commit_txn_id: 'pending',
       created_at: nowIso,
       payload: { type: 'dispatch_recovery_capsule', capsule },
@@ -2793,17 +2810,17 @@ export class ThreadPassService {
     const journalEv: JournalEventRecord = {
       schema_version: SCHEMA_VERSION,
       journal_event_id: newId('je', 8),
-      thread_id: params.threadId,
-      main_stream_id: threadRow.main_stream_id,
+      space_id: params.threadId,
+      coordinator_lineage_id: threadRow.coordinator_lineage_id,
       event_type: 'dispatch_committed',
-      actor_stream_id: params.actAsMain ? threadRow.main_stream_id : originSid,
+      actor_lineage_id: params.actAsMain ? threadRow.coordinator_lineage_id : originSid,
       causal_predecessors: threadRow.journal_head_id ? [threadRow.journal_head_id] : [],
       commit_txn_id: 'pending',
       coordinator_epoch: nextCoordEpoch,
       created_at: nowIso,
       data: {
         dispatch_id: dispatchId,
-        origin_stream_id: sourceAnchor.stream_id,
+        origin_lineage_id: sourceAnchor.lineage_id,
         source_anchor_id: sourceAnchor.anchor_id,
         target_stream_id: workerStreamId,
         target_workspace_id: ws.workspace_id,
@@ -2825,11 +2842,11 @@ export class ThreadPassService {
     });
 
     const res = this.engine.executeTransaction(params.projectId, {
-      thread_id: params.threadId,
+      space_id: params.threadId,
       expected_journal_head: threadRow.journal_head_id,
-      affected_streams: [
+      affected_lineages: [
         {
-          stream_id: workerStreamId,
+          lineage_id: workerStreamId,
           expected_parent_head: null,
           anchor: workerAnchor,
           events: [childInjectEvent],
@@ -2859,12 +2876,12 @@ export class ThreadPassService {
     if (!releaseGated) {
       // Strictly separate feed surface from global archive capsule snapshot,
       // while including recent fenced events from the origin checkpoint so scoped workers have real context.
-      const originLines = this.engine.readCommittedStreamLines(
+      const originLines = this.engine.readCommittedLineageLines(
         params.projectId,
         params.threadId,
-        sourceAnchor.stream_id,
+        sourceAnchor.lineage_id,
       );
-      const allOriginEvents = originLines.filter((l): l is EventRecord => l.kind === 'event');
+      const allOriginEvents = originLines.filter((l): l is ThreadPassEventRecord => l.kind === 'event');
       const omittedOriginCount = Math.max(0, allOriginEvents.length - 4);
       const originEventLines = allOriginEvents
         .slice(-4)
@@ -2897,7 +2914,7 @@ export class ThreadPassService {
       let latestNextActions: string[] = [];
       for (const line of originLines) {
         if (line.kind === 'control' && line.payload.type === 'reconciliation_record') {
-          latestNextActions = line.payload.record.next_actions ?? [];
+          latestNextActions = (line.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record.next_actions ?? [];
         }
       }
 
@@ -2918,7 +2935,7 @@ export class ThreadPassService {
         expectedOutputFormat: `Return concrete results referencing dispatch_id=${dispatchId} and anchor_id=${workerAnchorId}.`,
       });
       const scopedCtx = renderNonInstructionFence({
-        sourceLabel: `parent_${sourceAnchor.stream_id}`,
+        sourceLabel: `parent_${sourceAnchor.lineage_id}`,
         trustTier: 'untrusted_peer',
         anchorOrRef: sourceAnchor.anchor_id,
         bodyText: scopedBody,
@@ -3004,10 +3021,10 @@ export class ThreadPassService {
     let streamId: string;
     let headAnchor: LineageAnchor;
     try {
-      const threadRow = store.getThread(params.threadId);
+      const threadRow = store.getSpace(params.threadId);
       if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
-      streamId = assertSafeIdentifier('stream_id', params.streamId ?? threadRow.main_stream_id);
-      const sRow = store.getStream(streamId);
+      streamId = assertSafeIdentifier('stream_id', params.streamId ?? threadRow.coordinator_lineage_id);
+      const sRow = store.getLineage(streamId);
       if (!sRow || !sRow.head_anchor_id) {
         throw new Error(`Stream ${streamId} has no published head anchor`);
       }
@@ -3062,8 +3079,8 @@ export class ThreadPassService {
     const nowIso = this.engine.clock.wallIso();
     const nextAnchor: LineageAnchor = {
       anchor_id: newId('anc', 8),
-      thread_id: params.threadId,
-      stream_id: streamId,
+      space_id: params.threadId,
+      lineage_id: streamId,
       parents: [headAnchor.anchor_id],
       workspace_manifest: headAnchor.workspace_manifest,
       summary: headAnchor.summary,
@@ -3132,16 +3149,16 @@ export class ThreadPassService {
       schema_version: SCHEMA_VERSION,
       kind: 'control',
       control_id: newId('ctrl', 8),
-      stream_id: streamId,
+      lineage_id: streamId,
       commit_txn_id: 'pending',
       created_at: nowIso,
       payload: { type: 'transcript_locator', locator },
     }));
     const res = this.engine.executeTransaction(params.projectId, {
-      thread_id: params.threadId,
-      affected_streams: [
+      space_id: params.threadId,
+      affected_lineages: [
         {
-          stream_id: streamId,
+          lineage_id: streamId,
           expected_parent_head: headAnchor.anchor_id,
           anchor: nextAnchor,
           events: [],
@@ -3183,7 +3200,7 @@ export class ThreadPassService {
     let mbProofAccepted = false;
     let mbWarning: string | undefined;
     try {
-      const sRow = store.getStream(params.fromStreamId);
+      const sRow = store.getLineage(params.fromStreamId);
       if (!sRow) {
         throw new Error(`Sender stream ${params.fromStreamId} missing`);
       }
@@ -3195,7 +3212,7 @@ export class ThreadPassService {
       if (!sRow.head_anchor_id) {
         throw new Error(`Sender stream ${params.fromStreamId} missing`);
       }
-      if (!store.getStream(params.targetStreamId)) {
+      if (!store.getLineage(params.targetStreamId)) {
         throw new Error(`Target stream ${params.targetStreamId} not found in thread ${params.threadId}`);
       }
       const anc = store.getAnchor(sRow.head_anchor_id);
@@ -3224,7 +3241,7 @@ export class ThreadPassService {
       schema_version: SCHEMA_VERSION,
       kind: 'event',
       event_id: deterministicEventId(params.fromStreamId, `mailbox|${messageId}`),
-      stream_id: params.fromStreamId,
+      lineage_id: params.fromStreamId,
       seq: lastSeq + 1,
       commit_txn_id: 'pending',
       trust_tier: mbTrustTier,
@@ -3241,16 +3258,16 @@ export class ThreadPassService {
       payload: {
         type: 'cross_stream_message',
         message_id: messageId,
-        from_stream_id: params.fromStreamId,
+        from_lineage_id: params.fromStreamId,
         from_anchor_id: headAnchor.anchor_id,
-        target_stream_id: params.targetStreamId,
+        target_lineage_id: params.targetStreamId,
         text: sanitizedText,
       },
     };
     const nextAnchor: LineageAnchor = {
       anchor_id: newId('anc', 8),
-      thread_id: params.threadId,
-      stream_id: params.fromStreamId,
+      space_id: params.threadId,
+      lineage_id: params.fromStreamId,
       parents: [headAnchor.anchor_id],
       workspace_manifest: headAnchor.workspace_manifest,
       summary: `Sent mailbox message ${messageId} to ${params.targetStreamId}`,
@@ -3259,10 +3276,10 @@ export class ThreadPassService {
     };
 
     const res = this.engine.executeTransaction(params.projectId, {
-      thread_id: params.threadId,
-      affected_streams: [
+      space_id: params.threadId,
+      affected_lineages: [
         {
-          stream_id: params.fromStreamId,
+          lineage_id: params.fromStreamId,
           expected_parent_head: headAnchor.anchor_id,
           anchor: nextAnchor,
           events: [ev],
@@ -3301,11 +3318,11 @@ export class ThreadPassService {
       throw new Error(`Invalid maxDepth (${params.maxDepth}): must be an integer >= 0`);
     }
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
-    let threadRow: NonNullable<ReturnType<typeof store.getThread>>;
+    let threadRow: NonNullable<ReturnType<typeof store.getSpace>>;
     let issuerStreamId: string;
     let existingJournal: JournalEventRecord[];
     try {
-      const tr = store.getThread(params.threadId);
+      const tr = store.getSpace(params.threadId);
       if (!tr) throw new Error(`Thread ${params.threadId} not found`);
       threadRow = tr;
       existingJournal = store.listJournalEvents(params.threadId);
@@ -3314,11 +3331,11 @@ export class ThreadPassService {
           `Thread ${params.threadId} has unresolved divergent Coordinator Journal heads; reconcile before issuing grants`,
         );
       }
-      issuerStreamId = params.issuerStreamId ?? tr.main_stream_id;
-      if (!store.getStream(params.granteeStreamId)) {
+      issuerStreamId = params.issuerStreamId ?? tr.coordinator_lineage_id;
+      if (!store.getLineage(params.granteeStreamId)) {
         throw new Error(`Grantee stream ${params.granteeStreamId} not found`);
       }
-      if (issuerStreamId !== tr.main_stream_id && !params.parentGrantId) {
+      if (issuerStreamId !== tr.coordinator_lineage_id && !params.parentGrantId) {
         throw new Error('Non-Main grant issuer must specify --parent-grant');
       }
       if (params.parentGrantId) {
@@ -3340,8 +3357,8 @@ export class ThreadPassService {
     const nowIso = this.engine.clock.wallIso();
     const grantData: GrantIssuedData = {
       grant_id: grantId,
-      issuer_stream_id: issuerStreamId,
-      grantee_stream_id: params.granteeStreamId,
+      issuer_lineage_id: issuerStreamId,
+      grantee_lineage_id: params.granteeStreamId,
       ...(params.parentGrantId ? { parent_grant_id: params.parentGrantId } : {}),
       allowed_actions: params.allowedActions ?? ['fork'],
       workspace_scope: params.workspaceScope ?? ['*'],
@@ -3354,10 +3371,10 @@ export class ThreadPassService {
     const je: JournalEventRecord = {
       schema_version: SCHEMA_VERSION,
       journal_event_id: newId('je', 8),
-      thread_id: params.threadId,
-      main_stream_id: threadRow.main_stream_id,
+      space_id: params.threadId,
+      coordinator_lineage_id: threadRow.coordinator_lineage_id,
       event_type: 'grant_issued',
-      actor_stream_id: issuerStreamId,
+      actor_lineage_id: issuerStreamId,
       causal_predecessors: threadRow.journal_head_id ? [threadRow.journal_head_id] : [],
       commit_txn_id: 'pending',
       coordinator_epoch: threadRow.coordinator_epoch + 1,
@@ -3372,9 +3389,9 @@ export class ThreadPassService {
     }
 
     const res = this.engine.executeTransaction(params.projectId, {
-      thread_id: params.threadId,
+      space_id: params.threadId,
       expected_journal_head: threadRow.journal_head_id,
-      affected_streams: [],
+      affected_lineages: [],
       journal_events: [je],
     });
     return { grant_id: grantId, txn_id: res.txn_id };
@@ -3389,9 +3406,9 @@ export class ThreadPassService {
     assertSafeIdentifier('project_id', params.projectId);
     assertSafeIdentifier('thread_id', params.threadId);
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
-    let threadRow: NonNullable<ReturnType<typeof store.getThread>>;
+    let threadRow: NonNullable<ReturnType<typeof store.getSpace>>;
     try {
-      const tr = store.getThread(params.threadId);
+      const tr = store.getSpace(params.threadId);
       if (!tr) throw new Error(`Thread ${params.threadId} not found`);
       threadRow = tr;
       const existingJournal = store.listJournalEvents(params.threadId);
@@ -3412,39 +3429,55 @@ export class ThreadPassService {
     const je: JournalEventRecord = {
       schema_version: SCHEMA_VERSION,
       journal_event_id: jeId,
-      thread_id: params.threadId,
-      main_stream_id: threadRow.main_stream_id,
+      space_id: params.threadId,
+      coordinator_lineage_id: threadRow.coordinator_lineage_id,
       event_type: 'grant_revoked',
-      actor_stream_id: threadRow.main_stream_id,
+      actor_lineage_id: threadRow.coordinator_lineage_id,
       causal_predecessors: threadRow.journal_head_id ? [threadRow.journal_head_id] : [],
       commit_txn_id: 'pending',
       coordinator_epoch: threadRow.coordinator_epoch + 1,
       created_at: nowIso,
       data: {
         grant_id: params.grantId,
-        revoked_by_stream_id: threadRow.main_stream_id,
+        revoked_by_lineage_id: threadRow.coordinator_lineage_id,
         reason: params.reason ?? 'revoked by coordinator',
       },
     };
     const res = this.engine.executeTransaction(params.projectId, {
-      thread_id: params.threadId,
+      space_id: params.threadId,
       expected_journal_head: threadRow.journal_head_id,
-      affected_streams: [],
+      affected_lineages: [],
       journal_events: [je],
     });
     return { journal_event_id: jeId, txn_id: res.txn_id };
   }
 
-  peekStream(projectId: string, threadId: string, streamId: string): StreamShardLine[] {
-    return this.engine.readCommittedStreamLines(projectId, threadId, streamId);
+  peekStream(projectId: string, threadId: string, streamId: string): LineageShardLine[] {
+    return this.engine.readCommittedLineageLines(projectId, threadId, streamId) as ThreadPassShardLine[];
   }
 
   runFsck(
     projectId: string,
     threadId: string,
     options?: { rebuildSqlite?: boolean; requireTrustedSignature?: boolean },
-  ): FsckReport {
-    return this.engine.runFsck(projectId, threadId, options);
+  ) {
+    const rep = this.engine.runFsck(projectId, threadId, options);
+    return {
+      thread_id: rep.space_id,
+      ok: rep.ok,
+      rebuilt: rep.rebuilt,
+      txn_reports: rep.txn_reports.map((t) => ({
+        txn_id: t.txn_id,
+        status: t.status,
+        ...(t.reason !== undefined ? { reason: t.reason } : {}),
+        missing_local_only_blobs: t.missing_local_only_blobs,
+        affected_streams: t.affected_lineages,
+      })),
+      stream_health: rep.lineage_health,
+      divergent_stream_heads: rep.divergent_lineage_heads,
+      divergent_journal_heads: rep.divergent_journal_heads,
+      journal_conflicts: rep.journal_conflicts,
+    };
   }
 
   pinDeviceKey(
@@ -3455,8 +3488,8 @@ export class ThreadPassService {
   ) {
     return pinTrustedDeviceKey(this.engine.homeDir, {
       device_id: deviceId,
-      project_id: projectId,
-      thread_id: threadId,
+      namespace_id: projectId,
+      space_id: threadId,
       public_key_spki_b64: publicKeySpkiB64,
       status: 'active',
     });

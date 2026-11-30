@@ -1,14 +1,12 @@
 import { canonicalJson, deterministicEventId, newId, sha256Hex } from '../../../core/canonical.js';
 import {
   SCHEMA_VERSION,
-  type ContinuityLevel,
   type EventRecord,
-  type HandoffMode,
-  type HostTranscriptSourceOrigin,
   type InvocationRecord,
   type ProvenanceChain,
   type TrustTier,
 } from '../../../core/types.js';
+import type { ContinuityLevel, HandoffMode, HostTranscriptSourceOrigin, ThreadPassEventRecord } from '../types.js';
 import { hasUnsafeControlChars } from './locate.js';
 
 export interface ParsedTurnMessage {
@@ -968,7 +966,7 @@ export function buildEventsFromAdoptedPackage(params: {
 }): { events: EventRecord[]; invocation: InvocationRecord } {
   const nowIso = params.nowIso ?? new Date().toISOString();
   let seq = params.startSeq ?? 1;
-  const events: EventRecord[] = [];
+  const events: ThreadPassEventRecord[] = [];
   const inputRefs: string[] = [];
   const outputRefs: string[] = [];
 
@@ -978,11 +976,11 @@ export function buildEventsFromAdoptedPackage(params: {
     const t = params.pkg.recent_turns[i];
     const fp = sha256Hex(`${scopePrefix}${params.pkg.source_label}|${i}|${t.role}|${t.text}`);
     const eventId = deterministicEventId(params.streamId, fp);
-    const ev: EventRecord = {
+    const ev: ThreadPassEventRecord = {
       schema_version: SCHEMA_VERSION,
       kind: 'event',
       event_id: eventId,
-      stream_id: params.streamId,
+      lineage_id: params.streamId,
       seq: seq++,
       commit_txn_id: params.txnId,
       trust_tier: params.trustTier,
@@ -1048,7 +1046,7 @@ export function buildEventsFromAdoptedPackage(params: {
       schema_version: SCHEMA_VERSION,
       kind: 'event',
       event_id: stateEventId,
-      stream_id: params.streamId,
+      lineage_id: params.streamId,
       seq: seq++,
       commit_txn_id: params.txnId,
       trust_tier: params.trustTier,
@@ -1074,7 +1072,7 @@ export function buildEventsFromAdoptedPackage(params: {
       schema_version: SCHEMA_VERSION,
       kind: 'event',
       event_id: errEventId,
-      stream_id: params.streamId,
+      lineage_id: params.streamId,
       seq: seq++,
       commit_txn_id: params.txnId,
       trust_tier: params.trustTier,
@@ -1098,7 +1096,7 @@ export function buildEventsFromAdoptedPackage(params: {
     schema_version: SCHEMA_VERSION,
     kind: 'invocation',
     invocation_id: newId('inv', 8),
-    stream_id: params.streamId,
+    lineage_id: params.streamId,
     commit_txn_id: params.txnId,
     invocation_env_ref: `env_hash_${sha256Hex(params.pkg.source_label).slice(0, 12)}`,
     input_refs: inputRefs,

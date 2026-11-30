@@ -1,3 +1,4 @@
+import type { ThreadPassEventRecord } from '../src/apps/threadpass/types.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -89,13 +90,13 @@ test('Crash after fs.link(.finalized.json) before SQLite COMMIT rolls forward de
     const svc = new ThreadPassService({ homeDir: home });
     const init = svc.initThread({ projectId: 'proj_c1', threadId: 'thr_c1' });
     const store = svc.engine.openStore('proj_c1', 'thr_c1');
-    const headBefore = store.getStream(init.main_stream_id)!.head_anchor_id!;
+    const headBefore = store.getLineage(init.main_stream_id)!.head_anchor_id!;
     store.close();
 
     const newAnc = {
       anchor_id: 'anc_crash_fwd',
-      thread_id: 'thr_c1',
-      stream_id: init.main_stream_id,
+      space_id: 'thr_c1',
+      lineage_id: init.main_stream_id,
       parents: [headBefore],
       workspace_manifest: {
         schema_version: SCHEMA_VERSION,
@@ -118,10 +119,10 @@ test('Crash after fs.link(.finalized.json) before SQLite COMMIT rolls forward de
         svc.engine.executeTransaction(
           'proj_c1',
           {
-            thread_id: 'thr_c1',
-            affected_streams: [
+            space_id: 'thr_c1',
+            affected_lineages: [
               {
-                stream_id: init.main_stream_id,
+                lineage_id: init.main_stream_id,
                 expected_parent_head: headBefore,
                 anchor: newAnc,
                 events: [
@@ -129,7 +130,7 @@ test('Crash after fs.link(.finalized.json) before SQLite COMMIT rolls forward de
                     schema_version: SCHEMA_VERSION,
                     kind: 'event',
                     event_id: 'evt_crash_1',
-                    stream_id: init.main_stream_id,
+                    lineage_id: init.main_stream_id,
                     seq: 2,
                     commit_txn_id: 'pending',
                     trust_tier: 'human_authority',
@@ -140,7 +141,7 @@ test('Crash after fs.link(.finalized.json) before SQLite COMMIT rolls forward de
                       adapter_version: '0.1.0',
                     },
                     created_at: new Date().toISOString(),
-                    payload: { type: 'human_message', text: 'Crash test message' },
+                    payload: { type: 'human_message', text: 'Crash test message' } as ThreadPassEventRecord['payload'],
                   },
                 ],
               },
@@ -157,7 +158,7 @@ test('Crash after fs.link(.finalized.json) before SQLite COMMIT rolls forward de
 
     // SQLite still points to old head before recovery
     const storeMid = svc.engine.openStore('proj_c1', 'thr_c1');
-    assert.equal(storeMid.getStream(init.main_stream_id)!.head_anchor_id, headBefore);
+    assert.equal(storeMid.getLineage(init.main_stream_id)!.head_anchor_id, headBefore);
     storeMid.close();
 
     // Recovery sees `.finalized.json` already persisted (Certificate-as-Commit) and rolls forward
@@ -165,7 +166,7 @@ test('Crash after fs.link(.finalized.json) before SQLite COMMIT rolls forward de
     assert.equal(rec.rolledForward.length, 1);
 
     const storeAfter = svc.engine.openStore('proj_c1', 'thr_c1');
-    assert.equal(storeAfter.getStream(init.main_stream_id)!.head_anchor_id, 'anc_crash_fwd');
+    assert.equal(storeAfter.getLineage(init.main_stream_id)!.head_anchor_id, 'anc_crash_fwd');
     storeAfter.close();
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
@@ -181,17 +182,17 @@ test('Stale paused process waking after recovery bumps fencing_epoch is blocked 
     const init = svc.initThread({ projectId: 'proj_f1', threadId: 'thr_f1' });
 
     const store = engine.openStore('proj_f1', 'thr_f1');
-    const headBefore = store.getStream(init.main_stream_id)!.head_anchor_id!;
+    const headBefore = store.getLineage(init.main_stream_id)!.head_anchor_id!;
     const spec = {
-      thread_id: 'thr_f1',
-      affected_streams: [
+      space_id: 'thr_f1',
+      affected_lineages: [
         {
-          stream_id: init.main_stream_id,
+          lineage_id: init.main_stream_id,
           expected_parent_head: headBefore,
           anchor: {
             anchor_id: 'anc_stale_attempt',
-            thread_id: 'thr_f1',
-            stream_id: init.main_stream_id,
+            space_id: 'thr_f1',
+            lineage_id: init.main_stream_id,
             parents: [headBefore],
             workspace_manifest: {
               schema_version: SCHEMA_VERSION,
@@ -241,18 +242,18 @@ test('Lease handles boot_epoch reboot cleanup and suspend unknown arbitration vi
     const svc = new ThreadPassService({ homeDir: home, clock });
     const init = svc.initThread({ projectId: 'proj_l1', threadId: 'thr_l1' });
     const store = engine.openStore('proj_l1', 'thr_l1');
-    const head = store.getStream(init.main_stream_id)!.head_anchor_id!;
+    const head = store.getLineage(init.main_stream_id)!.head_anchor_id!;
 
     const ctx1 = engine.reserveTransaction(store, 'proj_l1', {
-      thread_id: 'thr_l1',
-      affected_streams: [
+      space_id: 'thr_l1',
+      affected_lineages: [
         {
-          stream_id: init.main_stream_id,
+          lineage_id: init.main_stream_id,
           expected_parent_head: head,
           anchor: {
             anchor_id: 'anc_prep_1',
-            thread_id: 'thr_l1',
-            stream_id: init.main_stream_id,
+            space_id: 'thr_l1',
+            lineage_id: init.main_stream_id,
             parents: [head],
             workspace_manifest: {
               schema_version: SCHEMA_VERSION,
@@ -312,7 +313,7 @@ test('fsck rebuilds deleted SQLite, quarantines untrusted/incomplete/broken clos
     const init = svc.initThread({ projectId: 'proj_k1', threadId: 'thr_k1' });
 
     const store = svc.engine.openStore('proj_k1', 'thr_k1');
-    const head1 = store.getStream(init.main_stream_id)!.head_anchor_id!;
+    const head1 = store.getLineage(init.main_stream_id)!.head_anchor_id!;
     store.close();
 
     // Commit a transaction referencing a `local_only` blob
@@ -320,15 +321,15 @@ test('fsck rebuilds deleted SQLite, quarantines untrusted/incomplete/broken clos
     const localBlobSha = sha256Hex(localBlobBytes);
     const anc2Id = 'anc_step2';
     const tx2 = svc.engine.executeTransaction('proj_k1', {
-      thread_id: 'thr_k1',
-      affected_streams: [
+      space_id: 'thr_k1',
+      affected_lineages: [
         {
-          stream_id: init.main_stream_id,
+          lineage_id: init.main_stream_id,
           expected_parent_head: head1,
           anchor: {
             anchor_id: anc2Id,
-            thread_id: 'thr_k1',
-            stream_id: init.main_stream_id,
+            space_id: 'thr_k1',
+            lineage_id: init.main_stream_id,
             parents: [head1],
             workspace_manifest: {
               schema_version: SCHEMA_VERSION,
@@ -380,9 +381,9 @@ test('fsck rebuilds deleted SQLite, quarantines untrusted/incomplete/broken clos
     const rogueManifestUnsigned: Omit<TransactionManifest, 'manifest_hash'> = {
       schema_version: SCHEMA_VERSION,
       txn_id: 'txn_rogue',
-      project_id: 'proj_k1',
-      thread_id: 'thr_k1',
-      affected_streams: ['strm_rogue'],
+      namespace_id: 'proj_k1',
+      space_id: 'thr_k1',
+      affected_lineages: ['strm_rogue'],
       expected_parent_heads: { strm_rogue: null },
       expected_journal_head: null,
       shards: [],
@@ -397,8 +398,8 @@ test('fsck rebuilds deleted SQLite, quarantines untrusted/incomplete/broken clos
     };
     const rogueIntent = signCommitIntentProof(rogueId, {
       txn_id: 'txn_rogue',
-      project_id: 'proj_k1',
-      thread_id: 'thr_k1',
+      namespace_id: 'proj_k1',
+      space_id: 'thr_k1',
       manifest_hash: rogueManifest.manifest_hash,
       expected_parent_heads: { strm_rogue: null },
       expected_journal_head: null,
@@ -476,7 +477,7 @@ test('recoverPendingTransactions fails-closed on tampered .finalized.json before
     const svc = new ThreadPassService({ homeDir: home });
     const init = svc.initThread({ projectId: 'proj_tc1', threadId: 'thr_tc1' });
     const store = svc.engine.openStore('proj_tc1', 'thr_tc1');
-    const headBefore = store.getStream(init.main_stream_id)!.head_anchor_id!;
+    const headBefore = store.getLineage(init.main_stream_id)!.head_anchor_id!;
     store.close();
 
     assert.throws(
@@ -484,15 +485,15 @@ test('recoverPendingTransactions fails-closed on tampered .finalized.json before
         svc.engine.executeTransaction(
           'proj_tc1',
           {
-            thread_id: 'thr_tc1',
-            affected_streams: [
+            space_id: 'thr_tc1',
+            affected_lineages: [
               {
-                stream_id: init.main_stream_id,
+                lineage_id: init.main_stream_id,
                 expected_parent_head: headBefore,
                 anchor: {
                   anchor_id: 'anc_tamper_test',
-                  thread_id: 'thr_tc1',
-                  stream_id: init.main_stream_id,
+                  space_id: 'thr_tc1',
+                  lineage_id: init.main_stream_id,
                   parents: [headBefore],
                   workspace_manifest: {
                     schema_version: SCHEMA_VERSION,
@@ -537,7 +538,7 @@ test('recoverPendingTransactions fails-closed on tampered .finalized.json before
       /Fail-closed recovery abort/,
     );
     const storeAfter = svc.engine.openStore('proj_tc1', 'thr_tc1');
-    assert.equal(storeAfter.getStream(init.main_stream_id)!.head_anchor_id, headBefore);
+    assert.equal(storeAfter.getLineage(init.main_stream_id)!.head_anchor_id, headBefore);
     storeAfter.close();
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
@@ -597,7 +598,7 @@ test('runFsck detects offline divergent heads on same stream_id without silent w
     );
 
     const rebuiltStore = svcA.engine.openStore('proj_div', 'thr_div');
-    const strm = rebuiltStore.getStream('strm_main')!;
+    const strm = rebuiltStore.getLineage('strm_main')!;
     assert.equal(strm.health, 'divergent_heads');
     assert.equal(strm.head_anchor_id, null);
     assert.ok(rebuiltStore.getAnchor(repA.anchor_id));
@@ -686,9 +687,9 @@ test('host_bindings survive fsck --rebuild and Profile Conformance ports work', 
 
     // Profile Conformance: StoragePort / CoordinationPort / SyncTransportPort
     const ports = svc.engine.createCorePorts('proj_hb', 'thr_hb1');
-    const headId = ports.getStreamHead(init.main_stream_id);
+    const headId = ports.getLineageHead(init.main_stream_id);
     assert.ok(headId);
-    assert.equal(ports.getAnchor(headId!)?.stream_id, init.main_stream_id);
+    assert.equal(ports.getAnchor(headId!)?.lineage_id, init.main_stream_id);
     assert.ok(ports.getJournalHead('thr_hb1'));
     assert.ok(ports.listJournalEvents('thr_hb1').length >= 2);
     const syncPkg = ports.collectSyncableWhitelist('thr_hb1');
@@ -707,18 +708,18 @@ test('reserveTransaction refuses to steal an unknown lease of a live owner and c
     const svc = new ThreadPassService({ homeDir: home, clock });
     const init = svc.initThread({ projectId: 'proj_ls', threadId: 'thr_ls' });
     const store = engine.openExistingStore('proj_ls', 'thr_ls');
-    const head = store.getStream(init.main_stream_id)!.head_anchor_id!;
+    const head = store.getLineage(init.main_stream_id)!.head_anchor_id!;
 
     const makeSpec = (anchorId: string) => ({
-      thread_id: 'thr_ls',
-      affected_streams: [
+      space_id: 'thr_ls',
+      affected_lineages: [
         {
-          stream_id: init.main_stream_id,
+          lineage_id: init.main_stream_id,
           expected_parent_head: head,
           anchor: {
             anchor_id: anchorId,
-            thread_id: 'thr_ls',
-            stream_id: init.main_stream_id,
+            space_id: 'thr_ls',
+            lineage_id: init.main_stream_id,
             parents: [head],
             workspace_manifest: {
               schema_version: SCHEMA_VERSION,
@@ -829,7 +830,7 @@ test('runFsck detects offline Coordinator Journal divergence across synced devic
 
     const stAfter = svcA.engine.openExistingStore('proj_jd', 'thr_jd');
     try {
-      assert.equal(stAfter.getThread('thr_jd')?.journal_head_id, null);
+      assert.equal(stAfter.getSpace('thr_jd')?.journal_head_id, null);
     } finally {
       stAfter.close();
     }
@@ -895,7 +896,7 @@ test('readCommittedStreamLines follows causal anchor.parents order even under ba
       .filter((l) => l.kind === 'event');
     assert.equal(events.length, 2);
     assert.ok(events[1].kind === 'event' && events[1].payload.type === 'assistant_part');
-    assert.equal(events[1].payload.text, 'second event with skewed earlier clock');
+    assert.equal((events[1].payload as { text?: string }).text, 'second event with skewed earlier clock');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -1034,11 +1035,11 @@ test('commitIntentTransaction atomically blocks duplicate confirmation_proof non
       const nowIso = new Date().toISOString();
       const evId = deterministicEventId(streamId, sha256Hex(`${streamId}|${text}`));
       const ancId = newId('anc', 8);
-      const ev: EventRecord = {
+      const ev: ThreadPassEventRecord = {
         schema_version: SCHEMA_VERSION,
         kind: 'event',
         event_id: evId,
-        stream_id: streamId,
+        lineage_id: streamId,
         seq: 1,
         commit_txn_id: 'pending',
         trust_tier: 'human_authority',
@@ -1054,8 +1055,8 @@ test('commitIntentTransaction atomically blocks duplicate confirmation_proof non
       };
       const anchor: LineageAnchor = {
         anchor_id: ancId,
-        thread_id: 'thr_nonce',
-        stream_id: streamId,
+        space_id: 'thr_nonce',
+        lineage_id: streamId,
         parents: [],
         workspace_manifest: captureWorkspaceManifest(),
         summary: text,
@@ -1063,10 +1064,10 @@ test('commitIntentTransaction atomically blocks duplicate confirmation_proof non
         created_at: nowIso,
       };
       return svc.engine.executeTransaction('proj_nonce', {
-        thread_id: 'thr_nonce',
-        affected_streams: [
+        space_id: 'thr_nonce',
+        affected_lineages: [
           {
-            stream_id: streamId,
+            lineage_id: streamId,
             expected_parent_head: null,
             anchor,
             events: [ev],
@@ -1268,8 +1269,8 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
       const anchorId = newId('anc', 8);
       const anchor: LineageAnchor = {
         anchor_id: anchorId,
-        thread_id: 'thr_mb',
-        stream_id: streamId,
+        space_id: 'thr_mb',
+        lineage_id: streamId,
         parents: [parentAnchorId],
         workspace_manifest: ws,
         summary: `Synthetic ${txnId}`,
@@ -1280,7 +1281,7 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
         schema_version: SCHEMA_VERSION,
         kind: 'control',
         control_id: newId('ctrl', 8),
-        stream_id: streamId,
+        lineage_id: streamId,
         commit_txn_id: txnId,
         created_at: nowIso,
         payload: { type: 'anchor', anchor },
@@ -1300,12 +1301,12 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
       const unsignedManifest: Omit<TransactionManifest, 'manifest_hash'> = {
         schema_version: SCHEMA_VERSION,
         txn_id: txnId,
-        project_id: 'proj_mb',
-        thread_id: 'thr_mb',
-        affected_streams: [streamId],
+        namespace_id: 'proj_mb',
+        space_id: 'thr_mb',
+        affected_lineages: [streamId],
         expected_parent_heads: { [streamId]: parentAnchorId },
         expected_journal_head: null,
-        shards: [{ relative_path: shardRel, sha256: shardSha, stream_id: streamId, seq }],
+        shards: [{ relative_path: shardRel, sha256: shardSha, lineage_id: streamId, seq }],
         blobs: [],
         input_dependency_refs: [],
         provenance_refs: [],
@@ -1316,8 +1317,8 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
       fs.writeFileSync(path.join(layout.txnsCommittedDir, `${txnId}.manifest.json`), JSON.stringify(fullManifest));
       const intentProof = signCommitIntentProof(identity, {
         txn_id: txnId,
-        project_id: 'proj_mb',
-        thread_id: 'thr_mb',
+        namespace_id: 'proj_mb',
+        space_id: 'thr_mb',
         manifest_hash: manifestHash,
         expected_parent_heads: { [streamId]: parentAnchorId },
         expected_journal_head: null,
@@ -1349,7 +1350,7 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
         schema_version: SCHEMA_VERSION,
         kind: 'control',
         control_id: 'ctrl_offer_1',
-        stream_id: init.main_stream_id,
+        lineage_id: init.main_stream_id,
         commit_txn_id: 'txn_aaa_offer',
         created_at: nowIso,
         payload: {
@@ -1357,7 +1358,7 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
           receipt: {
             receipt_type: 'offered',
             batch_id: batchId,
-            target_stream_id: init.main_stream_id,
+            target_lineage_id: init.main_stream_id,
             target_base_anchor_id: mainHead,
             message_ids: [msgId],
             lease_until_mono_ns: '999999999999999',
@@ -1371,7 +1372,7 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
         schema_version: SCHEMA_VERSION,
         kind: 'control',
         control_id: 'ctrl_ack_1',
-        stream_id: init.main_stream_id,
+        lineage_id: init.main_stream_id,
         commit_txn_id: 'txn_bbb_ack',
         created_at: nowIso,
         payload: {
@@ -1379,7 +1380,7 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
           receipt: {
             receipt_type: 'committed_receipt',
             batch_id: batchId,
-            target_stream_id: init.main_stream_id,
+            target_lineage_id: init.main_stream_id,
             target_base_anchor_id: offerAnchor,
             message_ids: [msgId],
             recorded_at: nowIso,
@@ -1392,7 +1393,7 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
         schema_version: SCHEMA_VERSION,
         kind: 'event',
         event_id: deterministicEventId('strm_sender', msgId),
-        stream_id: 'strm_sender',
+        lineage_id: 'strm_sender',
         seq: 5,
         commit_txn_id: 'txn_zzz_send',
         trust_tier: 'human_authority',
@@ -1406,9 +1407,9 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
         payload: {
           type: 'cross_stream_message',
           message_id: msgId,
-          from_stream_id: 'strm_sender',
+          from_lineage_id: 'strm_sender',
           from_anchor_id: senderHead,
-          target_stream_id: init.main_stream_id,
+          target_lineage_id: init.main_stream_id,
           text: 'Must stay committed_receipt after rebuild',
         },
       },
@@ -1465,11 +1466,11 @@ test('GPT P2-B fix: confirmation_proof nonce is globally single-use across threa
     const makeDirectTxn = (projId: string, thrId: string, streamId: string) => {
       const nowIso = new Date().toISOString();
       const evId = deterministicEventId(streamId, sha256Hex(`${projId}|${thrId}|${streamId}|${text}`));
-      const ev: EventRecord = {
+      const ev: ThreadPassEventRecord = {
         schema_version: SCHEMA_VERSION,
         kind: 'event',
         event_id: evId,
-        stream_id: streamId,
+        lineage_id: streamId,
         seq: 1,
         commit_txn_id: 'pending',
         trust_tier: 'human_authority',
@@ -1485,8 +1486,8 @@ test('GPT P2-B fix: confirmation_proof nonce is globally single-use across threa
       };
       const anchor: LineageAnchor = {
         anchor_id: newId('anc', 8),
-        thread_id: thrId,
-        stream_id: streamId,
+        space_id: thrId,
+        lineage_id: streamId,
         parents: [],
         workspace_manifest: captureWorkspaceManifest(),
         summary: text,
@@ -1494,10 +1495,10 @@ test('GPT P2-B fix: confirmation_proof nonce is globally single-use across threa
         created_at: nowIso,
       };
       return svc.engine.executeTransaction(projId, {
-        thread_id: thrId,
-        affected_streams: [
+        space_id: thrId,
+        affected_lineages: [
           {
-            stream_id: streamId,
+            lineage_id: streamId,
             expected_parent_head: null,
             anchor,
             events: [ev],

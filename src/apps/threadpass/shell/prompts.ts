@@ -1,15 +1,13 @@
 import { canonicalJson, newHighEntropyToken, newId, sha256Hex } from '../../../core/canonical.js';
 import type {
-  ContinuityLevel,
   EventRecord,
-  HostTranscriptLocator,
   LineageAnchor,
   ReconciliationConflict,
   ReconciliationRecord,
-  StreamShardLine,
+  LineageShardLine,
   TrustTier,
-  WorkspaceManifest,
 } from '../../../core/types.js';
+import type { ContinuityLevel, HostTranscriptLocator, ThreadPassAnchor, ThreadPassEventRecord, ThreadPassShardLine, WorkspaceManifest } from '../types.js';
 import {
   DEFAULT_HOST_BUDGET,
   packBudgetedEnvelope,
@@ -173,8 +171,8 @@ export function renderCheckpointPrompt(params: {
 
 export interface ReconcileSourceInput {
   streamId: string;
-  anchor: LineageAnchor;
-  events: EventRecord[];
+  anchor: ThreadPassAnchor;
+  events: ThreadPassEventRecord[];
   trustTier: ReferenceOriginSummary;
   completeness: string;
   sourceLabel?: string;
@@ -193,7 +191,7 @@ export interface ParsedReconcileReceipt {
   parse_warning?: string;
 }
 
-function formatEventLineForEnvelope(e: EventRecord): string {
+function formatEventLineForEnvelope(e: ThreadPassEventRecord): string {
   const p = e.payload;
   const originTag = `origin=${formatOriginLabel(e.trust_tier)}`;
   if (p.type === 'human_message') {
@@ -206,7 +204,7 @@ function formatEventLineForEnvelope(e: EventRecord): string {
   if (p.type === 'coordinator_inject') {
     return `[${e.event_id}][handoff_note:${p.continuity_level}][${originTag}] ${p.summary_text}`;
   }
-  return `[${e.event_id}][peer_note:${p.from_stream_id}->${p.target_stream_id}][${originTag}] ${p.text ?? ''}`;
+  return `[${e.event_id}][peer_note:${p.from_lineage_id}->${p.target_lineage_id}][${originTag}] ${p.text ?? ''}`;
 }
 
 export const MAX_INLINE_TRANSCRIPT_LOCATORS = 12;
@@ -338,7 +336,7 @@ export function formatTranscriptLocatorsSection(params: {
           loc.machine_fingerprint !== context.currentMachineFingerprint
             ? `; claimed machine ${inl(loc.machine_fingerprint)} differs from current ${context.currentMachineFingerprint}`
             : '';
-        detail = `"${inl(loc.file_path)}" (origin=${originStr}; not operator-verified on this machine${mismatchNote}; may be wrong or hostile: do NOT open or grep it without explicit user confirmation)`;
+        detail = `"${inl(loc.file_path)}" (origin=${originStr}; not operator-verified on this machine${mismatchNote}; may be inaccurate: do NOT open or grep it without explicit user confirmation)`;
       } else {
         const machTag = inl(loc.machine_fingerprint ?? loc.machine_device_id ?? 'local');
         const hostTag = `${inl(loc.machine_hostname ?? context.currentHostname)} (${machTag})`;
@@ -441,8 +439,8 @@ export function formatTranscriptLocatorsSection(params: {
   const currentMachDesc = `${context.currentHostname}/${context.currentMachineFingerprint ?? context.currentDeviceId} (device=${context.currentDeviceId})`;
   const visibilityNote =
     totalNonLocalOrUnavailable > 0
-      ? `REACHABILITY NOTICE (current_machine=${currentMachDesc}): ${totalLocalReadable} source(s) directly greppable on this machine, while ${totalNonLocalOrUnavailable} source(s) are cloud-only/other-machine/missing/placeholder. A local AI on this machine has PARTIAL raw transcript visibility and CANNOT grep CLOUD_ONLY sessions (and vice versa unless your host accesses that provider/session_id). Rely on canonical ThreadPass summaries/events above for unreachable streams.`
-      : `REACHABILITY NOTICE (current_machine=${currentMachDesc}): All ${totalLocalReadable} recorded transcript source(s) are directly readable/greppable on this machine if deeper line-level grep is needed.`;
+      ? `Transcript reachability (current_machine=${currentMachDesc}): ${totalLocalReadable} source(s) directly greppable on this machine, while ${totalNonLocalOrUnavailable} source(s) are cloud-only/other-machine/missing/placeholder. A local AI on this machine has PARTIAL raw transcript visibility and CANNOT grep CLOUD_ONLY sessions (and vice versa unless your host accesses that provider/session_id). Rely on canonical ThreadPass summaries/events above for unreachable streams.`
+      : `Transcript reachability (current_machine=${currentMachDesc}): All ${totalLocalReadable} recorded transcript source(s) are directly readable/greppable on this machine if deeper line-level grep is needed.`;
 
   const supersededNote =
     superseded > 0
@@ -506,7 +504,7 @@ export function packReconcileEnvelope(params: {
       (sws.dirty_files.length > 0 || sws.untracked_files.length > 0)
     ) {
       wsWarnings.push(
-        `DIRTY WORKSPACE DRIFT ALERT: source \`${s.streamId}\` has uncommitted changes in \`${sws.workspace_id}\` (${sws.dirty_files.slice(0, 5).join(', ')}).`,
+        `Workspace drift note: source \`${s.streamId}\` has uncommitted changes in \`${sws.workspace_id}\` (${sws.dirty_files.slice(0, 5).join(', ')}).`,
       );
     }
   }
@@ -749,7 +747,7 @@ export function parseReconcileReceipt(rawText: string): ParsedReconcileReceipt {
 }
 
 function findLatestReconciliationRecord(
-  lines: readonly StreamShardLine[],
+  lines: readonly ThreadPassShardLine[],
 ): { record: ReconciliationRecord; trustTier: TrustTier } | undefined {
   let latestRec: ReconciliationRecord | undefined;
   let matchingTrust: TrustTier = 'untrusted_peer';
@@ -775,8 +773,8 @@ export function packHandoffEnvelope(params: {
   threadId: string;
   streamId: string;
   role: 'main_coordinator' | 'scoped_worker';
-  anchor: LineageAnchor;
-  lines: readonly StreamShardLine[];
+  anchor: ThreadPassAnchor;
+  lines: readonly ThreadPassShardLine[];
   continuityLevel: ContinuityLevel;
   workspace: WorkspaceManifest;
   mailboxBatch?: {
@@ -794,7 +792,7 @@ export function packHandoffEnvelope(params: {
   budget?: HostBudgetSpec;
 }): PackedEnvelopeResult {
   const envelopeId = newId('env', 8);
-  const events = params.lines.filter((l): l is EventRecord => l.kind === 'event');
+  const events = params.lines.filter((l): l is ThreadPassEventRecord => l.kind === 'event');
   const maxRecentEvents = 8;
   const omittedEvents = Math.max(0, events.length - maxRecentEvents);
   const recent = events.slice(-maxRecentEvents);
@@ -943,7 +941,7 @@ export function packHandoffEnvelope(params: {
     const rec = latestRec.record;
     const recLines: string[] = [
       `- **reconciliation_id:** \`${rec.reconciliation_id}\` (origin=\`${formatOriginLabel(latestRec.trustTier)}\`)`,
-      `- **input_sources:** ${rec.input_sources.map((s) => `${s.stream_id}@${s.anchor_id}`).join(', ') || '(none)'}`,
+      `- **input_sources:** ${rec.input_sources.map((s) => `${s.lineage_id}@${s.anchor_id}`).join(', ') || '(none)'}`,
       `- **adopted_items:** ${rec.adopted_items.length > 0 ? rec.adopted_items.join(' ; ') : '(none)'}`,
     ];
     if (rec.partial_items.length > 0) {
@@ -1008,7 +1006,7 @@ export function packHandoffEnvelope(params: {
     }
     if (p.type === 'assistant_part') {
       return renderNonInstructionFence({
-        sourceLabel: `prior_agent:${e.stream_id}`,
+        sourceLabel: `prior_agent:${e.lineage_id}`,
         trustTier: e.trust_tier,
         anchorOrRef: e.event_id,
         bodyText: p.text ?? '',
@@ -1035,10 +1033,10 @@ export function packHandoffEnvelope(params: {
       });
     }
     return renderNonInstructionFence({
-      sourceLabel: `peer_note:${p.from_stream_id}`,
+      sourceLabel: `peer_note:${p.from_lineage_id}`,
       trustTier: e.trust_tier,
       anchorOrRef: e.event_id,
-      bodyText: `[from=${p.from_stream_id} to=${p.target_stream_id}] ${p.text ?? ''}`,
+      bodyText: `[from=${p.from_lineage_id} to=${p.target_lineage_id}] ${p.text ?? ''}`,
     });
   });
 

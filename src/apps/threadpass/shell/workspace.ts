@@ -2,7 +2,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sha256Hex } from '../../../core/canonical.js';
-import { SCHEMA_VERSION, type WorkspaceManifest } from '../../../core/types.js';
+import { SCHEMA_VERSION } from '../../../core/types.js';
+import type { WorkspaceManifest } from '../types.js';
 import { redactRemoteUrlCredentials } from '../../../profile/local-offline/redaction.js';
 
 /**
@@ -144,4 +145,17 @@ function safeGit(cwd: string, args: string[]): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+export function sanitizeWorkspaceManifest(ws: WorkspaceManifest, scrub: (s: string) => string): WorkspaceManifest {
+  const opt = (s: string | undefined) => (s ? scrub(s) : undefined);
+  return {
+    ...ws,
+    root_hint: opt(ws.root_hint),
+    remote_url: ws.remote_url ? scrub(redactRemoteUrlCredentials(ws.remote_url)) : undefined,
+    branch: opt(ws.branch),
+    dirty_files: ws.dirty_files.map(scrub),
+    untracked_files: ws.untracked_files.map(scrub),
+    blind_spots: ws.blind_spots.map(scrub),
+  };
 }

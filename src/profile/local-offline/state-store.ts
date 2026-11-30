@@ -6,13 +6,11 @@ import type { ClockPort } from '../../core/ports.js';
 import type {
   ConfirmationProof,
   FsckTxnStatus,
-  HostTranscriptLocator,
-  HostWindowMigrationRecord,
   JournalEventRecord,
   LeaseInfo,
   LeaseState,
   LineageAnchor,
-  StreamProjectionHealth,
+  LineageProjectionHealth,
 } from '../../core/types.js';
 
 export class SystemClock implements ClockPort {
@@ -56,19 +54,19 @@ export class SystemClock implements ClockPort {
   }
 }
 
-export interface StreamRow {
-  stream_id: string;
-  thread_id: string;
+export interface LineageRow {
+  lineage_id: string;
+  space_id: string;
   head_anchor_id: string | null;
   last_seq: number;
-  health: StreamProjectionHealth;
-  is_main: number;
+  health: LineageProjectionHealth;
+  is_coordinator: number;
   created_at: string;
 }
 
 export interface TxnLogRow {
   txn_id: string;
-  thread_id: string;
+  space_id: string;
   state: 'preparing' | 'committed_pending_publish' | 'published' | 'aborted';
   owner_token: string;
   fencing_epoch: number;
@@ -78,7 +76,7 @@ export interface TxnLogRow {
   lease_state: LeaseState;
   pid: number;
   manifest_hash: string | null;
-  affected_streams_json: string;
+  affected_lineages_json: string;
   expected_parent_heads_json: string;
   expected_journal_head: string | null;
   created_at: string;
@@ -91,30 +89,30 @@ const STATE_SCHEMA_DDL = `
         value TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS threads (
-        thread_id TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL,
-        main_stream_id TEXT NOT NULL,
+      CREATE TABLE IF NOT EXISTS spaces (
+        space_id TEXT PRIMARY KEY,
+        namespace_id TEXT NOT NULL,
+        coordinator_lineage_id TEXT NOT NULL,
         coordinator_epoch INTEGER NOT NULL DEFAULT 1,
         journal_head_id TEXT,
         journal_last_seq INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS streams (
-        stream_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
+      CREATE TABLE IF NOT EXISTS lineages (
+        lineage_id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL,
         head_anchor_id TEXT,
         last_seq INTEGER NOT NULL DEFAULT 0,
         health TEXT NOT NULL DEFAULT 'complete',
-        is_main INTEGER NOT NULL DEFAULT 0,
+        is_coordinator INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS anchors (
         anchor_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        stream_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        lineage_id TEXT NOT NULL,
         commit_txn_id TEXT NOT NULL,
         parents_json TEXT NOT NULL,
         anchor_json TEXT NOT NULL,
@@ -129,7 +127,7 @@ const STATE_SCHEMA_DDL = `
 
       CREATE TABLE IF NOT EXISTS txn_log (
         txn_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
         state TEXT NOT NULL,
         owner_token TEXT NOT NULL,
         fencing_epoch INTEGER NOT NULL,
@@ -139,15 +137,15 @@ const STATE_SCHEMA_DDL = `
         lease_state TEXT NOT NULL DEFAULT 'active',
         pid INTEGER NOT NULL,
         manifest_hash TEXT,
-        affected_streams_json TEXT NOT NULL,
+        affected_lineages_json TEXT NOT NULL,
         expected_parent_heads_json TEXT NOT NULL,
         expected_journal_head TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS stream_leases (
-        stream_id TEXT PRIMARY KEY,
+      CREATE TABLE IF NOT EXISTS lineage_leases (
+        lineage_id TEXT PRIMARY KEY,
         txn_id TEXT NOT NULL,
         owner_token TEXT NOT NULL,
         fencing_epoch INTEGER NOT NULL,
@@ -160,10 +158,10 @@ const STATE_SCHEMA_DDL = `
 
       CREATE TABLE IF NOT EXISTS journal_events_proj (
         journal_event_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        main_stream_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        coordinator_lineage_id TEXT NOT NULL,
         event_type TEXT NOT NULL,
-        actor_stream_id TEXT NOT NULL,
+        actor_lineage_id TEXT NOT NULL,
         commit_txn_id TEXT NOT NULL,
         coordinator_epoch INTEGER NOT NULL,
         seq INTEGER NOT NULL,
@@ -173,8 +171,8 @@ const STATE_SCHEMA_DDL = `
 
       CREATE TABLE IF NOT EXISTS mailbox_proj (
         message_id TEXT PRIMARY KEY,
-        from_stream_id TEXT NOT NULL,
-        target_stream_id TEXT NOT NULL,
+        from_lineage_id TEXT NOT NULL,
+        target_lineage_id TEXT NOT NULL,
         status TEXT NOT NULL,
         batch_id TEXT,
         lease_until_mono_ns TEXT,
@@ -201,9 +199,9 @@ const STATE_SCHEMA_DDL = `
 
       CREATE TABLE IF NOT EXISTS event_fingerprints (
         event_id TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        stream_id TEXT NOT NULL
+        namespace_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        lineage_id TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS fsck_quarantine (
@@ -316,21 +314,21 @@ export class StateStore {
     return next;
   }
 
-  getThread(threadId: string): {
-    thread_id: string;
-    project_id: string;
-    main_stream_id: string;
+  getSpace(spaceId: string): {
+    space_id: string;
+    namespace_id: string;
+    coordinator_lineage_id: string;
     coordinator_epoch: number;
     journal_head_id: string | null;
     journal_last_seq: number;
   } | null {
     const row = this.db
-      .prepare('SELECT * FROM threads WHERE thread_id = ?')
-      .get(threadId) as
+      .prepare('SELECT * FROM spaces WHERE space_id = ?')
+      .get(spaceId) as
       | {
-          thread_id: string;
-          project_id: string;
-          main_stream_id: string;
+          space_id: string;
+          namespace_id: string;
+          coordinator_lineage_id: string;
           coordinator_epoch: number;
           journal_head_id: string | null;
           journal_last_seq: number;
@@ -339,40 +337,40 @@ export class StateStore {
     return row ?? null;
   }
 
-  listThreads(): Array<{
-    thread_id: string;
-    project_id: string;
-    main_stream_id: string;
+  listSpaces(): Array<{
+    space_id: string;
+    namespace_id: string;
+    coordinator_lineage_id: string;
     coordinator_epoch: number;
     journal_head_id: string | null;
     journal_last_seq: number;
   }> {
-    return this.db.prepare('SELECT * FROM threads ORDER BY created_at').all() as Array<{
-      thread_id: string;
-      project_id: string;
-      main_stream_id: string;
+    return this.db.prepare('SELECT * FROM spaces ORDER BY created_at').all() as Array<{
+      space_id: string;
+      namespace_id: string;
+      coordinator_lineage_id: string;
       coordinator_epoch: number;
       journal_head_id: string | null;
       journal_last_seq: number;
     }>;
   }
 
-  getStream(streamId: string): StreamRow | null {
+  getLineage(lineageId: string): LineageRow | null {
     const row = this.db
-      .prepare('SELECT * FROM streams WHERE stream_id = ?')
-      .get(streamId) as StreamRow | undefined;
+      .prepare('SELECT * FROM lineages WHERE lineage_id = ?')
+      .get(lineageId) as LineageRow | undefined;
     return row ?? null;
   }
 
-  listStreams(threadId?: string): StreamRow[] {
-    if (threadId) {
+  listLineages(spaceId?: string): LineageRow[] {
+    if (spaceId) {
       return this.db
-        .prepare('SELECT * FROM streams WHERE thread_id = ? ORDER BY created_at')
-        .all(threadId) as unknown as StreamRow[];
+        .prepare('SELECT * FROM lineages WHERE space_id = ? ORDER BY created_at')
+        .all(spaceId) as unknown as LineageRow[];
     }
     return this.db
-      .prepare('SELECT * FROM streams ORDER BY created_at')
-      .all() as unknown as StreamRow[];
+      .prepare('SELECT * FROM lineages ORDER BY created_at')
+      .all() as unknown as LineageRow[];
   }
 
   getAnchor(anchorId: string): LineageAnchor | null {
@@ -382,11 +380,11 @@ export class StateStore {
     return row ? (JSON.parse(row.anchor_json) as LineageAnchor) : null;
   }
 
-  listAnchors(threadId?: string): LineageAnchor[] {
-    const rows = (threadId
+  listAnchors(spaceId?: string): LineageAnchor[] {
+    const rows = (spaceId
       ? this.db
-          .prepare('SELECT anchor_json FROM anchors WHERE thread_id = ? ORDER BY created_at')
-          .all(threadId)
+          .prepare('SELECT anchor_json FROM anchors WHERE space_id = ? ORDER BY created_at')
+          .all(spaceId)
       : this.db.prepare('SELECT anchor_json FROM anchors ORDER BY created_at').all()) as Array<{
       anchor_json: string;
     }>;
@@ -408,12 +406,12 @@ export class StateStore {
       .all() as unknown as TxnLogRow[];
   }
 
-  listJournalEvents(threadId: string): JournalEventRecord[] {
+  listJournalEvents(spaceId: string): JournalEventRecord[] {
     const rows = this.db
       .prepare(
-        'SELECT event_json FROM journal_events_proj WHERE thread_id = ? ORDER BY seq ASC',
+        'SELECT event_json FROM journal_events_proj WHERE space_id = ? ORDER BY seq ASC',
       )
-      .all(threadId) as Array<{ event_json: string }>;
+      .all(spaceId) as Array<{ event_json: string }>;
     return rows.map((r) => JSON.parse(r.event_json) as JournalEventRecord);
   }
 
@@ -437,27 +435,27 @@ export class StateStore {
 
   lookupEventFingerprints(eventIds: readonly string[]): Array<{
     event_id: string;
-    project_id: string;
-    thread_id: string;
-    stream_id: string;
+    namespace_id: string;
+    space_id: string;
+    lineage_id: string;
   }> {
     if (eventIds.length === 0) return [];
     const results: Array<{
       event_id: string;
-      project_id: string;
-      thread_id: string;
-      stream_id: string;
+      namespace_id: string;
+      space_id: string;
+      lineage_id: string;
     }> = [];
     const stmt = this.db.prepare(
-      'SELECT event_id, project_id, thread_id, stream_id FROM event_fingerprints WHERE event_id = ?',
+      'SELECT event_id, namespace_id, space_id, lineage_id FROM event_fingerprints WHERE event_id = ?',
     );
     for (const id of eventIds) {
       const row = stmt.get(id) as
         | {
             event_id: string;
-            project_id: string;
-            thread_id: string;
-            stream_id: string;
+            namespace_id: string;
+            space_id: string;
+            lineage_id: string;
           }
         | undefined;
       if (row) results.push(row);
@@ -471,7 +469,7 @@ export class StateStore {
         .prepare("UPDATE txn_log SET lease_state = 'unknown', updated_at = ? WHERE txn_id = ?")
         .run(nowIso, txnId);
       this.db
-        .prepare("UPDATE stream_leases SET lease_state = 'unknown' WHERE txn_id = ?")
+        .prepare("UPDATE lineage_leases SET lease_state = 'unknown' WHERE txn_id = ?")
         .run(txnId);
     });
   }
@@ -593,7 +591,7 @@ export class StateStore {
 
 /**
  * Device-wide SQLite nonce ledger (`<homeDir>/confirmation-nonces.sqlite`) enforcing
- * strict single-use ConfirmationProof consumption across ALL projects, threads, and concurrent processes.
+ * strict single-use ConfirmationProof consumption across ALL namespaces, spaces, and concurrent processes.
  */
 export class GlobalConfirmationNonceStore {
   public readonly db: DatabaseSync;
@@ -606,8 +604,8 @@ export class GlobalConfirmationNonceStore {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS global_consumed_confirmation_nonces (
         nonce TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
+        namespace_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
         txn_id TEXT NOT NULL,
         content_sha256 TEXT NOT NULL,
         purpose TEXT NOT NULL,
@@ -631,28 +629,28 @@ export class GlobalConfirmationNonceStore {
   /**
    * Atomically claims every proof nonce in a single `BEGIN IMMEDIATE` transaction.
    * Fails closed (rolling back all claims in this batch) if any nonce was already consumed
-   * by another transaction, thread, or project.
+   * by another transaction, space, or namespace.
    */
   claimStrictBatch(
     proofs: readonly ConfirmationProof[],
-    scope: { projectId: string; threadId: string; txnId: string; consumedAt: string },
+    scope: { namespaceId: string; spaceId: string; txnId: string; consumedAt: string },
   ): { ok: true } | { ok: false; conflictingNonce: string } {
     if (proofs.length === 0) return { ok: true };
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const insertStmt = this.db.prepare(
         `INSERT OR IGNORE INTO global_consumed_confirmation_nonces(
-          nonce, project_id, thread_id, txn_id, content_sha256, purpose, channel, consumed_at
+          nonce, namespace_id, space_id, txn_id, content_sha256, purpose, channel, consumed_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const ownerStmt = this.db.prepare(
-        `SELECT project_id, thread_id, txn_id FROM global_consumed_confirmation_nonces WHERE nonce = ?`,
+        `SELECT namespace_id, space_id, txn_id FROM global_consumed_confirmation_nonces WHERE nonce = ?`,
       );
       for (const proof of proofs) {
         const info = insertStmt.run(
           proof.nonce,
-          scope.projectId,
-          scope.threadId,
+          scope.namespaceId,
+          scope.spaceId,
           scope.txnId,
           proof.content_sha256,
           proof.purpose,
@@ -661,12 +659,12 @@ export class GlobalConfirmationNonceStore {
         );
         if (Number(info.changes) !== 1) {
           const existing = ownerStmt.get(proof.nonce) as
-            | { project_id: string; thread_id: string; txn_id: string }
+            | { namespace_id: string; space_id: string; txn_id: string }
             | undefined;
           const sameTxn =
             existing &&
-            existing.project_id === scope.projectId &&
-            existing.thread_id === scope.threadId &&
+            existing.namespace_id === scope.namespaceId &&
+            existing.space_id === scope.spaceId &&
             existing.txn_id === scope.txnId;
           if (!sameTxn) {
             this.db.exec('ROLLBACK;');
@@ -688,21 +686,21 @@ export class GlobalConfirmationNonceStore {
 
   recordIdempotentBatch(
     entries: ReadonlyArray<{ proof: ConfirmationProof; consumedAt: string }>,
-    scope: { projectId: string; threadId: string; txnId: string },
+    scope: { namespaceId: string; spaceId: string; txnId: string },
   ): void {
     if (entries.length === 0) return;
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const insertStmt = this.db.prepare(
         `INSERT OR IGNORE INTO global_consumed_confirmation_nonces(
-          nonce, project_id, thread_id, txn_id, content_sha256, purpose, channel, consumed_at
+          nonce, namespace_id, space_id, txn_id, content_sha256, purpose, channel, consumed_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const { proof, consumedAt } of entries) {
         insertStmt.run(
           proof.nonce,
-          scope.projectId,
-          scope.threadId,
+          scope.namespaceId,
+          scope.spaceId,
           scope.txnId,
           proof.content_sha256,
           proof.purpose,

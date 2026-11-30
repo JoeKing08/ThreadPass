@@ -4,7 +4,7 @@ import type {
   JournalEventRecord,
   LifecycleObservation,
   LifecycleProjectionValue,
-  MainDesignationData,
+  CoordinatorDesignationData,
   NotifyReceiptRecord,
   ResultDecisionData,
   ResultReceiptData,
@@ -12,7 +12,7 @@ import type {
 
 export interface JournalConflict {
   kind:
-    | 'main_designation_conflict'
+    | 'coordinator_designation_conflict'
     | 'result_decision_conflict'
     | 'grant_quota_exceeded'
     | 'grant_scope_expanded'
@@ -33,8 +33,8 @@ export interface EscrowGrantState {
 }
 
 export interface ProjectedJournalState {
-  thread_id: string;
-  main_stream_ids: string[];
+  space_id: string;
+  coordinator_lineage_ids: string[];
   has_blocking_conflict: boolean;
   conflicts: JournalConflict[];
   receipts: Map<string, ResultReceiptData>;
@@ -50,7 +50,7 @@ export interface ProjectedJournalState {
  * raise explicit blocking conflicts rather than resolving by wall-clock or epoch ordering.
  */
 export function projectJournalState(
-  threadId: string,
+  spaceId: string,
   events: readonly JournalEventRecord[],
 ): ProjectedJournalState {
   const conflicts: JournalConflict[] = [];
@@ -89,17 +89,17 @@ export function projectJournalState(
 
   // Pass 1: Deduplicate by journal_event_id; collect monotone tombstones, main candidates & grants
   for (const ev of events) {
-    if (ev.thread_id !== threadId) continue;
+    if (ev.space_id !== spaceId) continue;
     if (seenEventIds.has(ev.journal_event_id)) continue;
     seenEventIds.add(ev.journal_event_id);
     uniqueEvents.push(ev);
     journalPredsById.set(ev.journal_event_id, ev.causal_predecessors);
 
-    if (ev.event_type === 'main_designated') {
-      const data = ev.data as unknown as MainDesignationData;
-      const list = mainCandidates.get(data.main_stream_id) ?? [];
+    if (ev.event_type === 'coordinator_designated') {
+      const data = ev.data as unknown as CoordinatorDesignationData;
+      const list = mainCandidates.get(data.coordinator_lineage_id) ?? [];
       list.push(ev.journal_event_id);
-      mainCandidates.set(data.main_stream_id, list);
+      mainCandidates.set(data.coordinator_lineage_id, list);
     } else if (ev.event_type === 'result_receipt_recorded') {
       const data = ev.data as unknown as ResultReceiptData;
       receipts.set(data.receipt_id, data);
@@ -153,13 +153,13 @@ export function projectJournalState(
   }
 
   // Check main_designated uniqueness invariant
-  const mainStreamIds = [...mainCandidates.keys()];
-  if (mainStreamIds.length > 1) {
+  const coordinatorLineageIds = [...mainCandidates.keys()];
+  if (coordinatorLineageIds.length > 1) {
     conflicts.push({
-      kind: 'main_designation_conflict',
-      target_id: threadId,
+      kind: 'coordinator_designation_conflict',
+      target_id: spaceId,
       event_ids: [...mainCandidates.values()].flat(),
-      detail: `Multiple conflicting main_stream_id designated in thread ${threadId}: ${mainStreamIds.join(', ')}`,
+      detail: `Multiple conflicting coordinator_lineage_id designated in space ${spaceId}: ${coordinatorLineageIds.join(', ')}`,
     });
   }
 
@@ -244,12 +244,12 @@ export function projectJournalState(
           continue;
         }
         parent.children_grant_ids.push(data.grant_id);
-        if (parent.grant.grantee_stream_id !== data.issuer_stream_id) {
+        if (parent.grant.grantee_lineage_id !== data.issuer_lineage_id) {
           conflicts.push({
             kind: 'grant_scope_expanded',
             target_id: data.grant_id,
             event_ids: [ev.journal_event_id],
-            detail: `Child grant ${data.grant_id} issuer ${data.issuer_stream_id} does not hold parent grant ${parent.grant.grant_id}`,
+            detail: `Child grant ${data.grant_id} issuer ${data.issuer_lineage_id} does not hold parent grant ${parent.grant.grant_id}`,
           });
         }
         if (parent.revoked) {
@@ -369,8 +369,8 @@ export function projectJournalState(
   }
 
   return {
-    thread_id: threadId,
-    main_stream_ids: mainStreamIds,
+    space_id: spaceId,
+    coordinator_lineage_ids: coordinatorLineageIds,
     has_blocking_conflict: conflicts.length > 0,
     conflicts,
     receipts,
@@ -421,7 +421,7 @@ export interface MailboxMessageStatus {
  * cross_stream_message records and target-stream notify_receipt records.
  */
 export function projectMailboxState(
-  targetStreamId: string,
+  targetLineageId: string,
   outboundMessageIds: readonly string[],
   targetReceipts: readonly NotifyReceiptRecord[],
 ): {
@@ -435,7 +435,7 @@ export function projectMailboxState(
 
   const validOfferedBatches = new Map<string, Set<string>>();
   for (const rec of targetReceipts) {
-    if (rec.target_stream_id !== targetStreamId) continue;
+    if (rec.target_lineage_id !== targetLineageId) continue;
     if (rec.receipt_type === 'offered') {
       const set = validOfferedBatches.get(rec.batch_id) ?? new Set<string>();
       for (const mid of rec.message_ids) {
@@ -451,7 +451,7 @@ export function projectMailboxState(
   }
 
   for (const rec of targetReceipts) {
-    if (rec.target_stream_id !== targetStreamId) continue;
+    if (rec.target_lineage_id !== targetLineageId) continue;
     if (rec.receipt_type === 'committed_receipt') {
       const offeredSet = validOfferedBatches.get(rec.batch_id);
       if (!offeredSet) {
@@ -473,16 +473,16 @@ export function projectMailboxState(
 }
 
 /**
- * Validates whether a claimed batch receipt matches an offered batch bound to target_stream_id.
+ * Validates whether a claimed batch receipt matches an offered batch bound to target_lineage_id.
  */
 export function verifyMailboxReceiptAck(
-  targetStreamId: string,
+  targetLineageId: string,
   batchId: string,
   ackedMessageIds: readonly string[],
   targetReceipts: readonly NotifyReceiptRecord[],
 ): { valid: boolean; acceptedMessageIds: string[]; reason?: string } {
   const { validOfferedBatches } = projectMailboxState(
-    targetStreamId,
+    targetLineageId,
     ackedMessageIds,
     targetReceipts,
   );
@@ -491,7 +491,7 @@ export function verifyMailboxReceiptAck(
     return {
       valid: false,
       acceptedMessageIds: [],
-      reason: `Batch ${batchId} was never offered to target stream ${targetStreamId}`,
+      reason: `Batch ${batchId} was never offered to target lineage ${targetLineageId}`,
     };
   }
   const accepted = ackedMessageIds.filter((id) => offeredSet.has(id));

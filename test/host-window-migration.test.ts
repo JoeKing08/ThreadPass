@@ -4,9 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { getHostWindow, listTranscriptLocators, lookupHostBinding, projectHostWindowMigration, projectTranscriptLocator } from '../src/apps/threadpass/projections.js';
-import { threadpassEngineOptions } from '../src/apps/threadpass/registry.js';
+import { THREADPASS_CONTROL_POLICIES, threadpassEngineOptions, threadpassRegistry } from '../src/apps/threadpass/registry.js';
 import {
-  CONTROL_PAYLOAD_POLICIES,
   JOURNAL_EVENT_POLICIES,
   operationPolicy,
   UndeclaredOperationPolicyError,
@@ -29,9 +28,10 @@ function checkpoint(extra: Record<string, unknown>): string {
 }
 
 test('every operation type declares a consistency policy; unknown types are rejected', () => {
-  assert.equal(operationPolicy('journal', 'main_designated').policy, 'certified');
-  assert.equal(operationPolicy('control', 'transcript_locator').policy, 'monotonic');
-  assert.equal(CONTROL_PAYLOAD_POLICIES.host_window_migration.requires_certificate, true);
+  assert.equal(operationPolicy('journal', 'coordinator_designated').policy, 'certified');
+  assert.equal(operationPolicy('control', 'reconciliation_record').policy, 'certified');
+  assert.equal(threadpassRegistry().get('control', 'transcript_locator').policy.policy, 'monotonic');
+  assert.equal(THREADPASS_CONTROL_POLICIES.host_window_migration.requires_certificate, true);
   assert.ok(Object.keys(JOURNAL_EVENT_POLICIES).length > 0);
   assert.throws(() => operationPolicy('control', 'made_up'), UndeclaredOperationPolicyError);
   assert.throws(() => operationPolicy('journal', 'toString'), UndeclaredOperationPolicyError);
@@ -275,11 +275,11 @@ test('epoch CAS is checked under the commit lock and a failed handoff pack commi
     const head = store.getAnchor(out.anchor_id)!;
     store.close();
     const spec = (expected: number) => ({
-      thread_id: 't',
+      space_id: 't',
       resource_epoch_claims: [{ resource_id: 'host_window:m', expected_epoch: expected }],
-      affected_streams: [
+      affected_lineages: [
         {
-          stream_id: 'm',
+          lineage_id: 'm',
           expected_parent_head: head.anchor_id,
           anchor: { ...head, anchor_id: `anc_cas${expected}`, parents: [head.anchor_id], head_event_ids: [] },
           events: [],

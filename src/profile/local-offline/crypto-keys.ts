@@ -201,8 +201,8 @@ export function verifyCommitIntentProofSignature(
   proof: CommitIntentProof,
   trustedKeys: readonly TrustedDeviceKey[],
   txnId: string,
-  projectId: string,
-  threadId: string,
+  namespaceId: string,
+  spaceId: string,
 ): {
   valid: boolean;
   reason?: string;
@@ -221,13 +221,13 @@ export function verifyCommitIntentProofSignature(
   const keyEntry = trustedKeys.find(
     (k) =>
       k.device_id === proof.signer_device_id &&
-      k.project_id === projectId &&
-      (k.thread_id === undefined || k.thread_id === threadId),
+      k.namespace_id === namespaceId &&
+      (k.space_id === undefined || k.space_id === spaceId),
   );
   if (!keyEntry) {
     return {
       valid: false,
-      reason: `Device ${proof.signer_device_id} is not out-of-band pinned in trusted_device_keys for project ${projectId}`,
+      reason: `Device ${proof.signer_device_id} is not out-of-band pinned in trusted_device_keys for namespace ${namespaceId}`,
     };
   }
   if (keyEntry.public_key_spki_b64 !== proof.public_key_spki_b64) {
@@ -314,8 +314,8 @@ export function pinTrustedDeviceKey(
   const existing = reg.keys.find(
     (k) =>
       k.device_id === entry.device_id &&
-      k.project_id === entry.project_id &&
-      k.thread_id === entry.thread_id,
+      k.namespace_id === entry.namespace_id &&
+      k.space_id === entry.space_id,
   );
   if (existing) {
     const incomingNote = entry.note ?? existing.note;
@@ -352,17 +352,17 @@ export function pinTrustedDeviceKey(
 export function updateTrustedDeviceKeyStatus(
   homeDir: string,
   deviceId: string,
-  projectId: string,
+  namespaceId: string,
   status: DeviceKeyStatus,
   addPinnedTxnIds: readonly string[] = [],
 ): TrustedDeviceKey {
   const reg = loadTrustedDeviceKeys(homeDir);
   const found = reg.keys.find(
-    (k) => k.device_id === deviceId && k.project_id === projectId,
+    (k) => k.device_id === deviceId && k.namespace_id === namespaceId,
   );
   if (!found) {
     throw new Error(
-      `Trusted device key ${deviceId} not found for project ${projectId}`,
+      `Trusted device key ${deviceId} not found for namespace ${namespaceId}`,
     );
   }
   found.status = status;

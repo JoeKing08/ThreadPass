@@ -19,9 +19,9 @@ function makeJournalEvent(
 ): JournalEventRecord {
   return {
     schema_version: SCHEMA_VERSION,
-    thread_id: 'thr_1',
-    main_stream_id: 'strm_main',
-    actor_stream_id: 'strm_main',
+    space_id: 'thr_1',
+    coordinator_lineage_id: 'strm_main',
+    actor_lineage_id: 'strm_main',
     causal_predecessors: [],
     commit_txn_id: 'txn_1',
     coordinator_epoch: 1,
@@ -34,13 +34,13 @@ test('CALM monotone journal facts converge while conflicting main_designated blo
   const events: JournalEventRecord[] = [
     makeJournalEvent({
       journal_event_id: 'je_m1',
-      event_type: 'main_designated',
-      data: { main_stream_id: 'strm_main_a' },
+      event_type: 'coordinator_designated',
+      data: { coordinator_lineage_id: 'strm_main_a' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_m2',
-      event_type: 'main_designated',
-      data: { main_stream_id: 'strm_main_b' },
+      event_type: 'coordinator_designated',
+      data: { coordinator_lineage_id: 'strm_main_b' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_r1',
@@ -48,7 +48,7 @@ test('CALM monotone journal facts converge while conflicting main_designated blo
       data: {
         receipt_id: 'rcpt_1',
         target_id: 'task_1',
-        source_stream_id: 'strm_w1',
+        source_lineage_id: 'strm_w1',
         source_anchor_id: 'anc_1',
         summary: 'done',
         artifact_refs: [],
@@ -59,7 +59,7 @@ test('CALM monotone journal facts converge while conflicting main_designated blo
   const proj = projectJournalState('thr_1', events);
   assert.equal(proj.has_blocking_conflict, true);
   assert.equal(proj.conflicts.length, 1);
-  assert.equal(proj.conflicts[0].kind, 'main_designation_conflict');
+  assert.equal(proj.conflicts[0].kind, 'coordinator_designation_conflict');
   assert.equal(proj.receipts.get('rcpt_1')?.summary, 'done');
 });
 
@@ -67,8 +67,8 @@ test('Non-monotone result_accepted vs result_rejected raises blocking conflict',
   const proj = projectJournalState('thr_1', [
     makeJournalEvent({
       journal_event_id: 'je_m1',
-      event_type: 'main_designated',
-      data: { main_stream_id: 'strm_main' },
+      event_type: 'coordinator_designated',
+      data: { coordinator_lineage_id: 'strm_main' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_a',
@@ -89,16 +89,16 @@ test('Escrow quota split conserves parent budget and irrevocable grant_revoked p
   const events: JournalEventRecord[] = [
     makeJournalEvent({
       journal_event_id: 'je_m',
-      event_type: 'main_designated',
-      data: { main_stream_id: 'strm_main' },
+      event_type: 'coordinator_designated',
+      data: { coordinator_lineage_id: 'strm_main' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_g1',
       event_type: 'grant_issued',
       data: {
         grant_id: 'grant_root',
-        issuer_stream_id: 'strm_main',
-        grantee_stream_id: 'strm_a',
+        issuer_lineage_id: 'strm_main',
+        grantee_lineage_id: 'strm_a',
         allowed_actions: ['fork'],
         workspace_scope: ['ws_1'],
         max_total_spawns: 3,
@@ -111,8 +111,8 @@ test('Escrow quota split conserves parent budget and irrevocable grant_revoked p
       event_type: 'grant_issued',
       data: {
         grant_id: 'grant_child',
-        issuer_stream_id: 'strm_a',
-        grantee_stream_id: 'strm_b',
+        issuer_lineage_id: 'strm_a',
+        grantee_lineage_id: 'strm_b',
         parent_grant_id: 'grant_root',
         allowed_actions: ['fork'],
         workspace_scope: ['ws_1'],
@@ -126,7 +126,7 @@ test('Escrow quota split conserves parent budget and irrevocable grant_revoked p
       event_type: 'grant_revoked',
       data: {
         grant_id: 'grant_root',
-        revoked_by_stream_id: 'strm_main',
+        revoked_by_lineage_id: 'strm_main',
         reason: 'scope closed',
       },
     }),
@@ -151,7 +151,7 @@ test('Concurrent contradictory Lifecycle Observations yield `concurrent` determi
   const obs: LifecycleObservation[] = [
     {
       observation_id: 'obs_root',
-      target_stream_id: 'strm_w1',
+      target_lineage_id: 'strm_w1',
       state: 'active',
       source: 'dev_a',
       causal_predecessors: [],
@@ -159,7 +159,7 @@ test('Concurrent contradictory Lifecycle Observations yield `concurrent` determi
     },
     {
       observation_id: 'obs_b1',
-      target_stream_id: 'strm_w1',
+      target_lineage_id: 'strm_w1',
       state: 'active',
       source: 'dev_a',
       causal_predecessors: ['obs_root'],
@@ -167,7 +167,7 @@ test('Concurrent contradictory Lifecycle Observations yield `concurrent` determi
     },
     {
       observation_id: 'obs_b2',
-      target_stream_id: 'strm_w1',
+      target_lineage_id: 'strm_w1',
       state: 'unavailable',
       source: 'dev_b',
       causal_predecessors: ['obs_root'],
@@ -180,7 +180,7 @@ test('Concurrent contradictory Lifecycle Observations yield `concurrent` determi
     ...obs,
     {
       observation_id: 'obs_join',
-      target_stream_id: 'strm_w1',
+      target_lineage_id: 'strm_w1',
       state: 'recovered' as const,
       source: 'dev_a',
       causal_predecessors: ['obs_b1', 'obs_b2'],
@@ -195,7 +195,7 @@ test('Mailbox rejects forged batch_id echo and accepts valid offered batch', () 
     {
       receipt_type: 'offered',
       batch_id: 'batch_real_123',
-      target_stream_id: 'strm_target',
+      target_lineage_id: 'strm_target',
       target_base_anchor_id: 'anc_1',
       message_ids: ['msg_1', 'msg_2'],
       recorded_at: '2026-11-26T10:00:00Z',
@@ -224,7 +224,7 @@ test('Mailbox rejects forged batch_id echo and accepts valid offered batch', () 
     {
       receipt_type: 'committed_receipt',
       batch_id: 'batch_real_123',
-      target_stream_id: 'strm_target',
+      target_lineage_id: 'strm_target',
       target_base_anchor_id: 'anc_2',
       message_ids: ['msg_1'],
       recorded_at: '2026-11-26T10:01:00Z',
@@ -258,8 +258,8 @@ test('Causally prior dispatch before grant_revoked succeeds, while post-revocati
   const events: JournalEventRecord[] = [
     makeJournalEvent({
       journal_event_id: 'je_m',
-      event_type: 'main_designated',
-      data: { main_stream_id: 'strm_main' },
+      event_type: 'coordinator_designated',
+      data: { coordinator_lineage_id: 'strm_main' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_g1',
@@ -267,8 +267,8 @@ test('Causally prior dispatch before grant_revoked succeeds, while post-revocati
       causal_predecessors: ['je_m'],
       data: {
         grant_id: 'grant_seq',
-        issuer_stream_id: 'strm_main',
-        grantee_stream_id: 'strm_a',
+        issuer_lineage_id: 'strm_main',
+        grantee_lineage_id: 'strm_a',
         allowed_actions: ['fork'],
         workspace_scope: ['ws_1'],
         max_total_spawns: 2,
@@ -288,7 +288,7 @@ test('Causally prior dispatch before grant_revoked succeeds, while post-revocati
       causal_predecessors: ['je_d_before'],
       data: {
         grant_id: 'grant_seq',
-        revoked_by_stream_id: 'strm_main',
+        revoked_by_lineage_id: 'strm_main',
         reason: 'finished',
       },
     }),
@@ -333,8 +333,8 @@ test('Core DST: seeded permutation fuzzing confirms CALM order-independence and 
   const baseEvents: JournalEventRecord[] = [
     makeJournalEvent({
       journal_event_id: 'je_main',
-      event_type: 'main_designated',
-      data: { main_stream_id: 'strm_main' },
+      event_type: 'coordinator_designated',
+      data: { coordinator_lineage_id: 'strm_main' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_grant',
@@ -342,8 +342,8 @@ test('Core DST: seeded permutation fuzzing confirms CALM order-independence and 
       causal_predecessors: ['je_main'],
       data: {
         grant_id: 'g_root',
-        issuer_stream_id: 'strm_main',
-        grantee_stream_id: 'strm_w',
+        issuer_lineage_id: 'strm_main',
+        grantee_lineage_id: 'strm_w',
         allowed_actions: ['fork'],
         workspace_scope: ['*'],
         max_total_spawns: 2,
@@ -364,7 +364,7 @@ test('Core DST: seeded permutation fuzzing confirms CALM order-independence and 
       data: {
         receipt_id: 'rcpt_dst',
         target_id: 'task_dst',
-        source_stream_id: 'strm_w',
+        source_lineage_id: 'strm_w',
         source_anchor_id: 'anc_w',
         summary: 'ok',
         artifact_refs: [],
@@ -374,14 +374,14 @@ test('Core DST: seeded permutation fuzzing confirms CALM order-independence and 
       journal_event_id: 'je_rev',
       event_type: 'grant_revoked',
       causal_predecessors: ['je_d1'],
-      data: { grant_id: 'g_root', revoked_by_stream_id: 'strm_main', reason: 'done' },
+      data: { grant_id: 'g_root', revoked_by_lineage_id: 'strm_main', reason: 'done' },
     }),
   ];
 
   const baseObs: LifecycleObservation[] = [
     {
       observation_id: 'o1',
-      target_stream_id: 'strm_w',
+      target_lineage_id: 'strm_w',
       state: 'active',
       source: 'dev_a',
       causal_predecessors: [],
@@ -389,7 +389,7 @@ test('Core DST: seeded permutation fuzzing confirms CALM order-independence and 
     },
     {
       observation_id: 'o2',
-      target_stream_id: 'strm_w',
+      target_lineage_id: 'strm_w',
       state: 'unavailable',
       source: 'dev_b',
       causal_predecessors: ['o1'],
@@ -397,7 +397,7 @@ test('Core DST: seeded permutation fuzzing confirms CALM order-independence and 
     },
     {
       observation_id: 'o3',
-      target_stream_id: 'strm_w',
+      target_lineage_id: 'strm_w',
       state: 'active',
       source: 'dev_a',
       causal_predecessors: ['o1'],
@@ -422,8 +422,8 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
   const base: JournalEventRecord[] = [
     makeJournalEvent({
       journal_event_id: 'je_m',
-      event_type: 'main_designated',
-      data: { main_stream_id: 'strm_main' },
+      event_type: 'coordinator_designated',
+      data: { coordinator_lineage_id: 'strm_main' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_g_root',
@@ -431,8 +431,8 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
       causal_predecessors: ['je_m'],
       data: {
         grant_id: 'g_root',
-        issuer_stream_id: 'strm_main',
-        grantee_stream_id: 'strm_a',
+        issuer_lineage_id: 'strm_main',
+        grantee_lineage_id: 'strm_a',
         allowed_actions: ['fork'],
         workspace_scope: ['*'],
         max_total_spawns: 4,
@@ -449,8 +449,8 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
     causal_predecessors: ['je_g_root'],
     data: {
       grant_id: 'g_child_ok',
-      issuer_stream_id: 'strm_a',
-      grantee_stream_id: 'strm_b',
+      issuer_lineage_id: 'strm_a',
+      grantee_lineage_id: 'strm_b',
       parent_grant_id: 'g_root',
       allowed_actions: ['fork'],
       workspace_scope: ['ws_1'],
@@ -468,8 +468,8 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
     causal_predecessors: ['je_g_root'],
     data: {
       grant_id: 'g_theft',
-      issuer_stream_id: 'strm_c',
-      grantee_stream_id: 'strm_d',
+      issuer_lineage_id: 'strm_c',
+      grantee_lineage_id: 'strm_d',
       parent_grant_id: 'g_root',
       allowed_actions: ['fork'],
       workspace_scope: ['ws_1'],
@@ -489,8 +489,8 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
     causal_predecessors: ['je_m'],
     data: {
       grant_id: 'g_neg',
-      issuer_stream_id: 'strm_main',
-      grantee_stream_id: 'strm_a',
+      issuer_lineage_id: 'strm_main',
+      grantee_lineage_id: 'strm_a',
       allowed_actions: ['fork'],
       workspace_scope: ['*'],
       max_total_spawns: 1,
@@ -509,7 +509,7 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
     journal_event_id: 'je_rev_parent',
     event_type: 'grant_revoked',
     causal_predecessors: ['je_g_root'],
-    data: { grant_id: 'g_root', revoked_by_stream_id: 'strm_main', reason: 'revoked' },
+    data: { grant_id: 'g_root', revoked_by_lineage_id: 'strm_main', reason: 'revoked' },
   });
   const afterRevChild = makeJournalEvent({
     journal_event_id: 'je_child_after_rev',
@@ -517,8 +517,8 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
     causal_predecessors: ['je_rev_parent'],
     data: {
       grant_id: 'g_child_late',
-      issuer_stream_id: 'strm_a',
-      grantee_stream_id: 'strm_b',
+      issuer_lineage_id: 'strm_a',
+      grantee_lineage_id: 'strm_b',
       parent_grant_id: 'g_root',
       allowed_actions: ['fork'],
       workspace_scope: ['ws_1'],
@@ -538,8 +538,8 @@ test('projectJournalState deduplicates identical journal_event_id and blocks dup
     event_type: 'grant_issued',
     data: {
       grant_id: 'grt_dup',
-      issuer_stream_id: 'strm_main',
-      grantee_stream_id: 'strm_a',
+      issuer_lineage_id: 'strm_main',
+      grantee_lineage_id: 'strm_a',
       allowed_actions: ['fork'],
       workspace_scope: ['*'],
       max_total_spawns: 2,
@@ -562,8 +562,8 @@ test('projectJournalState deduplicates identical journal_event_id and blocks dup
     event_type: 'grant_issued',
     data: {
       grant_id: 'grt_dup',
-      issuer_stream_id: 'strm_main',
-      grantee_stream_id: 'strm_b',
+      issuer_lineage_id: 'strm_main',
+      grantee_lineage_id: 'strm_b',
       allowed_actions: ['fork'],
       workspace_scope: ['*'],
       max_total_spawns: 5,

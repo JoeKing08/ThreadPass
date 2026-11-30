@@ -25,21 +25,21 @@ import {
   type CommitIntentProof,
   type ConfirmationProof,
   type ControlRecord,
+  type CoreControlPayload,
+  type CoreEventPayload,
   type EventRecord,
   type FsckTxnStatus,
-  type HostTranscriptLocator,
   type InputDependencyManifest,
   type JournalEventRecord,
   type LineageAnchor,
   type NotifyReceiptRecord,
   type PublicationClosureProof,
   type ShardEntry,
-  type StreamProjectionHealth,
-  type StreamShardLine,
+  type LineageProjectionHealth,
+  type LineageShardLine,
   type TransactionFinalizationCertificate,
   type TransactionManifest,
   type TrustedDeviceKey,
-  type WorkspaceManifest,
 } from '../../core/types.js';
 import {
   ensureExclusiveAcl,
@@ -57,7 +57,7 @@ import {
   type LocalDeviceIdentity,
   type LocalMachineIdentity,
 } from './crypto-keys.js';
-import { isOpaqueBinary, sanitizeWorkspaceManifest, SlidingWindowRedactor } from './redaction.js';
+import { isOpaqueBinary, SlidingWindowRedactor } from './redaction.js';
 import { GlobalConfirmationNonceStore, StateStore, SystemClock } from './state-store.js';
 import { UndeclaredOperationPolicyError } from '../../core/consistency.js';
 import { coreRecordTypes } from '../../core/core-types.js';
@@ -86,20 +86,20 @@ export interface StagedBlobInput {
   media_type?: string;
 }
 
-export interface StagedStreamInput {
-  stream_id: string;
+export interface StagedLineageInput {
+  lineage_id: string;
   expected_parent_head: string | null;
   anchor: LineageAnchor;
   events: EventRecord[];
   controls?: ControlRecord[];
-  invocations?: StreamShardLine[];
+  invocations?: LineageShardLine[];
 }
 
 export interface TransactionSpec {
-  thread_id: string;
-  is_new_thread?: boolean;
-  main_stream_id?: string;
-  affected_streams: StagedStreamInput[];
+  space_id: string;
+  is_new_space?: boolean;
+  coordinator_lineage_id?: string;
+  affected_lineages: StagedLineageInput[];
   expected_journal_head?: string | null;
   journal_events?: JournalEventRecord[];
   blobs?: Record<string, StagedBlobInput>;
@@ -111,18 +111,18 @@ export interface TransactionSpec {
 
 export interface PreparedTxnContext {
   txn_id: string;
-  thread_id: string;
+  space_id: string;
   owner_token: string;
   fencing_epoch: number;
   manifest: TransactionManifest;
-  staged_stream_files: Array<{ stream_id: string; seq: number; staging_path: string; target_rel: string; sha256: string }>;
+  staged_lineage_files: Array<{ lineage_id: string; seq: number; staging_path: string; target_rel: string; sha256: string }>;
   staged_journal_file?: { seq: number; staging_path: string; target_rel: string; sha256: string };
   staged_blobs: Array<{ sha256: string; staging_path: string; target_rel: string; manifest: BlobManifestEntry }>;
   staged_manifest_path: string;
   target_manifest_rel: string;
   commit_intent_proof?: CommitIntentProof;
-  is_new_thread?: boolean;
-  main_stream_id?: string;
+  is_new_space?: boolean;
+  coordinator_lineage_id?: string;
   spec: TransactionSpec;
 }
 
@@ -138,18 +138,31 @@ export interface FsckTxnReport {
   status: FsckTxnStatus;
   reason?: string;
   missing_local_only_blobs: string[];
-  affected_streams: string[];
+  affected_lineages: string[];
 }
 
 export interface FsckReport {
-  thread_id: string;
+  space_id: string;
   ok: boolean;
   rebuilt: boolean;
   txn_reports: FsckTxnReport[];
-  stream_health: Record<string, StreamProjectionHealth>;
-  divergent_stream_heads: Record<string, string[]>;
+  lineage_health: Record<string, LineageProjectionHealth>;
+  divergent_lineage_heads: Record<string, string[]>;
   divergent_journal_heads: string[];
   journal_conflicts: ReturnType<typeof projectJournalState>['conflicts'];
+}
+
+function scrubJsonValue<T>(value: T, scrub: (s: string) => string): T {
+  if (typeof value === 'string') return scrub(value) as unknown as T;
+  if (Array.isArray(value)) return value.map((item) => scrubJsonValue(item, scrub)) as unknown as T;
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = scrubJsonValue(v, scrub);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 export function resolveThreadPassHome(explicitHome?: string): string {
@@ -180,7 +193,7 @@ export function isPidAlive(pid: number): boolean {
 /** Every record must be a registered type; certificate-carrying ones must verify against their epoch claims. */
 function assertSpecOperationPolicies(registry: RecordTypeRegistry, spec: TransactionSpec): void {
   for (const je of spec.journal_events ?? []) registry.get('journal', je.event_type);
-  for (const sInput of spec.affected_streams) {
+  for (const sInput of spec.affected_lineages) {
     for (const ev of sInput.events) registry.get('event', ev.payload.type);
     for (const ctrl of sInput.controls ?? []) {
       const def = registry.get('control', ctrl.payload.type);
@@ -216,13 +229,13 @@ function collectSpecConfirmationProofs(
     }
     byNonce.set(proof.nonce, proof);
   };
-  for (const sInput of spec.affected_streams) {
+  for (const sInput of spec.affected_lineages) {
     for (const ev of sInput.events) {
       register(ev.provenance.confirmation_proof);
     }
     for (const ctrl of sInput.controls ?? []) {
       if (ctrl.payload.type === 'reconciliation_record') {
-        register(ctrl.payload.record.confirmation_proof);
+        register((ctrl.payload as Extract<CoreControlPayload, { type: 'reconciliation_record' }>).record.confirmation_proof);
       } else {
         for (const proof of registry.get('control', ctrl.payload.type).evidence?.(ctrl.payload) ?? []) {
           register(proof);
@@ -233,21 +246,21 @@ function collectSpecConfirmationProofs(
   return [...byNonce.values()];
 }
 
-export class ThreadDirLayout {
+export class SpaceDirLayout {
   public readonly rootDir: string;
 
   constructor(
     public readonly homeDir: string,
-    public readonly projectId: string,
-    public readonly threadId: string,
+    public readonly namespaceId: string,
+    public readonly spaceId: string,
   ) {
-    assertSafeIdentifier('project_id', projectId);
-    assertSafeIdentifier('thread_id', threadId);
-    this.rootDir = path.join(homeDir, 'projects', projectId, 'threads', threadId);
+    assertSafeIdentifier('namespace_id', namespaceId);
+    assertSafeIdentifier('space_id', spaceId);
+    this.rootDir = path.join(homeDir, 'namespaces', namespaceId, 'spaces', spaceId);
   }
 
-  get projectDir(): string {
-    return path.join(this.homeDir, 'projects', this.projectId);
+  get namespaceDir(): string {
+    return path.join(this.homeDir, 'namespaces', this.namespaceId);
   }
   get dbPath(): string {
     return path.join(this.rootDir, 'state.sqlite');
@@ -291,7 +304,7 @@ export class ThreadDirLayout {
 
   ensureDirectories(): void {
     ensureExclusiveAcl(this.homeDir, 'dir');
-    ensureExclusiveAcl(this.projectDir, 'dir');
+    ensureExclusiveAcl(this.namespaceDir, 'dir');
     ensureExclusiveAcl(this.rootDir, 'dir');
     for (const dir of [
       this.historyStagingDir,
@@ -381,9 +394,9 @@ export class LocalOfflineEngine {
     }
   }
 
-  ensureLayoutReady(layout: ThreadDirLayout): void {
+  ensureLayoutReady(layout: SpaceDirLayout): void {
     this.ensureDirAclCached(layout.homeDir);
-    this.ensureDirAclCached(layout.projectDir);
+    this.ensureDirAclCached(layout.namespaceDir);
     this.ensureDirAclCached(layout.rootDir);
     for (const dir of [
       layout.historyStagingDir,
@@ -406,19 +419,19 @@ export class LocalOfflineEngine {
     }
   }
 
-  getLayout(projectId: string, threadId: string): ThreadDirLayout {
-    return new ThreadDirLayout(this.homeDir, projectId, threadId);
+  getLayout(namespaceId: string, spaceId: string): SpaceDirLayout {
+    return new SpaceDirLayout(this.homeDir, namespaceId, spaceId);
   }
 
-  openStore(projectId: string, threadId: string): StateStore {
-    const layout = this.getLayout(projectId, threadId);
+  openStore(namespaceId: string, spaceId: string): StateStore {
+    const layout = this.getLayout(namespaceId, spaceId);
     this.ensureLayoutReady(layout);
-    const projectJson = path.join(layout.projectDir, 'project.json');
+    const projectJson = path.join(layout.namespaceDir, 'project.json');
     if (!fs.existsSync(projectJson)) {
       fs.writeFileSync(
         projectJson,
         JSON.stringify(
-          { schema_version: SCHEMA_VERSION, project_id: projectId, created_at: this.clock.wallIso() },
+          { schema_version: SCHEMA_VERSION, namespace_id: namespaceId, created_at: this.clock.wallIso() },
           null,
           2,
         ),
@@ -428,7 +441,7 @@ export class LocalOfflineEngine {
     // Automatically pin local device key as active for this project if not yet pinned
     pinTrustedDeviceKey(this.homeDir, {
       device_id: this.identity.device_id,
-      project_id: projectId,
+      namespace_id: namespaceId,
       public_key_spki_b64: this.identity.public_key_spki_b64,
       status: 'active',
       note: 'local primary device',
@@ -438,17 +451,17 @@ export class LocalOfflineEngine {
 
   /**
    * Opens an already-initialized thread store without creating empty directories
-   * or empty SQLite files for non-existent threads.
+   * or empty SQLite files for non-existent spaces.
    */
-  openExistingStore(projectId: string, threadId: string): StateStore {
-    const layout = this.getLayout(projectId, threadId);
+  openExistingStore(namespaceId: string, spaceId: string): StateStore {
+    const layout = this.getLayout(namespaceId, spaceId);
     if (!fs.existsSync(layout.dbPath)) {
-      throw new Error(`Thread ${threadId} is not initialized in project ${projectId}`);
+      throw new Error(`Thread ${spaceId} is not initialized in project ${namespaceId}`);
     }
     this.ensureLayoutReady(layout);
     pinTrustedDeviceKey(this.homeDir, {
       device_id: this.identity.device_id,
-      project_id: projectId,
+      namespace_id: namespaceId,
       public_key_spki_b64: this.identity.public_key_spki_b64,
       status: 'active',
       note: 'local primary device',
@@ -461,19 +474,19 @@ export class LocalOfflineEngine {
    * and SyncTransportPort over this Local-Offline thread directory.
    */
   createCorePorts(
-    projectId: string,
-    threadId: string,
+    namespaceId: string,
+    spaceId: string,
   ): StoragePort & CoordinationPort & SyncTransportPort {
-    const layout = this.getLayout(projectId, threadId);
+    const layout = this.getLayout(namespaceId, spaceId);
     const openReadStore = (): StateStore | null =>
       fs.existsSync(layout.dbPath) ? new StateStore(layout.dbPath) : null;
 
     return {
-      getStreamHead: (streamId: string): string | null => {
+      getLineageHead: (lineageId: string): string | null => {
         const s = openReadStore();
         if (!s) return null;
         try {
-          return s.getStream(streamId)?.head_anchor_id ?? null;
+          return s.getLineage(lineageId)?.head_anchor_id ?? null;
         } finally {
           s.close();
         }
@@ -482,7 +495,7 @@ export class LocalOfflineEngine {
         const s = openReadStore();
         if (!s) return null;
         try {
-          return s.getThread(tid)?.journal_head_id ?? null;
+          return s.getSpace(tid)?.journal_head_id ?? null;
         } finally {
           s.close();
         }
@@ -496,7 +509,7 @@ export class LocalOfflineEngine {
           s.close();
         }
       },
-      readShardLines: (relativePath: string): StreamShardLine[] => {
+      readShardLines: (relativePath: string): LineageShardLine[] => {
         const fullPath = path.resolve(layout.rootDir, ...relativePath.split('/'));
         const relCheck = path.relative(layout.rootDir, fullPath);
         if (relCheck.startsWith('..') || path.isAbsolute(relCheck) || !fs.existsSync(fullPath)) {
@@ -506,7 +519,7 @@ export class LocalOfflineEngine {
           .readFileSync(fullPath, 'utf8')
           .split(/\r?\n/)
           .filter((l) => l.trim().length > 0)
-          .map((l) => JSON.parse(l) as StreamShardLine);
+          .map((l) => JSON.parse(l) as LineageShardLine);
       },
       readBlob: (sha256: string): { bytes: Uint8Array; manifest?: BlobManifestEntry } | null => {
         assertSafeIdentifier('blob_sha256', sha256);
@@ -542,7 +555,7 @@ export class LocalOfflineEngine {
         const certificates: TransactionFinalizationCertificate[] = [];
         const approvedBlobHashes = new Set<string>();
         const excludedLocalOnlyHashes = new Set<string>();
-        if (tid !== threadId || !fs.existsSync(layout.txnsCommittedDir)) {
+        if (tid !== spaceId || !fs.existsSync(layout.txnsCommittedDir)) {
           return {
             manifests,
             certificates,
@@ -582,11 +595,11 @@ export class LocalOfflineEngine {
   }
 
   /**
-   * Step 1: Reserve streams + write lease + monotonic fencing_epoch.
+   * Step 1: Reserve lineages + write lease + monotonic fencing_epoch.
    */
   reserveTransaction(
     store: StateStore,
-    projectId: string,
+    namespaceId: string,
     spec: TransactionSpec,
     leaseTtlMs = 30000,
   ): PreparedTxnContext {
@@ -597,21 +610,21 @@ export class LocalOfflineEngine {
       this.clock.monotonicNs() +
       BigInt(leaseTtlMs) * 1_000_000n
     ).toString();
-    const sortedStreams = [...spec.affected_streams].sort((a, b) =>
-      a.stream_id.localeCompare(b.stream_id),
+    const sortedLineages = [...spec.affected_lineages].sort((a, b) =>
+      a.lineage_id.localeCompare(b.lineage_id),
     );
-    const streamIds = sortedStreams.map((s) => assertSafeIdentifier('stream_id', s.stream_id));
+    const lineageIds = sortedLineages.map((s) => assertSafeIdentifier('lineage_id', s.lineage_id));
     const expectedHeads: Record<string, string | null> = {};
-    for (const s of sortedStreams) {
-      expectedHeads[s.stream_id] = s.expected_parent_head;
+    for (const s of sortedLineages) {
+      expectedHeads[s.lineage_id] = s.expected_parent_head;
     }
 
     const fencingEpoch = store.runImmediate(() => {
       const epoch = store.nextFencingEpoch();
       const stalePreparingTxnIds = new Set<string>();
-      for (const sid of streamIds) {
+      for (const sid of lineageIds) {
         const existingLease = store.db
-          .prepare('SELECT * FROM stream_leases WHERE stream_id = ?')
+          .prepare('SELECT * FROM lineage_leases WHERE lineage_id = ?')
           .get(sid) as
           | {
               txn_id: string;
@@ -666,28 +679,28 @@ export class LocalOfflineEngine {
             `UPDATE txn_log SET state = 'aborted', fencing_epoch = ?, updated_at = ? WHERE txn_id = ? AND state = 'preparing'`,
           )
           .run(abortEpoch, nowIso, staleTxnId);
-        store.db.prepare('DELETE FROM stream_leases WHERE txn_id = ?').run(staleTxnId);
+        store.db.prepare('DELETE FROM lineage_leases WHERE txn_id = ?').run(staleTxnId);
       }
 
       store.db
         .prepare(
           `INSERT INTO txn_log(
-            txn_id, thread_id, state, owner_token, fencing_epoch,
+            txn_id, space_id, state, owner_token, fencing_epoch,
             clock_domain_id, boot_epoch, lease_until_mono_ns, lease_state, pid,
-            manifest_hash, affected_streams_json, expected_parent_heads_json,
+            manifest_hash, affected_lineages_json, expected_parent_heads_json,
             expected_journal_head, created_at, updated_at
           ) VALUES (?, ?, 'preparing', ?, ?, ?, ?, ?, 'active', ?, NULL, ?, ?, ?, ?, ?)`,
         )
         .run(
           txnId,
-          spec.thread_id,
+          spec.space_id,
           ownerToken,
           epoch,
           this.clock.clockDomainId(),
           this.clock.bootEpoch(),
           leaseUntilNs,
           process.pid,
-          JSON.stringify(streamIds),
+          JSON.stringify(lineageIds),
           JSON.stringify(expectedHeads),
           spec.expected_journal_head ?? null,
           nowIso,
@@ -695,11 +708,11 @@ export class LocalOfflineEngine {
         );
 
       const upsertLease = store.db.prepare(
-        `INSERT INTO stream_leases(
-          stream_id, txn_id, owner_token, fencing_epoch, clock_domain_id, boot_epoch,
+        `INSERT INTO lineage_leases(
+          lineage_id, txn_id, owner_token, fencing_epoch, clock_domain_id, boot_epoch,
           lease_until_mono_ns, lease_state, pid
         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
-        ON CONFLICT(stream_id) DO UPDATE SET
+        ON CONFLICT(lineage_id) DO UPDATE SET
           txn_id = excluded.txn_id,
           owner_token = excluded.owner_token,
           fencing_epoch = excluded.fencing_epoch,
@@ -709,7 +722,7 @@ export class LocalOfflineEngine {
           lease_state = 'active',
           pid = excluded.pid`,
       );
-      for (const sid of streamIds) {
+      for (const sid of lineageIds) {
         upsertLease.run(
           sid,
           txnId,
@@ -724,13 +737,13 @@ export class LocalOfflineEngine {
       return epoch;
     });
 
-    const layout = this.getLayout(projectId, spec.thread_id);
+    const layout = this.getLayout(namespaceId, spec.space_id);
     const placeholderManifest: TransactionManifest = {
       schema_version: SCHEMA_VERSION,
       txn_id: txnId,
-      project_id: projectId,
-      thread_id: spec.thread_id,
-      affected_streams: streamIds,
+      namespace_id: namespaceId,
+      space_id: spec.space_id,
+      affected_lineages: lineageIds,
       expected_parent_heads: expectedHeads,
       expected_journal_head: spec.expected_journal_head ?? null,
       shards: [],
@@ -745,16 +758,16 @@ export class LocalOfflineEngine {
 
     return {
       txn_id: txnId,
-      thread_id: spec.thread_id,
+      space_id: spec.space_id,
       owner_token: ownerToken,
       fencing_epoch: fencingEpoch,
       manifest: placeholderManifest,
-      staged_stream_files: [],
+      staged_lineage_files: [],
       staged_blobs: [],
       staged_manifest_path: path.join(layout.txnsStagingDir, `${txnId}.manifest.json`),
       target_manifest_rel: path.posix.join('transactions', 'committed', `${txnId}.manifest.json`),
-      is_new_thread: spec.is_new_thread,
-      main_stream_id: spec.main_stream_id,
+      is_new_space: spec.is_new_space,
+      coordinator_lineage_id: spec.coordinator_lineage_id,
       spec,
     };
   }
@@ -802,7 +815,7 @@ export class LocalOfflineEngine {
         );
       store.db
         .prepare(
-          `UPDATE stream_leases SET
+          `UPDATE lineage_leases SET
             clock_domain_id = ?, boot_epoch = ?, lease_until_mono_ns = ?,
             lease_state = 'active'
           WHERE txn_id = ?`,
@@ -820,7 +833,7 @@ export class LocalOfflineEngine {
    * Step 2: Prepare sanitized blobs, stream shards, journal shards, and Transaction Manifest in staging.
    */
   prepareTransaction(store: StateStore, ctx: PreparedTxnContext): void {
-    const layout = this.getLayout(ctx.manifest.project_id, ctx.thread_id);
+    const layout = this.getLayout(ctx.manifest.namespace_id, ctx.space_id);
     const txnId = ctx.txn_id;
     const nowIso = this.clock.wallIso();
 
@@ -908,18 +921,18 @@ export class LocalOfflineEngine {
     }));
 
     const shards: ShardEntry[] = [];
-    const stagedStreamFiles: PreparedTxnContext['staged_stream_files'] = [];
-    const threadRow = store.getThread(ctx.thread_id);
+    const stagedLineageFiles: PreparedTxnContext['staged_lineage_files'] = [];
+    const spaceRow = store.getSpace(ctx.space_id);
 
     let attachedSharedControls = false;
-    const sortedStreams = [...ctx.spec.affected_streams].sort((a, b) =>
-      a.stream_id.localeCompare(b.stream_id),
+    const sortedLineages = [...ctx.spec.affected_lineages].sort((a, b) =>
+      a.lineage_id.localeCompare(b.lineage_id),
     );
-    const affectedStreamSet = new Set(sortedStreams.map((s) => s.stream_id));
-    for (const sInput of sortedStreams) {
-      const existingStream = store.getStream(sInput.stream_id);
-      const nextSeq = (existingStream?.last_seq ?? 0) + 1;
-      const lines: StreamShardLine[] = [];
+    const affectedLineageSet = new Set(sortedLineages.map((s) => s.lineage_id));
+    for (const sInput of sortedLineages) {
+      const existingLineage = store.getLineage(sInput.lineage_id);
+      const nextSeq = (existingLineage?.last_seq ?? 0) + 1;
+      const lines: LineageShardLine[] = [];
       for (const ev of sInput.events) {
         const sanitizedEv: EventRecord = {
           ...ev,
@@ -950,7 +963,7 @@ export class LocalOfflineEngine {
             schema_version: SCHEMA_VERSION,
             kind: 'control',
             control_id: newId('ctrl', 8),
-            stream_id: sInput.stream_id,
+            lineage_id: sInput.lineage_id,
             commit_txn_id: txnId,
             created_at: nowIso,
             payload: { type: 'blob_manifest', entries: blobManifestEntries },
@@ -961,14 +974,14 @@ export class LocalOfflineEngine {
             schema_version: SCHEMA_VERSION,
             kind: 'control',
             control_id: newId('ctrl', 8),
-            stream_id: sInput.stream_id,
+            lineage_id: sInput.lineage_id,
             commit_txn_id: txnId,
             created_at: nowIso,
             payload: { type: 'input_dependency_manifest', manifest: idm },
           });
         }
       }
-      const safeWs = sanitizeWorkspaceManifest(sInput.anchor.workspace_manifest, this.scrub);
+      const safeWs = scrubJsonValue(sInput.anchor.workspace_manifest, this.scrub);
       const safeAnchor: LineageAnchor = {
         ...sInput.anchor,
         workspace_manifest: safeWs,
@@ -980,7 +993,7 @@ export class LocalOfflineEngine {
         schema_version: SCHEMA_VERSION,
         kind: 'control',
         control_id: newId('ctrl', 8),
-        stream_id: sInput.stream_id,
+        lineage_id: sInput.lineage_id,
         commit_txn_id: txnId,
         created_at: nowIso,
         payload: { type: 'anchor', anchor: safeAnchor },
@@ -988,7 +1001,7 @@ export class LocalOfflineEngine {
 
       const jsonl = `${lines.map((l) => canonicalJson(l)).join('\n')}\n`;
       const shardSha = sha256Hex(jsonl);
-      const stagingPath = path.join(histDir, `${sInput.stream_id}.jsonl`);
+      const stagingPath = path.join(histDir, `${sInput.lineage_id}.jsonl`);
       const fd = fs.openSync(stagingPath, 'w', 0o600);
       try {
         fs.writeSync(fd, jsonl, 0, 'utf8');
@@ -1000,17 +1013,17 @@ export class LocalOfflineEngine {
       const targetRel = path.posix.join(
         'history',
         'committed',
-        sInput.stream_id,
+        sInput.lineage_id,
         `${seqStr}_${txnId}.jsonl`,
       );
       shards.push({
         relative_path: targetRel,
         sha256: shardSha,
-        stream_id: sInput.stream_id,
+        lineage_id: sInput.lineage_id,
         seq: nextSeq,
       });
-      stagedStreamFiles.push({
-        stream_id: sInput.stream_id,
+      stagedLineageFiles.push({
+        lineage_id: sInput.lineage_id,
         seq: nextSeq,
         staging_path: stagingPath,
         target_rel: targetRel,
@@ -1021,7 +1034,7 @@ export class LocalOfflineEngine {
     let journalShard: ShardEntry | undefined;
     let stagedJournalFile: PreparedTxnContext['staged_journal_file'];
     if (ctx.spec.journal_events && ctx.spec.journal_events.length > 0) {
-      const nextJSeq = (threadRow?.journal_last_seq ?? 0) + 1;
+      const nextJSeq = (spaceRow?.journal_last_seq ?? 0) + 1;
       const stampedEvents = ctx.spec.journal_events.map((je) => ({
         ...je,
         commit_txn_id: txnId,
@@ -1055,9 +1068,9 @@ export class LocalOfflineEngine {
     const unsignedManifest: Omit<TransactionManifest, 'manifest_hash'> = {
       schema_version: SCHEMA_VERSION,
       txn_id: txnId,
-      project_id: ctx.manifest.project_id,
-      thread_id: ctx.thread_id,
-      affected_streams: ctx.manifest.affected_streams,
+      namespace_id: ctx.manifest.namespace_id,
+      space_id: ctx.space_id,
+      affected_lineages: ctx.manifest.affected_lineages,
       expected_parent_heads: ctx.manifest.expected_parent_heads,
       expected_journal_head: ctx.manifest.expected_journal_head,
       shards,
@@ -1082,7 +1095,7 @@ export class LocalOfflineEngine {
     }
 
     ctx.manifest = fullManifest;
-    ctx.staged_stream_files = stagedStreamFiles;
+    ctx.staged_lineage_files = stagedLineageFiles;
     ctx.staged_journal_file = stagedJournalFile;
     ctx.staged_blobs = stagedBlobs;
   }
@@ -1104,8 +1117,8 @@ export class LocalOfflineEngine {
     const nowIso = this.clock.wallIso();
     const proof = signCommitIntentProof(this.identity, {
       txn_id: ctx.txn_id,
-      project_id: ctx.manifest.project_id,
-      thread_id: ctx.thread_id,
+      namespace_id: ctx.manifest.namespace_id,
+      space_id: ctx.space_id,
       manifest_hash: ctx.manifest.manifest_hash,
       expected_parent_heads: ctx.manifest.expected_parent_heads,
       expected_journal_head: ctx.manifest.expected_journal_head,
@@ -1127,25 +1140,25 @@ export class LocalOfflineEngine {
       }
 
       // Check expected parent heads
-      for (const sInput of ctx.spec.affected_streams) {
-        const sRow = store.getStream(sInput.stream_id);
+      for (const sInput of ctx.spec.affected_lineages) {
+        const sRow = store.getLineage(sInput.lineage_id);
         const actualHead = sRow?.head_anchor_id ?? null;
         if (actualHead !== sInput.expected_parent_head) {
           throw new CommitConflictError(
-            `Parent head CAS mismatch on stream ${sInput.stream_id}: expected=${sInput.expected_parent_head} actual=${actualHead}`,
+            `Parent head CAS mismatch on stream ${sInput.lineage_id}: expected=${sInput.expected_parent_head} actual=${actualHead}`,
           );
         }
       }
 
       // Check expected journal head
-      const tRow = store.getThread(ctx.thread_id);
+      const tRow = store.getSpace(ctx.space_id);
       const actualJHead = tRow?.journal_head_id ?? null;
       if (
         ctx.spec.expected_journal_head !== undefined &&
         actualJHead !== ctx.spec.expected_journal_head
       ) {
         throw new CommitConflictError(
-          `Journal head CAS mismatch on thread ${ctx.thread_id}: expected=${ctx.spec.expected_journal_head} actual=${actualJHead}`,
+          `Journal head CAS mismatch on thread ${ctx.space_id}: expected=${ctx.spec.expected_journal_head} actual=${actualJHead}`,
         );
       }
 
@@ -1176,14 +1189,14 @@ export class LocalOfflineEngine {
         const globalNonceStore = this.openGlobalNonceStore();
         try {
           const claim = globalNonceStore.claimStrictBatch(specProofs, {
-            projectId: ctx.manifest.project_id,
-            threadId: ctx.thread_id,
+            namespaceId: ctx.manifest.namespace_id,
+            spaceId: ctx.space_id,
             txnId: ctx.txn_id,
             consumedAt: nowIso,
           });
           if (!claim.ok) {
             throw new CommitConflictError(
-              `Confirmation proof nonce ${claim.conflictingNonce} was already consumed globally across threads/projects (atomic replay guard)`,
+              `Confirmation proof nonce ${claim.conflictingNonce} was already consumed globally across spaces/namespaces (atomic replay guard)`,
             );
           }
         } finally {
@@ -1198,7 +1211,7 @@ export class LocalOfflineEngine {
         .run(ctx.manifest.manifest_hash, nowIso, ctx.txn_id);
 
       // Persist commit_intent_proof snapshot in staging so crash recovery can roll forward even without memory
-      const layout = this.getLayout(ctx.manifest.project_id, ctx.thread_id);
+      const layout = this.getLayout(ctx.manifest.namespace_id, ctx.space_id);
       const intentPath = path.join(layout.txnsStagingDir, `${ctx.txn_id}.intent.json`);
       const fd = fs.openSync(intentPath, 'w', 0o600);
       try {
@@ -1218,7 +1231,7 @@ export class LocalOfflineEngine {
    * exclusively via `PublishImmutable` (unique tmp + fsync + no-replace fs.link).
    */
   publishTransaction(ctx: PreparedTxnContext): void {
-    const layout = this.getLayout(ctx.manifest.project_id, ctx.thread_id);
+    const layout = this.getLayout(ctx.manifest.namespace_id, ctx.space_id);
 
     for (const b of ctx.staged_blobs) {
       const target = path.join(layout.rootDir, ...b.target_rel.split('/'));
@@ -1226,7 +1239,7 @@ export class LocalOfflineEngine {
       publishImmutable(path.dirname(b.staging_path), target, raw, b.sha256);
     }
 
-    for (const sf of ctx.staged_stream_files) {
+    for (const sf of ctx.staged_lineage_files) {
       const target = path.join(layout.rootDir, ...sf.target_rel.split('/'));
       const raw = fs.readFileSync(sf.staging_path);
       publishImmutable(path.dirname(sf.staging_path), target, raw, sf.sha256);
@@ -1251,7 +1264,7 @@ export class LocalOfflineEngine {
    * - INSIDE SQLite `BEGIN IMMEDIATE` write lock: re-verify `txn_log.state === 'committed_pending_publish'`,
    *   `owner_token`, and `fencing_epoch`; perform sub-millisecond `fs.linkSync(tmp, .finalized.json)` +
    *   POSIX parent dir fsync (Certificate-as-Commit commit point); atomically update SQLite stream/journal
-   *   projections, mark `txn_log = 'published'`, release stream_leases, and COMMIT.
+   *   projections, mark `txn_log = 'published'`, release lineage_leases, and COMMIT.
    * - OUTSIDE write lock: clean empty staging dirs and refresh non-authoritative `lineage.json`.
    */
   finalizeTransaction(
@@ -1259,7 +1272,7 @@ export class LocalOfflineEngine {
     ctx: PreparedTxnContext,
     faultHooks?: TxnFaultHooks,
   ): TransactionFinalizationCertificate {
-    const layout = this.getLayout(ctx.manifest.project_id, ctx.thread_id);
+    const layout = this.getLayout(ctx.manifest.namespace_id, ctx.space_id);
     if (!ctx.commit_intent_proof) {
       throw new Error(`Missing commit_intent_proof for txn ${ctx.txn_id}`);
     }
@@ -1384,7 +1397,7 @@ export class LocalOfflineEngine {
    * Executes the complete 5-step dual-domain transaction.
    */
   executeTransaction(
-    projectId: string,
+    namespaceId: string,
     spec: TransactionSpec,
     faultHooks?: TxnFaultHooks,
   ): {
@@ -1393,12 +1406,12 @@ export class LocalOfflineEngine {
     certificate: TransactionFinalizationCertificate;
   } {
     assertSpecOperationPolicies(this.registry, spec);
-    const store = this.openStore(projectId, spec.thread_id);
+    const store = this.openStore(namespaceId, spec.space_id);
     let ctx: PreparedTxnContext | undefined;
     try {
       // Recover any prior interrupted transactions before starting new work
-      this.recoverPendingTransactions(projectId, spec.thread_id, { store });
-      ctx = this.reserveTransaction(store, projectId, spec);
+      this.recoverPendingTransactions(namespaceId, spec.space_id, { store });
+      ctx = this.reserveTransaction(store, namespaceId, spec);
       this.prepareTransaction(store, ctx);
       if (faultHooks?.afterPrepareBeforeCommitIntent) {
         faultHooks.afterPrepareBeforeCommitIntent(ctx);
@@ -1425,10 +1438,10 @@ export class LocalOfflineEngine {
               )
               .run(this.clock.wallIso(), abortCtx.txn_id, abortCtx.owner_token, abortCtx.fencing_epoch);
             store.db
-              .prepare(`DELETE FROM stream_leases WHERE txn_id = ? AND owner_token = ?`)
+              .prepare(`DELETE FROM lineage_leases WHERE txn_id = ? AND owner_token = ?`)
               .run(abortCtx.txn_id, abortCtx.owner_token);
           });
-          this.cleanupTxnStaging(this.getLayout(projectId, spec.thread_id), abortCtx.txn_id);
+          this.cleanupTxnStaging(this.getLayout(namespaceId, spec.space_id), abortCtx.txn_id);
         } catch {
           // Best-effort abort cleanup before rethrowing original error
         }
@@ -1441,17 +1454,17 @@ export class LocalOfflineEngine {
 
   private applyPublishedTxnToSqlite(
     store: StateStore,
-    layout: ThreadDirLayout,
+    layout: SpaceDirLayout,
     manifest: TransactionManifest,
     nowIso: string,
-    extraHealthByStream?: Map<string, StreamProjectionHealth>,
-    divergentHeadsByStream?: Map<string, string[]>,
+    extraHealthByLineage?: Map<string, LineageProjectionHealth>,
+    divergentHeadsByLineage?: Map<string, string[]>,
   ): void {
-    const existingThread = store.getThread(manifest.thread_id);
-    let mainStreamId = existingThread?.main_stream_id ?? '';
-    let maxCoordEpoch = existingThread?.coordinator_epoch ?? 1;
-    let journalHeadId = existingThread?.journal_head_id ?? null;
-    let journalSeq = existingThread?.journal_last_seq ?? 0;
+    const existingSpace = store.getSpace(manifest.space_id);
+    let coordinatorLineageId = existingSpace?.coordinator_lineage_id ?? '';
+    let maxCoordEpoch = existingSpace?.coordinator_epoch ?? 1;
+    let journalHeadId = existingSpace?.journal_head_id ?? null;
+    let journalSeq = existingSpace?.journal_last_seq ?? 0;
 
     // Parse journal shard first if present (to discover main_designated)
     const parsedJournalEvents: JournalEventRecord[] = [];
@@ -1462,8 +1475,8 @@ export class LocalOfflineEngine {
         if (!line.trim()) continue;
         const je = JSON.parse(line) as JournalEventRecord;
         parsedJournalEvents.push(je);
-        if (je.event_type === 'main_designated' && !mainStreamId) {
-          mainStreamId = String(je.data.main_stream_id ?? '');
+        if (je.event_type === 'coordinator_designated' && !coordinatorLineageId) {
+          coordinatorLineageId = String(je.data.coordinator_lineage_id ?? '');
         }
         if (je.coordinator_epoch > maxCoordEpoch) {
           maxCoordEpoch = je.coordinator_epoch;
@@ -1473,23 +1486,23 @@ export class LocalOfflineEngine {
       journalSeq = manifest.journal_shard.seq ?? journalSeq + 1;
     }
 
-    if (!mainStreamId && manifest.affected_streams.length > 0) {
-      mainStreamId = manifest.affected_streams[0];
+    if (!coordinatorLineageId && manifest.affected_lineages.length > 0) {
+      coordinatorLineageId = manifest.affected_lineages[0];
     }
 
     store.db
       .prepare(
-        `INSERT INTO threads(thread_id, project_id, main_stream_id, coordinator_epoch, journal_head_id, journal_last_seq, created_at)
+        `INSERT INTO spaces(space_id, namespace_id, coordinator_lineage_id, coordinator_epoch, journal_head_id, journal_last_seq, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(thread_id) DO UPDATE SET
-           coordinator_epoch = MAX(threads.coordinator_epoch, excluded.coordinator_epoch),
-           journal_head_id = COALESCE(excluded.journal_head_id, threads.journal_head_id),
-           journal_last_seq = MAX(threads.journal_last_seq, excluded.journal_last_seq)`,
+         ON CONFLICT(space_id) DO UPDATE SET
+           coordinator_epoch = MAX(spaces.coordinator_epoch, excluded.coordinator_epoch),
+           journal_head_id = COALESCE(excluded.journal_head_id, spaces.journal_head_id),
+           journal_last_seq = MAX(spaces.journal_last_seq, excluded.journal_last_seq)`,
       )
       .run(
-        manifest.thread_id,
-        manifest.project_id,
-        mainStreamId,
+        manifest.space_id,
+        manifest.namespace_id,
+        coordinatorLineageId,
         maxCoordEpoch,
         journalHeadId,
         journalSeq,
@@ -1499,22 +1512,22 @@ export class LocalOfflineEngine {
     // Register journal events with strictly monotonic seq in projection to avoid collisions across synced devices
     const insertJe = store.db.prepare(
       `INSERT OR IGNORE INTO journal_events_proj(
-        journal_event_id, thread_id, main_stream_id, event_type, actor_stream_id,
+        journal_event_id, space_id, coordinator_lineage_id, event_type, actor_lineage_id,
         commit_txn_id, coordinator_epoch, seq, event_json, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const maxSeqRow = store.db
-      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM journal_events_proj WHERE thread_id = ?')
-      .get(manifest.thread_id) as { max_seq: number } | undefined;
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM journal_events_proj WHERE space_id = ?')
+      .get(manifest.space_id) as { max_seq: number } | undefined;
     let seqCursor = maxSeqRow?.max_seq ?? 0;
     for (const je of parsedJournalEvents) {
       seqCursor += 1;
       insertJe.run(
         je.journal_event_id,
-        je.thread_id,
-        je.main_stream_id,
+        je.space_id,
+        je.coordinator_lineage_id,
         je.event_type,
-        je.actor_stream_id,
+        je.actor_lineage_id,
         manifest.txn_id,
         je.coordinator_epoch,
         seqCursor,
@@ -1546,10 +1559,10 @@ export class LocalOfflineEngine {
         .readFileSync(sp, 'utf8')
         .split(/\r?\n/)
         .filter((l) => l.trim().length > 0)
-        .map((l) => JSON.parse(l) as StreamShardLine);
+        .map((l) => JSON.parse(l) as LineageShardLine);
 
       let shardAnchor: LineageAnchor | null = null;
-      const streamId = shard.stream_id ?? '';
+      const lineageId = shard.lineage_id ?? '';
       for (const rec of lines) {
         if (rec.kind === 'event') {
           if (rec.provenance.confirmation_proof?.nonce) {
@@ -1561,42 +1574,43 @@ export class LocalOfflineEngine {
           }
           store.db
             .prepare(
-              `INSERT OR IGNORE INTO event_fingerprints(event_id, project_id, thread_id, stream_id)
+              `INSERT OR IGNORE INTO event_fingerprints(event_id, namespace_id, space_id, lineage_id)
                VALUES (?, ?, ?, ?)`,
             )
-            .run(rec.event_id, manifest.project_id, manifest.thread_id, rec.stream_id);
+            .run(rec.event_id, manifest.namespace_id, manifest.space_id, rec.lineage_id);
           if (rec.payload.type === 'cross_stream_message') {
             store.db
               .prepare(
                 `INSERT OR IGNORE INTO mailbox_proj(
-                  message_id, from_stream_id, target_stream_id, status, batch_id,
+                  message_id, from_lineage_id, target_lineage_id, status, batch_id,
                   lease_until_mono_ns, payload_json, updated_at
                 ) VALUES (?, ?, ?, 'pending', NULL, NULL, ?, ?)`,
               )
               .run(
-                rec.payload.message_id,
-                rec.payload.from_stream_id,
-                rec.payload.target_stream_id,
+                (rec.payload as CoreEventPayload).message_id,
+                (rec.payload as CoreEventPayload).from_lineage_id,
+                (rec.payload as CoreEventPayload).target_lineage_id,
                 canonicalJson(rec.payload),
                 rec.created_at,
               );
           }
         } else if (rec.kind === 'control') {
-          if (rec.payload.type === 'anchor') {
-            shardAnchor = rec.payload.anchor;
-          } else if (rec.payload.type === 'reconciliation_record') {
-            if (rec.payload.record.confirmation_proof?.nonce) {
+          const cp = rec.payload as CoreControlPayload;
+          if (cp.type === 'anchor') {
+            shardAnchor = cp.anchor;
+          } else if (cp.type === 'reconciliation_record') {
+            if (cp.record.confirmation_proof?.nonce) {
               store.consumeConfirmationNonce(
-                rec.payload.record.confirmation_proof,
+                cp.record.confirmation_proof,
                 rec.created_at,
               );
               shardConfirmationProofs.push({
-                proof: rec.payload.record.confirmation_proof,
+                proof: cp.record.confirmation_proof,
                 consumedAt: rec.created_at,
               });
             }
-          } else if (rec.payload.type === 'notify_receipt') {
-            this.applyNotifyReceiptProj(store, rec.payload.receipt);
+          } else if (cp.type === 'notify_receipt') {
+            this.applyNotifyReceiptProj(store, cp.receipt);
           } else {
             const def = this.registry.find('control', rec.payload.type);
             for (const proof of def?.evidence?.(rec.payload) ?? []) {
@@ -1604,34 +1618,34 @@ export class LocalOfflineEngine {
               shardConfirmationProofs.push({ proof, consumedAt: rec.created_at });
             }
             def?.project?.(rec.payload, {
-              namespace_id: manifest.project_id,
-              space_id: manifest.thread_id,
+              namespace_id: manifest.namespace_id,
+              space_id: manifest.space_id,
               txn_id: rec.commit_txn_id,
               recorded_at: rec.created_at,
-              store: store.projections(manifest.thread_id, rec.commit_txn_id),
+              store: store.projections(manifest.space_id, rec.commit_txn_id),
             });
           }
         }
       }
 
       if (shardAnchor) {
-        const isDivergent = divergentHeadsByStream?.has(shardAnchor.stream_id) ?? false;
-        const health = extraHealthByStream?.get(shardAnchor.stream_id) ?? 'complete';
-        const isMain = shardAnchor.stream_id === mainStreamId ? 1 : 0;
+        const isDivergent = divergentHeadsByLineage?.has(shardAnchor.lineage_id) ?? false;
+        const health = extraHealthByLineage?.get(shardAnchor.lineage_id) ?? 'complete';
+        const isMain = shardAnchor.lineage_id === coordinatorLineageId ? 1 : 0;
         const effectiveHead = isDivergent ? null : shardAnchor.anchor_id;
         store.db
           .prepare(
-            `INSERT INTO streams(stream_id, thread_id, head_anchor_id, last_seq, health, is_main, created_at)
+            `INSERT INTO lineages(lineage_id, space_id, head_anchor_id, last_seq, health, is_coordinator, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(stream_id) DO UPDATE SET
+             ON CONFLICT(lineage_id) DO UPDATE SET
                head_anchor_id = CASE WHEN excluded.health = 'divergent_heads' THEN NULL ELSE excluded.head_anchor_id END,
-               last_seq = MAX(streams.last_seq, excluded.last_seq),
+               last_seq = MAX(lineages.last_seq, excluded.last_seq),
                health = excluded.health,
-               is_main = CASE WHEN streams.is_main = 1 THEN 1 ELSE excluded.is_main END`,
+               is_coordinator = CASE WHEN lineages.is_coordinator = 1 THEN 1 ELSE excluded.is_coordinator END`,
           )
           .run(
-            shardAnchor.stream_id,
-            manifest.thread_id,
+            shardAnchor.lineage_id,
+            manifest.space_id,
             effectiveHead,
             shard.seq ?? 1,
             health,
@@ -1641,13 +1655,13 @@ export class LocalOfflineEngine {
 
         store.db
           .prepare(
-            `INSERT OR IGNORE INTO anchors(anchor_id, thread_id, stream_id, commit_txn_id, parents_json, anchor_json, created_at)
+            `INSERT OR IGNORE INTO anchors(anchor_id, space_id, lineage_id, commit_txn_id, parents_json, anchor_json, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             shardAnchor.anchor_id,
-            manifest.thread_id,
-            shardAnchor.stream_id,
+            manifest.space_id,
+            shardAnchor.lineage_id,
             manifest.txn_id,
             JSON.stringify(shardAnchor.parents),
             canonicalJson(shardAnchor),
@@ -1668,8 +1682,8 @@ export class LocalOfflineEngine {
       const gStore = this.openGlobalNonceStore();
       try {
         gStore.recordIdempotentBatch(shardConfirmationProofs, {
-          projectId: manifest.project_id,
-          threadId: manifest.thread_id,
+          namespaceId: manifest.namespace_id,
+          spaceId: manifest.space_id,
           txnId: manifest.txn_id,
         });
       } finally {
@@ -1680,27 +1694,27 @@ export class LocalOfflineEngine {
     store.db
       .prepare(
         `INSERT INTO txn_log(
-          txn_id, thread_id, state, owner_token, fencing_epoch, clock_domain_id, boot_epoch,
-          lease_until_mono_ns, lease_state, pid, manifest_hash, affected_streams_json,
+          txn_id, space_id, state, owner_token, fencing_epoch, clock_domain_id, boot_epoch,
+          lease_until_mono_ns, lease_state, pid, manifest_hash, affected_lineages_json,
           expected_parent_heads_json, expected_journal_head, created_at, updated_at
         ) VALUES (?, ?, 'published', 'rebuilt', 0, ?, ?, '0', 'expired', ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(txn_id) DO UPDATE SET state = 'published', updated_at = excluded.updated_at`,
       )
       .run(
         manifest.txn_id,
-        manifest.thread_id,
+        manifest.space_id,
         this.clock.clockDomainId(),
         this.clock.bootEpoch(),
         process.pid,
         manifest.manifest_hash,
-        JSON.stringify(manifest.affected_streams),
+        JSON.stringify(manifest.affected_lineages),
         JSON.stringify(manifest.expected_parent_heads),
         manifest.expected_journal_head,
         manifest.created_at,
         nowIso,
       );
 
-    store.db.prepare('DELETE FROM stream_leases WHERE txn_id = ?').run(manifest.txn_id);
+    store.db.prepare('DELETE FROM lineage_leases WHERE txn_id = ?').run(manifest.txn_id);
   }
 
   private applyNotifyReceiptProj(store: StateStore, receipt: NotifyReceiptRecord): void {
@@ -1709,11 +1723,11 @@ export class LocalOfflineEngine {
       // Verify offered batch matches target stream in projection
       for (const mid of receipt.message_ids) {
         const row = store.db
-          .prepare('SELECT batch_id, target_stream_id FROM mailbox_proj WHERE message_id = ?')
-          .get(mid) as { batch_id: string | null; target_stream_id: string } | undefined;
+          .prepare('SELECT batch_id, target_lineage_id FROM mailbox_proj WHERE message_id = ?')
+          .get(mid) as { batch_id: string | null; target_lineage_id: string } | undefined;
         if (
           row &&
-          row.target_stream_id === receipt.target_stream_id &&
+          row.target_lineage_id === receipt.target_lineage_id &&
           row.batch_id === receipt.batch_id
         ) {
           store.db
@@ -1734,7 +1748,7 @@ export class LocalOfflineEngine {
                batch_id = CASE WHEN status = 'committed_receipt' THEN batch_id ELSE ? END,
                lease_until_mono_ns = CASE WHEN status = 'committed_receipt' THEN NULL ELSE ? END,
                updated_at = CASE WHEN status = 'committed_receipt' THEN updated_at ELSE ? END
-           WHERE message_id = ? AND target_stream_id = ?`,
+           WHERE message_id = ? AND target_lineage_id = ?`,
         )
         .run(
           newStatus,
@@ -1742,7 +1756,7 @@ export class LocalOfflineEngine {
           receipt.lease_until_mono_ns ?? null,
           receipt.recorded_at,
           mid,
-          receipt.target_stream_id,
+          receipt.target_lineage_id,
         );
     }
   }
@@ -1753,16 +1767,16 @@ export class LocalOfflineEngine {
    * - `committed_pending_publish`: rolls forward using Certificate-as-Commit semantics.
    */
   recoverPendingTransactions(
-    projectId: string,
-    threadId: string,
+    namespaceId: string,
+    spaceId: string,
     options: {
       store?: StateStore;
       isProcessAlive?: (pid: number) => boolean;
       forceReclaimUnknown?: boolean;
     } = {},
   ): { rolledForward: string[]; aborted: string[]; keptPreparing: string[] } {
-    const layout = this.getLayout(projectId, threadId);
-    const store = options.store ?? this.openStore(projectId, threadId);
+    const layout = this.getLayout(namespaceId, spaceId);
+    const store = options.store ?? this.openStore(namespaceId, spaceId);
     const ownStore = !options.store;
     const aliveCheck = options.isProcessAlive ?? isPidAlive;
     const rolledForward: string[] = [];
@@ -1813,7 +1827,7 @@ export class LocalOfflineEngine {
                 `UPDATE txn_log SET state = 'aborted', fencing_epoch = ?, updated_at = ? WHERE txn_id = ?`,
               )
               .run(newEpoch, nowIso, row.txn_id);
-            store.db.prepare('DELETE FROM stream_leases WHERE txn_id = ?').run(row.txn_id);
+            store.db.prepare('DELETE FROM lineage_leases WHERE txn_id = ?').run(row.txn_id);
           });
           this.cleanupTxnStaging(layout, row.txn_id);
           aborted.push(row.txn_id);
@@ -1850,8 +1864,8 @@ export class LocalOfflineEngine {
               cert.commit_intent_proof,
               trustedKeys,
               row.txn_id,
-              manifest.project_id,
-              manifest.thread_id,
+              manifest.namespace_id,
+              manifest.space_id,
             );
             if (!sigCheck.valid) {
               throw new Error(
@@ -1926,7 +1940,7 @@ export class LocalOfflineEngine {
             }
           }
           for (const s of manifest.shards) {
-            const st = path.join(layout.historyStagingDir, row.txn_id, `${s.stream_id}.jsonl`);
+            const st = path.join(layout.historyStagingDir, row.txn_id, `${s.lineage_id}.jsonl`);
             const tgt = path.join(layout.rootDir, ...s.relative_path.split('/'));
             if (fs.existsSync(st) && !fs.existsSync(tgt)) {
               publishImmutable(path.dirname(st), tgt, fs.readFileSync(st), s.sha256);
@@ -1950,11 +1964,11 @@ export class LocalOfflineEngine {
 
           const fakeCtx: PreparedTxnContext = {
             txn_id: row.txn_id,
-            thread_id: row.thread_id,
+            space_id: row.space_id,
             owner_token: row.owner_token,
             fencing_epoch: claimed,
             manifest,
-            staged_stream_files: [],
+            staged_lineage_files: [],
             staged_blobs: [],
             staged_manifest_path: stagedManifestPath,
             target_manifest_rel: path.posix.join(
@@ -1963,7 +1977,7 @@ export class LocalOfflineEngine {
               `${row.txn_id}.manifest.json`,
             ),
             commit_intent_proof: intentProof,
-            spec: { thread_id: row.thread_id, affected_streams: [] },
+            spec: { space_id: row.space_id, affected_lineages: [] },
           };
           this.finalizeTransaction(store, fakeCtx);
           rolledForward.push(row.txn_id);
@@ -1975,7 +1989,7 @@ export class LocalOfflineEngine {
     }
   }
 
-  private cleanupTxnStaging(layout: ThreadDirLayout, txnId: string): void {
+  private cleanupTxnStaging(layout: SpaceDirLayout, txnId: string): void {
     const dirs = [
       path.join(layout.blobsStagingDir, txnId),
       path.join(layout.historyStagingDir, txnId),
@@ -2002,13 +2016,13 @@ export class LocalOfflineEngine {
     }
   }
 
-  exportLineageJson(store: StateStore, layout: ThreadDirLayout): void {
+  exportLineageJson(store: StateStore, layout: SpaceDirLayout): void {
     const generatedAt = this.clock.wallIso();
     const data = {
       schema_version: SCHEMA_VERSION,
       generated_at: generatedAt,
-      threads: store.listThreads(),
-      streams: store.listStreams(),
+      spaces: store.listSpaces(),
+      lineages: store.listLineages(),
       anchors: store.listAnchors(),
     };
     const tmp = path.join(layout.rootDir, `.lineage.${newId('tmp', 6)}.tmp`);
@@ -2026,7 +2040,7 @@ export class LocalOfflineEngine {
       const body = {
         schema_version: SCHEMA_VERSION,
         generated_at: generatedAt,
-        ...(exporter.build(store.projections(layout.threadId), machine) as object),
+        ...(exporter.build(store.projections(layout.spaceId), machine) as object),
       };
       const idxTmp = path.join(layout.rootDir, `.${exporter.file_name}.${newId('tmp', 6)}.tmp`);
       fs.writeFileSync(idxTmp, JSON.stringify(body, null, 2), 'utf8');
@@ -2043,16 +2057,16 @@ export class LocalOfflineEngine {
    *    dispatch capsules, adopted snapshots, required `input_dependency_manifest` items)
    */
   runFsck(
-    projectId: string,
-    threadId: string,
+    namespaceId: string,
+    spaceId: string,
     options: {
       rebuildSqlite?: boolean;
       requireTrustedSignature?: boolean;
     } = {},
   ): FsckReport {
-    const layout = this.getLayout(projectId, threadId);
+    const layout = this.getLayout(namespaceId, spaceId);
     if (!fs.existsSync(layout.rootDir)) {
-      throw new Error(`Thread ${threadId} is not initialized in project ${projectId}`);
+      throw new Error(`Thread ${spaceId} is not initialized in project ${namespaceId}`);
     }
     this.ensureLayoutReady(layout);
     const trustedRegistry = loadTrustedDeviceKeys(this.homeDir);
@@ -2091,7 +2105,7 @@ export class LocalOfflineEngine {
         txn_id: txnId,
         status: 'verified',
         missing_local_only_blobs: [],
-        affected_streams: [],
+        affected_lineages: [],
       };
       const entry = {
         report,
@@ -2123,7 +2137,7 @@ export class LocalOfflineEngine {
         continue;
       }
 
-      report.affected_streams = [...manifest.affected_streams];
+      report.affected_lineages = [...manifest.affected_lineages];
 
       // Step 1: Verify commit_intent_proof signature against trusted_device_keys
       if (requireSig) {
@@ -2131,8 +2145,8 @@ export class LocalOfflineEngine {
           cert.commit_intent_proof,
           trustedKeys,
           txnId,
-          projectId,
-          threadId,
+          namespaceId,
+          spaceId,
         );
         if (!sigCheck.valid) {
           report.status = 'untrusted_unverified_txn';
@@ -2172,21 +2186,22 @@ export class LocalOfflineEngine {
           .toString('utf8')
           .split(/\r?\n/)
           .filter((l) => l.trim().length > 0)
-          .map((l) => JSON.parse(l) as StreamShardLine);
+          .map((l) => JSON.parse(l) as LineageShardLine);
         for (const rec of lines) {
           if (rec.kind === 'control') {
-            if (rec.payload.type === 'anchor') {
-              entry.anchors.push(rec.payload.anchor);
-            } else if (rec.payload.type === 'input_dependency_manifest') {
-              entry.requiredInputDeps.push(rec.payload.manifest);
-            } else if (rec.payload.type === 'dispatch_recovery_capsule') {
-              entry.snapshotBlobRefs.push(rec.payload.capsule.coordinator_snapshot_ref);
-            } else if (rec.payload.type === 'adopted_source_manifest') {
-              for (const src of rec.payload.manifest.sources) {
+            const cp = rec.payload as CoreControlPayload;
+            if (cp.type === 'anchor') {
+              entry.anchors.push(cp.anchor);
+            } else if (cp.type === 'input_dependency_manifest') {
+              entry.requiredInputDeps.push(cp.manifest);
+            } else if (cp.type === 'dispatch_recovery_capsule') {
+              entry.snapshotBlobRefs.push(cp.capsule.coordinator_snapshot_ref);
+            } else if (cp.type === 'adopted_source_manifest') {
+              for (const src of cp.manifest.sources) {
                 entry.snapshotBlobRefs.push(src.snapshot_blob_ref);
               }
-            } else if (rec.payload.type === 'notify_receipt') {
-              entry.notifyReceipts.push(rec.payload.receipt);
+            } else if (cp.type === 'notify_receipt') {
+              entry.notifyReceipts.push(cp.receipt);
             }
           }
         }
@@ -2358,7 +2373,7 @@ export class LocalOfflineEngine {
     }
 
     // Compute causal topological ordering (never rely on wall-clock created_at!) & detect divergent heads
-    const streamHealth: Record<string, StreamProjectionHealth> = {};
+    const lineageHealth: Record<string, LineageProjectionHealth> = {};
     const verifiedTxnsRaw = [...txnData.values()]
       .filter((d) => d.report.status === 'verified' && d.manifest)
       .sort((a, b) => a.report.txn_id.localeCompare(b.report.txn_id));
@@ -2399,38 +2414,38 @@ export class LocalOfflineEngine {
     }
     const verifiedTxns = orderedTxns;
 
-    // Detect per-stream divergent heads (leaf anchors in same stream_id)
-    const anchorsByStream = new Map<string, LineageAnchor[]>();
+    // Detect per-stream divergent heads (leaf anchors in same lineage_id)
+    const anchorsByLineage = new Map<string, LineageAnchor[]>();
     for (const d of verifiedTxns) {
       for (const a of d.anchors) {
-        const arr = anchorsByStream.get(a.stream_id) ?? [];
+        const arr = anchorsByLineage.get(a.lineage_id) ?? [];
         arr.push(a);
-        anchorsByStream.set(a.stream_id, arr);
+        anchorsByLineage.set(a.lineage_id, arr);
       }
     }
-    const divergentStreamHeads: Record<string, string[]> = {};
+    const divergentLineageHeads: Record<string, string[]> = {};
     const divergentHeadsMap = new Map<string, string[]>();
-    for (const [sid, list] of anchorsByStream.entries()) {
-      const sameStreamParents = new Set<string>();
+    for (const [sid, list] of anchorsByLineage.entries()) {
+      const sameLineageParents = new Set<string>();
       for (const a of list) {
         for (const p of a.parents) {
-          sameStreamParents.add(p);
+          sameLineageParents.add(p);
         }
       }
       const leafHeads = list
-        .filter((a) => !sameStreamParents.has(a.anchor_id))
+        .filter((a) => !sameLineageParents.has(a.anchor_id))
         .map((a) => a.anchor_id)
         .sort();
       if (leafHeads.length > 1) {
-        divergentStreamHeads[sid] = leafHeads;
+        divergentLineageHeads[sid] = leafHeads;
         divergentHeadsMap.set(sid, leafHeads);
       }
     }
 
     for (const d of txnData.values()) {
-      for (const sid of d.report.affected_streams) {
+      for (const sid of d.report.affected_lineages) {
         if (d.report.status !== 'verified') {
-          streamHealth[sid] = 'quarantined';
+          lineageHealth[sid] = 'quarantined';
         }
       }
     }
@@ -2440,21 +2455,21 @@ export class LocalOfflineEngine {
         d.requiredInputDeps.some((idm) =>
           idm.items.some((it) => localOnlyBlobSet.has(it.sha256)),
         );
-      for (const sid of d.report.affected_streams) {
-        if (streamHealth[sid] === 'quarantined') continue;
+      for (const sid of d.report.affected_lineages) {
+        if (lineageHealth[sid] === 'quarantined') continue;
         if (divergentHeadsMap.has(sid)) {
-          streamHealth[sid] = 'divergent_heads';
+          lineageHealth[sid] = 'divergent_heads';
         } else {
-          streamHealth[sid] = hasLocalOnlyMissing
+          lineageHealth[sid] = hasLocalOnlyMissing
             ? 'partial_blobs_local_only'
-            : streamHealth[sid] ?? 'complete';
+            : lineageHealth[sid] ?? 'complete';
         }
       }
     }
 
     // Evaluate Journal CALM conflicts & offline Coordinator Journal DAG divergence
     const allVerifiedJournal = verifiedTxns.flatMap((d) => d.journalEvents);
-    const jProj = projectJournalState(threadId, allVerifiedJournal);
+    const jProj = projectJournalState(spaceId, allVerifiedJournal);
     const referencedJournalPreds = new Set<string>();
     for (const je of allVerifiedJournal) {
       for (const predId of je.causal_predecessors) {
@@ -2472,9 +2487,9 @@ export class LocalOfflineEngine {
         const f = `${layout.dbPath}${suffix}`;
         if (fs.existsSync(f)) fs.unlinkSync(f);
       }
-      const rebuiltStore = this.openStore(projectId, threadId);
+      const rebuiltStore = this.openStore(namespaceId, spaceId);
       try {
-        const healthMap = new Map(Object.entries(streamHealth));
+        const healthMap = new Map(Object.entries(lineageHealth));
         rebuiltStore.runImmediate(() => {
           const nowIso = this.clock.wallIso();
           for (const d of verifiedTxns) {
@@ -2488,7 +2503,7 @@ export class LocalOfflineEngine {
             );
           }
           // Pass 2: Re-apply notify_receipt state transitions after all cross_stream_message rows
-          // across independent sender streams have been populated (avoids random txn_id ordering loss).
+          // across independent sender lineages have been populated (avoids random txn_id ordering loss).
           for (const d of verifiedTxns) {
             for (const nr of d.notifyReceipts) {
               this.applyNotifyReceiptProj(rebuiltStore, nr);
@@ -2496,8 +2511,8 @@ export class LocalOfflineEngine {
           }
           if (divergentJournalHeads.length > 1) {
             rebuiltStore.db
-              .prepare(`UPDATE threads SET journal_head_id = NULL WHERE thread_id = ?`)
-              .run(threadId);
+              .prepare(`UPDATE spaces SET journal_head_id = NULL WHERE space_id = ?`)
+              .run(spaceId);
           }
           for (const d of txnData.values()) {
             if (d.report.status !== 'verified') {
@@ -2517,35 +2532,35 @@ export class LocalOfflineEngine {
 
     const txnReports = [...txnData.values()].map((d) => d.report);
     const hasQuarantine = txnReports.some((r) => r.status !== 'verified');
-    const hasDivergentHeads = Object.keys(divergentStreamHeads).length > 0;
+    const hasDivergentHeads = Object.keys(divergentLineageHeads).length > 0;
     const hasDivergentJournal = divergentJournalHeads.length > 1;
     return {
-      thread_id: threadId,
+      space_id: spaceId,
       ok: !hasQuarantine && !hasDivergentHeads && !hasDivergentJournal && !jProj.has_blocking_conflict,
       rebuilt: Boolean(options.rebuildSqlite),
       txn_reports: txnReports,
-      stream_health: streamHealth,
-      divergent_stream_heads: divergentStreamHeads,
+      lineage_health: lineageHealth,
+      divergent_lineage_heads: divergentLineageHeads,
       divergent_journal_heads: divergentJournalHeads,
       journal_conflicts: jProj.conflicts,
     };
   }
 
   /**
-   * Reads all committed immutable shard lines for a stream (or across streams)
+   * Reads all committed immutable shard lines for a stream (or across lineages)
    * filtered by verified `.finalized.json` transactions.
    */
-  readCommittedStreamLines(
-    projectId: string,
-    threadId: string,
-    streamId?: string,
-  ): StreamShardLine[] {
-    const layout = this.getLayout(projectId, threadId);
+  readCommittedLineageLines(
+    namespaceId: string,
+    spaceId: string,
+    lineageId?: string,
+  ): LineageShardLine[] {
+    const layout = this.getLayout(namespaceId, spaceId);
     if (!fs.existsSync(layout.txnsCommittedDir)) return [];
     const entries = fs.readdirSync(layout.txnsCommittedDir);
     const parsedTxns: Array<{
       manifest: TransactionManifest;
-      shardLinesByStream: Map<string, StreamShardLine[]>;
+      shardLinesByLineage: Map<string, LineageShardLine[]>;
       anchors: LineageAnchor[];
     }> = [];
     const anchorToTxn = new Map<string, string>();
@@ -2559,26 +2574,27 @@ export class LocalOfflineEngine {
       const manifest = JSON.parse(
         fs.readFileSync(path.join(layout.txnsCommittedDir, f), 'utf8'),
       ) as TransactionManifest;
-      const shardLinesByStream = new Map<string, StreamShardLine[]>();
+      const shardLinesByLineage = new Map<string, LineageShardLine[]>();
       const anchors: LineageAnchor[] = [];
       for (const s of manifest.shards) {
-        if (streamId && s.stream_id !== streamId) continue;
+        if (lineageId && s.lineage_id !== lineageId) continue;
         const sp = path.join(layout.rootDir, ...s.relative_path.split('/'));
         if (!fs.existsSync(sp)) continue;
-        const shardLines: StreamShardLine[] = [];
+        const shardLines: LineageShardLine[] = [];
         for (const row of fs.readFileSync(sp, 'utf8').split(/\r?\n/)) {
           if (!row.trim()) continue;
-          const parsed = JSON.parse(row) as StreamShardLine;
+          const parsed = JSON.parse(row) as LineageShardLine;
           shardLines.push(parsed);
           if (parsed.kind === 'control' && parsed.payload.type === 'anchor') {
-            anchors.push(parsed.payload.anchor);
-            anchorToTxn.set(parsed.payload.anchor.anchor_id, manifest.txn_id);
+            const anc = (parsed.payload as Extract<CoreControlPayload, { type: 'anchor' }>).anchor;
+            anchors.push(anc);
+            anchorToTxn.set(anc.anchor_id, manifest.txn_id);
           }
         }
-        shardLinesByStream.set(s.stream_id ?? '', shardLines);
+        shardLinesByLineage.set(s.lineage_id ?? '', shardLines);
       }
-      if (shardLinesByStream.size > 0) {
-        parsedTxns.push({ manifest, shardLinesByStream, anchors });
+      if (shardLinesByLineage.size > 0) {
+        parsedTxns.push({ manifest, shardLinesByLineage, anchors });
       }
     }
 
@@ -2586,7 +2602,7 @@ export class LocalOfflineEngine {
     // breaking incomparable ties deterministically by min shard.seq, created_at, and txn_id.
     const minShardSeq = (m: TransactionManifest) => {
       const seqs = m.shards
-        .filter((s) => !streamId || s.stream_id === streamId)
+        .filter((s) => !lineageId || s.lineage_id === lineageId)
         .map((s) => s.seq ?? Number.MAX_SAFE_INTEGER);
       return seqs.length > 0 ? Math.min(...seqs) : Number.MAX_SAFE_INTEGER;
     };
@@ -2626,11 +2642,11 @@ export class LocalOfflineEngine {
       }
     }
 
-    const lines: StreamShardLine[] = [];
+    const lines: LineageShardLine[] = [];
     for (const item of ordered) {
       for (const s of item.manifest.shards) {
-        if (streamId && s.stream_id !== streamId) continue;
-        const sl = item.shardLinesByStream.get(s.stream_id ?? '');
+        if (lineageId && s.lineage_id !== lineageId) continue;
+        const sl = item.shardLinesByLineage.get(s.lineage_id ?? '');
         if (sl) lines.push(...sl);
       }
     }
@@ -2640,12 +2656,12 @@ export class LocalOfflineEngine {
   /**
    * Collects only finalized, sync_policy='approved' objects into an offline sync descriptor.
    */
-  collectSyncableWhitelist(projectId: string, threadId: string): {
+  collectSyncableWhitelist(namespaceId: string, spaceId: string): {
     files: string[];
     excludedLocalOnlyBlobs: string[];
     excludedUnfinalizedTxns: string[];
   } {
-    const layout = this.getLayout(projectId, threadId);
+    const layout = this.getLayout(namespaceId, spaceId);
     const files: string[] = [];
     const excludedLocalOnlyBlobs: string[] = [];
     const excludedUnfinalizedTxns: string[] = [];
@@ -2689,12 +2705,12 @@ export class LocalOfflineEngine {
    * or live `preparing` leases. Never deletes from staging directly.
    */
   gcOrphanBlobs(
-    projectId: string,
-    threadId: string,
+    namespaceId: string,
+    spaceId: string,
     options: { gracePeriodMs?: number } = {},
   ): { deleted: string[]; retained: string[] } {
-    const layout = this.getLayout(projectId, threadId);
-    const store = this.openExistingStore(projectId, threadId);
+    const layout = this.getLayout(namespaceId, spaceId);
+    const store = this.openExistingStore(namespaceId, spaceId);
     const deleted: string[] = [];
     const retained: string[] = [];
     const graceMs = options.gracePeriodMs ?? 0;

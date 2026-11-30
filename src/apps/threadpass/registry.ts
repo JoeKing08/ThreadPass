@@ -1,10 +1,11 @@
-import { CONTROL_PAYLOAD_POLICIES } from '../../core/consistency.js';
 import { coreRecordTypes } from '../../core/core-types.js';
 import { CommitConflictError } from '../../core/errors.js';
 import { type RecordTypeDefinition, RecordTypeRegistry } from '../../core/registry.js';
 import { newId } from '../../core/canonical.js';
-import { SCHEMA_VERSION, type ControlPayload, type ControlRecord, type EventPayload } from '../../core/types.js';
-import { redactRemoteUrlCredentials, sanitizeWorkspaceManifest } from '../../profile/local-offline/redaction.js';
+import { SCHEMA_VERSION, type OperationPolicy } from '../../core/types.js';
+import type { ThreadPassControlPayload, ThreadPassControlRecord, ThreadPassEventPayload } from './types.js';
+import { redactRemoteUrlCredentials } from '../../profile/local-offline/redaction.js';
+import { sanitizeWorkspaceManifest } from './shell/workspace.js';
 import type { LineageIndexExporter, LocalOfflineEngine } from '../../profile/local-offline/txn-engine.js';
 import {
   listTranscriptLocators,
@@ -13,23 +14,34 @@ import {
   projectTranscriptLocator,
 } from './projections.js';
 
-type Ctrl<T extends ControlPayload['type']> = Extract<ControlPayload, { type: T }>;
-type Ev<T extends EventPayload['type']> = Extract<EventPayload, { type: T }>;
-const monotonic = { policy: 'monotonic', latency: 'sync' } as const;
+const monotonic: OperationPolicy = { policy: 'monotonic', latency: 'sync' };
+const ownerCertified: OperationPolicy = { policy: 'certified', latency: 'sync', arbiter: 'owner_lease' };
+const humanCertified: OperationPolicy = { policy: 'certified', latency: 'sync', arbiter: 'human' };
+
+export const THREADPASS_CONTROL_POLICIES = {
+  workspace_manifest: monotonic,
+  host_binding: ownerCertified,
+  transcript_locator: monotonic,
+  host_window_migration: { ...humanCertified, requires_certificate: true },
+} as const satisfies Record<string, OperationPolicy>;
+
+type ThpControlType = keyof typeof THREADPASS_CONTROL_POLICIES;
+type Ctrl<T extends ThpControlType> = Extract<ThreadPassControlPayload, { type: T }>;
+type Ev<T extends ThreadPassEventPayload['type']> = Extract<ThreadPassEventPayload, { type: T }>;
 const opt = (s: string | undefined, scrub: (s: string) => string) => (s ? scrub(s) : undefined);
 
-const control = <T extends ControlPayload['type']>(
+const control = <T extends ThpControlType>(
   type: T,
   def: Omit<RecordTypeDefinition<Ctrl<T>>, 'domain' | 'type' | 'namespace' | 'policy'>,
 ): RecordTypeDefinition<Ctrl<T>> => ({
   domain: 'control',
   type,
   namespace: 'threadpass',
-  policy: CONTROL_PAYLOAD_POLICIES[type],
+  policy: THREADPASS_CONTROL_POLICIES[type],
   ...def,
 });
 
-const event = <T extends EventPayload['type']>(
+const event = <T extends ThreadPassEventPayload['type']>(
   type: T,
   sanitize: RecordTypeDefinition<Ev<T>>['sanitize'],
 ): RecordTypeDefinition<Ev<T>> => ({ domain: 'event', type, namespace: 'threadpass', policy: monotonic, sanitize });
@@ -92,7 +104,7 @@ export const THREADPASS_RECORD_TYPES: readonly RecordTypeDefinition[] = [
       const cert = m.certificate;
       if (
         cert?.kind !== 'arbitration_certificate' ||
-        cert.arbiter_kind !== CONTROL_PAYLOAD_POLICIES.host_window_migration.arbiter ||
+        cert.arbiter_kind !== THREADPASS_CONTROL_POLICIES.host_window_migration.arbiter ||
         cert.epoch !== m.host_window_epoch ||
         cert.resource_id !== `host_window:${m.stream_id}` ||
         cert.proof_nonce !== m.confirmation_proof?.nonce ||
@@ -132,12 +144,12 @@ export function hostBindingControl(
   streamId: string,
   hostSessionId: string,
   createdAt: string,
-): ControlRecord {
+): ThreadPassControlRecord {
   return {
     schema_version: SCHEMA_VERSION,
     kind: 'control',
     control_id: newId('ctrl', 8),
-    stream_id: streamId,
+    lineage_id: streamId,
     commit_txn_id: 'pending',
     created_at: createdAt,
     payload: { type: 'host_binding', host_session_id: hostSessionId, stream_id: streamId },

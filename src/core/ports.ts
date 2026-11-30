@@ -6,7 +6,7 @@ import type {
   ConsistencyPolicy,
   JournalEventRecord,
   LineageAnchor,
-  StreamShardLine,
+  LineageShardLine,
   TransactionFinalizationCertificate,
   TransactionManifest,
 } from './types.js';
@@ -35,15 +35,15 @@ export interface RedactionHook {
 }
 
 export interface StoragePort {
-  getStreamHead(streamId: string): string | null;
-  getJournalHead(threadId: string): string | null;
+  getLineageHead(lineageId: string): string | null;
+  getJournalHead(spaceId: string): string | null;
   getAnchor(anchorId: string): LineageAnchor | null;
-  readShardLines(relativePath: string): StreamShardLine[];
+  readShardLines(relativePath: string): LineageShardLine[];
   readBlob(sha256: string): { bytes: Uint8Array; manifest?: BlobManifestEntry } | null;
 }
 
 export interface CoordinationPort {
-  listJournalEvents(threadId: string): JournalEventRecord[];
+  listJournalEvents(spaceId: string): JournalEventRecord[];
 }
 
 export interface SyncPackageDescriptor {
@@ -54,7 +54,7 @@ export interface SyncPackageDescriptor {
 }
 
 export interface SyncTransportPort {
-  collectSyncableWhitelist(threadId: string): SyncPackageDescriptor;
+  collectSyncableWhitelist(spaceId: string): SyncPackageDescriptor;
 }
 
 export interface ArbitrationRequest {

@@ -182,8 +182,8 @@ export function verifyConfirmationProof(
           k.device_id === proof.signer_device_id &&
           k.public_key_spki_b64 === proof.public_key_spki_b64 &&
           k.status === 'active' &&
-          (!v.projectId || k.project_id === v.projectId) &&
-          (k.thread_id === undefined || !v.threadId || k.thread_id === v.threadId),
+          (!v.projectId || k.namespace_id === v.projectId) &&
+          (k.space_id === undefined || !v.threadId || k.space_id === v.threadId),
       );
     }
     if (!trustedMatch) {

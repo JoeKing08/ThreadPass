@@ -1,3 +1,4 @@
+import type { CoreControlPayload } from '../src/core/types.js';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -1014,7 +1015,7 @@ test('Audit regressions: Grant enforcement, small per_turn_input_limit, fence tr
       /is not initialized/,
     );
     assert.equal(
-      fs.existsSync(path.join(home, 'projects', 'proj_nonexistent')),
+      fs.existsSync(path.join(home, 'namespaces', 'proj_nonexistent')),
       false,
     );
 
@@ -1025,7 +1026,7 @@ test('Audit regressions: Grant enforcement, small per_turn_input_limit, fence tr
       body: JSON.stringify({}),
     });
     assert.equal(badStatus.status, 400);
-    assert.equal(fs.existsSync(path.join(home, 'projects', 'undefined')), false);
+    assert.equal(fs.existsSync(path.join(home, 'namespaces', 'undefined')), false);
 
     // 3. Grant delegation enforcement in forkDispatch
     const init = svc.initThread({ projectId: 'proj_grt', threadId: 'thr_grt' });
@@ -1459,7 +1460,7 @@ test('Multipart model output assembly: out-of-order adopt, open-ended ingest, re
     const anchorLine = peekLines.find((l) => l.kind === 'control' && l.payload.type === 'anchor');
     const summaryText =
       anchorLine && anchorLine.kind === 'control' && anchorLine.payload.type === 'anchor'
-        ? anchorLine.payload.anchor.summary ?? ''
+        ? (anchorLine.payload as Extract<CoreControlPayload, { type: "anchor" }>).anchor.summary ?? ''
         : '';
     assert.ok(summaryText.includes('Part 1 introduces'));
     assert.ok(summaryText.includes('Part 2 details'));
@@ -2110,7 +2111,7 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
       .filter((l) => l.kind === 'control' && l.payload.type === 'reconciliation_record')
       .map((l) =>
         l.kind === 'control' && l.payload.type === 'reconciliation_record'
-          ? l.payload.record
+          ? (l.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record
           : null,
       )
       .filter((r): r is NonNullable<typeof r> => Boolean(r));
@@ -2399,10 +2400,10 @@ test('Audit fixes: small per_turn_input_limit (700) XML fences, continuation mul
     const mainLines = svc.peekStream('proj_b', 'thr_b', init.main_stream_id);
     const recLine = mainLines.find((l) => l.kind === 'control' && l.payload.type === 'reconciliation_record');
     assert.ok(recLine && recLine.kind === 'control' && recLine.payload.type === 'reconciliation_record');
-    assert.equal(recLine.payload.record.conflicts[0].topic, 'Topic A');
-    assert.equal(recLine.payload.record.conflicts[0].human_confirmed, true);
-    assert.equal(recLine.payload.record.conflicts[1].topic, 'Topic B');
-    assert.equal(recLine.payload.record.conflicts[1].human_confirmed, false);
+    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record.conflicts[0].topic, 'Topic A');
+    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record.conflicts[0].human_confirmed, true);
+    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record.conflicts[1].topic, 'Topic B');
+    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record.conflicts[1].human_confirmed, false);
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -2737,7 +2738,7 @@ test('Regression checks for continuation filter, adversarial XML attr escaping, 
       .filter((l) => l.kind === 'control' && l.payload.type === 'reconciliation_record')
       .pop();
     assert.ok(guardRec && guardRec.kind === 'control' && guardRec.payload.type === 'reconciliation_record');
-    assert.equal(guardRec.payload.record.conflicts[0].human_confirmed, true);
+    assert.equal((guardRec.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record.conflicts[0].human_confirmed, true);
 
     // 12. sendMailboxMessage rejects non-existent targetStreamId, and CLI validates integer flags / fork --source-anchor
     assert.throws(
@@ -2793,7 +2794,7 @@ test('GPT P1 & P2-A fixes: fork/mailbox untrusted_peer default vs explicit Confi
       (l) => l.kind === 'control' && l.payload.type === 'dispatch_recovery_capsule',
     );
     assert.ok(wrkCapCtrl && wrkCapCtrl.kind === 'control' && wrkCapCtrl.payload.type === 'dispatch_recovery_capsule');
-    assert.equal(wrkCapCtrl.payload.capsule.source_trust_tier, 'untrusted_peer');
+    assert.equal((wrkCapCtrl.payload as Extract<CoreControlPayload, { type: "dispatch_recovery_capsule" }>).capsule.source_trust_tier, 'untrusted_peer');
 
     const wrkHandoffUnconfirmed = svc.packHandoff({
       projectId: 'proj_gpt',

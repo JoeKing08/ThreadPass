@@ -1,9 +1,9 @@
 import { CONTROL_PAYLOAD_POLICIES, JOURNAL_EVENT_POLICIES } from './consistency.js';
 import type { RecordTypeDefinition } from './registry.js';
-import type { ControlPayload, JournalEventType } from './types.js';
+import type { CoreControlPayload, JournalEventType } from './types.js';
 
 /** Control types the Core itself interprets (anchors, merge receipts, mailbox, provenance, recovery). */
-const CORE_CONTROL_TYPES: readonly ControlPayload['type'][] = [
+const CORE_CONTROL_TYPES: readonly CoreControlPayload['type'][] = [
   'anchor',
   'blob_manifest',
   'input_dependency_manifest',

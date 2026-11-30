@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import type { HostTranscriptLocator } from '../src/core/types.js';
+import type { HostTranscriptLocator } from '../src/apps/threadpass/types.js';
 import { parseExternalConversationInput } from '../src/apps/threadpass/shell/ir.js';
 import { expandHomeDir, transcriptLocateMarker } from '../src/apps/threadpass/shell/locate.js';
 import { formatTranscriptLocatorsSection } from '../src/apps/threadpass/shell/prompts.js';

@@ -1,6 +1,6 @@
 import { sha256Hex } from '../../core/canonical.js';
 import type { ProjectionContext, ProjectionStore } from '../../core/registry.js';
-import type { HostTranscriptLocator, HostWindowMigrationRecord } from '../../core/types.js';
+import type { HostTranscriptLocator, HostWindowMigrationRecord } from './types.js';
 
 export const HOST_BINDING_PROJECTION = 'threadpass.host_binding';
 export const HOST_WINDOW_PROJECTION = 'threadpass.host_window';

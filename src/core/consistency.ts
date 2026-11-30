@@ -1,6 +1,6 @@
 import type {
   ConsistencyPolicy,
-  ControlPayload,
+  CoreControlPayload,
   JournalEventType,
   OperationPolicy,
 } from './types.js';
@@ -14,7 +14,7 @@ const ownerCertified: OperationPolicy = { policy: 'certified', latency: 'sync', 
  * `Record<JournalEventType, …>` keeps the table exhaustive at compile time.
  */
 export const JOURNAL_EVENT_POLICIES: Readonly<Record<JournalEventType, OperationPolicy>> = {
-  main_designated: { policy: 'certified', latency: 'sync', arbiter: 'deterministic_rule' },
+  coordinator_designated: { policy: 'certified', latency: 'sync', arbiter: 'deterministic_rule' },
   dispatch_committed: { policy: 'escrow', latency: 'sync', arbiter: 'owner_lease' },
   grant_issued: ownerCertified,
   grant_revoked: monotonic,
@@ -31,10 +31,9 @@ export const JOURNAL_EVENT_POLICIES: Readonly<Record<JournalEventType, Operation
 };
 
 /** Consistency policy of every stream control payload type (baseline §0.1.2). */
-export const CONTROL_PAYLOAD_POLICIES: Readonly<Record<ControlPayload['type'], OperationPolicy>> = {
+export const CONTROL_PAYLOAD_POLICIES: Readonly<Record<CoreControlPayload['type'], OperationPolicy>> = {
   anchor: ownerCertified,
   blob_manifest: monotonic,
-  workspace_manifest: monotonic,
   input_dependency_manifest: monotonic,
   provenance_ref: monotonic,
   adopted_source_manifest: monotonic,
@@ -44,9 +43,6 @@ export const CONTROL_PAYLOAD_POLICIES: Readonly<Record<ControlPayload['type'], O
   session_lifecycle: monotonic,
   recovery_record: monotonic,
   baton_handoff: monotonic,
-  host_binding: ownerCertified,
-  transcript_locator: monotonic,
-  host_window_migration: { ...humanCertified, requires_certificate: true },
   unknown: monotonic,
 };
 
