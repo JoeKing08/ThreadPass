@@ -63,7 +63,7 @@ test('Handoff pack keeps untrusted adopted summary and tool errors out of active
     const errorsStart = md.indexOf('- **recent_errors:**');
     const errorsSection = md.slice(errorsStart, md.indexOf('\n#', errorsStart));
     assert.equal(errorsSection.split('err_unique_marker').length - 1, 1, 'tool error listed once in recent_errors');
-    assert.match(errorsSection, /<archived_reference_[0-9a-f]{8} source="tool_result"[^>]*>\n[\s\S]*err_unique_marker/);
+    assert.match(errorsSection, /<archived_reference_[0-9a-f]{8} source="threadpass:tool_result"[^>]*>\n[\s\S]*err_unique_marker/);
 
     const overridden = svc.packHandoff({
       projectId: 'proj_ht',
@@ -207,7 +207,7 @@ test('CLI parses dash-leading values, rejects unknown/unsupported options, and m
     assert.equal(dev.status, 0, dev.stderr);
     assert.ok(Array.isArray((JSON.parse(dev.stdout) as { trusted_keys?: unknown }).trusted_keys));
 
-    const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+    const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
     try {
       const post = (endpoint: string, body: Record<string, unknown>) =>
         fetch(`http://127.0.0.1:${web.port}${endpoint}`, {

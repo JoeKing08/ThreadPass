@@ -992,7 +992,7 @@ export function buildEventsFromAdoptedPackage(params: {
       payload:
         t.role === 'tool'
           ? {
-              type: 'tool_result',
+              type: 'threadpass:tool_result',
               call_id: `call_${i + 1}`,
               status: 'succeeded',
               is_error: /error|fail/i.test(t.text),
@@ -1000,12 +1000,12 @@ export function buildEventsFromAdoptedPackage(params: {
             }
           : t.role === 'user'
             ? {
-                type: 'human_message',
+                type: 'threadpass:human_message',
                 // Even if pasted text claims `user:`, trust_tier remains `unverified_import` / `untrusted_peer`
                 text: t.text,
               }
             : {
-                type: 'assistant_part',
+                type: 'threadpass:assistant_part',
                 part_type: 'text',
                 text: t.text,
               },
@@ -1056,7 +1056,7 @@ export function buildEventsFromAdoptedPackage(params: {
       },
       created_at: nowIso,
       payload: {
-        type: 'assistant_part',
+        type: 'threadpass:assistant_part',
         part_type: 'text',
         text: stateBody,
       },
@@ -1082,7 +1082,7 @@ export function buildEventsFromAdoptedPackage(params: {
       },
       created_at: nowIso,
       payload: {
-        type: 'tool_result',
+        type: 'threadpass:tool_result',
         call_id: 'call_structured_errors',
         status: 'failed',
         is_error: true,

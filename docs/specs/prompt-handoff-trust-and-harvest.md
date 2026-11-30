@@ -13,9 +13,11 @@
 | `unverified_import` | 外部导入或模型自述摘要，尚未经本机真人签发确认 | `init` / `adopt` / `ingest` / `reconcile` / `fork` / `mailbox` 未授权时的默认保守等级 |
 | `untrusted_peer` | 来自平行子流或外部协作分支的未经核验消息/回执 | 跨流信箱与未授权派发的默认等级 |
 | `untrusted_observation` | 工具输出、只读日志或宿主旁路观测 | 工具日志与外部环境观察 |
-| `untrusted_unknown` | 未知扩展块或无法验证结构的原始数据 | `control.payload.type = 'unknown'` 固定等级 |
+| `untrusted_unknown` | 未知扩展块或无法验证结构的原始数据 | `control.payload.type = 'core:unknown'` 固定等级 |
 
-`VerificationMethod` 区分 `native_structured_role`、`local_cli_direct`、`unverified_text_import` 与 `model_reported`。`ingestReply` 等入口始终忽略外部调用方自填的 `verificationMethod`，统一按系统实际校验结果派生。
+`VerificationMethod` 在 Core 中是不透明字符串；ThreadPass 应用层目前使用 `native_structured_role`、`local_cli_direct`、`unverified_text_import` 与 `model_reported`。`ingestReply` 等入口始终忽略外部调用方自填的 `verificationMethod`，统一按系统实际校验结果派生。
+
+以 Main 协调权威从子流分叉（`actAsMain`）不是布尔授权：客户端必须先获取确定性操作描述，再让用户确认其规范化文本。服务端要求绑定操作类型、`space_id`、源/目标 `lineage_id`、源检查点、`coordinator_epoch`、`workspace_id` 与 `taskBrief` 哈希的一次性 `human_authority` `ConfirmationProof`；缺失、过期、重放、设备信任不足或任一字段变化时 fail-closed。Main 直接签发/撤销嵌套派发授权也采用同类操作绑定凭证；持有有效父授权的子流委派可不再要求新的真人凭证，因为其权威来自父授权本身。
 
 ## 2. 哈希绑定的一次性确认凭证（`ConfirmationProof`）与 `HumanArbiter`
 
@@ -37,7 +39,7 @@ export interface ConfirmationProof {
 - **内容与用途强绑定**：签发凭证前由系统对实际待确认内容的规范化载荷计算 `content_sha256`，并绑定明确 `purpose`（`accept_import` 用于收编/归并/导入确认，`authorize_instruction` 用于授权指令与窗口迁移）。内容哈希或用途任一不匹配即拒签/降级。
 - **本机交互式两步确认**：
   - CLI（`--authorize`）要求在真实交互式终端展示目标摘要与哈希并等待人工确认，禁止静默绕过。
-  - `thp web` 通过两步挑战端点（生成绑定内容哈希与高熵一次性 challenge nonce → 用户显式审阅确认 → 本机 Ed25519 设备私钥签名）签发凭证。
+  - `thp web` 通过 WebAuthn 绑定挑战签发凭证：`/api/confirm/prepare` 生成绑定内容哈希、挑战 ID 与服务端随机数的 WebAuthn challenge；用户审阅确切内容后必须用已注册 Passkey 完成 `user_verification` 真人手势，`/api/confirm/verify` 服务端验签并更新 credential counter 后，才允许本机 Ed25519 设备私钥签发一次性 `ConfirmationProof`。未完成 WebAuthn 验签的 challenge 不得授权任何 mutation。
 - **全局单次消费防重放**：提交事务时在 SQLite `BEGIN IMMEDIATE` 锁内同时写入空间级 `consumed_confirmation_nonces` 与设备级 `GlobalConfirmationNonceStore`（`<homeDir>/confirmation-nonces.sqlite`），任一重复 nonce 跨事务、跨空间或跨命名空间均原子阻断。
 - **冲突确认由系统派生**：`reconciliation_record` 中各冲突条目的 `human_confirmed` 字段绝不信任模型 JSON 自填的 `true`，仅当本机人工审阅流程显式确认该冲突主题并绑定有效 `ConfirmationProof` 时，才由系统置为 `true`。
 
@@ -79,8 +81,9 @@ export interface ConfirmationProof {
 
 ## 5. `thp web` 本机临时交互台安全与功能齐平契约
 
-`src/apps/threadpass/shell/web.ts` 基于 Node 内置 `node:http` 与内嵌单页实现，遵守四项安全边界与齐平要求：
+`src/apps/threadpass/shell/web.ts` 基于 Node 内置 `node:http`、内嵌单页与唯一批准的服务端 WebAuthn 验证库 `@simplewebauthn/server` 实现，遵守以下安全边界与齐平要求：
 1. **仅监听本机回环**：强制绑定 `127.0.0.1` 随机空闲端口，禁止监听 `0.0.0.0`。
 2. **高熵 Token 与请求头校验**：每次启动生成 256-bit 随机会话 Token，强制校验 `Host` 与 `Origin` 防 CSRF 与 DNS Rebinding；前端渲染禁止使用 `innerHTML` 防 XSS。
 3. **按需唤起、用完即退**：随终端退出或显式关闭结束，不驻留后台守护进程，不持有独立状态权威。
-4. **全量功能齐平**：与 `thp` CLI 保持参数级齐平，完整覆盖 `init` / `status` / `adopt` / `reconcile` / `handoff` / `ingest` / `fork` / `mailbox` / `grant` / `peek` / `gc` / `device` / `fsck` 及双向 `.md` 完整/分片导入导出。
+4. **WebAuthn 真人确认边界**：首次使用须在本机 `localhost` RP 下注册 Passkey；注册与授权断言均要求 `user_verification`，credential public key/counter 存于 `<homeDir>/webauthn-credentials.json` 并加独占 ACL。浏览器不支持 WebAuthn、未注册 Passkey、断言验签失败或 challenge 未 verified 时必须 fail-closed。内部 API 测试可使用显式 `legacy_test` 模式，但生产 CLI 不得启用。
+5. **全量功能齐平**：与 `thp` CLI 保持参数级齐平，完整覆盖 `init` / `status` / `adopt` / `reconcile` / `handoff` / `ingest` / `fork` / `mailbox` / `grant` / `peek` / `gc` / `device` / `fsck` 及双向 `.md` 完整/分片导入导出。

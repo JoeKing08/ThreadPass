@@ -30,23 +30,19 @@ import {
   type LineageAnchor,
   type NotifyReceiptRecord,
   type ProvenanceChain,
-  type ReconcilePackManifest,
-  type ReconcilePackSourceSnapshot,
   type ReconciliationRecord,
   type LineageShardLine,
   type TrustTier,
 } from '../../../core/types.js';
-import type { HostTranscriptLocator, HostTranscriptSourceOrigin, HostWindowMigrationRecord, ThreadPassAnchor, ThreadPassControlRecord, ThreadPassEventRecord, ThreadPassShardLine, WorkspaceManifest } from '../types.js';
+import type { HostTranscriptLocator, HostTranscriptSourceOrigin, HostWindowMigrationRecord, ReconcilePackManifest, ReconcilePackSourceSnapshot, ThreadPassAnchor, ThreadPassControlRecord, ThreadPassEventRecord, ThreadPassShardLine, WorkspaceManifest } from '../types.js';
 import { ensureExclusiveAcl, publishImmutable } from '../../../profile/local-offline/acl-and-fs.js';
 import {
   loadTrustedDeviceKeys,
   pinTrustedDeviceKey,
   updateTrustedDeviceKeyStatus,
 } from '../../../profile/local-offline/crypto-keys.js';
-import {
-  assertOutboundEgressSafe,
-  redactRemoteUrlCredentials,
-} from '../../../profile/local-offline/redaction.js';
+import { assertOutboundEgressSafe } from '../../../profile/local-offline/redaction.js';
+import { redactRemoteUrlCredentials } from '../redaction.js';
 import { StateStore } from '../../../profile/local-offline/state-store.js';
 import {
   LocalOfflineEngine,
@@ -102,6 +98,7 @@ import {
   type ConfirmationVerifier,
   type ReferenceOriginSummary,
 } from './trust.js';
+import { renderOperationAuthorization } from './operation-auth.js';
 import { captureWorkspaceManifest } from './workspace.js';
 
 export class DuplicateAdoptionError extends Error {
@@ -133,6 +130,78 @@ function hostWindowMigrationText(p: {
     `host_session_id: ${p.hostSessionId}`,
     `host_window_epoch: ${p.epoch}`,
   ].join('\n');
+}
+
+function forkActAsMainOperationText(p: {
+  projectId: string;
+  threadId: string;
+  originStreamId: string;
+  sourceAnchorId: string;
+  workerStreamId: string;
+  coordinatorEpoch: number;
+  workspaceId: string;
+  taskBrief: string;
+}): string {
+  return renderOperationAuthorization({
+    operation: 'fork_act_as_main',
+    namespace_id: p.projectId,
+    space_id: p.threadId,
+    origin_lineage_id: p.originStreamId,
+    source_anchor_id: p.sourceAnchorId,
+    target_lineage_id: p.workerStreamId,
+    coordinator_epoch: p.coordinatorEpoch,
+    workspace_id: p.workspaceId,
+    task_brief: p.taskBrief,
+    task_brief_sha256: sha256Hex(normalizeConfirmationText(p.taskBrief)),
+  });
+}
+
+function grantIssueOperationText(p: {
+  projectId: string;
+  threadId: string;
+  coordinatorEpoch: number;
+  issuerStreamId: string;
+  granteeStreamId: string;
+  parentGrantId?: string;
+  allowedActions: string[];
+  workspaceScope: string[];
+  maxTotalSpawns: number;
+  maxDepth: number;
+  canRedelegate: boolean;
+  expiresAt?: string;
+}): string {
+  return renderOperationAuthorization({
+    operation: 'grant_issue',
+    namespace_id: p.projectId,
+    space_id: p.threadId,
+    coordinator_epoch: p.coordinatorEpoch,
+    issuer_lineage_id: p.issuerStreamId,
+    grantee_lineage_id: p.granteeStreamId,
+    ...(p.parentGrantId ? { parent_grant_id: p.parentGrantId } : {}),
+    allowed_actions: p.allowedActions,
+    workspace_scope: p.workspaceScope,
+    max_total_spawns: p.maxTotalSpawns,
+    max_depth: p.maxDepth,
+    can_redelegate: p.canRedelegate,
+    ...(p.expiresAt ? { expires_at: p.expiresAt } : {}),
+  });
+}
+
+function grantRevokeOperationText(p: {
+  projectId: string;
+  threadId: string;
+  coordinatorEpoch: number;
+  grantId: string;
+  reason: string;
+}): string {
+  return renderOperationAuthorization({
+    operation: 'grant_revoke',
+    namespace_id: p.projectId,
+    space_id: p.threadId,
+    coordinator_epoch: p.coordinatorEpoch,
+    grant_id: p.grantId,
+    reason: p.reason,
+  });
 }
 
 export class ForeignCanonicalDetectedError extends Error {
@@ -192,7 +261,7 @@ function headDiffersOnlyByLocatorAnchors(
     if (cur === (baseId ?? null)) return true;
     if (!cur) return false;
     const a = store.getAnchor(cur);
-    if (!a || a.control_only_kind !== 'transcript_locator' || a.head_event_ids.length > 0 || a.parents.length !== 1) {
+    if (!a || a.control_only_kind !== 'threadpass:transcript_locator' || a.head_event_ids.length > 0 || a.parents.length !== 1) {
       return false;
     }
     cur = a.parents[0];
@@ -307,6 +376,97 @@ export class ThreadPassService {
     return { trustTier, proofAccepted: trustTier === 'human_authority' };
   }
 
+  private requireOperationProof(
+    store: StateStore | undefined,
+    projectId: string,
+    threadId: string,
+    proof: ConfirmationProof | undefined,
+    authorizationText: string,
+    operation: string,
+  ): ConfirmationProof {
+    if (!proof) {
+      throw new Error(`${operation} requires a human_authority operation ConfirmationProof`);
+    }
+    const exactSha = sha256Hex(normalizeConfirmationText(authorizationText));
+    const evalResult = this.evaluateConfirmationProof(
+      store,
+      projectId,
+      threadId,
+      proof,
+      {
+        capture_origin: 'thp_operation_authorization',
+        verification_method: 'unverified_text_import',
+        source_event_ref: `operation:${operation}`,
+        adapter_version: TRUST_ADAPTER_VERSION,
+        confirmation_proof: proof,
+      },
+      exactSha,
+    );
+    if (!evalResult.proofAccepted) {
+      throw new Error(
+        `${operation} operation ConfirmationProof is invalid, expired, replayed, or not bound to the exact operation${evalResult.warning ? `: ${evalResult.warning}` : ''}`,
+      );
+    }
+    return proof;
+  }
+
+
+
+  private deviceKeyAuditHasNonce(nonce: string): boolean {
+    const auditPath = path.join(this.engine.homeDir, 'trusted-device-key-events.jsonl');
+    if (!fs.existsSync(auditPath)) return false;
+    for (const line of fs.readFileSync(auditPath, 'utf8').split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const ev = JSON.parse(line) as { confirmation_proof?: ConfirmationProof };
+        if (ev.confirmation_proof?.nonce === nonce) return true;
+      } catch {
+        // malformed audit lines are ignored here; fsck-style audit validation is a separate concern
+      }
+    }
+    return false;
+  }
+
+  private consumeStandaloneOperationProof(
+    projectId: string,
+    threadId: string,
+    proof: ConfirmationProof,
+    operation: string,
+  ): void {
+    if (this.deviceKeyAuditHasNonce(proof.nonce)) {
+      throw new Error(`${operation} ConfirmationProof nonce was already consumed`);
+    }
+    const claimed = this.engine.claimGlobalConfirmationProofs([proof], {
+      namespaceId: projectId,
+      spaceId: threadId,
+      txnId: `${operation}:${proof.nonce}`,
+      consumedAt: this.engine.clock.wallIso(),
+    });
+    if (!claimed.ok) {
+      throw new Error(`${operation} ConfirmationProof nonce was already consumed`);
+    }
+  }
+
+  private appendDeviceKeyAuditEvent(
+    operation: 'device_pin' | 'device_revoke_or_retire',
+    fields: Record<string, unknown>,
+    authorizationText: string,
+    proof: ConfirmationProof,
+  ): void {
+    const auditPath = path.join(this.engine.homeDir, 'trusted-device-key-events.jsonl');
+    const event = {
+      schema_version: SCHEMA_VERSION,
+      event_id: newId('tkeyev', 8),
+      operation,
+      ...fields,
+      authorization_sha256: sha256Hex(normalizeConfirmationText(authorizationText)),
+      confirmation_proof: proof,
+      recorded_at: this.engine.clock.wallIso(),
+    };
+    fs.appendFileSync(auditPath, `${canonicalJson(event)}\n`, 'utf8');
+    ensureExclusiveAcl(auditPath, 'file');
+  }
+
   private humanArbiter(store: StateStore, projectId: string, threadId: string): HumanArbiter {
     return new HumanArbiter({
       arbiterId: this.engine.identity.device_id,
@@ -343,7 +503,7 @@ export class ThreadPassService {
       if (otherTid === threadId) continue;
       const otherDb = path.join(threadsRoot, otherTid, 'state.sqlite');
       if (!fs.existsSync(otherDb)) continue;
-      const otherStore = new StateStore(otherDb);
+      const otherStore = this.engine.openExistingStore(projectId, otherTid);
       try {
         const hb = lookupHostBinding(otherStore.projections(), hostSessionId);
         if (hb) return { thread_id: hb.thread_id, stream_id: hb.stream_id };
@@ -484,7 +644,7 @@ export class ThreadPassService {
         lineage_id: params.streamId,
         commit_txn_id: 'pending',
         created_at: params.nowIso,
-        payload: { type: 'transcript_locator', locator: stamped },
+        payload: { type: 'threadpass:transcript_locator', locator: stamped },
       });
     };
 
@@ -701,7 +861,7 @@ export class ThreadPassService {
       },
       created_at: nowIso,
       payload: {
-        type: 'human_message',
+        type: 'threadpass:human_message',
         text: summaryText,
       },
     };
@@ -711,7 +871,7 @@ export class ThreadPassService {
       journal_event_id: newId('je', 8),
       space_id: threadId,
       coordinator_lineage_id: mainStreamId,
-      event_type: 'coordinator_designated',
+      event_type: 'core:coordinator_designated',
       actor_lineage_id: mainStreamId,
       causal_predecessors: [],
       commit_txn_id: 'pending',
@@ -1045,7 +1205,7 @@ export class ThreadPassService {
           if (otherTid === params.threadId) continue;
           const otherDb = path.join(threadsRoot, otherTid, 'state.sqlite');
           if (!fs.existsSync(otherDb)) continue;
-          const otherStore = new StateStore(otherDb);
+          const otherStore = this.engine.openExistingStore(params.projectId, otherTid);
           try {
             if (operatorHostSessionId) {
               const otherHb = lookupHostBinding(otherStore.projections(), operatorHostSessionId);
@@ -1129,7 +1289,7 @@ export class ThreadPassService {
       commit_txn_id: 'pending',
       created_at: nowIso,
       payload: {
-        type: 'adopted_source_manifest',
+        type: 'core:adopted_source_manifest',
         manifest: adoptedManifest,
       },
     };
@@ -1139,7 +1299,7 @@ export class ThreadPassService {
       journal_event_id: newId('je', 8),
       space_id: params.threadId,
       coordinator_lineage_id: threadRow!.coordinator_lineage_id,
-      event_type: 'adoption_committed',
+      event_type: 'core:adoption_committed',
       actor_lineage_id: threadRow!.coordinator_lineage_id,
       causal_predecessors: threadRow!.journal_head_id ? [threadRow!.journal_head_id] : [],
       commit_txn_id: 'pending',
@@ -1413,9 +1573,9 @@ export class ThreadPassService {
       namespace_id: params.projectId,
       space_id: params.threadId,
       coordinator_lineage_id: threadRow.coordinator_lineage_id,
-      main_base_anchor_id: mainBaseAnchorId,
+      coordinator_base_anchor_id: mainBaseAnchorId,
       sources: sourceSnapshots,
-      prompt_manifest_hash: packed.manifest_hash,
+      payload_manifest_hash: packed.manifest_hash,
       created_at: this.engine.clock.wallIso(),
     };
     const packManifest: ReconcilePackManifest = {
@@ -1595,10 +1755,10 @@ export class ThreadPassService {
         }
         if (
           mainRow.health !== 'divergent_heads' &&
-          !headDiffersOnlyByLocatorAnchors(store, mainRow.head_anchor_id, loadedPack.main_base_anchor_id)
+          !headDiffersOnlyByLocatorAnchors(store, mainRow.head_anchor_id, loadedPack.coordinator_base_anchor_id)
         ) {
           throw new ReconcileDriftError(
-            `Main stream ${mainRow.lineage_id} advanced from ${loadedPack.main_base_anchor_id ?? 'none'} to ${mainRow.head_anchor_id ?? 'none'} since pack ${loadedPack.envelope_id}; re-run packReconcile`,
+            `Main stream ${mainRow.lineage_id} advanced from ${loadedPack.coordinator_base_anchor_id ?? 'none'} to ${mainRow.head_anchor_id ?? 'none'} since pack ${loadedPack.envelope_id}; re-run packReconcile`,
           );
         }
         if (params.sourceStreamIds.length > 0) {
@@ -1806,7 +1966,7 @@ export class ThreadPassService {
       provenance: reconcileProvenance,
       created_at: nowIso,
       payload: {
-        type: 'coordinator_inject',
+        type: 'threadpass:coordinator_inject',
         handoff_mode: 'model_authored',
         continuity_level: 'Prompt Reconstruction',
         envelope_hash: recRecord.input_manifest_hash,
@@ -1836,7 +1996,7 @@ export class ThreadPassService {
       lineage_id: threadRow.coordinator_lineage_id,
       commit_txn_id: 'pending',
       created_at: nowIso,
-      payload: { type: 'reconciliation_record', record: recRecord },
+      payload: { type: 'core:reconciliation_record', record: recRecord },
     };
 
     const journalEv: JournalEventRecord = {
@@ -1844,7 +2004,7 @@ export class ThreadPassService {
       journal_event_id: newId('je', 8),
       space_id: params.threadId,
       coordinator_lineage_id: threadRow.coordinator_lineage_id,
-      event_type: 'reconciliation_committed',
+      event_type: 'core:reconciliation_committed',
       actor_lineage_id: threadRow.coordinator_lineage_id,
       causal_predecessors: journalCausalPreds,
       commit_txn_id: 'pending',
@@ -2079,7 +2239,7 @@ export class ThreadPassService {
               lineage_id: desc.stream_id,
               commit_txn_id: 'pending',
               created_at: nowIso,
-              payload: { type: 'host_window_migration', migration } as ThreadPassControlRecord['payload'],
+              payload: { type: 'threadpass:host_window_migration', migration } as ThreadPassControlRecord['payload'],
             },
           ],
         },
@@ -2241,7 +2401,7 @@ export class ThreadPassService {
           lineage_id: targetStreamId,
           commit_txn_id: 'pending',
           created_at: nowIso,
-          payload: { type: 'notify_receipt', receipt: offeredReceipt },
+          payload: { type: 'core:notify_receipt', receipt: offeredReceipt },
         };
         this.engine.executeTransaction(params.projectId, {
           space_id: params.threadId,
@@ -2455,8 +2615,8 @@ export class ThreadPassService {
     if (effectiveAckBatch && effectiveAckMsgs && effectiveAckMsgs.length > 0) {
       const targetReceipts: NotifyReceiptRecord[] = [];
       for (const l of lines) {
-        if (l.kind === 'control' && l.payload.type === 'notify_receipt') {
-          targetReceipts.push((l.payload as Extract<CoreControlPayload, { type: "notify_receipt" }>).receipt);
+        if (l.kind === 'control' && l.payload.type === 'core:notify_receipt') {
+          targetReceipts.push((l.payload as Extract<CoreControlPayload, { type: "core:notify_receipt" }>).receipt);
         }
       }
       const ackCheck = verifyMailboxReceiptAck(
@@ -2477,7 +2637,7 @@ export class ThreadPassService {
         commit_txn_id: 'pending',
         created_at: nowIso,
         payload: {
-          type: 'notify_receipt',
+          type: 'core:notify_receipt',
           receipt: {
             receipt_type: 'committed_receipt',
             batch_id: effectiveAckBatch,
@@ -2577,6 +2737,68 @@ export class ThreadPassService {
     };
   }
 
+  describeForkActAsMainOperation(params: {
+    projectId: string;
+    threadId: string;
+    originStreamId?: string;
+    sourceAnchorId?: string;
+    workerStreamId?: string;
+    taskBrief: string;
+    workspaceDir?: string;
+  }): {
+    authorization_text: string;
+    content_sha256: string;
+    origin_stream_id: string;
+    source_anchor_id: string;
+    worker_stream_id: string;
+    coordinator_epoch: number;
+  } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    if (!params.taskBrief.trim()) throw new Error('fork actAsMain authorization requires non-empty taskBrief');
+    const workerStreamId = assertSafeIdentifier(
+      'worker_stream_id',
+      params.workerStreamId ?? newId('wrk', 6),
+    );
+    const ws = captureWorkspaceManifest(params.workspaceDir);
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    try {
+      const threadRow = store.getSpace(params.threadId);
+      if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
+      const originStreamId = params.originStreamId ?? threadRow.coordinator_lineage_id;
+      const originStream = store.getLineage(originStreamId);
+      if (!originStream) throw new Error(`Origin stream ${originStreamId} not found in thread ${params.threadId}`);
+      const sourceAnchorId = params.sourceAnchorId ?? originStream.head_anchor_id;
+      if (!sourceAnchorId) throw new Error(`Origin stream ${originStreamId} has no published anchor`);
+      const sourceAnchor = store.getAnchor(sourceAnchorId);
+      if (!sourceAnchor) throw new Error(`Source anchor ${sourceAnchorId} not found`);
+      if (sourceAnchor.lineage_id !== originStreamId) {
+        throw new Error(`Source anchor ${sourceAnchorId} belongs to stream ${sourceAnchor.lineage_id}, not origin stream ${originStreamId}`);
+      }
+      const coordinatorEpoch = threadRow.coordinator_epoch + 1;
+      const authorizationText = forkActAsMainOperationText({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        originStreamId,
+        sourceAnchorId,
+        workerStreamId,
+        coordinatorEpoch,
+        workspaceId: ws.workspace_id,
+        taskBrief: params.taskBrief,
+      });
+      return {
+        authorization_text: authorizationText,
+        content_sha256: sha256Hex(normalizeConfirmationText(authorizationText)),
+        origin_stream_id: originStreamId,
+        source_anchor_id: sourceAnchorId,
+        worker_stream_id: workerStreamId,
+        coordinator_epoch: coordinatorEpoch,
+      };
+    } finally {
+      store.close();
+    }
+  }
+
   /**
    * Explicit Main-initiated dispatch creating a child stream with a Dispatch Recovery Capsule
    * and Coordinator Journal `dispatch_committed` in ONE atomic multi-stream transaction.
@@ -2590,6 +2812,7 @@ export class ThreadPassService {
     workerStreamId?: string;
     taskBrief: string;
     confirmationProof?: ConfirmationProof;
+    operationProof?: ConfirmationProof;
     workspaceDir?: string;
     permissionBoundary?: string[];
     expectedArtifacts?: string[];
@@ -2638,6 +2861,7 @@ export class ThreadPassService {
     let coordSnapshotText: string;
     let originSid: string;
     let matchedGrantId: string | undefined;
+    let operationProof: ConfirmationProof | undefined;
     let existingLocators: HostTranscriptLocator[] = [];
     let forkTrustTier: TrustTier = 'untrusted_peer';
     let forkProofAccepted = false;
@@ -2729,6 +2953,26 @@ export class ThreadPassService {
       forkTrustTier = proofEval.trustTier;
       forkProofAccepted = proofEval.proofAccepted;
       forkWarning = proofEval.warning;
+      if (originSid !== threadRow.coordinator_lineage_id && params.actAsMain) {
+        const authorizationText = forkActAsMainOperationText({
+          projectId: params.projectId,
+          threadId: params.threadId,
+          originStreamId: originSid,
+          sourceAnchorId: sourceAnchor.anchor_id,
+          workerStreamId,
+          coordinatorEpoch: threadRow.coordinator_epoch + 1,
+          workspaceId: ws.workspace_id,
+          taskBrief: params.taskBrief,
+        });
+        operationProof = this.requireOperationProof(
+          store,
+          params.projectId,
+          params.threadId,
+          params.operationProof,
+          authorizationText,
+          'fork_act_as_main',
+        );
+      }
     } finally {
       store.close();
     }
@@ -2778,7 +3022,7 @@ export class ThreadPassService {
       },
       created_at: nowIso,
       payload: {
-        type: 'coordinator_inject',
+        type: 'threadpass:coordinator_inject',
         handoff_mode: 'model_authored',
         continuity_level: 'Prompt Reconstruction',
         envelope_hash: sha256Hex(sanitizedBrief),
@@ -2804,7 +3048,7 @@ export class ThreadPassService {
       lineage_id: workerStreamId,
       commit_txn_id: 'pending',
       created_at: nowIso,
-      payload: { type: 'dispatch_recovery_capsule', capsule },
+      payload: { type: 'core:dispatch_recovery_capsule', capsule },
     };
 
     const journalEv: JournalEventRecord = {
@@ -2812,7 +3056,7 @@ export class ThreadPassService {
       journal_event_id: newId('je', 8),
       space_id: params.threadId,
       coordinator_lineage_id: threadRow.coordinator_lineage_id,
-      event_type: 'dispatch_committed',
+      event_type: 'core:dispatch_committed',
       actor_lineage_id: params.actAsMain ? threadRow.coordinator_lineage_id : originSid,
       causal_predecessors: threadRow.journal_head_id ? [threadRow.journal_head_id] : [],
       commit_txn_id: 'pending',
@@ -2829,6 +3073,7 @@ export class ThreadPassService {
         capsule_id: capsule.capsule_id,
         coordinator_snapshot_ref: snapshotSha,
         expected_artifacts: capsule.expected_artifacts,
+        ...(operationProof ? { operation_confirmation_proof: operationProof } : {}),
       },
     };
 
@@ -2887,21 +3132,21 @@ export class ThreadPassService {
         .slice(-4)
         .map((ev) => {
           const rawBody =
-            ev.payload.type === 'human_message'
+            ev.payload.type === 'threadpass:human_message'
               ? ev.payload.text
-              : ev.payload.type === 'assistant_part'
+              : ev.payload.type === 'threadpass:assistant_part'
                 ? ev.payload.text ?? ''
-                : ev.payload.type === 'coordinator_inject'
+                : ev.payload.type === 'threadpass:coordinator_inject'
                   ? ev.payload.summary_text
-                  : ev.payload.type === 'tool_result'
+                  : ev.payload.type === 'threadpass:tool_result'
                     ? ev.payload.text ?? ''
                     : ev.payload.text ?? '';
           const displayKind =
-            ev.payload.type === 'coordinator_inject'
+            ev.payload.type === 'threadpass:coordinator_inject'
               ? 'handoff_note'
-              : ev.payload.type === 'assistant_part'
+              : ev.payload.type === 'threadpass:assistant_part'
                 ? 'prior_agent'
-                : ev.payload.type === 'human_message'
+                : ev.payload.type === 'threadpass:human_message'
                   ? 'archived_user_msg'
                   : ev.payload.type;
           return `[${ev.event_id}][${displayKind}][origin=${formatOriginLabel(ev.trust_tier)}] ${rawBody.slice(0, 800)}`;
@@ -2913,8 +3158,8 @@ export class ThreadPassService {
 
       let latestNextActions: string[] = [];
       for (const line of originLines) {
-        if (line.kind === 'control' && line.payload.type === 'reconciliation_record') {
-          latestNextActions = (line.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record.next_actions ?? [];
+        if (line.kind === 'control' && line.payload.type === 'core:reconciliation_record') {
+          latestNextActions = (line.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record.next_actions ?? [];
         }
       }
 
@@ -3085,7 +3330,7 @@ export class ThreadPassService {
       workspace_manifest: headAnchor.workspace_manifest,
       summary: headAnchor.summary,
       head_event_ids: [],
-      control_only_kind: 'transcript_locator',
+      control_only_kind: 'threadpass:transcript_locator',
       created_at: nowIso,
     };
     const common = {
@@ -3152,7 +3397,7 @@ export class ThreadPassService {
       lineage_id: streamId,
       commit_txn_id: 'pending',
       created_at: nowIso,
-      payload: { type: 'transcript_locator', locator },
+      payload: { type: 'threadpass:transcript_locator', locator },
     }));
     const res = this.engine.executeTransaction(params.projectId, {
       space_id: params.threadId,
@@ -3256,7 +3501,7 @@ export class ThreadPassService {
       },
       created_at: nowIso,
       payload: {
-        type: 'cross_stream_message',
+        type: 'core:cross_stream_message',
         message_id: messageId,
         from_lineage_id: params.fromStreamId,
         from_anchor_id: headAnchor.anchor_id,
@@ -3295,6 +3540,83 @@ export class ThreadPassService {
     };
   }
 
+  describeGrantIssueOperation(params: {
+    projectId: string;
+    threadId: string;
+    issuerStreamId?: string;
+    granteeStreamId: string;
+    parentGrantId?: string;
+    allowedActions?: string[];
+    workspaceScope?: string[];
+    maxTotalSpawns: number;
+    maxDepth?: number;
+    canRedelegate?: boolean;
+    expiresAt?: string;
+  }): { authorization_text: string; content_sha256: string; issuer_stream_id: string; coordinator_epoch: number } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    assertSafeIdentifier('grantee_stream_id', params.granteeStreamId);
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    try {
+      const threadRow = store.getSpace(params.threadId);
+      if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
+      const issuerStreamId = params.issuerStreamId ?? threadRow.coordinator_lineage_id;
+      const coordinatorEpoch = threadRow.coordinator_epoch + 1;
+      const authorizationText = grantIssueOperationText({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        coordinatorEpoch,
+        issuerStreamId,
+        granteeStreamId: params.granteeStreamId,
+        ...(params.parentGrantId ? { parentGrantId: params.parentGrantId } : {}),
+        allowedActions: params.allowedActions ?? ['fork'],
+        workspaceScope: params.workspaceScope ?? ['*'],
+        maxTotalSpawns: params.maxTotalSpawns,
+        maxDepth: params.maxDepth ?? 1,
+        canRedelegate: Boolean(params.canRedelegate),
+        ...(params.expiresAt ? { expiresAt: params.expiresAt } : {}),
+      });
+      return {
+        authorization_text: authorizationText,
+        content_sha256: sha256Hex(normalizeConfirmationText(authorizationText)),
+        issuer_stream_id: issuerStreamId,
+        coordinator_epoch: coordinatorEpoch,
+      };
+    } finally {
+      store.close();
+    }
+  }
+
+  describeGrantRevokeOperation(params: {
+    projectId: string;
+    threadId: string;
+    grantId: string;
+    reason?: string;
+  }): { authorization_text: string; content_sha256: string; coordinator_epoch: number } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    try {
+      const threadRow = store.getSpace(params.threadId);
+      if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
+      const coordinatorEpoch = threadRow.coordinator_epoch + 1;
+      const authorizationText = grantRevokeOperationText({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        coordinatorEpoch,
+        grantId: params.grantId,
+        reason: params.reason ?? 'revoked by coordinator',
+      });
+      return {
+        authorization_text: authorizationText,
+        content_sha256: sha256Hex(normalizeConfirmationText(authorizationText)),
+        coordinator_epoch: coordinatorEpoch,
+      };
+    } finally {
+      store.close();
+    }
+  }
+
   issueDispatchGrant(params: {
     projectId: string;
     threadId: string;
@@ -3307,6 +3629,7 @@ export class ThreadPassService {
     maxDepth?: number;
     canRedelegate?: boolean;
     expiresAt?: string;
+    operationProof?: ConfirmationProof;
   }): { grant_id: string; txn_id: string } {
     assertSafeIdentifier('project_id', params.projectId);
     assertSafeIdentifier('thread_id', params.threadId);
@@ -3321,6 +3644,7 @@ export class ThreadPassService {
     let threadRow: NonNullable<ReturnType<typeof store.getSpace>>;
     let issuerStreamId: string;
     let existingJournal: JournalEventRecord[];
+    let operationProof: ConfirmationProof | undefined;
     try {
       const tr = store.getSpace(params.threadId);
       if (!tr) throw new Error(`Thread ${params.threadId} not found`);
@@ -3349,6 +3673,30 @@ export class ThreadPassService {
           throw new Error(`Parent grant ${params.parentGrantId} has already expired`);
         }
       }
+      if (issuerStreamId === tr.coordinator_lineage_id) {
+        const authorizationText = grantIssueOperationText({
+          projectId: params.projectId,
+          threadId: params.threadId,
+          coordinatorEpoch: tr.coordinator_epoch + 1,
+          issuerStreamId,
+          granteeStreamId: params.granteeStreamId,
+          ...(params.parentGrantId ? { parentGrantId: params.parentGrantId } : {}),
+          allowedActions: params.allowedActions ?? ['fork'],
+          workspaceScope: params.workspaceScope ?? ['*'],
+          maxTotalSpawns: params.maxTotalSpawns,
+          maxDepth: params.maxDepth ?? 1,
+          canRedelegate: Boolean(params.canRedelegate),
+          ...(params.expiresAt ? { expiresAt: params.expiresAt } : {}),
+        });
+        operationProof = this.requireOperationProof(
+          store,
+          params.projectId,
+          params.threadId,
+          params.operationProof,
+          authorizationText,
+          'grant_issue',
+        );
+      }
     } finally {
       store.close();
     }
@@ -3373,13 +3721,16 @@ export class ThreadPassService {
       journal_event_id: newId('je', 8),
       space_id: params.threadId,
       coordinator_lineage_id: threadRow.coordinator_lineage_id,
-      event_type: 'grant_issued',
+      event_type: 'core:grant_issued',
       actor_lineage_id: issuerStreamId,
       causal_predecessors: threadRow.journal_head_id ? [threadRow.journal_head_id] : [],
       commit_txn_id: 'pending',
       coordinator_epoch: threadRow.coordinator_epoch + 1,
       created_at: nowIso,
-      data: grantData as unknown as Record<string, unknown>,
+      data: {
+        ...(grantData as unknown as Record<string, unknown>),
+        ...(operationProof ? { operation_confirmation_proof: operationProof } : {}),
+      },
     };
     const projected = projectJournalState(params.threadId, [...existingJournal, je]);
     if (projected.has_blocking_conflict) {
@@ -3402,11 +3753,13 @@ export class ThreadPassService {
     threadId: string;
     grantId: string;
     reason?: string;
+    operationProof?: ConfirmationProof;
   }): { journal_event_id: string; txn_id: string } {
     assertSafeIdentifier('project_id', params.projectId);
     assertSafeIdentifier('thread_id', params.threadId);
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
     let threadRow: NonNullable<ReturnType<typeof store.getSpace>>;
+    let operationProof: ConfirmationProof;
     try {
       const tr = store.getSpace(params.threadId);
       if (!tr) throw new Error(`Thread ${params.threadId} not found`);
@@ -3421,6 +3774,21 @@ export class ThreadPassService {
       if (!jProj.grants.has(params.grantId)) {
         throw new Error(`Grant ${params.grantId} not found in thread ${params.threadId}`);
       }
+      const authorizationText = grantRevokeOperationText({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        coordinatorEpoch: threadRow.coordinator_epoch + 1,
+        grantId: params.grantId,
+        reason: params.reason ?? 'revoked by coordinator',
+      });
+      operationProof = this.requireOperationProof(
+        store,
+        params.projectId,
+        params.threadId,
+        params.operationProof,
+        authorizationText,
+        'grant_revoke',
+      );
     } finally {
       store.close();
     }
@@ -3431,7 +3799,7 @@ export class ThreadPassService {
       journal_event_id: jeId,
       space_id: params.threadId,
       coordinator_lineage_id: threadRow.coordinator_lineage_id,
-      event_type: 'grant_revoked',
+      event_type: 'core:grant_revoked',
       actor_lineage_id: threadRow.coordinator_lineage_id,
       causal_predecessors: threadRow.journal_head_id ? [threadRow.journal_head_id] : [],
       commit_txn_id: 'pending',
@@ -3441,6 +3809,7 @@ export class ThreadPassService {
         grant_id: params.grantId,
         revoked_by_lineage_id: threadRow.coordinator_lineage_id,
         reason: params.reason ?? 'revoked by coordinator',
+        operation_confirmation_proof: operationProof,
       },
     };
     const res = this.engine.executeTransaction(params.projectId, {
@@ -3480,19 +3849,62 @@ export class ThreadPassService {
     };
   }
 
+  describeDevicePinOperation(params: {
+    projectId: string;
+    deviceId: string;
+    publicKeySpkiB64: string;
+    threadId?: string;
+  }) {
+    const authorization_text = renderOperationAuthorization({
+      operation: 'device_pin',
+      namespace_id: params.projectId,
+      space_id: params.threadId ?? null,
+      device_id: params.deviceId,
+      public_key_spki_b64: params.publicKeySpkiB64,
+    });
+    return { authorization_text, content_sha256: sha256Hex(normalizeConfirmationText(authorization_text)) };
+  }
+
+  describeDeviceRevokeOperation(params: {
+    projectId: string;
+    deviceId: string;
+    status: 'retired' | 'revoked';
+    pinnedTxnIds?: readonly string[];
+  }) {
+    const authorization_text = renderOperationAuthorization({
+      operation: 'device_revoke_or_retire',
+      namespace_id: params.projectId,
+      device_id: params.deviceId,
+      status: params.status,
+      pinned_txn_ids: [...(params.pinnedTxnIds ?? [])].sort(),
+    });
+    return { authorization_text, content_sha256: sha256Hex(normalizeConfirmationText(authorization_text)) };
+  }
+
   pinDeviceKey(
     projectId: string,
     deviceId: string,
     publicKeySpkiB64: string,
     threadId?: string,
+    operationProof?: ConfirmationProof,
   ) {
-    return pinTrustedDeviceKey(this.engine.homeDir, {
+    const desc = this.describeDevicePinOperation({ projectId, deviceId, publicKeySpkiB64, threadId });
+    const proof = this.requireOperationProof(undefined, projectId, threadId ?? '', operationProof, desc.authorization_text, 'device_pin');
+    this.consumeStandaloneOperationProof(projectId, threadId ?? '', proof, 'device_pin');
+    const out = pinTrustedDeviceKey(this.engine.homeDir, {
       device_id: deviceId,
       namespace_id: projectId,
       space_id: threadId,
       public_key_spki_b64: publicKeySpkiB64,
       status: 'active',
     });
+    this.appendDeviceKeyAuditEvent(
+      'device_pin',
+      { namespace_id: projectId, space_id: threadId ?? null, device_id: deviceId, public_key_spki_b64: publicKeySpkiB64 },
+      desc.authorization_text,
+      proof,
+    );
+    return out;
   }
 
   revokeOrRetireDeviceKey(
@@ -3500,13 +3912,24 @@ export class ThreadPassService {
     deviceId: string,
     status: 'retired' | 'revoked',
     pinnedTxnIds: readonly string[] = [],
+    operationProof?: ConfirmationProof,
   ) {
-    return updateTrustedDeviceKeyStatus(
+    const desc = this.describeDeviceRevokeOperation({ projectId, deviceId, status, pinnedTxnIds });
+    const proof = this.requireOperationProof(undefined, projectId, '', operationProof, desc.authorization_text, 'device_revoke_or_retire');
+    this.consumeStandaloneOperationProof(projectId, '', proof, 'device_revoke_or_retire');
+    const out = updateTrustedDeviceKeyStatus(
       this.engine.homeDir,
       deviceId,
       projectId,
       status,
       pinnedTxnIds,
     );
+    this.appendDeviceKeyAuditEvent(
+      'device_revoke_or_retire',
+      { namespace_id: projectId, device_id: deviceId, status, pinned_txn_ids: [...pinnedTxnIds].sort() },
+      desc.authorization_text,
+      proof,
+    );
+    return out;
   }
 }

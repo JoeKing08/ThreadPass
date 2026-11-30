@@ -171,20 +171,6 @@ export function isOpaqueBinary(bytes: Uint8Array): boolean {
   return nonText / sampleLen > 0.15;
 }
 
-export function redactRemoteUrlCredentials(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.username || parsed.password) {
-      parsed.username = 'REDACTED';
-      parsed.password = '';
-      return parsed.toString();
-    }
-    return rawUrl;
-  } catch {
-    return rawUrl.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@\s]+@/g, '$1REDACTED@');
-  }
-}
-
 export class EgressBlockedError extends Error {
   constructor(message: string) {
     super(message);

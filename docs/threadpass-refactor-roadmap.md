@@ -25,7 +25,7 @@
 
 ### 阶段 1：纯核心状态机与抽象端口（已完成）
 
-- **交付内容**：`src/core/` 零运行时依赖纯模块（`canonical.ts`、`types.ts`、`consistency.ts`、`core-types.ts`、`ports.ts`、`registry.ts`、`state-machine.ts`、`errors.ts`）。
+- **交付内容**：`src/core/` 零运行时依赖纯模块（应用壳的 WebAuthn 服务端例外不进入 Core）（`canonical.ts`、`types.ts`、`consistency.ts`、`core-types.ts`、`ports.ts`、`registry.ts`、`state-machine.ts`、`errors.ts`）。
 - **核心能力**：通用词汇（`namespace_id` / `space_id` / `lineage_id` / `coordinator_lineage_id` / `coordinator_designated`）、开放式泛型载荷 `OpenPayload`、`RecordTypeRegistry`、`ProjectionStore`、CALM/`I-Confluence` Journal 投影、`Escrow` 配额守恒与不可逆撤销、因果生命周期投影、三态信箱与祖先预分析。
 - **验收测试**：`test/core-state-machine.test.ts`（含种子置换模糊测试 Core DST）、`test/registry-and-format.test.ts`。
 
@@ -38,7 +38,7 @@
 ### 阶段 3：ThreadPass 参考应用薄壳（CLI + `thp web`）（已完成）
 
 - **交付内容**：`src/apps/threadpass/`（`types.ts`、`registry.ts`、`projections.ts`、`shell/*`）。
-- **核心能力**：三层会话 IR 与多片 JSON 重组、来源信任分级与本机两步确认签发、三态 `WorkspaceManifest`（Git 可选）、双层预算与分片 `.md` 双向导入导出、`Current Role Briefing` 身份重框定、`thp locate` 会话身份与位置分离、活跃宿主窗口迁移与 epoch 隔离、`thp` CLI 与仅监听 `127.0.0.1` 的临时本机网页 `thp web` 全量齐平。
+- **核心能力**：三层会话 IR 与多片 JSON 重组、来源信任分级、CLI TTY 两步确认与 WebAuthn/Passkey 真人验证签发、三态 `WorkspaceManifest`（Git 可选）、双层预算与分片 `.md` 双向导入导出、`Current Role Briefing` 身份重框定、`thp locate` 会话身份与位置分离、活跃宿主窗口迁移与 epoch 隔离、`thp` CLI 与仅监听 `127.0.0.1` 的临时本机网页 `thp web` 全量齐平。
 - **验收测试**：`test/bootstrap-7ai-e2e.test.ts`、`test/shell-hardening.test.ts`、`test/transcript-locate.test.ts`、`test/host-window-migration.test.ts`。
 
 ### 阶段 4：通用投影冲突隔离与多应用通用性验收（进行中）
@@ -57,7 +57,7 @@
 
 每次合入 `main` 必须同时满足：
 
-1. **零运行时依赖与纯核心隔离**：`package.json` 的 `dependencies` 为空；`src/core/` 不得导入 `node:fs`、`node:sqlite`、`node:http` 或上层目录；`src/core/` 与 `src/profile/` 不得引用 `src/apps/`。
+1. **受控运行时依赖边界与纯核心隔离**：`package.json` 的 `dependencies` 仅允许 WebAuthn 服务端验证例外 `@simplewebauthn/server`；`src/core/` 不得导入 `node:fs`、`node:sqlite`、`node:http` 或上层目录；`src/core/` 与 `src/profile/` 不得引用 `src/apps/`。
 2. **静态类型与构建**：`npm run typecheck`（`tsc --noEmit`）与 `npm run build`（`tsc`）零错误；CLI 入口保持 LF 行尾 shebang。
 3. **跨平台多版本矩阵测试**：在 Windows、macOS、Linux 上覆盖 Node `22.18.0`、`22.x`、`24.x`、`26.x` 全部受支持 LTS 主线，运行 `npm test`（`package.json` 中显式列出的全部 `dist/test/*.test.js`）。新增测试文件须同步加入 `package.json` 的 `test` 脚本。
 4. **CLI 冒烟**：`node dist/src/apps/threadpass/shell/cli.js --help` 正常退出。

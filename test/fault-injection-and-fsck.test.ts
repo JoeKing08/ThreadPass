@@ -22,13 +22,13 @@ import {
   ImmutableTargetCorruptedError,
   publishImmutable,
 } from '../src/profile/local-offline/acl-and-fs.js';
-import { loadOrCreateDeviceIdentity, signCommitIntentProof } from '../src/profile/local-offline/crypto-keys.js';
+import { loadOrCreateDeviceIdentity, loadTrustedDeviceKeys, signCommitIntentProof } from '../src/profile/local-offline/crypto-keys.js';
 import {
   EgressBlockedError,
   SlidingWindowRedactor,
   assertOutboundEgressSafe,
-  redactRemoteUrlCredentials,
 } from '../src/profile/local-offline/redaction.js';
+import { redactRemoteUrlCredentials } from '../src/apps/threadpass/redaction.js';
 import {
   FencingViolationError,
   CommitConflictError,
@@ -141,7 +141,7 @@ test('Crash after fs.link(.finalized.json) before SQLite COMMIT rolls forward de
                       adapter_version: '0.1.0',
                     },
                     created_at: new Date().toISOString(),
-                    payload: { type: 'human_message', text: 'Crash test message' } as ThreadPassEventRecord['payload'],
+                    payload: { type: 'threadpass:human_message', text: 'Crash test message' } as ThreadPassEventRecord['payload'],
                   },
                 ],
               },
@@ -447,6 +447,87 @@ test('fsck rebuilds deleted SQLite, quarantines untrusted/incomplete/broken clos
   }
 });
 
+
+test('revoked device keys verify only checkpoint-pinned historical transactions', () => {
+  const homeA = makeTempHome('key-revoke-a');
+  const homeB = makeTempHome('key-revoke-b');
+  try {
+    const svcA = new ThreadPassService({ homeDir: homeA });
+    svcA.initThread({ projectId: 'proj_keyrev', threadId: 'thr_keyrev', mainStreamId: 'strm_main' });
+    const layoutA = svcA.engine.getLayout('proj_keyrev', 'thr_keyrev');
+    const layoutB = new LocalOfflineEngine(threadpassEngineOptions({ homeDir: homeB })).getLayout('proj_keyrev', 'thr_keyrev');
+    fs.mkdirSync(path.dirname(layoutB.rootDir), { recursive: true });
+    fs.cpSync(layoutA.rootDir, layoutB.rootDir, { recursive: true });
+    const svcB = new ThreadPassService({ homeDir: homeB });
+
+    const pinParams = {
+      projectId: 'proj_keyrev',
+      deviceId: svcB.engine.identity.device_id,
+      publicKeySpkiB64: svcB.engine.identity.public_key_spki_b64,
+    };
+    const pinDesc = svcA.describeDevicePinOperation(pinParams);
+    svcA.pinDeviceKey(
+      pinParams.projectId,
+      pinParams.deviceId,
+      pinParams.publicKeySpkiB64,
+      undefined,
+      svcA.issueLocalConfirmationProof(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+    );
+
+    const syncBToA = () => {
+      const wl = svcB.engine.collectSyncableWhitelist('proj_keyrev', 'thr_keyrev');
+      for (const rel of wl.files) {
+        const src = path.join(layoutB.rootDir, ...rel.split('/'));
+        const dst = path.join(layoutA.rootDir, ...rel.split('/'));
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        if (!fs.existsSync(dst)) fs.copyFileSync(src, dst);
+      }
+    };
+
+    const beforeRevoke = svcB.ingestReply({
+      projectId: 'proj_keyrev',
+      threadId: 'thr_keyrev',
+      streamId: 'strm_main',
+      rawText: 'assistant: commit before key compromise',
+    });
+    syncBToA();
+    const activeFsck = svcA.runFsck('proj_keyrev', 'thr_keyrev', { rebuildSqlite: true });
+    assert.equal(activeFsck.ok, true);
+
+    const revokeParams = {
+      projectId: 'proj_keyrev',
+      deviceId: svcB.engine.identity.device_id,
+      status: 'revoked' as const,
+      pinnedTxnIds: [beforeRevoke.txn_id],
+    };
+    const revokeDesc = svcA.describeDeviceRevokeOperation(revokeParams);
+    svcA.revokeOrRetireDeviceKey(
+      revokeParams.projectId,
+      revokeParams.deviceId,
+      revokeParams.status,
+      revokeParams.pinnedTxnIds,
+      svcA.issueLocalConfirmationProof(revokeDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+    );
+
+    const afterRevoke = svcB.ingestReply({
+      projectId: 'proj_keyrev',
+      threadId: 'thr_keyrev',
+      streamId: 'strm_main',
+      rawText: 'assistant: commit after key compromise',
+    });
+    syncBToA();
+    const revokedFsck = svcA.runFsck('proj_keyrev', 'thr_keyrev', { rebuildSqlite: true });
+    const pinnedReport = revokedFsck.txn_reports.find((r) => r.txn_id === beforeRevoke.txn_id);
+    const unpinnedReport = revokedFsck.txn_reports.find((r) => r.txn_id === afterRevoke.txn_id);
+    assert.equal(pinnedReport?.status, 'verified');
+    assert.equal(unpinnedReport?.status, 'untrusted_unverified_txn');
+    assert.equal(revokedFsck.ok, false);
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
 test('SlidingWindowRedactor catches secrets spanning chunk boundaries & Outbound Egress Gate blocks leaks', () => {
   const redactor = new SlidingWindowRedactor(['MY_CUSTOM_SUPER_SECRET_VALUE']);
   const secretPart1 = 'ghp_1234567890';
@@ -563,7 +644,11 @@ test('runFsck detects offline divergent heads on same stream_id without silent w
     fs.cpSync(layoutA.rootDir, layoutB.rootDir, { recursive: true });
 
     const svcB = new ThreadPassService({ homeDir: homeB });
-    svcA.pinDeviceKey('proj_div', svcB.engine.identity.device_id, svcB.engine.identity.public_key_spki_b64);
+    {
+      const pinParams = { projectId: 'proj_div', deviceId: svcB.engine.identity.device_id, publicKeySpkiB64: svcB.engine.identity.public_key_spki_b64 };
+      const pinDesc = svcA.describeDevicePinOperation(pinParams);
+      svcA.pinDeviceKey(pinParams.projectId, pinParams.deviceId, pinParams.publicKeySpkiB64, undefined, svcA.issueLocalConfirmationProof(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'));
+    }
 
     // Device A offline commit from initial head
     const repA = svcA.ingestReply({
@@ -579,6 +664,13 @@ test('runFsck detects offline divergent heads on same stream_id without silent w
       streamId: 'strm_main',
       rawText: 'assistant: Offline commit from Device B (later wall clock)',
     });
+    assert.equal(
+      loadTrustedDeviceKeys(homeB).keys.some(
+        (k) => k.device_id === svcB.engine.identity.device_id && k.namespace_id === 'proj_div',
+      ),
+      false,
+      'copied history must not silently self-pin the receiving device as a trust anchor',
+    );
 
     // Sync Device B's whitelist files into Device A
     const wlB = svcB.engine.collectSyncableWhitelist('proj_div', 'thr_div');
@@ -798,8 +890,16 @@ test('runFsck detects offline Coordinator Journal divergence across synced devic
     const layB = svcB.engine.getLayout('proj_jd', 'thr_jd');
     fs.mkdirSync(path.dirname(layB.rootDir), { recursive: true });
     fs.cpSync(layA.rootDir, layB.rootDir, { recursive: true });
-    svcA.pinDeviceKey('proj_jd', svcB.engine.identity.device_id, svcB.engine.identity.public_key_spki_b64);
-    svcB.pinDeviceKey('proj_jd', svcA.engine.identity.device_id, svcA.engine.identity.public_key_spki_b64);
+    {
+      const pinParams = { projectId: 'proj_jd', deviceId: svcB.engine.identity.device_id, publicKeySpkiB64: svcB.engine.identity.public_key_spki_b64 };
+      const pinDesc = svcA.describeDevicePinOperation(pinParams);
+      svcA.pinDeviceKey(pinParams.projectId, pinParams.deviceId, pinParams.publicKeySpkiB64, undefined, svcA.issueLocalConfirmationProof(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'));
+    }
+    {
+      const pinParams = { projectId: 'proj_jd', deviceId: svcA.engine.identity.device_id, publicKeySpkiB64: svcA.engine.identity.public_key_spki_b64 };
+      const pinDesc = svcB.describeDevicePinOperation(pinParams);
+      svcB.pinDeviceKey(pinParams.projectId, pinParams.deviceId, pinParams.publicKeySpkiB64, undefined, svcB.issueLocalConfirmationProof(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'));
+    }
 
     // Offline adopt journal divergence on two devices without mutual sync
     svcA.adoptExternal({
@@ -895,7 +995,7 @@ test('readCommittedStreamLines follows causal anchor.parents order even under ba
       .peekStream('proj_skew', 'thr_skew', init.main_stream_id)
       .filter((l) => l.kind === 'event');
     assert.equal(events.length, 2);
-    assert.ok(events[1].kind === 'event' && events[1].payload.type === 'assistant_part');
+    assert.ok(events[1].kind === 'event' && events[1].payload.type === 'threadpass:assistant_part');
     assert.equal((events[1].payload as { text?: string }).text, 'second event with skewed earlier clock');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
@@ -1051,7 +1151,7 @@ test('commitIntentTransaction atomically blocks duplicate confirmation_proof non
           confirmation_proof: proof,
         },
         created_at: nowIso,
-        payload: { type: 'human_message', text },
+        payload: { type: 'threadpass:human_message', text },
       };
       const anchor: LineageAnchor = {
         anchor_id: ancId,
@@ -1284,7 +1384,7 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
         lineage_id: streamId,
         commit_txn_id: txnId,
         created_at: nowIso,
-        payload: { type: 'anchor', anchor },
+        payload: { type: 'core:anchor', anchor },
       };
       const shardRel = path.posix.join(
         'history',
@@ -1354,7 +1454,7 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
         commit_txn_id: 'txn_aaa_offer',
         created_at: nowIso,
         payload: {
-          type: 'notify_receipt',
+          type: 'core:notify_receipt',
           receipt: {
             receipt_type: 'offered',
             batch_id: batchId,
@@ -1376,7 +1476,7 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
         commit_txn_id: 'txn_bbb_ack',
         created_at: nowIso,
         payload: {
-          type: 'notify_receipt',
+          type: 'core:notify_receipt',
           receipt: {
             receipt_type: 'committed_receipt',
             batch_id: batchId,
@@ -1405,7 +1505,7 @@ test('Archived invocations carry resolved commit_txn_id and fsck --rebuild prese
         },
         created_at: nowIso,
         payload: {
-          type: 'cross_stream_message',
+          type: 'core:cross_stream_message',
           message_id: msgId,
           from_lineage_id: 'strm_sender',
           from_anchor_id: senderHead,
@@ -1482,7 +1582,7 @@ test('GPT P2-B fix: confirmation_proof nonce is globally single-use across threa
           confirmation_proof: proof,
         },
         created_at: nowIso,
-        payload: { type: 'human_message', text },
+        payload: { type: 'threadpass:human_message', text },
       };
       const anchor: LineageAnchor = {
         anchor_id: newId('anc', 8),

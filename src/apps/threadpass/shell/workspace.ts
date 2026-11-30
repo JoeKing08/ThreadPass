@@ -4,7 +4,7 @@ import path from 'node:path';
 import { sha256Hex } from '../../../core/canonical.js';
 import { SCHEMA_VERSION } from '../../../core/types.js';
 import type { WorkspaceManifest } from '../types.js';
-import { redactRemoteUrlCredentials } from '../../../profile/local-offline/redaction.js';
+import { redactRemoteUrlCredentials } from '../redaction.js';
 
 /**
  * Collects a three-state `Workspace State Manifest` (`git_repo | plain_dir | none`).

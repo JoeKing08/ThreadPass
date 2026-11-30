@@ -39,6 +39,10 @@ export interface RecordTypeDefinition<P = any> {
   evidence?(payload: P): ConfirmationProof[];
   /** Required when `policy.requires_certificate`; throws when the record's certificate or epoch claims don't match. */
   verifyCertificate?(payload: P, claims: readonly EpochClaim[]): void;
+  /** Deterministic structural contract check; throws before a malformed record can enter a transaction. */
+  validate?(payload: P): void;
+  /** Content-addressed blob references this record requires for complete recovery/replay. */
+  requiredBlobRefs?(payload: P): string[];
   /** Pure, deterministic projector; replay order must not change the result. */
   project?(payload: P, ctx: ProjectionContext): void;
 }
@@ -50,19 +54,56 @@ export class RecordTypeRegistry {
     for (const d of defs) this.register(d);
   }
 
+  private static key(domain: RecordDomain, namespace: string, type: string): string {
+    return `${domain}:${namespace}:${type}`;
+  }
+
+  private static splitQualifiedType(type: string): { namespace?: string; type: string } {
+    const idx = type.indexOf(':');
+    if (idx <= 0) return { type };
+    return { namespace: type.slice(0, idx), type: type.slice(idx + 1) };
+  }
+
   register(def: RecordTypeDefinition): this {
-    const k = `${def.domain}:${def.type}`;
+    if (!def.namespace.trim()) throw new Error(`Record type ${def.type} has an empty namespace`);
+    const qualified = RecordTypeRegistry.splitQualifiedType(def.type);
+    if (qualified.namespace && qualified.namespace !== def.namespace) {
+      throw new Error(
+        `Record type ${def.type} is qualified as ${qualified.namespace} but registered under ${def.namespace}`,
+      );
+    }
+    const k = RecordTypeRegistry.key(def.domain, def.namespace, qualified.type);
     if (this.defs.has(k)) throw new Error(`Record type ${k} is already registered`);
     this.defs.set(k, def);
     return this;
   }
 
-  find(domain: RecordDomain, type: string): RecordTypeDefinition | undefined {
-    return this.defs.get(`${domain}:${type}`);
+  /**
+   * Finds a record definition. `type` may be bare (`status`) or namespace-qualified
+   * (`threadpass:status`). Bare names remain accepted for the current wire format, but
+   * become fail-closed once multiple namespaces register the same bare type.
+   */
+  find(domain: RecordDomain, type: string, namespace?: string): RecordTypeDefinition | undefined {
+    const qualified = RecordTypeRegistry.splitQualifiedType(type);
+    const ns = namespace ?? qualified.namespace;
+    if (ns) return this.defs.get(RecordTypeRegistry.key(domain, ns, qualified.type));
+    const matches = [...this.defs.values()].filter(
+      (def) =>
+        def.domain === domain &&
+        RecordTypeRegistry.splitQualifiedType(def.type).type === qualified.type,
+    );
+    if (matches.length > 1) {
+      throw new UndeclaredOperationPolicyError(
+        `${domain} record type ${JSON.stringify(type)} is ambiguous across namespaces ${matches
+          .map((m) => JSON.stringify(m.namespace))
+          .join(', ')}; use a namespace-qualified type`,
+      );
+    }
+    return matches[0];
   }
 
-  get(domain: RecordDomain, type: string): RecordTypeDefinition {
-    const def = this.find(domain, type);
+  get(domain: RecordDomain, type: string, namespace?: string): RecordTypeDefinition {
+    const def = this.find(domain, type, namespace);
     if (!def) {
       throw new UndeclaredOperationPolicyError(
         `${domain} record type ${JSON.stringify(type)} is not registered`,

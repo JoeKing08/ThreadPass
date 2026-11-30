@@ -194,14 +194,14 @@ export interface ParsedReconcileReceipt {
 function formatEventLineForEnvelope(e: ThreadPassEventRecord): string {
   const p = e.payload;
   const originTag = `origin=${formatOriginLabel(e.trust_tier)}`;
-  if (p.type === 'human_message') {
+  if (p.type === 'threadpass:human_message') {
     return `[${e.event_id}][archived_user_msg][${originTag}] ${p.text}`;
   }
-  if (p.type === 'assistant_part') return `[${e.event_id}][prior_agent][${originTag}] ${p.text ?? ''}`;
-  if (p.type === 'tool_result') {
+  if (p.type === 'threadpass:assistant_part') return `[${e.event_id}][prior_agent][${originTag}] ${p.text ?? ''}`;
+  if (p.type === 'threadpass:tool_result') {
     return `[${e.event_id}][tool_log:${p.status}${p.is_error ? ':err' : ''}][${originTag}] ${p.text ?? ''}`;
   }
-  if (p.type === 'coordinator_inject') {
+  if (p.type === 'threadpass:coordinator_inject') {
     return `[${e.event_id}][handoff_note:${p.continuity_level}][${originTag}] ${p.summary_text}`;
   }
   return `[${e.event_id}][peer_note:${p.from_lineage_id}->${p.target_lineage_id}][${originTag}] ${p.text ?? ''}`;
@@ -752,7 +752,7 @@ function findLatestReconciliationRecord(
   let latestRec: ReconciliationRecord | undefined;
   let matchingTrust: TrustTier = 'untrusted_peer';
   for (const line of lines) {
-    if (line.kind === 'control' && line.payload.type === 'reconciliation_record') {
+    if (line.kind === 'control' && line.payload.type === 'core:reconciliation_record') {
       latestRec = line.payload.record;
     }
   }
@@ -760,7 +760,7 @@ function findLatestReconciliationRecord(
   for (const line of lines) {
     if (
       line.kind === 'event' &&
-      line.payload.type === 'coordinator_inject' &&
+      line.payload.type === 'threadpass:coordinator_inject' &&
       line.payload.conflict_manifest_ref === latestRec.reconciliation_id
     ) {
       matchingTrust = line.trust_tier;
@@ -800,13 +800,13 @@ export function packHandoffEnvelope(params: {
   const toolErrorEntries: string[] = [];
   for (const e of [...events].reverse()) {
     if (toolErrorEntries.length >= 4) break;
-    if (e.payload.type !== 'tool_result' || !e.payload.is_error) continue;
+    if (e.payload.type !== 'threadpass:tool_result' || !e.payload.is_error) continue;
     const text = (e.payload.text ?? '').trim();
     if (!text || seenErrorTexts.has(text)) continue;
     seenErrorTexts.add(text);
     toolErrorEntries.unshift(
       renderNonInstructionFence({
-        sourceLabel: 'tool_result',
+        sourceLabel: 'threadpass:tool_result',
         trustTier: 'untrusted_observation',
         anchorOrRef: e.event_id,
         bodyText: text.length > 400 ? `${text.slice(0, 400)}...` : text,
@@ -976,7 +976,7 @@ export function packHandoffEnvelope(params: {
       latestRec.trustTier === 'human_authority'
         ? recRaw
         : renderNonInstructionFence({
-            sourceLabel: 'reconciliation_record',
+            sourceLabel: 'core:reconciliation_record',
             trustTier: latestRec.trustTier,
             anchorOrRef: rec.reconciliation_id,
             bodyText: recRaw,
@@ -993,7 +993,7 @@ export function packHandoffEnvelope(params: {
 
   const turnsBlocks = recent.map((e) => {
     const p = e.payload;
-    if (p.type === 'human_message') {
+    if (p.type === 'threadpass:human_message') {
       if (e.trust_tier === 'human_authority') {
         return `[${e.event_id}][user_confirmed_note] ${p.text}`;
       }
@@ -1004,7 +1004,7 @@ export function packHandoffEnvelope(params: {
         bodyText: p.text,
       });
     }
-    if (p.type === 'assistant_part') {
+    if (p.type === 'threadpass:assistant_part') {
       return renderNonInstructionFence({
         sourceLabel: `prior_agent:${e.lineage_id}`,
         trustTier: e.trust_tier,
@@ -1012,15 +1012,15 @@ export function packHandoffEnvelope(params: {
         bodyText: p.text ?? '',
       });
     }
-    if (p.type === 'tool_result') {
+    if (p.type === 'threadpass:tool_result') {
       return renderNonInstructionFence({
-        sourceLabel: 'tool_result',
+        sourceLabel: 'threadpass:tool_result',
         trustTier: 'untrusted_observation',
         anchorOrRef: e.event_id,
         bodyText: p.text ?? '',
       });
     }
-    if (p.type === 'coordinator_inject') {
+    if (p.type === 'threadpass:coordinator_inject') {
       const injectBody = `[handoff_note | mode=${p.handoff_mode} | continuity=${p.continuity_level}]\n${p.summary_text}`;
       if (e.trust_tier === 'human_authority') {
         return `[${e.event_id}][user_confirmed_note] ${injectBody}`;

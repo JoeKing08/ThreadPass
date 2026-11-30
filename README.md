@@ -1,6 +1,6 @@
 # ThreadPass
 
-跨宿主 AI 会话连续性内核与参考应用薄壳（`Pure Core ← Local-Offline Profile ← Application Shell`），支持纯 Node.js（`>= 22.18.0`）零第三方运行时依赖跨平台运行（Windows / macOS / Linux）。
+跨宿主 AI 会话连续性内核与参考应用薄壳（`Pure Core ← Local-Offline Profile ← Application Shell`），支持纯 Node.js（`>= 22.18.0`）跨平台运行；Core/Profile 零第三方运行时依赖，WebAuthn 服务端验证是唯一批准的应用壳依赖例外（Windows / macOS / Linux）。
 
 - **核心概念区分（避免混淆）：**
   - **逻辑主会话（`thp` Main）**：ThreadPass 内核中由 `main_designated` 锚定的唯一权威逻辑主线。**任何时候，任何外部 Agent 框架里的原生会话文件都不是主会话。**
@@ -21,7 +21,7 @@
 ## 环境要求与构建测试
 
 - **Node.js**：`>= 22.18.0`（覆盖 LTS `22.x`、`24.x`、`26.x`）
-- **运行时依赖**：零第三方运行时依赖（`"dependencies": {}`）
+- **运行时依赖**：受控最小化；唯一批准的 runtime dependency 是 Web 端真人确认所需的 `@simplewebauthn/server`，且不得进入 Core/Profile
 
 ```bash
 npm install

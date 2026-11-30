@@ -7,11 +7,8 @@ export type TrustTier =
   | 'untrusted_observation'
   | 'untrusted_unknown';
 
-export type VerificationMethod =
-  | 'native_structured_role'
-  | 'local_cli_direct'
-  | 'unverified_text_import'
-  | 'model_reported';
+/** Application-defined provenance method; Core only carries it as an opaque identity. */
+export type VerificationMethod = string;
 
 export type ConfirmationPurpose = 'accept_import' | 'authorize_instruction';
 
@@ -19,7 +16,8 @@ export interface ConfirmationProof {
   nonce: string;
   content_sha256: string;
   purpose: ConfirmationPurpose;
-  channel: 'local_cli' | 'thp_web';
+  /** Application-defined confirmation channel (for example a CLI or web shell); opaque to Core. */
+  channel: string;
   confirmed_at: string;
   signer_device_id?: string;
   public_key_spki_b64?: string;
@@ -46,10 +44,10 @@ export interface BlobManifestEntry {
   media_type?: string;
 }
 
-export type OpenPayload = { type: string };
+export type OpenPayload = { type: string; [key: string]: unknown };
 
 export type CoreEventPayload = {
-  type: 'cross_stream_message';
+  type: 'core:cross_stream_message';
   message_id: string;
   from_lineage_id: string;
   from_anchor_id?: string;
@@ -196,26 +194,6 @@ export interface ReconciliationConflict {
   confirmation_proof_nonce?: string;
 }
 
-export interface ReconcilePackSourceSnapshot {
-  lineage_id: string;
-  anchor_id: string;
-  anchor_sha256: string;
-  completeness: string;
-}
-
-export interface ReconcilePackManifest {
-  schema_version: string;
-  envelope_id: string;
-  namespace_id: string;
-  space_id: string;
-  coordinator_lineage_id: string;
-  main_base_anchor_id: string | null;
-  sources: ReconcilePackSourceSnapshot[];
-  prompt_manifest_hash: string;
-  pack_manifest_hash: string;
-  created_at: string;
-}
-
 export interface ReconciliationRecord {
   reconciliation_id: string;
   space_id: string;
@@ -328,18 +306,18 @@ export interface ConflictReceipt {
 }
 
 export type CoreControlPayload =
-  | { type: 'anchor'; anchor: LineageAnchor }
-  | { type: 'blob_manifest'; entries: BlobManifestEntry[] }
-  | { type: 'input_dependency_manifest'; manifest: InputDependencyManifest }
-  | { type: 'provenance_ref'; ref: ProvenanceRef }
-  | { type: 'adopted_source_manifest'; manifest: AdoptedSourceManifest }
-  | { type: 'dispatch_recovery_capsule'; capsule: DispatchRecoveryCapsule }
-  | { type: 'reconciliation_record'; record: ReconciliationRecord }
-  | { type: 'notify_receipt'; receipt: NotifyReceiptRecord }
-  | { type: 'session_lifecycle'; observation: LifecycleObservation }
-  | { type: 'recovery_record'; record: RecoveryRecord }
-  | { type: 'baton_handoff'; baton: BatonHandoffRecord }
-  | { type: 'unknown'; original_type: string; raw_json: string; blob_ref?: string };
+  | { type: 'core:anchor'; anchor: LineageAnchor }
+  | { type: 'core:blob_manifest'; entries: BlobManifestEntry[] }
+  | { type: 'core:input_dependency_manifest'; manifest: InputDependencyManifest }
+  | { type: 'core:provenance_ref'; ref: ProvenanceRef }
+  | { type: 'core:adopted_source_manifest'; manifest: AdoptedSourceManifest }
+  | { type: 'core:dispatch_recovery_capsule'; capsule: DispatchRecoveryCapsule }
+  | { type: 'core:reconciliation_record'; record: ReconciliationRecord }
+  | { type: 'core:notify_receipt'; receipt: NotifyReceiptRecord }
+  | { type: 'core:session_lifecycle'; observation: LifecycleObservation }
+  | { type: 'core:recovery_record'; record: RecoveryRecord }
+  | { type: 'core:baton_handoff'; baton: BatonHandoffRecord }
+  | { type: 'core:unknown'; original_type: string; raw_json: string; blob_ref?: string };
 
 export type ControlPayload<Ext extends OpenPayload = OpenPayload> = CoreControlPayload | Ext;
 
@@ -359,20 +337,20 @@ export type LineageShardLine<E extends OpenPayload = EventPayload, C extends Ope
   | ControlRecord<C>;
 
 export type JournalEventType =
-  | 'coordinator_designated'
-  | 'dispatch_committed'
-  | 'grant_issued'
-  | 'grant_revoked'
-  | 'result_receipt_recorded'
-  | 'result_accepted'
-  | 'result_rejected'
-  | 'branch_abandoned'
-  | 'recovery_recorded'
-  | 'adoption_committed'
-  | 'reconciliation_committed'
-  | 'baton_handoff'
-  | 'notify_receipt_ref'
-  | 'session_lifecycle_ref';
+  | 'core:coordinator_designated'
+  | 'core:dispatch_committed'
+  | 'core:grant_issued'
+  | 'core:grant_revoked'
+  | 'core:result_receipt_recorded'
+  | 'core:result_accepted'
+  | 'core:result_rejected'
+  | 'core:branch_abandoned'
+  | 'core:recovery_recorded'
+  | 'core:adoption_committed'
+  | 'core:reconciliation_committed'
+  | 'core:baton_handoff'
+  | 'core:notify_receipt_ref'
+  | 'core:session_lifecycle_ref';
 
 export interface CoordinatorDesignationData {
   coordinator_lineage_id: string;

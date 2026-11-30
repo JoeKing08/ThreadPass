@@ -83,7 +83,7 @@ export interface TxnLogRow {
   updated_at: string;
 }
 
-const STATE_SCHEMA_DDL = `
+export const STATE_SCHEMA_DDL = `
       CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -233,9 +233,9 @@ const STATE_SCHEMA_DDL = `
 export const STATE_FORMAT_FINGERPRINT = sha256Hex(STATE_SCHEMA_DDL.replace(/\s+/g, ' ').trim()).slice(0, 16);
 
 export class StorageFormatMismatchError extends Error {
-  constructor(dbPath: string, found: string | null) {
+  constructor(dbPath: string, found: string | null, expected = STATE_FORMAT_FINGERPRINT) {
     super(
-      `Storage at ${dbPath} uses format ${found ?? '(unknown)'}, this build expects ${STATE_FORMAT_FINGERPRINT}; ` +
+      `Storage at ${dbPath} uses format ${found ?? '(unknown)'}, this build expects ${expected}; ` +
         're-init or adopt into a fresh THREADPASS_HOME (old layouts are not migrated)',
     );
     this.name = 'StorageFormatMismatchError';
@@ -245,7 +245,7 @@ export class StorageFormatMismatchError extends Error {
 export class StateStore {
   public readonly db: DatabaseSync;
 
-  constructor(public readonly dbPath: string) {
+  constructor(public readonly dbPath: string, private readonly expectedFormatFingerprint = STATE_FORMAT_FINGERPRINT) {
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = FULL;');
@@ -269,16 +269,16 @@ export class StateStore {
             | { value: string }
             | undefined)
         : undefined;
-      if (row?.value !== STATE_FORMAT_FINGERPRINT) {
+      if (row?.value !== this.expectedFormatFingerprint) {
         this.db.close();
-        throw new StorageFormatMismatchError(this.dbPath, row?.value ?? null);
+        throw new StorageFormatMismatchError(this.dbPath, row?.value ?? null, this.expectedFormatFingerprint);
       }
       return;
     }
     this.db.exec(STATE_SCHEMA_DDL);
     this.db
       .prepare("INSERT INTO meta(key, value) VALUES ('format_fingerprint', ?)")
-      .run(STATE_FORMAT_FINGERPRINT);
+      .run(this.expectedFormatFingerprint);
   }
 
   close(): void {

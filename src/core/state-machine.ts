@@ -46,7 +46,7 @@ export interface ProjectedJournalState {
 /**
  * Pure CALM + I-Confluence Journal projector.
  * Monotone fact sets (receipts, grant_revoked tombstones) converge order-independently.
- * Non-monotone uniqueness/mutex invariants (main_designated, result decisions, Escrow bounds)
+ * Non-monotone uniqueness/mutex invariants (coordinator_designated, result decisions, Escrow bounds)
  * raise explicit blocking conflicts rather than resolving by wall-clock or epoch ordering.
  */
 export function projectJournalState(
@@ -95,15 +95,15 @@ export function projectJournalState(
     uniqueEvents.push(ev);
     journalPredsById.set(ev.journal_event_id, ev.causal_predecessors);
 
-    if (ev.event_type === 'coordinator_designated') {
+    if (ev.event_type === 'core:coordinator_designated') {
       const data = ev.data as unknown as CoordinatorDesignationData;
       const list = mainCandidates.get(data.coordinator_lineage_id) ?? [];
       list.push(ev.journal_event_id);
       mainCandidates.set(data.coordinator_lineage_id, list);
-    } else if (ev.event_type === 'result_receipt_recorded') {
+    } else if (ev.event_type === 'core:result_receipt_recorded') {
       const data = ev.data as unknown as ResultReceiptData;
       receipts.set(data.receipt_id, data);
-    } else if (ev.event_type === 'grant_revoked') {
+    } else if (ev.event_type === 'core:grant_revoked') {
       const data = ev.data as unknown as GrantRevokedData;
       revokedGrantIds.add(data.grant_id);
       const revList = revocationsByGrant.get(data.grant_id) ?? [];
@@ -112,7 +112,7 @@ export function projectJournalState(
         causal: new Set(ev.causal_predecessors),
       });
       revocationsByGrant.set(data.grant_id, revList);
-    } else if (ev.event_type === 'grant_issued') {
+    } else if (ev.event_type === 'core:grant_issued') {
       const data = ev.data as unknown as GrantIssuedData;
       const prevGrantEvent = grantIssuerEventIds.get(data.grant_id);
       if (prevGrantEvent) {
@@ -134,16 +134,16 @@ export function projectJournalState(
         });
       }
     } else if (
-      ev.event_type === 'result_accepted' ||
-      ev.event_type === 'result_rejected' ||
-      ev.event_type === 'branch_abandoned'
+      ev.event_type === 'core:result_accepted' ||
+      ev.event_type === 'core:result_rejected' ||
+      ev.event_type === 'core:branch_abandoned'
     ) {
       const data = ev.data as unknown as ResultDecisionData;
       const targetId = data.target_id || data.receipt_id;
       const status =
-        ev.event_type === 'result_accepted'
+        ev.event_type === 'core:result_accepted'
           ? 'accepted'
-          : ev.event_type === 'result_rejected'
+          : ev.event_type === 'core:result_rejected'
             ? 'rejected'
             : 'abandoned';
       const arr = decisionEventsByTarget.get(targetId) ?? [];
@@ -152,7 +152,7 @@ export function projectJournalState(
     }
   }
 
-  // Check main_designated uniqueness invariant
+  // Check coordinator_designated uniqueness invariant
   const coordinatorLineageIds = [...mainCandidates.keys()];
   if (coordinatorLineageIds.length > 1) {
     conflicts.push({
@@ -211,7 +211,7 @@ export function projectJournalState(
 
   // Validate Escrow split / delegation conservation and offline dispatch vs revocation
   for (const ev of uniqueEvents) {
-    if (ev.event_type === 'grant_issued') {
+    if (ev.event_type === 'core:grant_issued') {
       if (grantIssuerEventIds.get((ev.data as unknown as GrantIssuedData).grant_id) !== ev.journal_event_id) {
         continue;
       }
@@ -311,7 +311,7 @@ export function projectJournalState(
           });
         }
       }
-    } else if (ev.event_type === 'dispatch_committed') {
+    } else if (ev.event_type === 'core:dispatch_committed') {
       const data = ev.data as { dispatch_id: string; grant_id?: string };
       if (data.grant_id) {
         const g = grants.get(data.grant_id);

@@ -103,17 +103,17 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
     ...PACK_FLAGS,
     ...TRANSCRIPT_FLAGS,
   ],
-  'grant issue': ['project', 'thread', 'grantee', 'max-spawns', 'issuer', 'parent-grant', 'max-depth', 'can-redelegate'],
-  'grant revoke': ['project', 'thread', 'grant', 'reason'],
+  'grant issue': ['project', 'thread', 'grantee', 'max-spawns', 'issuer', 'parent-grant', 'max-depth', 'can-redelegate', 'authorize'],
+  'grant revoke': ['project', 'thread', 'grant', 'reason', 'authorize'],
   'mailbox send': ['project', 'thread', 'from', 'to', 'authorize', ...INPUT_FLAGS],
   peek: ['project', 'thread', 'stream'],
   locate: ['project', 'thread', 'stream', 'roots', 'dry-run'],
   fsck: ['project', 'thread', 'rebuild'],
   gc: ['project', 'thread', 'grace-ms'],
   'device show': [],
-  'device pin': ['project', 'device', 'pubkey', 'thread'],
-  'device revoke': ['project', 'device'],
-  'device retire': ['project', 'device'],
+  'device pin': ['project', 'device', 'pubkey', 'thread', 'authorize'],
+  'device revoke': ['project', 'device', 'pin-txns', 'authorize'],
+  'device retire': ['project', 'device', 'pin-txns', 'authorize'],
   web: ['project', 'thread', 'idle-ms'],
 };
 
@@ -303,14 +303,14 @@ Usage:
   thp handoff migrate --project <id> --thread <id> --host-session-id <id> --authorize [--stream <id>] [--target-harvested] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--host-window-epoch <n>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--disaster-verified] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
-  thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate]
-  thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>]
+  thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate] [--authorize]
+  thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>] [--authorize]
   thp mailbox send --project <id> --thread <id> --from <stream> --to <stream> (--text <msg> | --file <path> | stdin) [--authorize]
   thp peek --project <id> --thread <id> --stream <id>
   thp locate --project <id> --thread <id> [--stream <id>] [--roots <dir1>${path.delimiter}<dir2>...] [--dry-run]
   thp fsck --project <id> --thread <id> [--rebuild]
   thp gc --project <id> --thread <id> [--grace-ms <ms>]
-  thp device show | pin --project <id> --device <id> --pubkey <b64> [--thread <id>] | revoke --project <id> --device <id> | retire --project <id> --device <id>
+  thp device show | pin --project <id> --device <id> --pubkey <b64> [--thread <id>] [--authorize] | revoke --project <id> --device <id> [--pin-txns t1,t2] [--authorize] | retire --project <id> --device <id> [--pin-txns t1,t2] [--authorize]
   thp web [--project <id>] [--thread <id>] [--idle-ms <ms>]
 `);
 }
@@ -502,23 +502,45 @@ async function main(): Promise<void> {
 
   if (cmd === 'fork') {
     const taskBrief = reqFlag(flags, 'task');
-    const proof = await maybeIssueCliConfirmationProof(svc, flags, taskBrief);
+    const actAsMain = flags['act-as-main'] === true;
+    let workerStreamId = strFlag(flags, 'worker');
+    let operationProof;
+    let proof;
+    if (actAsMain) {
+      if (flags.authorize !== true) {
+        throw new Error('--act-as-main requires --authorize interactive operation review');
+      }
+      const desc = svc.describeForkActAsMainOperation({
+        projectId: reqFlag(flags, 'project'),
+        threadId: reqFlag(flags, 'thread'),
+        originStreamId: strFlag(flags, 'origin'),
+        sourceAnchorId: strFlag(flags, 'source-anchor'),
+        workerStreamId,
+        taskBrief,
+        workspaceDir: strFlag(flags, 'workspace'),
+      });
+      workerStreamId = desc.worker_stream_id;
+      operationProof = await maybeIssueCliConfirmationProof(svc, flags, desc.authorization_text);
+    } else {
+      proof = await maybeIssueCliConfirmationProof(svc, flags, taskBrief);
+    }
     const tOpts = readTranscriptOptions(flags);
     const out = svc.forkDispatch({
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),
       originStreamId: strFlag(flags, 'origin'),
       sourceAnchorId: strFlag(flags, 'source-anchor'),
-      workerStreamId: strFlag(flags, 'worker'),
+      workerStreamId,
       taskBrief,
       confirmationProof: proof,
+      operationProof,
       workspaceDir: strFlag(flags, 'workspace'),
       budget: readBudgetOption(flags),
       writeAttachment: flags.attachment === true,
       writePartAttachments: flags['attachment-parts'] === true,
       requireDisasterRedundant: flags['require-disaster-redundant'] === true,
       disasterVerified: flags['disaster-verified'] === true,
-      actAsMain: flags['act-as-main'] === true,
+      actAsMain,
       ...tOpts,
     });
     console.log(JSON.stringify(out, null, 2));
@@ -531,7 +553,7 @@ async function main(): Promise<void> {
       throw new Error('Missing required option --max-spawns');
     }
     const maxDepth = intFlag(flags, 'max-depth', 0);
-    const out = svc.issueDispatchGrant({
+    const grantParams = {
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),
       issuerStreamId: strFlag(flags, 'issuer'),
@@ -540,17 +562,29 @@ async function main(): Promise<void> {
       maxTotalSpawns: maxSpawns,
       maxDepth,
       canRedelegate: flags['can-redelegate'] === true,
+    };
+    const desc = svc.describeGrantIssueOperation(grantParams);
+    const operationProof = await maybeIssueCliConfirmationProof(svc, flags, desc.authorization_text);
+    const out = svc.issueDispatchGrant({
+      ...grantParams,
+      operationProof,
     });
     console.log(JSON.stringify(out, null, 2));
     return;
   }
 
   if (cmd === 'grant' && sub === 'revoke') {
-    const out = svc.revokeDispatchGrant({
+    const revokeParams = {
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),
       grantId: reqFlag(flags, 'grant'),
       reason: strFlag(flags, 'reason'),
+    };
+    const desc = svc.describeGrantRevokeOperation(revokeParams);
+    const operationProof = await maybeIssueCliConfirmationProof(svc, flags, desc.authorization_text);
+    const out = svc.revokeDispatchGrant({
+      ...revokeParams,
+      operationProof,
     });
     console.log(JSON.stringify(out, null, 2));
     return;
@@ -636,20 +670,43 @@ async function main(): Promise<void> {
       return;
     }
     if (sub === 'pin') {
+      const pinParams = {
+        projectId: reqFlag(flags, 'project'),
+        deviceId: reqFlag(flags, 'device'),
+        publicKeySpkiB64: reqFlag(flags, 'pubkey'),
+        threadId: strFlag(flags, 'thread'),
+      };
+      const desc = svc.describeDevicePinOperation(pinParams);
+      const operationProof = await maybeIssueCliConfirmationProof(svc, flags, desc.authorization_text);
       const out = svc.pinDeviceKey(
-        reqFlag(flags, 'project'),
-        reqFlag(flags, 'device'),
-        reqFlag(flags, 'pubkey'),
-        strFlag(flags, 'thread'),
+        pinParams.projectId,
+        pinParams.deviceId,
+        pinParams.publicKeySpkiB64,
+        pinParams.threadId,
+        operationProof,
       );
       console.log(JSON.stringify(out, null, 2));
       return;
     }
     if (sub === 'revoke' || sub === 'retire') {
+      const pinnedTxnIds = (strFlag(flags, 'pin-txns') ?? '')
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean);
+      const revokeParams = {
+        projectId: reqFlag(flags, 'project'),
+        deviceId: reqFlag(flags, 'device'),
+        status: sub === 'revoke' ? ('revoked' as const) : ('retired' as const),
+        pinnedTxnIds,
+      };
+      const desc = svc.describeDeviceRevokeOperation(revokeParams);
+      const operationProof = await maybeIssueCliConfirmationProof(svc, flags, desc.authorization_text);
       const out = svc.revokeOrRetireDeviceKey(
-        reqFlag(flags, 'project'),
-        reqFlag(flags, 'device'),
-        sub === 'revoke' ? 'revoked' : 'retired',
+        revokeParams.projectId,
+        revokeParams.deviceId,
+        revokeParams.status,
+        pinnedTxnIds,
+        operationProof,
       );
       console.log(JSON.stringify(out, null, 2));
       return;

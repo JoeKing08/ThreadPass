@@ -34,17 +34,17 @@ test('CALM monotone journal facts converge while conflicting main_designated blo
   const events: JournalEventRecord[] = [
     makeJournalEvent({
       journal_event_id: 'je_m1',
-      event_type: 'coordinator_designated',
+      event_type: 'core:coordinator_designated',
       data: { coordinator_lineage_id: 'strm_main_a' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_m2',
-      event_type: 'coordinator_designated',
+      event_type: 'core:coordinator_designated',
       data: { coordinator_lineage_id: 'strm_main_b' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_r1',
-      event_type: 'result_receipt_recorded',
+      event_type: 'core:result_receipt_recorded',
       data: {
         receipt_id: 'rcpt_1',
         target_id: 'task_1',
@@ -67,17 +67,17 @@ test('Non-monotone result_accepted vs result_rejected raises blocking conflict',
   const proj = projectJournalState('thr_1', [
     makeJournalEvent({
       journal_event_id: 'je_m1',
-      event_type: 'coordinator_designated',
+      event_type: 'core:coordinator_designated',
       data: { coordinator_lineage_id: 'strm_main' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_a',
-      event_type: 'result_accepted',
+      event_type: 'core:result_accepted',
       data: { receipt_id: 'rcpt_1', target_id: 'work_9' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_r',
-      event_type: 'result_rejected',
+      event_type: 'core:result_rejected',
       data: { receipt_id: 'rcpt_1', target_id: 'work_9' },
     }),
   ]);
@@ -89,12 +89,12 @@ test('Escrow quota split conserves parent budget and irrevocable grant_revoked p
   const events: JournalEventRecord[] = [
     makeJournalEvent({
       journal_event_id: 'je_m',
-      event_type: 'coordinator_designated',
+      event_type: 'core:coordinator_designated',
       data: { coordinator_lineage_id: 'strm_main' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_g1',
-      event_type: 'grant_issued',
+      event_type: 'core:grant_issued',
       data: {
         grant_id: 'grant_root',
         issuer_lineage_id: 'strm_main',
@@ -108,7 +108,7 @@ test('Escrow quota split conserves parent budget and irrevocable grant_revoked p
     }),
     makeJournalEvent({
       journal_event_id: 'je_g2',
-      event_type: 'grant_issued',
+      event_type: 'core:grant_issued',
       data: {
         grant_id: 'grant_child',
         issuer_lineage_id: 'strm_a',
@@ -123,7 +123,7 @@ test('Escrow quota split conserves parent budget and irrevocable grant_revoked p
     }),
     makeJournalEvent({
       journal_event_id: 'je_rev',
-      event_type: 'grant_revoked',
+      event_type: 'core:grant_revoked',
       data: {
         grant_id: 'grant_root',
         revoked_by_lineage_id: 'strm_main',
@@ -132,7 +132,7 @@ test('Escrow quota split conserves parent budget and irrevocable grant_revoked p
     }),
     makeJournalEvent({
       journal_event_id: 'je_d1',
-      event_type: 'dispatch_committed',
+      event_type: 'core:dispatch_committed',
       data: {
         dispatch_id: 'disp_after',
         grant_id: 'grant_child',
@@ -258,12 +258,12 @@ test('Causally prior dispatch before grant_revoked succeeds, while post-revocati
   const events: JournalEventRecord[] = [
     makeJournalEvent({
       journal_event_id: 'je_m',
-      event_type: 'coordinator_designated',
+      event_type: 'core:coordinator_designated',
       data: { coordinator_lineage_id: 'strm_main' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_g1',
-      event_type: 'grant_issued',
+      event_type: 'core:grant_issued',
       causal_predecessors: ['je_m'],
       data: {
         grant_id: 'grant_seq',
@@ -278,13 +278,13 @@ test('Causally prior dispatch before grant_revoked succeeds, while post-revocati
     }),
     makeJournalEvent({
       journal_event_id: 'je_d_before',
-      event_type: 'dispatch_committed',
+      event_type: 'core:dispatch_committed',
       causal_predecessors: ['je_g1'],
       data: { dispatch_id: 'disp_before', grant_id: 'grant_seq' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_rev_after',
-      event_type: 'grant_revoked',
+      event_type: 'core:grant_revoked',
       causal_predecessors: ['je_d_before'],
       data: {
         grant_id: 'grant_seq',
@@ -303,7 +303,7 @@ test('Causally prior dispatch before grant_revoked succeeds, while post-revocati
     ...events,
     makeJournalEvent({
       journal_event_id: 'je_d_after',
-      event_type: 'dispatch_committed',
+      event_type: 'core:dispatch_committed',
       causal_predecessors: ['je_rev_after'],
       data: { dispatch_id: 'disp_after', grant_id: 'grant_seq' },
     }),
@@ -333,12 +333,12 @@ test('Core DST: seeded permutation fuzzing confirms CALM order-independence and 
   const baseEvents: JournalEventRecord[] = [
     makeJournalEvent({
       journal_event_id: 'je_main',
-      event_type: 'coordinator_designated',
+      event_type: 'core:coordinator_designated',
       data: { coordinator_lineage_id: 'strm_main' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_grant',
-      event_type: 'grant_issued',
+      event_type: 'core:grant_issued',
       causal_predecessors: ['je_main'],
       data: {
         grant_id: 'g_root',
@@ -353,13 +353,13 @@ test('Core DST: seeded permutation fuzzing confirms CALM order-independence and 
     }),
     makeJournalEvent({
       journal_event_id: 'je_d1',
-      event_type: 'dispatch_committed',
+      event_type: 'core:dispatch_committed',
       causal_predecessors: ['je_grant'],
       data: { dispatch_id: 'd1', grant_id: 'g_root' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_rcpt',
-      event_type: 'result_receipt_recorded',
+      event_type: 'core:result_receipt_recorded',
       causal_predecessors: ['je_d1'],
       data: {
         receipt_id: 'rcpt_dst',
@@ -372,7 +372,7 @@ test('Core DST: seeded permutation fuzzing confirms CALM order-independence and 
     }),
     makeJournalEvent({
       journal_event_id: 'je_rev',
-      event_type: 'grant_revoked',
+      event_type: 'core:grant_revoked',
       causal_predecessors: ['je_d1'],
       data: { grant_id: 'g_root', revoked_by_lineage_id: 'strm_main', reason: 'done' },
     }),
@@ -422,12 +422,12 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
   const base: JournalEventRecord[] = [
     makeJournalEvent({
       journal_event_id: 'je_m',
-      event_type: 'coordinator_designated',
+      event_type: 'core:coordinator_designated',
       data: { coordinator_lineage_id: 'strm_main' },
     }),
     makeJournalEvent({
       journal_event_id: 'je_g_root',
-      event_type: 'grant_issued',
+      event_type: 'core:grant_issued',
       causal_predecessors: ['je_m'],
       data: {
         grant_id: 'g_root',
@@ -445,7 +445,7 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
   // 1. Valid narrowing from ['*'] -> ['ws_1'] by actual holder strm_a succeeds
   const validSub = makeJournalEvent({
     journal_event_id: 'je_g_child_ok',
-    event_type: 'grant_issued',
+    event_type: 'core:grant_issued',
     causal_predecessors: ['je_g_root'],
     data: {
       grant_id: 'g_child_ok',
@@ -464,7 +464,7 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
   // 2. Non-holder strm_c stealing strm_a's grant as parent MUST fail with grant_scope_expanded
   const theft = makeJournalEvent({
     journal_event_id: 'je_g_theft',
-    event_type: 'grant_issued',
+    event_type: 'core:grant_issued',
     causal_predecessors: ['je_g_root'],
     data: {
       grant_id: 'g_theft',
@@ -485,7 +485,7 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
   // 3. Negative max_depth MUST fail
   const negDepth = makeJournalEvent({
     journal_event_id: 'je_g_neg',
-    event_type: 'grant_issued',
+    event_type: 'core:grant_issued',
     causal_predecessors: ['je_m'],
     data: {
       grant_id: 'g_neg',
@@ -507,13 +507,13 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
   // 4. Child grant issued causally AFTER parent grant revocation MUST fail with revoked_grant_used
   const revParent = makeJournalEvent({
     journal_event_id: 'je_rev_parent',
-    event_type: 'grant_revoked',
+    event_type: 'core:grant_revoked',
     causal_predecessors: ['je_g_root'],
     data: { grant_id: 'g_root', revoked_by_lineage_id: 'strm_main', reason: 'revoked' },
   });
   const afterRevChild = makeJournalEvent({
     journal_event_id: 'je_child_after_rev',
-    event_type: 'grant_issued',
+    event_type: 'core:grant_issued',
     causal_predecessors: ['je_rev_parent'],
     data: {
       grant_id: 'g_child_late',
@@ -535,7 +535,7 @@ test('Child grant enforces holder ownership, parent revocation causality, wildca
 test('projectJournalState deduplicates identical journal_event_id and blocks duplicate grant_id collision', () => {
   const g1 = makeJournalEvent({
     journal_event_id: 'je_g1',
-    event_type: 'grant_issued',
+    event_type: 'core:grant_issued',
     data: {
       grant_id: 'grt_dup',
       issuer_lineage_id: 'strm_main',
@@ -549,7 +549,7 @@ test('projectJournalState deduplicates identical journal_event_id and blocks dup
   });
   const d1 = makeJournalEvent({
     journal_event_id: 'je_d1',
-    event_type: 'dispatch_committed',
+    event_type: 'core:dispatch_committed',
     causal_predecessors: ['je_g1'],
     data: { dispatch_id: 'd1', grant_id: 'grt_dup' },
   });
@@ -559,7 +559,7 @@ test('projectJournalState deduplicates identical journal_event_id and blocks dup
 
   const colliding = makeJournalEvent({
     journal_event_id: 'je_g_collide',
-    event_type: 'grant_issued',
+    event_type: 'core:grant_issued',
     data: {
       grant_id: 'grt_dup',
       issuer_lineage_id: 'strm_main',

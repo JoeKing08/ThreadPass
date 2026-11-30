@@ -107,13 +107,19 @@ export interface RecordTypeDefinition<P = any> {
   sanitize?(payload: P, scrub: (s: string) => string): P;
   evidence?(payload: P): ConfirmationProof[];
   verifyCertificate?(payload: P, claims: readonly EpochClaim[]): void;
+  validate?(payload: P): void;
+  requiredBlobRefs?(payload: P): string[];
   project?(payload: P, ctx: ProjectionContext): void;
 }
 ```
 
-- 重复注册同一 `domain:type` 抛出错误；本地写入未注册类型在提交前抛出 `UndeclaredOperationPolicyError`。
-- 当 `policy.requires_certificate` 为真时，类型定义必须提供 `verifyCertificate` 并在提交锁内校验对应 `EpochClaim` 与 `ArbitrationCertificate`。
-- 来自远端设备的未知类型以 `control.payload.type = 'unknown'` 保真归档，永不投影、永不授信。
+- 类型身份为 `(domain, namespace, type)`。新写入的 Journal、Control 与 Event 记录必须使用 `namespace:type` 全限定线格式；查询仍可接受裸类型名以读取兼容输入，但同一裸名被多个命名空间注册时必须 fail-closed。
+- 重复注册同一 `(domain, namespace, type)` 抛出错误；本地写入未注册类型在提交前抛出 `UndeclaredOperationPolicyError`。
+- 注册类型可提供确定性 `validate` 结构校验；事务预检在证书检查前执行它， malformed record 不得进入提交路径。
+- 注册类型可通过 `requiredBlobRefs` 声明完整恢复所需 Blob；Profile/fsck 只依赖该钩子，不得硬编码应用载荷形状。
+- event 与 control 的 `project` 钩子都必须由事务引擎统一执行；应用不得要求 Profile 特判其记录形状。
+- 当 `policy.requires_certificate` 为真时，类型定义必须提供 `verifyCertificate` 并在提交锁内校验对应 `EpochClaim` 与 `ArbitrationCertificate`；证书至少绑定 `resource_id`、`epoch`、`outcome`、目标事实集合与确认凭证 nonce/content hash。
+- 来自远端设备的未知类型以 `control.payload.type = 'core:unknown'` 保真归档，永不投影、永不授信。
 
 ### 5.2 通用投影存储（`ProjectionStore`）
 

@@ -36,6 +36,28 @@ function makeTempHome(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-e2e-${label}-`));
 }
 
+function issueGrantWithProof(
+  svc: ThreadPassService,
+  params: Omit<Parameters<ThreadPassService['issueDispatchGrant']>[0], 'operationProof'>,
+) {
+  const desc = svc.describeGrantIssueOperation(params);
+  return svc.issueDispatchGrant({
+    ...params,
+    operationProof: svc.issueLocalConfirmationProof(desc.authorization_text, 'authorize_instruction', 'local_cli'),
+  });
+}
+
+function revokeGrantWithProof(
+  svc: ThreadPassService,
+  params: Omit<Parameters<ThreadPassService['revokeDispatchGrant']>[0], 'operationProof'>,
+) {
+  const desc = svc.describeGrantRevokeOperation(params);
+  return svc.revokeDispatchGrant({
+    ...params,
+    operationProof: svc.issueLocalConfirmationProof(desc.authorization_text, 'authorize_instruction', 'local_cli'),
+  });
+}
+
 test('End-to-end 7-AI merge bootstrap drill + dedup + redaction + chunking + handoff continuity', () => {
   const home = makeTempHome('7ai-bootstrap');
   try {
@@ -313,7 +335,7 @@ test('ForeignCanonicalDetectedError triggers on cross-thread host_session_id col
 test('thp web enforces 127.0.0.1 binding, token & Host/Origin checks, and runs adopt + reconcile + fsck', async () => {
   const home = makeTempHome('web-shell');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   try {
     // Reject bad Host header (DNS rebinding guard)
     const badOriginRes = await fetch(`http://127.0.0.1:${web.port}/api/init`, {
@@ -445,7 +467,7 @@ test('commitReconcile rejects mismatched confirmationProof hash and wrong purpos
 
     const lines = svc.peekStream('proj_rp', 'thr_rp', init.main_stream_id);
     const injectEvents = lines.filter(
-      (l) => l.kind === 'event' && l.payload.type === 'coordinator_inject',
+      (l) => l.kind === 'event' && l.payload.type === 'threadpass:coordinator_inject',
     );
     assert.equal(injectEvents.length, 2);
     for (const ev of injectEvents) {
@@ -459,7 +481,7 @@ test('commitReconcile rejects mismatched confirmationProof hash and wrong purpos
 test('Full 3-phase user drill via thp web API: 7-AI merge -> Main checkpoint -> Fork 2 subagents -> Mailbox -> Reconcile back', async () => {
   const home = makeTempHome('web-3phase');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   const post = async <T>(endpoint: string, body: Record<string, unknown>): Promise<T> => {
     const res = await fetch(`http://127.0.0.1:${web.port}${endpoint}`, {
       method: 'POST',
@@ -670,7 +692,7 @@ test('Full 3-phase user drill via thp web API: 7-AI merge -> Main checkpoint -> 
 test('Security regressions: unsafe identifiers blocked (XSS/traversal), Web UI avoids innerHTML, CLI reconcile --authorize requires interactive confirmation', async () => {
   const home = makeTempHome('sec-reg');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   try {
     // 1. Safe identifier checks reject XSS payloads & path traversal
     assert.throws(
@@ -803,7 +825,7 @@ test('Security regressions: unsafe identifiers blocked (XSS/traversal), Web UI a
 test('Real-world LLM regressions: structured state survival, placeholder host_session_id ignored, brace-balanced JSON parsing, full at-rest redaction, line-aware chunking, and web UI alerts', async () => {
   const home = makeTempHome('real-world-llm');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   try {
     const init = svc.initThread({ projectId: 'proj_llm', threadId: 'thr_llm' });
 
@@ -935,7 +957,7 @@ test('Real-world LLM regressions: structured state survival, placeholder host_se
     assert.ok(ho.full_markdown.includes('Execute real 2-AI session migration'));
     assert.ok(ho.full_markdown.includes('[handoff_note | mode=model_authored'));
     assert.equal(ho.full_markdown.includes('[coordinator_inject'), false);
-    assert.equal(ho.full_markdown.includes('"type":"coordinator_inject"'), false);
+    assert.equal(ho.full_markdown.includes('"type":"threadpass:coordinator_inject"'), false);
     assert.ok(!ho.full_markdown.includes('ghp_9876543210'));
     assert.ok(!ho.full_markdown.includes('sk-proj-abcdef'));
 
@@ -1007,7 +1029,7 @@ test('Real-world LLM regressions: structured state survival, placeholder host_se
 test('Audit regressions: Grant enforcement, small per_turn_input_limit, fence trim safety, JSON fence isolation, repeat ingest IDs, and Web/Service non-existent guards', async () => {
   const home = makeTempHome('audit-reg');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   try {
     // 1. Read-only getStatus on non-existent thread must NOT create directories on disk
     assert.throws(
@@ -1048,13 +1070,24 @@ test('Audit regressions: Grant enforcement, small per_turn_input_limit, fence tr
         }),
       /Unauthorized nested fork/,
     );
-    // Issue grant with maxTotalSpawns=1 -> 1 nested fork succeeds, 2nd fails
-    const grant = svc.issueDispatchGrant({
+    // Operation proof is bound to the exact grant parameters and remains usable after a failed mismatched attempt.
+    const grantParams = {
       projectId: 'proj_grt',
       threadId: 'thr_grt',
       granteeStreamId: w1.worker_stream_id,
       maxTotalSpawns: 1,
-    });
+    };
+    const grantDesc = svc.describeGrantIssueOperation(grantParams);
+    const grantProof = svc.issueLocalConfirmationProof(grantDesc.authorization_text, 'authorize_instruction', 'local_cli');
+    assert.throws(
+      () => svc.issueDispatchGrant({ ...grantParams, maxTotalSpawns: 2, operationProof: grantProof }),
+      /not bound to the exact operation/,
+    );
+    const grant = svc.issueDispatchGrant({ ...grantParams, operationProof: grantProof });
+    assert.throws(
+      () => svc.issueDispatchGrant({ ...grantParams, operationProof: grantProof }),
+      /replayed|already consumed|not bound to the exact operation/,
+    );
     const nested = svc.forkDispatch({
       projectId: 'proj_grt',
       threadId: 'thr_grt',
@@ -1074,13 +1107,13 @@ test('Audit regressions: Grant enforcement, small per_turn_input_limit, fence tr
         }),
       /Unauthorized nested fork/,
     );
-    svc.revokeDispatchGrant({
+    revokeGrantWithProof(svc, {
       projectId: 'proj_grt',
       threadId: 'thr_grt',
       grantId: grant.grant_id,
     });
     // Empty workspace_scope: [] must deny forkDispatch (fail-closed, not wildcard)
-    svc.issueDispatchGrant({
+    issueGrantWithProof(svc, {
       projectId: 'proj_grt',
       threadId: 'thr_grt',
       granteeStreamId: w1.worker_stream_id,
@@ -1252,7 +1285,7 @@ test('Audit regressions: Grant enforcement, small per_turn_input_limit, fence tr
 test('HostTranscriptLocator: local machine path, other-machine, cloud-only (partial visibility), sanitized web upload blob, placeholder, and reachability in reconcile/handoff/fork', async () => {
   const home = makeTempHome('transcript-loc');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   const localTranscriptPath = path.join(home, 'local_agent_1.jsonl');
   fs.writeFileSync(localTranscriptPath, '{"role":"assistant","text":"full local trace"}\n', 'utf8');
 
@@ -1457,10 +1490,10 @@ test('Multipart model output assembly: out-of-order adopt, open-ended ingest, re
     assert.deepEqual(adopted.assembled_parts, { group_id: 'grp_adopt_1', total_parts: 3 });
 
     const peekLines = svc.peekStream('proj_mp', 'thr_mp', 'strm_mp_adopt');
-    const anchorLine = peekLines.find((l) => l.kind === 'control' && l.payload.type === 'anchor');
+    const anchorLine = peekLines.find((l) => l.kind === 'control' && l.payload.type === 'core:anchor');
     const summaryText =
-      anchorLine && anchorLine.kind === 'control' && anchorLine.payload.type === 'anchor'
-        ? (anchorLine.payload as Extract<CoreControlPayload, { type: "anchor" }>).anchor.summary ?? ''
+      anchorLine && anchorLine.kind === 'control' && anchorLine.payload.type === 'core:anchor'
+        ? (anchorLine.payload as Extract<CoreControlPayload, { type: "core:anchor" }>).anchor.summary ?? ''
         : '';
     assert.ok(summaryText.includes('Part 1 introduces'));
     assert.ok(summaryText.includes('Part 2 details'));
@@ -1664,7 +1697,7 @@ test('Multipart model output assembly: out-of-order adopt, open-ended ingest, re
 test('Identity continuity framing and sensitive-model anti-false-positive prompt audit', async () => {
   const home = makeTempHome('identity-safety');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   try {
     const init = svc.initThread({ projectId: 'proj_safe', threadId: 'thr_safe', mainStreamId: 'strm_main' });
     svc.adoptExternal({
@@ -1929,7 +1962,7 @@ test('H1 & H2 audit fixes: Reconcile Pack snapshot binding and Checkpoint base_a
 test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web challenge, and system-derived human_confirmed', async () => {
   const home = makeTempHome('h3-h4-audit');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   try {
     const init = svc.initThread({ projectId: 'proj_h34', threadId: 'thr_h34', mainStreamId: 'strm_main' });
 
@@ -2108,10 +2141,10 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
 
     const mainLines = svc.peekStream('proj_h34', 'thr_h34', init.main_stream_id);
     const recRecords = mainLines
-      .filter((l) => l.kind === 'control' && l.payload.type === 'reconciliation_record')
+      .filter((l) => l.kind === 'control' && l.payload.type === 'core:reconciliation_record')
       .map((l) =>
-        l.kind === 'control' && l.payload.type === 'reconciliation_record'
-          ? (l.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record
+        l.kind === 'control' && l.payload.type === 'core:reconciliation_record'
+          ? (l.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record
           : null,
       )
       .filter((r): r is NonNullable<typeof r> => Boolean(r));
@@ -2260,7 +2293,7 @@ test('M1-M4 audit fixes: strict multipart guards, unverified model locator isola
 test('Audit fixes: small per_turn_input_limit (700) XML fences, continuation multipart chunks, initThread placeholder guard, and Web selective conflict confirm', async () => {
   const home = makeTempHome('b-audit-fixes');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   try {
     // 1. initThread ignores placeholder hostSessionId ('null')
     const init = svc.initThread({
@@ -2398,12 +2431,12 @@ test('Audit fixes: small per_turn_input_limit (700) XML fences, continuation mul
     assert.equal(commitRes.status, 200);
 
     const mainLines = svc.peekStream('proj_b', 'thr_b', init.main_stream_id);
-    const recLine = mainLines.find((l) => l.kind === 'control' && l.payload.type === 'reconciliation_record');
-    assert.ok(recLine && recLine.kind === 'control' && recLine.payload.type === 'reconciliation_record');
-    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record.conflicts[0].topic, 'Topic A');
-    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record.conflicts[0].human_confirmed, true);
-    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record.conflicts[1].topic, 'Topic B');
-    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record.conflicts[1].human_confirmed, false);
+    const recLine = mainLines.find((l) => l.kind === 'control' && l.payload.type === 'core:reconciliation_record');
+    assert.ok(recLine && recLine.kind === 'control' && recLine.payload.type === 'core:reconciliation_record');
+    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record.conflicts[0].topic, 'Topic A');
+    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record.conflicts[0].human_confirmed, true);
+    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record.conflicts[1].topic, 'Topic B');
+    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record.conflicts[1].human_confirmed, false);
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -2413,7 +2446,7 @@ test('Audit fixes: small per_turn_input_limit (700) XML fences, continuation mul
 test('Regression checks for continuation filter, adversarial XML attr escaping, and confirmedConflictTopics guard', async () => {
   const home = makeTempHome('regressions-extra');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   try {
     // 1. Single-part ThreadPass JSON alongside unrelated pagination JSON with part_index must succeed
     const withPaginationProse = [
@@ -2735,10 +2768,10 @@ test('Regression checks for continuation filter, adversarial XML attr escaping, 
     });
     const guardMainLines = svc.peekStream('proj_topics_guard', 'thr_topics_guard', mainStreamId);
     const guardRec = guardMainLines
-      .filter((l) => l.kind === 'control' && l.payload.type === 'reconciliation_record')
+      .filter((l) => l.kind === 'control' && l.payload.type === 'core:reconciliation_record')
       .pop();
-    assert.ok(guardRec && guardRec.kind === 'control' && guardRec.payload.type === 'reconciliation_record');
-    assert.equal((guardRec.payload as Extract<CoreControlPayload, { type: "reconciliation_record" }>).record.conflicts[0].human_confirmed, true);
+    assert.ok(guardRec && guardRec.kind === 'control' && guardRec.payload.type === 'core:reconciliation_record');
+    assert.equal((guardRec.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record.conflicts[0].human_confirmed, true);
 
     // 12. sendMailboxMessage rejects non-existent targetStreamId, and CLI validates integer flags / fork --source-anchor
     assert.throws(
@@ -2769,7 +2802,7 @@ test('Regression checks for continuation filter, adversarial XML attr escaping, 
 test('GPT P1 & P2-A fixes: fork/mailbox untrusted_peer default vs explicit ConfirmationProof, and mandatory base_anchor_id on structured checkpoints', async () => {
   const home = makeTempHome('gpt-p1-p2a');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   try {
     const init = svc.initThread({
       projectId: 'proj_gpt',
@@ -2791,10 +2824,10 @@ test('GPT P1 & P2-A fixes: fork/mailbox untrusted_peer default vs explicit Confi
     assert.equal(wrkEvent.trust_tier, 'untrusted_peer');
     assert.equal(wrkEvent.provenance.verification_method, 'model_reported');
     const wrkCapCtrl = wrkLines.find(
-      (l) => l.kind === 'control' && l.payload.type === 'dispatch_recovery_capsule',
+      (l) => l.kind === 'control' && l.payload.type === 'core:dispatch_recovery_capsule',
     );
-    assert.ok(wrkCapCtrl && wrkCapCtrl.kind === 'control' && wrkCapCtrl.payload.type === 'dispatch_recovery_capsule');
-    assert.equal((wrkCapCtrl.payload as Extract<CoreControlPayload, { type: "dispatch_recovery_capsule" }>).capsule.source_trust_tier, 'untrusted_peer');
+    assert.ok(wrkCapCtrl && wrkCapCtrl.kind === 'control' && wrkCapCtrl.payload.type === 'core:dispatch_recovery_capsule');
+    assert.equal((wrkCapCtrl.payload as Extract<CoreControlPayload, { type: "core:dispatch_recovery_capsule" }>).capsule.source_trust_tier, 'untrusted_peer');
 
     const wrkHandoffUnconfirmed = svc.packHandoff({
       projectId: 'proj_gpt',
@@ -2847,7 +2880,7 @@ test('GPT P1 & P2-A fixes: fork/mailbox untrusted_peer default vs explicit Confi
     assert.equal(mbUnconfirmed.trust_tier, 'untrusted_peer');
     const mbEvents = svc
       .peekStream('proj_gpt', 'thr_gpt', 'wrk_unconfirmed')
-      .filter((l) => l.kind === 'event' && l.payload.type === 'cross_stream_message');
+      .filter((l) => l.kind === 'event' && l.payload.type === 'core:cross_stream_message');
     assert.equal(mbEvents.length, 1);
     const firstMbEv = mbEvents[0];
     assert.ok(firstMbEv && firstMbEv.kind === 'event');
@@ -2994,10 +3027,45 @@ test('Trust boundary hardening: initThread summary defaults to unverified_import
   }
 });
 
+
+test('device key trust operations consume standalone proofs and append audit evidence', () => {
+  const home = makeTempHome('device-key-audit');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const params = {
+      projectId: 'proj_device_audit',
+      deviceId: 'dev_peer_audit',
+      publicKeySpkiB64: svc.engine.identity.public_key_spki_b64,
+    };
+    const desc = svc.describeDevicePinOperation(params);
+    const proof = svc.issueLocalConfirmationProof(desc.authorization_text, 'authorize_instruction', 'local_cli');
+    svc.pinDeviceKey(params.projectId, params.deviceId, params.publicKeySpkiB64, undefined, proof);
+    assert.throws(
+      () => svc.pinDeviceKey(params.projectId, params.deviceId, params.publicKeySpkiB64, undefined, proof),
+      /replayed|already consumed/,
+    );
+    for (const suffix of ['', '-wal', '-shm']) {
+      const f = `${svc.engine.globalNonceDbPath}${suffix}`;
+      if (fs.existsSync(f)) fs.unlinkSync(f);
+    }
+    assert.throws(
+      () => svc.pinDeviceKey(params.projectId, params.deviceId, params.publicKeySpkiB64, undefined, proof),
+      /replayed|already consumed/,
+      'device-key audit log must still block replay after global nonce DB loss',
+    );
+    const audit = fs.readFileSync(path.join(home, 'trusted-device-key-events.jsonl'), 'utf8');
+    assert.ok(audit.includes('device_pin'));
+    assert.ok(audit.includes(params.deviceId));
+    assert.ok(audit.includes(proof.nonce));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('Web GUI & API full CLI parity: init confirm, peek, grant issue/revoke + nested fork, gc validation, and device show/pin/revoke', async () => {
   const home = makeTempHome('web-full-parity');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   try {
     // 1. HTML exposes every CLI parity control and stays strictly free of innerHTML
     const html = await (await fetch(`http://127.0.0.1:${web.port}/?token=${web.token}`)).text();
@@ -3018,6 +3086,19 @@ test('Web GUI & API full CLI parity: init confirm, peek, grant issue/revoke + ne
     assert.equal(html.toLowerCase().includes('innerhtml'), false);
 
     const hdrs = { 'Content-Type': 'application/json', 'X-ThreadPass-Token': web.token };
+    const operationAuthFields = async (authorizationText: string) => {
+      const prep = (await (
+        await fetch(`http://127.0.0.1:${web.port}/api/confirm/prepare`, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ contentText: authorizationText, purpose: 'authorize_instruction' }),
+        })
+      ).json()) as { challenge_id: string; content_sha256: string };
+      return {
+        operationConfirmChallengeId: prep.challenge_id,
+        operationConfirmContentSha256: prep.content_sha256,
+      };
+    };
 
     // 2. Confirmed /api/init via 2-step challenge elevates summary to human_authority
     const initGoal = 'Web parity confirmed goal';
@@ -3072,17 +3153,28 @@ test('Web GUI & API full CLI parity: init confirm, peek, grant issue/revoke + ne
     });
     assert.equal(forkSubARes.status, 200);
 
+    const grantIssueParams = {
+      projectId: 'proj_web_parity',
+      threadId: 'thr_web_parity',
+      granteeStreamId: 'sub_a',
+      maxTotalSpawns: 1,
+      maxDepth: 1,
+      canRedelegate: false,
+    };
+    const grantIssueDesc = (await (
+      await fetch(`http://127.0.0.1:${web.port}/api/grant/describe-issue`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify(grantIssueParams),
+      })
+    ).json()) as { authorization_text: string };
     const grantIssueRes = (await (
       await fetch(`http://127.0.0.1:${web.port}/api/grant/issue`, {
         method: 'POST',
         headers: hdrs,
         body: JSON.stringify({
-          projectId: 'proj_web_parity',
-          threadId: 'thr_web_parity',
-          granteeStreamId: 'sub_a',
-          maxTotalSpawns: 1,
-          maxDepth: 1,
-          canRedelegate: false,
+          ...grantIssueParams,
+          ...(await operationAuthFields(grantIssueDesc.authorization_text)),
         }),
       })
     ).json()) as { grant_id: string };
@@ -3114,18 +3206,56 @@ test('Web GUI & API full CLI parity: init confirm, peek, grant issue/revoke + ne
     });
     assert.equal(nested2Fail.status, 400);
 
+    const grantRevokeParams = {
+      projectId: 'proj_web_parity',
+      threadId: 'thr_web_parity',
+      grantId: grantIssueRes.grant_id,
+      reason: 'Done with sub_a delegation',
+    };
+    const grantRevokeDesc = (await (
+      await fetch(`http://127.0.0.1:${web.port}/api/grant/describe-revoke`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify(grantRevokeParams),
+      })
+    ).json()) as { authorization_text: string };
     const revokeRes = await fetch(`http://127.0.0.1:${web.port}/api/grant/revoke`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({
+        ...grantRevokeParams,
+        ...(await operationAuthFields(grantRevokeDesc.authorization_text)),
+      }),
+    });
+    assert.equal(revokeRes.status, 200);
+
+    const actAsMainBrief = 'Operator main fork from sub_a after revoke';
+    const boolOnlyActAsMainRes = await fetch(`http://127.0.0.1:${web.port}/api/fork`, {
       method: 'POST',
       headers: hdrs,
       body: JSON.stringify({
         projectId: 'proj_web_parity',
         threadId: 'thr_web_parity',
-        grantId: grantIssueRes.grant_id,
-        reason: 'Done with sub_a delegation',
+        originStreamId: 'sub_a',
+        workerStreamId: 'sub_a_bool_only',
+        actAsMain: true,
+        taskBrief: actAsMainBrief,
       }),
     });
-    assert.equal(revokeRes.status, 200);
-
+    assert.equal(boolOnlyActAsMainRes.status, 400);
+    const actAsMainDesc = (await (
+      await fetch(`http://127.0.0.1:${web.port}/api/fork/describe-act-as-main`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          projectId: 'proj_web_parity',
+          threadId: 'thr_web_parity',
+          originStreamId: 'sub_a',
+          workerStreamId: 'sub_a_main',
+          taskBrief: actAsMainBrief,
+        }),
+      })
+    ).json()) as { authorization_text: string; worker_stream_id: string };
     const actAsMainRes = await fetch(`http://127.0.0.1:${web.port}/api/fork`, {
       method: 'POST',
       headers: hdrs,
@@ -3133,9 +3263,10 @@ test('Web GUI & API full CLI parity: init confirm, peek, grant issue/revoke + ne
         projectId: 'proj_web_parity',
         threadId: 'thr_web_parity',
         originStreamId: 'sub_a',
-        workerStreamId: 'sub_a_main',
+        workerStreamId: actAsMainDesc.worker_stream_id,
         actAsMain: true,
-        taskBrief: 'Operator main fork from sub_a after revoke',
+        taskBrief: actAsMainBrief,
+        ...(await operationAuthFields(actAsMainDesc.authorization_text)),
       }),
     });
     assert.equal(actAsMainRes.status, 200);
@@ -3164,28 +3295,40 @@ test('Web GUI & API full CLI parity: init confirm, peek, grant issue/revoke + ne
     ).json()) as { device_id: string; public_key_spki_b64: string; trusted_keys: Array<{ device_id: string; status: string }> };
     assert.equal(devShow1.device_id, svc.engine.identity.device_id);
 
+    const pinParams = {
+      projectId: 'proj_web_parity',
+      deviceId: 'dev_peer_web',
+      publicKeySpkiB64: devShow1.public_key_spki_b64,
+    };
+    const pinDesc = (await (await fetch(`http://127.0.0.1:${web.port}/api/device/describe-pin`, {
+      method: 'POST', headers: hdrs, body: JSON.stringify(pinParams),
+    })).json()) as { authorization_text: string };
     const pinRes = await fetch(`http://127.0.0.1:${web.port}/api/device/pin`, {
       method: 'POST',
       headers: hdrs,
-      body: JSON.stringify({
-        projectId: 'proj_web_parity',
-        deviceId: 'dev_peer_web',
-        publicKeySpkiB64: devShow1.public_key_spki_b64,
-      }),
+      body: JSON.stringify({ ...pinParams, ...(await operationAuthFields(pinDesc.authorization_text)) }),
     });
     assert.equal(pinRes.status, 200);
 
+    const retiredParams = { projectId: 'proj_web_parity', deviceId: 'dev_peer_web', status: 'retired' };
+    const retiredDesc = (await (await fetch(`http://127.0.0.1:${web.port}/api/device/describe-revoke`, {
+      method: 'POST', headers: hdrs, body: JSON.stringify(retiredParams),
+    })).json()) as { authorization_text: string };
     const retireRes = await fetch(`http://127.0.0.1:${web.port}/api/device/revoke`, {
       method: 'POST',
       headers: hdrs,
-      body: JSON.stringify({ projectId: 'proj_web_parity', deviceId: 'dev_peer_web', status: 'retired' }),
+      body: JSON.stringify({ ...retiredParams, ...(await operationAuthFields(retiredDesc.authorization_text)) }),
     });
     assert.equal(retireRes.status, 200);
 
+    const revokedParams = { projectId: 'proj_web_parity', deviceId: 'dev_peer_web', status: 'revoked' };
+    const revokedDesc = (await (await fetch(`http://127.0.0.1:${web.port}/api/device/describe-revoke`, {
+      method: 'POST', headers: hdrs, body: JSON.stringify(revokedParams),
+    })).json()) as { authorization_text: string };
     const revokeDevRes = await fetch(`http://127.0.0.1:${web.port}/api/device/revoke`, {
       method: 'POST',
       headers: hdrs,
-      body: JSON.stringify({ projectId: 'proj_web_parity', deviceId: 'dev_peer_web', status: 'revoked' }),
+      body: JSON.stringify({ ...revokedParams, ...(await operationAuthFields(revokedDesc.authorization_text)) }),
     });
     assert.equal(revokeDevRes.status, 200);
 
@@ -3206,7 +3349,7 @@ test('Web GUI & API full CLI parity: init confirm, peek, grant issue/revoke + ne
 test('thp web rendered HTML inline <script> parses cleanly as valid JavaScript (vm.Script regression guard)', async () => {
   const home = makeTempHome('web-script-syntax');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   try {
     const res = await fetch(web.url);
     assert.equal(res.status, 200);
@@ -3234,7 +3377,7 @@ test('4-tier locator origins (operator_verified / system_prompt_provided / model
 
   const svcA = new ThreadPassService({ homeDir: homeA });
   const svcB = new ThreadPassService({ homeDir: homeB });
-  const webA = await startThreadPassWeb({ service: svcA, idleTimeoutMs: 60_000 });
+  const webA = await startThreadPassWeb({ service: svcA, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   const diskFile = path.join(homeA, 'agent_sys_prompt.jsonl');
   fs.writeFileSync(diskFile, '{"role":"assistant","text":"sys prompt trace"}\n', 'utf8');
 
@@ -3464,7 +3607,7 @@ test('Split .md attachment export, multi-.md import, and full Web/CLI parity', a
   const home = makeTempHome('split-md-parity');
   const tmpFiles = makeTempHome('split-md-files');
   const svc = new ThreadPassService({ homeDir: home });
-  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000 });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
   const hdrs = { 'Content-Type': 'application/json', 'X-ThreadPass-Token': web.token };
   const cliPath = path.resolve(import.meta.dirname, '..', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
   const longDetail = 'Detailed verification evidence block across heterogeneous hosts. '.repeat(25);

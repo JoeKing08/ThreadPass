@@ -5,6 +5,14 @@ import { loadTrustedDeviceKeys } from '../../../profile/local-offline/crypto-key
 import { splitRootList } from './locate.js';
 import type { ThreadPassService } from './service.js';
 import { normalizeConfirmationText } from './trust.js';
+import {
+  prepareWebAuthnAuthentication,
+  prepareWebAuthnRegistration,
+  verifyWebAuthnAuthentication,
+  verifyWebAuthnRegistration,
+  type WebAuthnAuthenticationResponse,
+  type WebAuthnRegistrationResponse,
+} from './webauthn.js';
 
 export interface WebShellOptions {
   service: ThreadPassService;
@@ -12,6 +20,8 @@ export interface WebShellOptions {
   initialThreadId?: string;
   idleTimeoutMs?: number;
   host?: string;
+  /** Production must use WebAuthn. legacy_test exists only for API-level regression tests without a browser authenticator. */
+  confirmationMode?: 'webauthn' | 'legacy_test';
 }
 
 export interface WebShellHandle {
@@ -72,6 +82,7 @@ function renderHtmlPage(
   token: string,
   initialProjectId: string,
   initialThreadId: string,
+  webAuthnRequired: boolean,
 ): string {
   const safeScriptJson = (v: string) => JSON.stringify(v).replace(/</g, '\\u003c');
   const safeToken = safeScriptJson(token);
@@ -487,6 +498,7 @@ function renderHtmlPage(
           <option value="retired">retired (正常轮换)</option>
         </select>
       </div>
+      <div style="flex:2;"><label>历史钉死 txn ids（逗号分隔，可选）</label><input id="devRevPinnedTxns" type="text" placeholder="txn_...,txn_..." /></div>
       <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('fsckOut', doDeviceRevoke)">更新设备状态 (Revoke / Retire)</button></div>
     </div>
 
@@ -495,6 +507,10 @@ function renderHtmlPage(
 </main>
 <script>
 const TOKEN = ${safeToken};
+const WEBAUTHN_REQUIRED = ${webAuthnRequired ? 'true' : 'false'};
+if (WEBAUTHN_REQUIRED && window.location.hostname === '127.0.0.1') {
+  window.location.replace('http://localhost:' + window.location.port + window.location.pathname + window.location.search);
+}
 document.getElementById('projectId').value = ${safeProj} || 'threadpass-bootstrap';
 document.getElementById('threadId').value = ${safeThr} || '';
 const latestBundles = { reconcile: null, handoff: null, fork: null };
@@ -735,15 +751,109 @@ async function readOptionalUpload(inputId) {
   return { uploadedTranscriptText: await file.text(), uploadedTranscriptFilename: file.name };
 }
 
+function b64urlEncode(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/g, '');
+}
+
+function b64urlDecode(value) {
+  let input = String(value).replace(/-/g, '+').replace(/_/g, '/');
+  while (input.length % 4) input += '=';
+  const binary = atob(input);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
+function webauthnCreationOptions(options) {
+  const out = Object.assign({}, options);
+  out.challenge = b64urlDecode(options.challenge);
+  out.user = Object.assign({}, options.user, { id: b64urlDecode(options.user.id) });
+  if (Array.isArray(options.excludeCredentials)) {
+    out.excludeCredentials = options.excludeCredentials.map((cred) => Object.assign({}, cred, { id: b64urlDecode(cred.id) }));
+  }
+  return out;
+}
+
+function webauthnRequestOptions(options) {
+  const out = Object.assign({}, options);
+  out.challenge = b64urlDecode(options.challenge);
+  if (Array.isArray(options.allowCredentials)) {
+    out.allowCredentials = options.allowCredentials.map((cred) => Object.assign({}, cred, { id: b64urlDecode(cred.id) }));
+  }
+  return out;
+}
+
+function serializeRegistrationCredential(credential) {
+  return {
+    id: credential.id,
+    rawId: b64urlEncode(credential.rawId),
+    type: credential.type,
+    response: {
+      clientDataJSON: b64urlEncode(credential.response.clientDataJSON),
+      attestationObject: b64urlEncode(credential.response.attestationObject),
+    },
+    clientExtensionResults: credential.getClientExtensionResults ? credential.getClientExtensionResults() : {},
+    authenticatorAttachment: credential.authenticatorAttachment || undefined,
+  };
+}
+
+function serializeAuthenticationCredential(credential) {
+  return {
+    id: credential.id,
+    rawId: b64urlEncode(credential.rawId),
+    type: credential.type,
+    response: {
+      clientDataJSON: b64urlEncode(credential.response.clientDataJSON),
+      authenticatorData: b64urlEncode(credential.response.authenticatorData),
+      signature: b64urlEncode(credential.response.signature),
+      userHandle: credential.response.userHandle ? b64urlEncode(credential.response.userHandle) : undefined,
+    },
+    clientExtensionResults: credential.getClientExtensionResults ? credential.getClientExtensionResults() : {},
+    authenticatorAttachment: credential.authenticatorAttachment || undefined,
+  };
+}
+
+async function registerWebAuthnPasskey() {
+  if (!window.PublicKeyCredential || !navigator.credentials) {
+    throw new Error('此浏览器不支持 WebAuthn/Passkey，无法签发 human_authority 凭证。');
+  }
+  const prep = await api('/api/webauthn/register/prepare', {});
+  const credential = await navigator.credentials.create({ publicKey: webauthnCreationOptions(prep.options) });
+  if (!credential) throw new Error('WebAuthn credential creation returned no credential.');
+  await api('/api/webauthn/register/verify', {
+    registrationId: prep.registration_id,
+    response: serializeRegistrationCredential(credential),
+  });
+}
+
 async function prepareWebAuthChallenge(rawText) {
-  const ch = await api('/api/confirm/prepare', { contentText: rawText, purpose: 'authorize_instruction' });
+  let ch = await api('/api/confirm/prepare', { contentText: rawText, purpose: 'authorize_instruction' });
   const ok = window.confirm(
-    '确认签发一次性 human_authority 授权凭证？\\n' +
+    (WEBAUTHN_REQUIRED ? '请审查内容；随后需要 Passkey/WebAuthn 真人验证。\\n' : '确认签发一次性 human_authority 授权凭证？\\n') +
     'SHA-256: ' + ch.content_sha256 + '\\n' +
     '字节数: ' + ch.byte_length + '\\n' +
     '内容预览: ' + ch.preview
   );
   if (!ok) throw new Error('Operator declined human authorization review.');
+  if (!WEBAUTHN_REQUIRED) {
+    return { confirmChallengeId: ch.challenge_id, confirmContentSha256: ch.content_sha256 };
+  }
+  if (ch.requires_registration) {
+    await registerWebAuthnPasskey();
+    ch = await api('/api/confirm/prepare', { contentText: rawText, purpose: 'authorize_instruction' });
+  }
+  if (!ch.webauthn_options) {
+    throw new Error('Server did not issue a WebAuthn authentication challenge.');
+  }
+  const assertion = await navigator.credentials.get({ publicKey: webauthnRequestOptions(ch.webauthn_options) });
+  if (!assertion) throw new Error('WebAuthn authentication returned no assertion.');
+  await api('/api/confirm/verify', {
+    challengeId: ch.challenge_id,
+    response: serializeAuthenticationCredential(assertion),
+  });
   return { confirmChallengeId: ch.challenge_id, confirmContentSha256: ch.content_sha256 };
 }
 
@@ -970,7 +1080,7 @@ async function doFork() {
   const { projectId, threadId } = getIds();
   const originStreamId = valOrUndef('forkOrigin');
   const sourceAnchorId = valOrUndef('forkSourceAnchor');
-  const workerStreamId = valOrUndef('forkWorker');
+  let workerStreamId = valOrUndef('forkWorker');
   const workspaceDir = valOrUndef('forkWs');
   const taskBrief = document.getElementById('forkTask').value;
   const perTurnLimit = Number(document.getElementById('forkLimit').value) || 24000;
@@ -982,6 +1092,18 @@ async function doFork() {
   const disasterVerified = Boolean(document.getElementById('forkDisasterVerified').checked);
   if (!taskBrief.trim()) throw new Error('请填写子任务简述 (taskBrief)');
   const authFields = confirmFork ? await prepareWebAuthChallenge(taskBrief.trim()) : {};
+  let operationAuthFields = {};
+  if (actAsMain) {
+    const desc = await api('/api/fork/describe-act-as-main', {
+      projectId, threadId, originStreamId, sourceAnchorId, workerStreamId, workspaceDir, taskBrief
+    });
+    workerStreamId = desc.worker_stream_id;
+    const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
+    operationAuthFields = {
+      operationConfirmChallengeId: operationChallenge.confirmChallengeId,
+      operationConfirmContentSha256: operationChallenge.confirmContentSha256,
+    };
+  }
   const transcriptFilePath = valOrUndef('forkTranscriptPath');
   const cloudProvider = valOrUndef('forkCloudHost');
   const hostSessionId = valOrUndef('forkHostSess');
@@ -992,7 +1114,7 @@ async function doFork() {
   const res = await api('/api/fork', {
     projectId, threadId, originStreamId, sourceAnchorId, workerStreamId, workspaceDir, taskBrief,
     perTurnLimit, writeAttachment, writePartAttachments,
-    requireDisasterRedundant, disasterVerified, actAsMain, ...authFields,
+    requireDisasterRedundant, disasterVerified, actAsMain, ...authFields, ...operationAuthFields,
     transcriptFilePath, cloudProvider, hostSessionId, machineHostname, machineFingerprint, remoteUri, ...upload
   });
   const box = document.getElementById('forkPromptBox');
@@ -1079,8 +1201,13 @@ async function doGrantIssue() {
   const maxDepthRaw = document.getElementById('grantMaxDepth').value.trim();
   const maxDepth = maxDepthRaw === '' ? 0 : Number(maxDepthRaw);
   const canRedelegate = document.getElementById('grantCanRedelegate').checked;
+  const grantParams = { projectId, threadId, granteeStreamId, maxTotalSpawns, issuerStreamId, parentGrantId, maxDepth, canRedelegate };
+  const desc = await api('/api/grant/describe-issue', grantParams);
+  const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
   const res = await api('/api/grant/issue', {
-    projectId, threadId, granteeStreamId, maxTotalSpawns, issuerStreamId, parentGrantId, maxDepth, canRedelegate
+    ...grantParams,
+    operationConfirmChallengeId: operationChallenge.confirmChallengeId,
+    operationConfirmContentSha256: operationChallenge.confirmContentSha256,
   });
   document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
   showAlert('已签发子流授权 ' + res.grant_id, 'ok');
@@ -1091,7 +1218,14 @@ async function doGrantRevoke() {
   const { projectId, threadId } = getIds();
   const grantId = document.getElementById('revokeGrantId').value.trim();
   const reason = document.getElementById('revokeReason').value.trim() || undefined;
-  const res = await api('/api/grant/revoke', { projectId, threadId, grantId, reason });
+  const revokeParams = { projectId, threadId, grantId, reason };
+  const desc = await api('/api/grant/describe-revoke', revokeParams);
+  const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
+  const res = await api('/api/grant/revoke', {
+    ...revokeParams,
+    operationConfirmChallengeId: operationChallenge.confirmChallengeId,
+    operationConfirmContentSha256: operationChallenge.confirmContentSha256,
+  });
   document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
   showAlert('已永久撤销授权 ' + grantId, 'ok');
   await refreshStatus();
@@ -1107,8 +1241,13 @@ async function doDevicePin() {
   const deviceId = document.getElementById('devPinId').value.trim();
   const publicKeySpkiB64 = document.getElementById('devPinPubkey').value.trim();
   const scopeThreadId = document.getElementById('devPinThread').value.trim() || undefined;
+  const pinParams = { projectId, threadId: scopeThreadId, deviceId, publicKeySpkiB64 };
+  const desc = await api('/api/device/describe-pin', pinParams);
+  const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
   const res = await api('/api/device/pin', {
-    projectId, threadId: scopeThreadId, deviceId, publicKeySpkiB64
+    ...pinParams,
+    operationConfirmChallengeId: operationChallenge.confirmChallengeId,
+    operationConfirmContentSha256: operationChallenge.confirmContentSha256,
   });
   document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
   showAlert('已钉入设备公钥 ' + deviceId, 'ok');
@@ -1118,7 +1257,16 @@ async function doDeviceRevoke() {
   const { projectId } = getIds();
   const deviceId = document.getElementById('devRevId').value.trim();
   const status = document.getElementById('devRevStatus').value;
-  const res = await api('/api/device/revoke', { projectId, deviceId, status });
+  const pinnedTxnIds = (document.getElementById('devRevPinnedTxns').value || '')
+    .split(',').map((x) => x.trim()).filter(Boolean);
+  const revokeParams = { projectId, deviceId, status, pinnedTxnIds };
+  const desc = await api('/api/device/describe-revoke', revokeParams);
+  const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
+  const res = await api('/api/device/revoke', {
+    ...revokeParams,
+    operationConfirmChallengeId: operationChallenge.confirmChallengeId,
+    operationConfirmContentSha256: operationChallenge.confirmContentSha256,
+  });
   document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
   showAlert('已更新设备 ' + deviceId + ' 状态为 ' + status, 'ok');
 }
@@ -1152,22 +1300,34 @@ export async function startThreadPassWeb(
   }
   const token = newHighEntropyToken(32);
   const idleMs = options.idleTimeoutMs ?? 15 * 60 * 1000;
+  const confirmationMode = options.confirmationMode ?? 'webauthn';
   let idleTimer: NodeJS.Timeout | undefined;
   let serverPort = 0;
 
   const pendingChallenges = new Map<
     string,
-    { content_sha256: string; purpose: 'authorize_instruction'; expires_at: number }
+    {
+      content_sha256: string;
+      purpose: 'authorize_instruction';
+      expires_at: number;
+      webauthn_challenge?: string;
+      webauthn_verified?: boolean;
+      webauthn_credential_id?: string;
+    }
   >();
+  const pendingWebAuthnRegistrations = new Map<string, { challenge: string; expires_at: number }>();
 
   const consumeWebChallengeProof = (
     svc: ThreadPassService,
     body: Record<string, unknown>,
     rawText: string,
+    challengeIdField = 'confirmChallengeId',
+    contentShaField = 'confirmContentSha256',
   ) => {
+    const challengeValue = body[challengeIdField];
     const challengeId =
-      typeof body.confirmChallengeId === 'string' && body.confirmChallengeId.trim()
-        ? body.confirmChallengeId.trim()
+      typeof challengeValue === 'string' && challengeValue.trim()
+        ? challengeValue.trim()
         : undefined;
     if (challengeId) {
       const entry = pendingChallenges.get(challengeId);
@@ -1175,21 +1335,25 @@ export async function startThreadPassWeb(
       if (!entry || entry.expires_at < Date.now()) {
         throw new Error('Human confirmation challenge is missing, already used, or expired');
       }
+      if (confirmationMode === 'webauthn' && !entry.webauthn_verified) {
+        throw new Error('Human confirmation challenge requires a verified WebAuthn user gesture');
+      }
       const actualSha = sha256Hex(normalizeConfirmationText(rawText));
       if (entry.content_sha256 !== actualSha) {
         throw new Error('Human confirmation challenge content SHA-256 mismatch');
       }
+      const suppliedSha = body[contentShaField];
       if (
-        typeof body.confirmContentSha256 === 'string' &&
-        body.confirmContentSha256.trim() !== actualSha
+        typeof suppliedSha === 'string' &&
+        suppliedSha.trim() !== actualSha
       ) {
-        throw new Error('Human confirmation confirmContentSha256 mismatch');
+        throw new Error(`Human confirmation ${contentShaField} mismatch`);
       }
       return svc.issueLocalConfirmationProof(rawText, entry.purpose, 'thp_web');
     }
     if (body.confirmAuthorize) {
       throw new Error(
-        'confirmAuthorize requires a server-issued confirmChallengeId from /api/confirm/prepare bound to the reviewed content hash',
+        'confirmAuthorize requires a server-issued confirmation challenge from /api/confirm/prepare bound to the reviewed content hash',
       );
     }
     return undefined;
@@ -1273,6 +1437,7 @@ export async function startThreadPassWeb(
         token,
         options.initialProjectId ?? '',
         options.initialThreadId ?? '',
+        confirmationMode === 'webauthn',
       );
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
@@ -1343,6 +1508,38 @@ export async function startThreadPassWeb(
           );
           return;
         }
+        if (reqUrl.pathname === '/api/webauthn/register/prepare') {
+          const registrationId = `wreg_${newHighEntropyToken(16)}`;
+          const prepared = await prepareWebAuthnRegistration(
+            svc.engine.homeDir,
+            svc.engine.identity.device_id,
+          );
+          pendingWebAuthnRegistrations.set(registrationId, {
+            challenge: prepared.options.challenge,
+            expires_at: Date.now() + 5 * 60 * 1000,
+          });
+          sendJson(res, 200, {
+            registration_id: registrationId,
+            options: prepared.options,
+          });
+          return;
+        }
+        if (reqUrl.pathname === '/api/webauthn/register/verify') {
+          const registrationId = reqBodyStr(body, 'registrationId');
+          const entry = pendingWebAuthnRegistrations.get(registrationId);
+          pendingWebAuthnRegistrations.delete(registrationId);
+          if (!entry || entry.expires_at < Date.now()) {
+            throw new Error('WebAuthn registration challenge is missing, already used, or expired');
+          }
+          const verified = await verifyWebAuthnRegistration(
+            svc.engine.homeDir,
+            body.response as WebAuthnRegistrationResponse,
+            entry.challenge,
+            `http://localhost:${serverPort}`,
+          );
+          sendJson(res, 200, verified);
+          return;
+        }
         if (reqUrl.pathname === '/api/confirm/prepare') {
           const contentText = String(body.contentText ?? '');
           if (!contentText.trim()) {
@@ -1362,10 +1559,44 @@ export async function startThreadPassWeb(
           const normalized = normalizeConfirmationText(contentText);
           const contentSha = sha256Hex(normalized);
           const challengeId = `chk_${newHighEntropyToken(16)}`;
+          if (confirmationMode === 'legacy_test') {
+            pendingChallenges.set(challengeId, {
+              content_sha256: contentSha,
+              purpose,
+              expires_at: now + 5 * 60 * 1000,
+            });
+            sendJson(res, 200, {
+              challenge_id: challengeId,
+              content_sha256: contentSha,
+              review_code: contentSha.slice(0, 8),
+              byte_length: Buffer.byteLength(normalized, 'utf8'),
+              preview: normalized.length > 240 ? `${normalized.slice(0, 240)}...` : normalized,
+              webauthn_required: false,
+            });
+            return;
+          }
+          const webauthn = await prepareWebAuthnAuthentication(
+            svc.engine.homeDir,
+            challengeId,
+            contentSha,
+          );
+          if (webauthn.requires_registration) {
+            sendJson(res, 200, {
+              requires_registration: true,
+              challenge_id: challengeId,
+              content_sha256: contentSha,
+              review_code: contentSha.slice(0, 8),
+              byte_length: Buffer.byteLength(normalized, 'utf8'),
+              preview: normalized.length > 240 ? `${normalized.slice(0, 240)}...` : normalized,
+              webauthn_required: true,
+            });
+            return;
+          }
           pendingChallenges.set(challengeId, {
             content_sha256: contentSha,
             purpose,
             expires_at: now + 5 * 60 * 1000,
+            webauthn_challenge: webauthn.options.challenge,
           });
           sendJson(res, 200, {
             challenge_id: challengeId,
@@ -1373,7 +1604,29 @@ export async function startThreadPassWeb(
             review_code: contentSha.slice(0, 8),
             byte_length: Buffer.byteLength(normalized, 'utf8'),
             preview: normalized.length > 240 ? `${normalized.slice(0, 240)}...` : normalized,
+            webauthn_required: true,
+            webauthn_options: webauthn.options,
           });
+          return;
+        }
+        if (reqUrl.pathname === '/api/confirm/verify') {
+          if (confirmationMode !== 'webauthn') {
+            throw new Error('confirm/verify is unavailable in legacy_test confirmation mode');
+          }
+          const challengeId = reqBodyStr(body, 'challengeId');
+          const entry = pendingChallenges.get(challengeId);
+          if (!entry || entry.expires_at < Date.now() || !entry.webauthn_challenge) {
+            throw new Error('Human confirmation challenge is missing, already used, or expired');
+          }
+          const verified = await verifyWebAuthnAuthentication(
+            svc.engine.homeDir,
+            body.response as WebAuthnAuthenticationResponse,
+            entry.webauthn_challenge,
+            `http://localhost:${serverPort}`,
+          );
+          entry.webauthn_verified = true;
+          entry.webauthn_credential_id = verified.credential_id;
+          sendJson(res, 200, { verified: true, credential_id: verified.credential_id });
           return;
         }
         if (reqUrl.pathname === '/api/ingest') {
@@ -1547,9 +1800,48 @@ export async function startThreadPassWeb(
           );
           return;
         }
+        if (reqUrl.pathname === '/api/fork/describe-act-as-main') {
+          sendJson(
+            res,
+            200,
+            svc.describeForkActAsMainOperation({
+              projectId: reqBodyStr(body, 'projectId'),
+              threadId: reqBodyStr(body, 'threadId'),
+              originStreamId: trimStr(body.originStreamId),
+              sourceAnchorId: trimStr(body.sourceAnchorId),
+              workerStreamId: trimStr(body.workerStreamId),
+              workspaceDir: trimStr(body.workspaceDir),
+              taskBrief: reqBodyStr(body, 'taskBrief'),
+            }),
+          );
+          return;
+        }
         if (reqUrl.pathname === '/api/fork') {
           const taskBrief = reqBodyStr(body, 'taskBrief');
           const proof = consumeWebChallengeProof(svc, body, taskBrief);
+          const actAsMain = Boolean(body.actAsMain);
+          let operationProof;
+          if (actAsMain) {
+            const desc = svc.describeForkActAsMainOperation({
+              projectId: reqBodyStr(body, 'projectId'),
+              threadId: reqBodyStr(body, 'threadId'),
+              originStreamId: trimStr(body.originStreamId),
+              sourceAnchorId: trimStr(body.sourceAnchorId),
+              workerStreamId: trimStr(body.workerStreamId),
+              workspaceDir: trimStr(body.workspaceDir),
+              taskBrief,
+            });
+            operationProof = consumeWebChallengeProof(
+              svc,
+              body,
+              desc.authorization_text,
+              'operationConfirmChallengeId',
+              'operationConfirmContentSha256',
+            );
+            if (!operationProof) {
+              throw new Error('actAsMain requires an operation confirmation challenge');
+            }
+          }
           sendJson(
             res,
             200,
@@ -1562,12 +1854,13 @@ export async function startThreadPassWeb(
               workspaceDir: trimStr(body.workspaceDir),
               taskBrief,
               confirmationProof: proof,
+              operationProof,
               budget: parseWebBudget(body),
               writeAttachment: Boolean(body.writeAttachment),
               writePartAttachments: Boolean(body.writePartAttachments),
               requireDisasterRedundant: Boolean(body.requireDisasterRedundant),
               disasterVerified: Boolean(body.disasterVerified),
-              actAsMain: Boolean(body.actAsMain),
+              actAsMain,
               ...readWebTranscriptOptions(body),
             }),
           );
@@ -1589,7 +1882,7 @@ export async function startThreadPassWeb(
           sendJson(res, 200, { stream_id: streamId, count: lines.length, lines });
           return;
         }
-        if (reqUrl.pathname === '/api/grant/issue') {
+        if (reqUrl.pathname === '/api/grant/describe-issue' || reqUrl.pathname === '/api/grant/issue') {
           if (
             typeof body.maxTotalSpawns !== 'number' ||
             !Number.isInteger(body.maxTotalSpawns) ||
@@ -1604,37 +1897,69 @@ export async function startThreadPassWeb(
             }
             maxDepth = body.maxDepth;
           }
+          const grantParams = {
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            issuerStreamId:
+              typeof body.issuerStreamId === 'string' && body.issuerStreamId.trim()
+                ? body.issuerStreamId.trim()
+                : undefined,
+            granteeStreamId: reqBodyStr(body, 'granteeStreamId'),
+            parentGrantId:
+              typeof body.parentGrantId === 'string' && body.parentGrantId.trim()
+                ? body.parentGrantId.trim()
+                : undefined,
+            maxTotalSpawns: body.maxTotalSpawns,
+            maxDepth,
+            canRedelegate: Boolean(body.canRedelegate),
+          };
+          const desc = svc.describeGrantIssueOperation(grantParams);
+          if (reqUrl.pathname === '/api/grant/describe-issue') {
+            sendJson(res, 200, desc);
+            return;
+          }
+          const operationProof = consumeWebChallengeProof(
+            svc,
+            body,
+            desc.authorization_text,
+            'operationConfirmChallengeId',
+            'operationConfirmContentSha256',
+          );
           sendJson(
             res,
             200,
             svc.issueDispatchGrant({
-              projectId: reqBodyStr(body, 'projectId'),
-              threadId: reqBodyStr(body, 'threadId'),
-              issuerStreamId:
-                typeof body.issuerStreamId === 'string' && body.issuerStreamId.trim()
-                  ? body.issuerStreamId.trim()
-                  : undefined,
-              granteeStreamId: reqBodyStr(body, 'granteeStreamId'),
-              parentGrantId:
-                typeof body.parentGrantId === 'string' && body.parentGrantId.trim()
-                  ? body.parentGrantId.trim()
-                  : undefined,
-              maxTotalSpawns: body.maxTotalSpawns,
-              maxDepth,
-              canRedelegate: Boolean(body.canRedelegate),
+              ...grantParams,
+              operationProof,
             }),
           );
           return;
         }
-        if (reqUrl.pathname === '/api/grant/revoke') {
+        if (reqUrl.pathname === '/api/grant/describe-revoke' || reqUrl.pathname === '/api/grant/revoke') {
+          const revokeParams = {
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            grantId: reqBodyStr(body, 'grantId'),
+            reason: typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined,
+          };
+          const desc = svc.describeGrantRevokeOperation(revokeParams);
+          if (reqUrl.pathname === '/api/grant/describe-revoke') {
+            sendJson(res, 200, desc);
+            return;
+          }
+          const operationProof = consumeWebChallengeProof(
+            svc,
+            body,
+            desc.authorization_text,
+            'operationConfirmChallengeId',
+            'operationConfirmContentSha256',
+          );
           sendJson(
             res,
             200,
             svc.revokeDispatchGrant({
-              projectId: reqBodyStr(body, 'projectId'),
-              threadId: reqBodyStr(body, 'threadId'),
-              grantId: reqBodyStr(body, 'grantId'),
-              reason: typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined,
+              ...revokeParams,
+              operationProof,
             }),
           );
           return;
@@ -1672,29 +1997,36 @@ export async function startThreadPassWeb(
           });
           return;
         }
-        if (reqUrl.pathname === '/api/device/pin') {
-          sendJson(
-            res,
-            200,
-            svc.pinDeviceKey(
-              reqBodyStr(body, 'projectId'),
-              reqBodyStr(body, 'deviceId'),
-              reqBodyStr(body, 'publicKeySpkiB64'),
-              typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim() : undefined,
-            ),
-          );
+        if (reqUrl.pathname === '/api/device/describe-pin' || reqUrl.pathname === '/api/device/pin') {
+          const pinParams = {
+            projectId: reqBodyStr(body, 'projectId'),
+            deviceId: reqBodyStr(body, 'deviceId'),
+            publicKeySpkiB64: reqBodyStr(body, 'publicKeySpkiB64'),
+            threadId: typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim() : undefined,
+          };
+          const desc = svc.describeDevicePinOperation(pinParams);
+          if (reqUrl.pathname === '/api/device/describe-pin') {
+            sendJson(res, 200, desc);
+            return;
+          }
+          const operationProof = consumeWebChallengeProof(svc, body, desc.authorization_text, 'operationConfirmChallengeId', 'operationConfirmContentSha256');
+          sendJson(res, 200, svc.pinDeviceKey(pinParams.projectId, pinParams.deviceId, pinParams.publicKeySpkiB64, pinParams.threadId, operationProof));
           return;
         }
-        if (reqUrl.pathname === '/api/device/revoke') {
+        if (reqUrl.pathname === '/api/device/describe-revoke' || reqUrl.pathname === '/api/device/revoke') {
           const status = body.status === undefined ? 'revoked' : String(body.status);
           if (status !== 'revoked' && status !== 'retired') {
             throw new Error("device status must be 'revoked' or 'retired'");
           }
-          sendJson(
-            res,
-            200,
-            svc.revokeOrRetireDeviceKey(reqBodyStr(body, 'projectId'), reqBodyStr(body, 'deviceId'), status),
-          );
+          const pinnedTxnIds = Array.isArray(body.pinnedTxnIds) ? body.pinnedTxnIds.map((x) => String(x)).filter(Boolean) : [];
+          const revokeParams = { projectId: reqBodyStr(body, 'projectId'), deviceId: reqBodyStr(body, 'deviceId'), status: status as 'revoked' | 'retired', pinnedTxnIds };
+          const desc = svc.describeDeviceRevokeOperation(revokeParams);
+          if (reqUrl.pathname === '/api/device/describe-revoke') {
+            sendJson(res, 200, desc);
+            return;
+          }
+          const operationProof = consumeWebChallengeProof(svc, body, desc.authorization_text, 'operationConfirmChallengeId', 'operationConfirmContentSha256');
+          sendJson(res, 200, svc.revokeOrRetireDeviceKey(revokeParams.projectId, revokeParams.deviceId, revokeParams.status, pinnedTxnIds, operationProof));
           return;
         }
         if (reqUrl.pathname === '/api/shutdown') {
@@ -1746,7 +2078,7 @@ export async function startThreadPassWeb(
   void sha256Hex;
 
   return {
-    url: `http://127.0.0.1:${serverPort}/?token=${token}`,
+    url: `http://localhost:${serverPort}/?token=${token}`,
     port: serverPort,
     token,
     close,

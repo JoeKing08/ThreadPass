@@ -12,9 +12,12 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "test": "node --test dist/test/core-state-machine.test.js dist/test/fault-injection-and-fsck.test.js dist/test/bootstrap-7ai-e2e.test.js dist/test/shell-hardening.test.js dist/test/transcript-locate.test.js dist/test/host-window-migration.test.js dist/test/registry-and-format.test.js"
+    "check:architecture": "node scripts/check-architecture.mjs",
+    "test": "node --test dist/test/core-state-machine.test.js dist/test/fault-injection-and-fsck.test.js dist/test/bootstrap-7ai-e2e.test.js dist/test/shell-hardening.test.js dist/test/transcript-locate.test.js dist/test/host-window-migration.test.js dist/test/registry-and-format.test.js dist/test/webauthn-confirmation.test.js dist/test/heterogeneous-conformance.test.js"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@simplewebauthn/server": "^14.1.0"
+  },
   "devDependencies": {
     "@types/node": "^26.6.11",
     "typescript": "^7.0.2"

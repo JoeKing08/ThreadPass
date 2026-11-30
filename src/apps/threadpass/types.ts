@@ -9,6 +9,27 @@ import type {
   LineageAnchor,
 } from '../../core/types.js';
 
+export interface ReconcilePackSourceSnapshot {
+  lineage_id: string;
+  anchor_id: string;
+  anchor_sha256: string;
+  completeness: string;
+}
+
+/** Shell packaging manifest for a reconcile payload; transport metadata, not a Core consensus type. */
+export interface ReconcilePackManifest {
+  schema_version: string;
+  envelope_id: string;
+  namespace_id: string;
+  space_id: string;
+  coordinator_lineage_id: string;
+  coordinator_base_anchor_id: string | null;
+  sources: ReconcilePackSourceSnapshot[];
+  payload_manifest_hash: string;
+  pack_manifest_hash: string;
+  created_at: string;
+}
+
 export type ContinuityLevel =
   | 'Native Resume'
   | 'Prompt Reconstruction'
@@ -95,12 +116,12 @@ export interface HostWindowMigrationRecord {
 export type ThreadPassEventPayload =
   | CoreEventPayload
   | {
-      type: 'human_message';
+      type: 'threadpass:human_message';
       text: string;
       attachments?: string[];
     }
   | {
-      type: 'assistant_part';
+      type: 'threadpass:assistant_part';
       part_type: 'thinking' | 'text' | 'tool_call';
       text?: string;
       opaque_signature?: string;
@@ -110,7 +131,7 @@ export type ThreadPassEventPayload =
       redacted?: boolean;
     }
   | {
-      type: 'tool_result';
+      type: 'threadpass:tool_result';
       call_id: string;
       status: 'succeeded' | 'failed' | 'partial' | 'interrupted';
       is_error: boolean;
@@ -118,7 +139,7 @@ export type ThreadPassEventPayload =
       blob_ref?: string;
     }
   | {
-      type: 'coordinator_inject';
+      type: 'threadpass:coordinator_inject';
       handoff_mode: HandoffMode;
       continuity_level: ContinuityLevel;
       envelope_hash: string;
@@ -128,10 +149,10 @@ export type ThreadPassEventPayload =
 
 export type ThreadPassControlPayload =
   | CoreControlPayload
-  | { type: 'workspace_manifest'; manifest: WorkspaceManifest }
-  | { type: 'host_binding'; host_session_id: string; stream_id: string }
-  | { type: 'transcript_locator'; locator: HostTranscriptLocator }
-  | { type: 'host_window_migration'; migration: HostWindowMigrationRecord };
+  | { type: 'threadpass:workspace_manifest'; manifest: WorkspaceManifest }
+  | { type: 'threadpass:host_binding'; host_session_id: string; stream_id: string }
+  | { type: 'threadpass:transcript_locator'; locator: HostTranscriptLocator }
+  | { type: 'threadpass:host_window_migration'; migration: HostWindowMigrationRecord };
 
 export type ThreadPassEventRecord = EventRecord<ThreadPassEventPayload>;
 export type ThreadPassControlRecord = ControlRecord<ThreadPassControlPayload>;

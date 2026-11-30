@@ -58,11 +58,22 @@ import {
   type LocalMachineIdentity,
 } from './crypto-keys.js';
 import { isOpaqueBinary, SlidingWindowRedactor } from './redaction.js';
-import { GlobalConfirmationNonceStore, StateStore, SystemClock } from './state-store.js';
+import { GlobalConfirmationNonceStore, STATE_SCHEMA_DDL, StateStore, SystemClock } from './state-store.js';
 import { UndeclaredOperationPolicyError } from '../../core/consistency.js';
 import { coreRecordTypes } from '../../core/core-types.js';
 import { CommitConflictError } from '../../core/errors.js';
 import { type ProjectionContext, RecordTypeRegistry } from '../../core/registry.js';
+
+
+function directoryHasAnyFile(dirPath: string): boolean {
+  if (!fs.existsSync(dirPath)) return false;
+  for (const ent of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const child = path.join(dirPath, ent.name);
+    if (ent.isFile()) return true;
+    if (ent.isDirectory() && directoryHasAnyFile(child)) return true;
+  }
+  return false;
+}
 
 export class FencingViolationError extends Error {
   constructor(message: string) {
@@ -78,6 +89,34 @@ export class SimulatedCrashError extends Error {
     super(message);
     this.name = 'SimulatedCrashError';
   }
+}
+
+
+/** Storage fingerprint covering both the SQLite layout and registered record-type semantics. */
+export function recordRegistryFormatFingerprint(registry: RecordTypeRegistry): string {
+  const recordTypes = registry
+    .list()
+    .map((def) => ({
+      domain: def.domain,
+      namespace: def.namespace,
+      type: def.type,
+      policy: def.policy,
+      requires_certificate: Boolean(def.policy.requires_certificate),
+      has_validate: Boolean(def.validate),
+      has_sanitize: Boolean(def.sanitize),
+      has_project: Boolean(def.project),
+      has_evidence: Boolean(def.evidence),
+      has_verify_certificate: Boolean(def.verifyCertificate),
+      has_required_blob_refs: Boolean(def.requiredBlobRefs),
+    }))
+    .sort((a, b) => `${a.domain}:${a.namespace}:${a.type}`.localeCompare(`${b.domain}:${b.namespace}:${b.type}`));
+  return sha256Hex(
+    canonicalJson({
+      format_semantics_version: 2,
+      sqlite_schema: STATE_SCHEMA_DDL.replace(/\s+/g, ' ').trim(),
+      record_types: recordTypes,
+    }),
+  ).slice(0, 16);
 }
 
 export interface StagedBlobInput {
@@ -192,11 +231,16 @@ export function isPidAlive(pid: number): boolean {
 
 /** Every record must be a registered type; certificate-carrying ones must verify against their epoch claims. */
 function assertSpecOperationPolicies(registry: RecordTypeRegistry, spec: TransactionSpec): void {
-  for (const je of spec.journal_events ?? []) registry.get('journal', je.event_type);
+  for (const je of spec.journal_events ?? []) {
+    registry.get('journal', je.event_type).validate?.(je.data);
+  }
   for (const sInput of spec.affected_lineages) {
-    for (const ev of sInput.events) registry.get('event', ev.payload.type);
+    for (const ev of sInput.events) {
+      registry.get('event', ev.payload.type).validate?.(ev.payload);
+    }
     for (const ctrl of sInput.controls ?? []) {
       const def = registry.get('control', ctrl.payload.type);
+      def.validate?.(ctrl.payload);
       if (!def.policy.requires_certificate) continue;
       if (!def.verifyCertificate) {
         throw new UndeclaredOperationPolicyError(
@@ -229,17 +273,18 @@ function collectSpecConfirmationProofs(
     }
     byNonce.set(proof.nonce, proof);
   };
+  for (const je of spec.journal_events ?? []) {
+    for (const proof of registry.get('journal', je.event_type).evidence?.(je.data) ?? []) {
+      register(proof);
+    }
+  }
   for (const sInput of spec.affected_lineages) {
     for (const ev of sInput.events) {
       register(ev.provenance.confirmation_proof);
     }
     for (const ctrl of sInput.controls ?? []) {
-      if (ctrl.payload.type === 'reconciliation_record') {
-        register((ctrl.payload as Extract<CoreControlPayload, { type: 'reconciliation_record' }>).record.confirmation_proof);
-      } else {
-        for (const proof of registry.get('control', ctrl.payload.type).evidence?.(ctrl.payload) ?? []) {
-          register(proof);
-        }
+      for (const proof of registry.get('control', ctrl.payload.type).evidence?.(ctrl.payload) ?? []) {
+        register(proof);
       }
     }
   }
@@ -335,6 +380,7 @@ export class LocalOfflineEngine {
   public readonly machine: LocalMachineIdentity;
   public readonly redactor: SlidingWindowRedactor;
   public readonly registry: RecordTypeRegistry;
+  private readonly formatFingerprint: string;
   private readonly lineageIndexes: readonly LineageIndexExporter[];
   private readonly verifiedAclDirs = new Set<string>();
   private readonly probedHardLinkDirs = new Set<string>();
@@ -350,6 +396,7 @@ export class LocalOfflineEngine {
     lineageIndexes?: readonly LineageIndexExporter[];
   } = {}) {
     this.registry = options.registry ?? new RecordTypeRegistry(coreRecordTypes());
+    this.formatFingerprint = recordRegistryFormatFingerprint(this.registry);
     this.lineageIndexes = options.lineageIndexes ?? [];
     this.homeDir = resolveThreadPassHome(options.homeDir);
     this.clock = options.clock ?? new SystemClock();
@@ -394,6 +441,20 @@ export class LocalOfflineEngine {
     }
   }
 
+
+  /** Atomically claims standalone confirmation proof nonces outside a thread transaction. */
+  claimGlobalConfirmationProofs(
+    proofs: readonly ConfirmationProof[],
+    scope: { namespaceId: string; spaceId: string; txnId: string; consumedAt: string },
+  ): { ok: true } | { ok: false; conflictingNonce: string } {
+    const gStore = this.openGlobalNonceStore();
+    try {
+      return gStore.claimStrictBatch(proofs, scope);
+    } finally {
+      gStore.close();
+    }
+  }
+
   ensureLayoutReady(layout: SpaceDirLayout): void {
     this.ensureDirAclCached(layout.homeDir);
     this.ensureDirAclCached(layout.namespaceDir);
@@ -425,6 +486,11 @@ export class LocalOfflineEngine {
 
   openStore(namespaceId: string, spaceId: string): StateStore {
     const layout = this.getLayout(namespaceId, spaceId);
+    const isGenesisSpace =
+      !fs.existsSync(layout.dbPath) &&
+      !directoryHasAnyFile(layout.historyCommittedDir) &&
+      !directoryHasAnyFile(layout.journalCommittedDir) &&
+      !directoryHasAnyFile(layout.txnsCommittedDir);
     this.ensureLayoutReady(layout);
     const projectJson = path.join(layout.namespaceDir, 'project.json');
     if (!fs.existsSync(projectJson)) {
@@ -438,15 +504,18 @@ export class LocalOfflineEngine {
         'utf8',
       );
     }
-    // Automatically pin local device key as active for this project if not yet pinned
-    pinTrustedDeviceKey(this.homeDir, {
-      device_id: this.identity.device_id,
-      namespace_id: namespaceId,
-      public_key_spki_b64: this.identity.public_key_spki_b64,
-      status: 'active',
-      note: 'local primary device',
-    });
-    return new StateStore(layout.dbPath);
+    // Only the creator of a pristine space is the genesis trust anchor. Opening or
+    // adopting replicated history must not silently admit the local device key.
+    if (isGenesisSpace) {
+      pinTrustedDeviceKey(this.homeDir, {
+        device_id: this.identity.device_id,
+        namespace_id: namespaceId,
+        public_key_spki_b64: this.identity.public_key_spki_b64,
+        status: 'active',
+        note: 'local genesis device',
+      });
+    }
+    return new StateStore(layout.dbPath, this.formatFingerprint);
   }
 
   /**
@@ -459,14 +528,7 @@ export class LocalOfflineEngine {
       throw new Error(`Thread ${spaceId} is not initialized in project ${namespaceId}`);
     }
     this.ensureLayoutReady(layout);
-    pinTrustedDeviceKey(this.homeDir, {
-      device_id: this.identity.device_id,
-      namespace_id: namespaceId,
-      public_key_spki_b64: this.identity.public_key_spki_b64,
-      status: 'active',
-      note: 'local primary device',
-    });
-    return new StateStore(layout.dbPath);
+    return new StateStore(layout.dbPath, this.formatFingerprint);
   }
 
   /**
@@ -479,7 +541,7 @@ export class LocalOfflineEngine {
   ): StoragePort & CoordinationPort & SyncTransportPort {
     const layout = this.getLayout(namespaceId, spaceId);
     const openReadStore = (): StateStore | null =>
-      fs.existsSync(layout.dbPath) ? new StateStore(layout.dbPath) : null;
+      fs.existsSync(layout.dbPath) ? new StateStore(layout.dbPath, this.formatFingerprint) : null;
 
     return {
       getLineageHead: (lineageId: string): string | null => {
@@ -966,7 +1028,7 @@ export class LocalOfflineEngine {
             lineage_id: sInput.lineage_id,
             commit_txn_id: txnId,
             created_at: nowIso,
-            payload: { type: 'blob_manifest', entries: blobManifestEntries },
+            payload: { type: 'core:blob_manifest', entries: blobManifestEntries },
           });
         }
         for (const idm of ctx.spec.input_dependency_manifests ?? []) {
@@ -977,7 +1039,7 @@ export class LocalOfflineEngine {
             lineage_id: sInput.lineage_id,
             commit_txn_id: txnId,
             created_at: nowIso,
-            payload: { type: 'input_dependency_manifest', manifest: idm },
+            payload: { type: 'core:input_dependency_manifest', manifest: idm },
           });
         }
       }
@@ -996,7 +1058,7 @@ export class LocalOfflineEngine {
         lineage_id: sInput.lineage_id,
         commit_txn_id: txnId,
         created_at: nowIso,
-        payload: { type: 'anchor', anchor: safeAnchor },
+        payload: { type: 'core:anchor', anchor: safeAnchor },
       });
 
       const jsonl = `${lines.map((l) => canonicalJson(l)).join('\n')}\n`;
@@ -1475,7 +1537,7 @@ export class LocalOfflineEngine {
         if (!line.trim()) continue;
         const je = JSON.parse(line) as JournalEventRecord;
         parsedJournalEvents.push(je);
-        if (je.event_type === 'coordinator_designated' && !coordinatorLineageId) {
+        if (je.event_type === 'core:coordinator_designated' && !coordinatorLineageId) {
           coordinatorLineageId = String(je.data.coordinator_lineage_id ?? '');
         }
         if (je.coordinator_epoch > maxCoordEpoch) {
@@ -1578,7 +1640,7 @@ export class LocalOfflineEngine {
                VALUES (?, ?, ?, ?)`,
             )
             .run(rec.event_id, manifest.namespace_id, manifest.space_id, rec.lineage_id);
-          if (rec.payload.type === 'cross_stream_message') {
+          if (rec.payload.type === 'core:cross_stream_message') {
             store.db
               .prepare(
                 `INSERT OR IGNORE INTO mailbox_proj(
@@ -1594,24 +1656,22 @@ export class LocalOfflineEngine {
                 rec.created_at,
               );
           }
+          const eventDef = this.registry.find('event', rec.payload.type);
+          eventDef?.project?.(rec.payload, {
+            namespace_id: manifest.namespace_id,
+            space_id: manifest.space_id,
+            txn_id: rec.commit_txn_id,
+            recorded_at: rec.created_at,
+            store: store.projections(manifest.space_id, rec.commit_txn_id),
+          });
         } else if (rec.kind === 'control') {
           const cp = rec.payload as CoreControlPayload;
-          if (cp.type === 'anchor') {
+          if (cp.type === 'core:anchor') {
             shardAnchor = cp.anchor;
-          } else if (cp.type === 'reconciliation_record') {
-            if (cp.record.confirmation_proof?.nonce) {
-              store.consumeConfirmationNonce(
-                cp.record.confirmation_proof,
-                rec.created_at,
-              );
-              shardConfirmationProofs.push({
-                proof: cp.record.confirmation_proof,
-                consumedAt: rec.created_at,
-              });
-            }
-          } else if (cp.type === 'notify_receipt') {
-            this.applyNotifyReceiptProj(store, cp.receipt);
           } else {
+            if (cp.type === 'core:notify_receipt') {
+              this.applyNotifyReceiptProj(store, cp.receipt);
+            }
             const def = this.registry.find('control', rec.payload.type);
             for (const proof of def?.evidence?.(rec.payload) ?? []) {
               store.consumeConfirmationNonce(proof, rec.created_at);
@@ -2190,19 +2250,15 @@ export class LocalOfflineEngine {
         for (const rec of lines) {
           if (rec.kind === 'control') {
             const cp = rec.payload as CoreControlPayload;
-            if (cp.type === 'anchor') {
+            if (cp.type === 'core:anchor') {
               entry.anchors.push(cp.anchor);
-            } else if (cp.type === 'input_dependency_manifest') {
+            } else if (cp.type === 'core:input_dependency_manifest') {
               entry.requiredInputDeps.push(cp.manifest);
-            } else if (cp.type === 'dispatch_recovery_capsule') {
-              entry.snapshotBlobRefs.push(cp.capsule.coordinator_snapshot_ref);
-            } else if (cp.type === 'adopted_source_manifest') {
-              for (const src of cp.manifest.sources) {
-                entry.snapshotBlobRefs.push(src.snapshot_blob_ref);
-              }
-            } else if (cp.type === 'notify_receipt') {
+            } else if (cp.type === 'core:notify_receipt') {
               entry.notifyReceipts.push(cp.receipt);
             }
+            const def = this.registry.find('control', cp.type);
+            entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(cp) ?? []));
           }
         }
       }
@@ -2585,8 +2641,8 @@ export class LocalOfflineEngine {
           if (!row.trim()) continue;
           const parsed = JSON.parse(row) as LineageShardLine;
           shardLines.push(parsed);
-          if (parsed.kind === 'control' && parsed.payload.type === 'anchor') {
-            const anc = (parsed.payload as Extract<CoreControlPayload, { type: 'anchor' }>).anchor;
+          if (parsed.kind === 'control' && parsed.payload.type === 'core:anchor') {
+            const anc = (parsed.payload as Extract<CoreControlPayload, { type: 'core:anchor' }>).anchor;
             anchors.push(anc);
             anchorToTxn.set(anc.anchor_id, manifest.txn_id);
           }

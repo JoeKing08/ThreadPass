@@ -22,7 +22,7 @@
 ```text
 <homeDir>/
 ├── device-identity/device-key.json          # 本机 Ed25519 密钥对（独占 ACL）
-├── trusted-device-keys.json                 # 带外钉扎的受信任设备公钥表
+├── trusted-device-keys.json                 # Genesis 设备 + 带外钉扎的受信任设备公钥表
 ├── confirmation-nonces.sqlite               # 设备级全局一次性确认凭证防重放库
 └── namespaces/<namespace_id>/spaces/<space_id>/
     ├── state.sqlite                         # 本地可变控制状态与投影索引（WAL + FULL）
@@ -90,7 +90,7 @@
 ## 5. 显式重协调（Reconciliation）
 
 多分支合流通过显式 `reconciliation_record` 控制记录与 `reconciliation_committed` Journal 事件完成：
-- `ReconcilePackManifest` 固化打包时刻的 `namespace_id`、`space_id`、`coordinator_lineage_id`、主线基线锚点 `main_base_anchor_id` 与每个输入源的 `(lineage_id, anchor_id, anchor_sha256, completeness)` 快照。
+- `ReconcilePackManifest` 固化打包时刻的 `namespace_id`、`space_id`、`coordinator_lineage_id`、主线基线锚点 `coordinator_base_anchor_id` 与每个输入源的 `(lineage_id, anchor_id, anchor_sha256, completeness)` 快照。
 - 提交重协调回执时强制核对主线及输入源未发生漂移，记录 `adopted_items`、`partial_items`、`excluded_items`、`provenance_only_refs`、`conflicts` 及可选的人类确认凭证与仲裁证书。
 
 ## 6. 三态异步信箱协议

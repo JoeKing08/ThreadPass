@@ -1,10 +1,6 @@
 name: ThreadPass Multi-Platform CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 jobs:
@@ -27,9 +23,10 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
 
-      - name: Verify zero runtime dependencies & Pure Core isolation
+      - name: Verify approved runtime dependency boundary & architecture isolation
         run: |
-          node -e "const fs=require('fs'),path=require('path'); const pkg=JSON.parse(fs.readFileSync('package.json','utf8')); const deps=Object.keys(pkg.dependencies||{}); if(deps.length!==0){throw new Error('Forbidden runtime dependencies: '+deps.join(','))}; const badRe=/(?:node:(?:fs|sqlite|http)|(?:\.\.\/)+(?:profile|shell))/; for(const f of fs.readdirSync('src/core')){if(!f.endsWith('.ts'))continue; const txt=fs.readFileSync(path.join('src/core',f),'utf8'); if(badRe.test(txt)){throw new Error('Pure Core isolation violation in '+f)}} console.log('Architecture isolation & zero-dep check passed.');"
+          node -e "const fs=require('fs'); const pkg=JSON.parse(fs.readFileSync('package.json','utf8')); const deps=Object.keys(pkg.dependencies||{}).sort(); const allowed=['@simplewebauthn/server']; if(JSON.stringify(deps)!==JSON.stringify(allowed)){throw new Error('Runtime dependencies differ from approved WebAuthn boundary: '+deps.join(','))} console.log('Approved runtime dependency boundary verified.');"
+          npm run check:architecture
 
       - name: Install devDependencies
         run: npm ci

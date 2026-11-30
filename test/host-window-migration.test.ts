@@ -7,7 +7,7 @@ import { getHostWindow, listTranscriptLocators, lookupHostBinding, projectHostWi
 import { THREADPASS_CONTROL_POLICIES, threadpassEngineOptions, threadpassRegistry } from '../src/apps/threadpass/registry.js';
 import {
   JOURNAL_EVENT_POLICIES,
-  operationPolicy,
+  coreOperationPolicy,
   UndeclaredOperationPolicyError,
 } from '../src/core/consistency.js';
 import { HumanArbiter, isArbitrationCertificate } from '../src/apps/threadpass/shell/arbiters.js';
@@ -28,13 +28,13 @@ function checkpoint(extra: Record<string, unknown>): string {
 }
 
 test('every operation type declares a consistency policy; unknown types are rejected', () => {
-  assert.equal(operationPolicy('journal', 'coordinator_designated').policy, 'certified');
-  assert.equal(operationPolicy('control', 'reconciliation_record').policy, 'certified');
-  assert.equal(threadpassRegistry().get('control', 'transcript_locator').policy.policy, 'monotonic');
-  assert.equal(THREADPASS_CONTROL_POLICIES.host_window_migration.requires_certificate, true);
+  assert.equal(coreOperationPolicy('journal', 'core:coordinator_designated').policy, 'certified');
+  assert.equal(coreOperationPolicy('control', 'core:reconciliation_record').policy, 'certified');
+  assert.equal(threadpassRegistry().get('control', 'threadpass:transcript_locator').policy.policy, 'monotonic');
+  assert.equal(THREADPASS_CONTROL_POLICIES['threadpass:host_window_migration'].requires_certificate, true);
   assert.ok(Object.keys(JOURNAL_EVENT_POLICIES).length > 0);
-  assert.throws(() => operationPolicy('control', 'made_up'), UndeclaredOperationPolicyError);
-  assert.throws(() => operationPolicy('journal', 'toString'), UndeclaredOperationPolicyError);
+  assert.throws(() => coreOperationPolicy('control', 'made_up'), UndeclaredOperationPolicyError);
+  assert.throws(() => coreOperationPolicy('journal', 'toString'), UndeclaredOperationPolicyError);
 });
 
 test('HumanArbiter certifies only with a matching, accepted proof', () => {
