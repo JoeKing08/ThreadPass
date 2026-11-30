@@ -1,5 +1,9 @@
 import type {
+  ArbiterKind,
+  ArbitrationCertificate,
   BlobManifestEntry,
+  ConflictReceipt,
+  ConsistencyPolicy,
   JournalEventRecord,
   LineageAnchor,
   StreamShardLine,
@@ -51,4 +55,23 @@ export interface SyncPackageDescriptor {
 
 export interface SyncTransportPort {
   collectSyncableWhitelist(threadId: string): SyncPackageDescriptor;
+}
+
+export interface ArbitrationRequest {
+  resource_id: string;
+  epoch: number;
+  fact_ids: readonly string[];
+  outcome: string;
+  policy: ConsistencyPolicy;
+  /** Hash of the canonical text the arbiter's evidence must cover. */
+  content_sha256: string;
+}
+
+/**
+ * Pluggable arbiter (baseline §0.1.2): resolves `certified` / `provisional` facts into a signed
+ * `ArbitrationCertificate`, or a `ConflictReceipt` when it cannot certify.
+ */
+export interface ArbiterPort<Evidence = unknown> {
+  readonly kind: ArbiterKind;
+  arbitrate(req: ArbitrationRequest, evidence: Evidence): ArbitrationCertificate | ConflictReceipt;
 }

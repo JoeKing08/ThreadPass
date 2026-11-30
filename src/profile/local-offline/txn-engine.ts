@@ -59,6 +59,7 @@ import {
 } from './crypto-keys.js';
 import { isOpaqueBinary, redactRemoteUrlCredentials, SlidingWindowRedactor } from './redaction.js';
 import { GlobalConfirmationNonceStore, StateStore, SystemClock } from './state-store.js';
+import { operationPolicy, UndeclaredOperationPolicyError } from '../../core/consistency.js';
 
 export class FencingViolationError extends Error {
   constructor(message: string) {
@@ -177,6 +178,36 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
+/** Every operation must declare a consistency policy; certificate-carrying ones must match it. */
+function assertSpecOperationPolicies(spec: TransactionSpec): void {
+  for (const je of spec.journal_events ?? []) operationPolicy('journal', je.event_type);
+  for (const sInput of spec.affected_streams) {
+    for (const ctrl of sInput.controls ?? []) {
+      const pol = operationPolicy('control', ctrl.payload.type);
+      if (!pol.requires_certificate) continue;
+      if (ctrl.payload.type !== 'host_window_migration') {
+        throw new UndeclaredOperationPolicyError(
+          `control ${ctrl.payload.type} requires a certificate but has no certificate carrier`,
+        );
+      }
+      const m = ctrl.payload.migration;
+      const cert = m.certificate;
+      if (
+        cert?.kind !== 'arbitration_certificate' ||
+        cert.arbiter_kind !== pol.arbiter ||
+        cert.epoch !== m.host_window_epoch ||
+        cert.resource_id !== `host_window:${m.stream_id}` ||
+        cert.proof_nonce !== m.confirmation_proof?.nonce ||
+        cert.content_sha256 !== m.confirmation_proof?.content_sha256
+      ) {
+        throw new CommitConflictError(
+          `host_window_migration for stream ${m.stream_id} lacks a matching ${pol.arbiter} ArbitrationCertificate`,
+        );
+      }
+    }
+  }
+}
+
 function collectSpecConfirmationProofs(spec: TransactionSpec): ConfirmationProof[] {
   const byNonce = new Map<string, ConfirmationProof>();
   const register = (proof?: ConfirmationProof) => {
@@ -202,6 +233,8 @@ function collectSpecConfirmationProofs(spec: TransactionSpec): ConfirmationProof
     for (const ctrl of sInput.controls ?? []) {
       if (ctrl.payload.type === 'reconciliation_record') {
         register(ctrl.payload.record.confirmation_proof);
+      } else if (ctrl.payload.type === 'host_window_migration') {
+        register(ctrl.payload.migration.confirmation_proof);
       }
     }
   }
@@ -1431,6 +1464,7 @@ export class LocalOfflineEngine {
     manifest: TransactionManifest;
     certificate: TransactionFinalizationCertificate;
   } {
+    assertSpecOperationPolicies(spec);
     const store = this.openStore(projectId, spec.thread_id);
     let ctx: PreparedTxnContext | undefined;
     try {
@@ -1638,6 +1672,11 @@ export class LocalOfflineEngine {
             this.applyNotifyReceiptProj(store, rec.payload.receipt);
           } else if (rec.payload.type === 'transcript_locator') {
             store.upsertTranscriptLocator(manifest.thread_id, rec.payload.locator);
+          } else if (rec.payload.type === 'host_window_migration') {
+            const proof = rec.payload.migration.confirmation_proof;
+            store.consumeConfirmationNonce(proof, rec.created_at);
+            shardConfirmationProofs.push({ proof, consumedAt: rec.created_at });
+            store.applyHostWindowMigration(manifest.project_id, manifest.thread_id, rec.payload.migration);
           } else if (rec.payload.type === 'host_binding') {
             store.db
               .prepare(

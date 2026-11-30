@@ -6,6 +6,7 @@ import type {
   ConfirmationProof,
   FsckTxnStatus,
   HostTranscriptLocator,
+  HostWindowMigrationRecord,
   JournalEventRecord,
   LeaseInfo,
   LeaseState,
@@ -230,6 +231,14 @@ export class StateStore {
         bound_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS host_windows (
+        stream_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        host_session_id TEXT NOT NULL,
+        migrated_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS event_fingerprints (
         event_id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL,
@@ -407,6 +416,35 @@ export class StateStore {
       )
       .all(threadId) as Array<{ event_json: string }>;
     return rows.map((r) => JSON.parse(r.event_json) as JournalEventRecord);
+  }
+
+  getHostWindow(streamId: string): { epoch: number; host_session_id: string } | null {
+    const row = this.db
+      .prepare('SELECT epoch, host_session_id FROM host_windows WHERE stream_id = ?')
+      .get(streamId) as { epoch: number; host_session_id: string } | undefined;
+    return row ? { epoch: Number(row.epoch), host_session_id: row.host_session_id } : null;
+  }
+
+  /** Projects a certified active-host-window migration: highest epoch wins, binding moves to the stream. */
+  applyHostWindowMigration(projectId: string, threadId: string, m: HostWindowMigrationRecord): void {
+    const cur = this.getHostWindow(m.stream_id);
+    if (cur && cur.epoch >= m.host_window_epoch) return;
+    this.db
+      .prepare(
+        `INSERT INTO host_windows(stream_id, thread_id, epoch, host_session_id, migrated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(stream_id) DO UPDATE SET epoch = excluded.epoch,
+           host_session_id = excluded.host_session_id, migrated_at = excluded.migrated_at`,
+      )
+      .run(m.stream_id, threadId, m.host_window_epoch, m.host_session_id, m.migrated_at);
+    this.db
+      .prepare(
+        `INSERT INTO host_bindings(host_session_id, project_id, thread_id, stream_id, bound_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(host_session_id) DO UPDATE SET project_id = excluded.project_id,
+           thread_id = excluded.thread_id, stream_id = excluded.stream_id, bound_at = excluded.bound_at`,
+      )
+      .run(m.host_session_id, projectId, threadId, m.stream_id, m.migrated_at);
   }
 
   lookupHostBinding(hostSessionId: string): {

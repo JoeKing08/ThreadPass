@@ -292,6 +292,7 @@ export interface ReconciliationRecord {
   pack_envelope_id?: string;
   pack_manifest_hash?: string;
   confirmation_proof?: ConfirmationProof;
+  arbitration_certificate?: ArbitrationCertificate;
   created_at: string;
 }
 
@@ -386,6 +387,55 @@ export interface HostTranscriptLocator {
   recorded_at: string;
 }
 
+export type ConsistencyPolicy = 'monotonic' | 'certified' | 'provisional' | 'escrow';
+export type LatencyTier = 'sync' | 'async_bounded';
+export type ArbiterKind = 'human' | 'owner_lease' | 'quorum' | 'deterministic_rule';
+
+export interface OperationPolicy {
+  policy: ConsistencyPolicy;
+  latency: LatencyTier;
+  arbiter?: ArbiterKind;
+  /** The payload must carry an `ArbitrationCertificate` matching its epoch. */
+  requires_certificate?: boolean;
+}
+
+export interface ArbitrationCertificate {
+  kind: 'arbitration_certificate';
+  certificate_id: string;
+  arbiter_kind: ArbiterKind;
+  arbiter_id: string;
+  resource_id: string;
+  epoch: number;
+  fact_ids: string[];
+  outcome: string;
+  content_sha256: string;
+  proof_nonce?: string;
+  issued_at: string;
+}
+
+export interface ConflictReceipt {
+  kind: 'conflict_receipt';
+  receipt_id: string;
+  arbiter_kind: ArbiterKind;
+  resource_id: string;
+  epoch: number;
+  fact_ids: string[];
+  reason: string;
+  issued_at: string;
+}
+
+export interface HostWindowMigrationRecord {
+  stream_id: string;
+  host_session_id: string;
+  host_window_epoch: number;
+  previous_host_session_id?: string;
+  /** Stream the target host session was bound to before this migration, if any. */
+  target_previous_stream_id?: string;
+  confirmation_proof: ConfirmationProof;
+  certificate: ArbitrationCertificate;
+  migrated_at: string;
+}
+
 export type ControlPayload =
   | { type: 'anchor'; anchor: LineageAnchor }
   | { type: 'blob_manifest'; entries: BlobManifestEntry[] }
@@ -401,6 +451,7 @@ export type ControlPayload =
   | { type: 'baton_handoff'; baton: BatonHandoffRecord }
   | { type: 'host_binding'; host_session_id: string; stream_id: string }
   | { type: 'transcript_locator'; locator: HostTranscriptLocator }
+  | { type: 'host_window_migration'; migration: HostWindowMigrationRecord }
   | { type: 'unknown'; original_type: string; raw_json: string; blob_ref?: string };
 
 export interface ControlRecord {
