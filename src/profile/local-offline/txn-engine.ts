@@ -2672,15 +2672,42 @@ export class LocalOfflineEngine {
     const localOnlyBlobSet = new Set<string>();
     const verifiedAnchorById = new Map<string, LineageAnchor>();
 
+    const anchorIdentityCounts = new Map<string, number>();
+    const journalIdentityCounts = new Map<string, number>();
     for (const [txnId, data] of txnData.entries()) {
       if (data.report.status !== 'verified' || !data.manifest) continue;
       for (const a of data.anchors) {
         verifiedAnchorToTxn.set(a.anchor_id, txnId);
         verifiedAnchorById.set(a.anchor_id, a);
+        anchorIdentityCounts.set(a.anchor_id, (anchorIdentityCounts.get(a.anchor_id) ?? 0) + 1);
       }
       for (const je of data.journalEvents) {
         verifiedJournalToTxn.set(je.journal_event_id, txnId);
+        journalIdentityCounts.set(
+          je.journal_event_id,
+          (journalIdentityCounts.get(je.journal_event_id) ?? 0) + 1,
+        );
       }
+    }
+    for (const data of txnData.values()) {
+      if (data.report.status !== 'verified') continue;
+      const duplicateAnchor = data.anchors.find((a) => (anchorIdentityCounts.get(a.anchor_id) ?? 0) !== 1);
+      if (duplicateAnchor) {
+        data.report.status = 'broken_dependency_closure';
+        data.report.reason = `Duplicate anchor identity ${duplicateAnchor.anchor_id} across committed artifacts`;
+        continue;
+      }
+      const duplicateJournal = data.journalEvents.find(
+        (je) => (journalIdentityCounts.get(je.journal_event_id) ?? 0) !== 1,
+      );
+      if (duplicateJournal) {
+        data.report.status = 'broken_dependency_closure';
+        data.report.reason = `Duplicate journal event identity ${duplicateJournal.journal_event_id} across committed artifacts`;
+      }
+    }
+
+    for (const [txnId, data] of txnData.entries()) {
+      if (data.report.status !== 'verified' || !data.manifest) continue;
       for (const b of data.manifest.blobs) {
         const bp = path.join(layout.rootDir, ...b.relative_path.split('/'));
         if (fs.existsSync(bp)) {

@@ -1365,6 +1365,76 @@ test('read and sync paths enforce causal anchor closure before activating child 
 });
 
 
+
+test('fsck quarantines duplicate anchor identities instead of relying on insert-ignore rebuild order', () => {
+  const home = makeTempHome('duplicate-anchor-fsck');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_dupanc', threadId: 'thr_dupanc' });
+    const child = svc.engine.executeTransaction('proj_dupanc', {
+      space_id: 'thr_dupanc',
+      affected_lineages: [{
+        lineage_id: init.main_stream_id,
+        expected_parent_head: init.anchor_id,
+        anchor: {
+          anchor_id: 'anc_duplicate_original',
+          space_id: 'thr_dupanc',
+          lineage_id: init.main_stream_id,
+          parents: [init.anchor_id],
+          workspace_manifest: captureWorkspaceManifest(),
+          summary: 'valid child before malicious rewrite',
+          head_event_ids: [],
+          created_at: new Date().toISOString(),
+        },
+        events: [],
+      }],
+    });
+
+    const layout = svc.engine.getLayout('proj_dupanc', 'thr_dupanc');
+    const manifestPath = path.join(layout.txnsCommittedDir, `${child.txn_id}.manifest.json`);
+    const certPath = path.join(layout.txnsCommittedDir, `${child.txn_id}.finalized.json`);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest;
+    const shard = manifest.shards[0];
+    const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
+    const rows = fs.readFileSync(shardPath, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as LineageShardLine);
+    for (const row of rows) {
+      if (row.kind === 'control' && row.payload.type === 'core:anchor') {
+        (row.payload as Extract<ControlRecord['payload'], { type: 'core:anchor' }>).anchor.anchor_id = init.anchor_id;
+      }
+    }
+    fs.writeFileSync(shardPath, rows.map((row) => JSON.stringify(row)).join('\n') + '\n', 'utf8');
+    shard.sha256 = sha256Hex(fs.readFileSync(shardPath));
+    const { manifest_hash: _oldHash, ...unsignedManifest } = manifest;
+    manifest.manifest_hash = manifestDigestPayload(unsignedManifest);
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
+    const cert = JSON.parse(fs.readFileSync(certPath, 'utf8')) as TransactionFinalizationCertificate;
+    cert.manifest_hash = manifest.manifest_hash;
+    cert.commit_intent_proof = signCommitIntentProof(svc.engine.identity, {
+      txn_id: child.txn_id,
+      namespace_id: 'proj_dupanc',
+      space_id: 'thr_dupanc',
+      manifest_hash: manifest.manifest_hash,
+      expected_parent_heads: manifest.expected_parent_heads,
+      expected_journal_head: manifest.expected_journal_head,
+      fencing_epoch: cert.commit_intent_proof.fencing_epoch,
+      issued_at: cert.commit_intent_proof.issued_at,
+    });
+    cert.publication_closure_proof.manifest_hash = manifest.manifest_hash;
+    fs.writeFileSync(certPath, JSON.stringify(cert), 'utf8');
+
+    const report = svc.engine.runFsck('proj_dupanc', 'thr_dupanc');
+    const duplicateReports = report.txn_reports.filter((txn) =>
+      [init.txn_id, child.txn_id].includes(txn.txn_id),
+    );
+    assert.equal(duplicateReports.length, 2);
+    assert.ok(duplicateReports.every((txn) => txn.status === 'broken_dependency_closure'));
+    assert.ok(duplicateReports.some((txn) => /Duplicate anchor identity/.test(txn.reason ?? '')));
+    assert.equal(report.ok, false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('read and sync enforce journal predecessor closure before activating child transactions', () => {
   const home = makeTempHome('journal-closure-read-sync');
   try {
