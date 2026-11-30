@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { getHostWindow, listTranscriptLocators, lookupHostBinding, projectHostWindowMigration, projectTranscriptLocator } from '../src/apps/threadpass/projections.js';
+import { threadpassEngineOptions } from '../src/apps/threadpass/registry.js';
 import vm from 'node:vm';
 import { sha256Hex } from '../src/core/canonical.js';
 import { BudgetExceededError, packBudgetedEnvelope, splitIntoLineAwareChunks } from '../src/shell/budget.js';
@@ -232,7 +234,7 @@ test('ForeignCanonicalDetectedError triggers on cross-thread host_session_id col
     // adoptExternal automatically persists host_bindings in the same atomic transaction
     const store1 = svc.engine.openStore('proj_x', 'thr_1');
     try {
-      assert.equal(store1.lookupHostBinding('HS_99')?.stream_id, a1.stream_id);
+      assert.equal(lookupHostBinding(store1.projections(), 'HS_99')?.stream_id, a1.stream_id);
     } finally {
       store1.close();
     }
@@ -285,10 +287,10 @@ test('ForeignCanonicalDetectedError triggers on cross-thread host_session_id col
     });
     assert.ok(foreignAdopted.stream_id);
     const checkThr1 = svc.engine.openStore('proj_x', 'thr_1');
-    assert.equal(checkThr1.lookupHostBinding('HS_99')?.thread_id, 'thr_1');
+    assert.equal(lookupHostBinding(checkThr1.projections(), 'HS_99')?.thread_id, 'thr_1');
     checkThr1.close();
     const checkThr2 = svc.engine.openStore('proj_x', 'thr_2');
-    assert.equal(checkThr2.lookupHostBinding('HS_99'), null);
+    assert.equal(lookupHostBinding(checkThr2.projections(), 'HS_99'), null);
     checkThr2.close();
 
     // Validate ConfirmationProof tamper detection
@@ -861,7 +863,7 @@ test('Real-world LLM regressions: structured state survival, placeholder host_se
 
     const store = svc.engine.openStore('proj_llm', 'thr_llm');
     try {
-      assert.equal(store.lookupHostBinding('optional-host-session-id-if-known'), null);
+      assert.equal(lookupHostBinding(store.projections(), 'optional-host-session-id-if-known'), null);
     } finally {
       store.close();
     }
@@ -2192,7 +2194,7 @@ test('M1-M4 audit fixes: strict multipart guards, unverified model locator isola
     assert.equal(modAdopted.transcript_locators[0]?.machine_device_id, undefined);
     const store = svc.engine.openStore('proj_m14', 'thr_m14');
     try {
-      assert.equal(store.lookupHostBinding('model_claimed_hs_1'), null);
+      assert.equal(lookupHostBinding(store.projections(), 'model_claimed_hs_1'), null);
     } finally {
       store.close();
     }
@@ -2268,7 +2270,7 @@ test('Audit fixes: small per_turn_input_limit (700) XML fences, continuation mul
     });
     const initStore = svc.engine.openStore('proj_b', 'thr_b');
     try {
-      assert.equal(initStore.lookupHostBinding('null'), null);
+      assert.equal(lookupHostBinding(initStore.projections(), 'null'), null);
     } finally {
       initStore.close();
     }

@@ -1,6 +1,7 @@
 import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
-import { sha256Hex } from '../../core/canonical.js';
+import { canonicalJson, sha256Hex } from '../../core/canonical.js';
+import type { ProjectionStore } from '../../core/registry.js';
 import type { ClockPort } from '../../core/ports.js';
 import type {
   ConfirmationProof,
@@ -13,26 +14,6 @@ import type {
   LineageAnchor,
   StreamProjectionHealth,
 } from '../../core/types.js';
-
-export function computeTranscriptLocatorKey(loc: HostTranscriptLocator): string {
-  const sid = loc.stream_id;
-  if (loc.host_kind === 'local_file' && loc.file_path) {
-    const normPath = loc.file_path.trim().replace(/\\/g, '/');
-    const origin = loc.locator_origin ?? 'operator_verified';
-    return sha256Hex(
-      `local|${sid}|${origin}|${(loc.machine_device_id ?? '').trim()}|${(loc.machine_hostname ?? '').trim()}|${normPath}`,
-    );
-  }
-  if (loc.host_kind === 'web_uploaded_blob' && loc.uploaded_blob_sha256) {
-    return sha256Hex(`blob|${sid}|${loc.uploaded_blob_sha256}`);
-  }
-  if (loc.host_kind === 'cloud_remote') {
-    const origin = loc.locator_origin ?? 'operator_verified';
-    const ident = (loc.host_session_id ?? loc.remote_uri ?? loc.stream_id).trim();
-    return sha256Hex(`cloud|${sid}|${origin}|${(loc.cloud_provider ?? '').trim()}|${ident}`);
-  }
-  return sha256Hex(`placeholder|${sid}|${loc.source_label}`);
-}
 
 export class SystemClock implements ClockPort {
   private readonly domainId: string;
@@ -104,20 +85,7 @@ export interface TxnLogRow {
   updated_at: string;
 }
 
-export class StateStore {
-  public readonly db: DatabaseSync;
-
-  constructor(public readonly dbPath: string) {
-    this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA synchronous = FULL;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    this.db.exec('PRAGMA foreign_keys = ON;');
-    this.migrate();
-  }
-
-  private migrate(): void {
-    this.db.exec(`
+const STATE_SCHEMA_DDL = `
       CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -223,29 +191,12 @@ export class StateStore {
         orphan_since TEXT
       );
 
-      CREATE TABLE IF NOT EXISTS host_bindings (
-        host_session_id TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        stream_id TEXT NOT NULL,
-        binding_epoch INTEGER NOT NULL DEFAULT 0,
-        bound_at TEXT NOT NULL
-      );
-
       CREATE TABLE IF NOT EXISTS resource_epochs (
         resource_id TEXT NOT NULL,
         epoch INTEGER NOT NULL,
         txn_id TEXT NOT NULL,
         claimed_at TEXT NOT NULL,
         PRIMARY KEY (resource_id, epoch)
-      );
-
-      CREATE TABLE IF NOT EXISTS host_windows (
-        stream_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        epoch INTEGER NOT NULL,
-        host_session_id TEXT NOT NULL,
-        migrated_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS event_fingerprints (
@@ -262,25 +213,13 @@ export class StateStore {
         detected_at TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS transcript_locators (
-        locator_key TEXT PRIMARY KEY,
-        locator_id TEXT NOT NULL,
-        thread_id TEXT NOT NULL,
-        stream_id TEXT NOT NULL,
-        anchor_id TEXT,
-        source_label TEXT NOT NULL,
-        host_kind TEXT NOT NULL,
-        machine_hostname TEXT,
-        machine_device_id TEXT,
-        file_path TEXT,
-        cloud_provider TEXT,
-        host_session_id TEXT,
-        remote_uri TEXT,
-        uploaded_blob_sha256 TEXT,
-        uploaded_blob_rel TEXT,
-        uploaded_filename TEXT,
-        locator_json TEXT NOT NULL,
-        recorded_at TEXT NOT NULL
+      CREATE TABLE IF NOT EXISTS projections (
+        space_id TEXT NOT NULL,
+        projection_name TEXT NOT NULL,
+        proj_key TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        txn_id TEXT NOT NULL,
+        PRIMARY KEY (space_id, projection_name, proj_key)
       );
 
       CREATE TABLE IF NOT EXISTS consumed_confirmation_nonces (
@@ -290,7 +229,58 @@ export class StateStore {
         channel TEXT NOT NULL,
         consumed_at TEXT NOT NULL
       );
-    `);
+`;
+
+/** Hash of the storage layout; a root written under any other layout is refused, never migrated. */
+export const STATE_FORMAT_FINGERPRINT = sha256Hex(STATE_SCHEMA_DDL.replace(/\s+/g, ' ').trim()).slice(0, 16);
+
+export class StorageFormatMismatchError extends Error {
+  constructor(dbPath: string, found: string | null) {
+    super(
+      `Storage at ${dbPath} uses format ${found ?? '(unknown)'}, this build expects ${STATE_FORMAT_FINGERPRINT}; ` +
+        're-init or adopt into a fresh THREADPASS_HOME (old layouts are not migrated)',
+    );
+    this.name = 'StorageFormatMismatchError';
+  }
+}
+
+export class StateStore {
+  public readonly db: DatabaseSync;
+
+  constructor(public readonly dbPath: string) {
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = FULL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.migrate();
+  }
+
+  private migrate(): void {
+    const hasTables =
+      Number(
+        (this.db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table'").get() as { n: number })
+          .n,
+      ) > 0;
+    if (hasTables) {
+      const hasMeta = this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'")
+        .get();
+      const row = hasMeta
+        ? (this.db.prepare("SELECT value FROM meta WHERE key = 'format_fingerprint'").get() as
+            | { value: string }
+            | undefined)
+        : undefined;
+      if (row?.value !== STATE_FORMAT_FINGERPRINT) {
+        this.db.close();
+        throw new StorageFormatMismatchError(this.dbPath, row?.value ?? null);
+      }
+      return;
+    }
+    this.db.exec(STATE_SCHEMA_DDL);
+    this.db
+      .prepare("INSERT INTO meta(key, value) VALUES ('format_fingerprint', ?)")
+      .run(STATE_FORMAT_FINGERPRINT);
   }
 
   close(): void {
@@ -427,13 +417,6 @@ export class StateStore {
     return rows.map((r) => JSON.parse(r.event_json) as JournalEventRecord);
   }
 
-  getHostWindow(streamId: string): { epoch: number; host_session_id: string } | null {
-    const row = this.db
-      .prepare('SELECT epoch, host_session_id FROM host_windows WHERE stream_id = ?')
-      .get(streamId) as { epoch: number; host_session_id: string } | undefined;
-    return row ? { epoch: Number(row.epoch), host_session_id: row.host_session_id } : null;
-  }
-
   /** Highest claimed generation of a fenced resource (0 when never claimed). */
   currentResourceEpoch(resourceId: string): number {
     const row = this.db
@@ -450,67 +433,6 @@ export class StateStore {
       )
       .run(resourceId, epoch, txnId, claimedAt);
     return Number(r.changes) > 0;
-  }
-
-  /**
-   * Projects a certified active-host-window migration. Every write is gated on its own epoch, so the
-   * rebuilt state is the same for any replay order: the highest window epoch per stream and the
-   * highest binding epoch per host session win.
-   */
-  applyHostWindowMigration(
-    projectId: string,
-    threadId: string,
-    m: HostWindowMigrationRecord,
-    txnId: string,
-  ): void {
-    const upsertWindow = this.db.prepare(
-      `INSERT INTO host_windows(stream_id, thread_id, epoch, host_session_id, migrated_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(stream_id) DO UPDATE SET epoch = excluded.epoch,
-         host_session_id = excluded.host_session_id, migrated_at = excluded.migrated_at
-       WHERE excluded.epoch > host_windows.epoch`,
-    );
-    upsertWindow.run(m.stream_id, threadId, m.host_window_epoch, m.host_session_id, m.migrated_at);
-    this.claimResourceEpoch(`host_window:${m.stream_id}`, m.host_window_epoch, txnId, m.migrated_at);
-    if (m.displaced_stream) {
-      upsertWindow.run(m.displaced_stream.stream_id, threadId, m.displaced_stream.host_window_epoch, '', m.migrated_at);
-      this.claimResourceEpoch(
-        `host_window:${m.displaced_stream.stream_id}`,
-        m.displaced_stream.host_window_epoch,
-        txnId,
-        m.migrated_at,
-      );
-    }
-    this.db
-      .prepare(
-        `INSERT INTO host_bindings(host_session_id, project_id, thread_id, stream_id, binding_epoch, bound_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(host_session_id) DO UPDATE SET project_id = excluded.project_id,
-           thread_id = excluded.thread_id, stream_id = excluded.stream_id,
-           binding_epoch = excluded.binding_epoch, bound_at = excluded.bound_at
-         WHERE excluded.binding_epoch > host_bindings.binding_epoch`,
-      )
-      .run(m.host_session_id, projectId, threadId, m.stream_id, m.binding_epoch, m.migrated_at);
-    this.claimResourceEpoch(`host_binding:${m.host_session_id}`, m.binding_epoch, txnId, m.migrated_at);
-  }
-
-  lookupHostBinding(hostSessionId: string): {
-    host_session_id: string;
-    project_id: string;
-    thread_id: string;
-    stream_id: string;
-  } | null {
-    const row = this.db
-      .prepare('SELECT * FROM host_bindings WHERE host_session_id = ?')
-      .get(hostSessionId) as
-      | {
-          host_session_id: string;
-          project_id: string;
-          thread_id: string;
-          stream_id: string;
-        }
-      | undefined;
-    return row ?? null;
   }
 
   lookupEventFingerprints(eventIds: readonly string[]): Array<{
@@ -583,135 +505,57 @@ export class StateStore {
     };
   }
 
-  upsertTranscriptLocator(threadId: string, loc: HostTranscriptLocator): void {
-    const key = computeTranscriptLocatorKey(loc);
-    const existingRow = this.db
-      .prepare('SELECT locator_json FROM transcript_locators WHERE locator_key = ?')
-      .get(key) as { locator_json: string } | undefined;
-    let merged: HostTranscriptLocator = loc;
-    if (existingRow) {
-      try {
-        const existing = JSON.parse(existingRow.locator_json) as HostTranscriptLocator;
-        const locMs = Date.parse(loc.recorded_at);
-        const exMs = Date.parse(existing.recorded_at);
-        const isLocNewerOrEqual =
-          Number.isFinite(locMs) && Number.isFinite(exMs)
-            ? locMs >= exMs
-            : loc.recorded_at >= existing.recorded_at;
-        const newer = isLocNewerOrEqual ? loc : existing;
-        const older = newer === loc ? existing : loc;
-        const originRank = (origin?: HostTranscriptLocator['locator_origin']): number => {
-          if (origin === 'operator_verified') return 5;
-          if (origin === 'system_prompt_provided') return 4;
-          if (origin === 'model_probed') return 3;
-          if (origin === 'model_reported') return 2;
-          if (origin === 'unknown_null') return 1;
-          return 0;
-        };
-        const resolvedOrigin =
-          originRank(older.locator_origin) > originRank(newer.locator_origin)
-            ? older.locator_origin
-            : (newer.locator_origin ?? older.locator_origin);
-        merged = {
-          ...older,
-          ...newer,
-          locator_origin: resolvedOrigin,
-          anchor_id: newer.anchor_id ?? older.anchor_id,
-          machine_hostname: newer.machine_hostname ?? older.machine_hostname,
-          machine_device_id: newer.machine_device_id ?? older.machine_device_id,
-          machine_fingerprint: newer.machine_fingerprint ?? older.machine_fingerprint,
-          recorded_by_hostname: newer.recorded_by_hostname ?? older.recorded_by_hostname,
-          recorded_by_device_id: newer.recorded_by_device_id ?? older.recorded_by_device_id,
-          recorded_by_machine_fingerprint:
-            newer.recorded_by_machine_fingerprint ?? older.recorded_by_machine_fingerprint,
-          file_path: newer.file_path ?? older.file_path,
-          cloud_provider: newer.cloud_provider ?? older.cloud_provider,
-          host_session_id: newer.host_session_id ?? older.host_session_id,
-          remote_uri: newer.remote_uri ?? older.remote_uri,
-          uploaded_blob_sha256: newer.uploaded_blob_sha256 ?? older.uploaded_blob_sha256,
-          uploaded_blob_rel: newer.uploaded_blob_rel ?? older.uploaded_blob_rel,
-          uploaded_filename: newer.uploaded_filename ?? older.uploaded_filename,
-          note: newer.note ?? older.note,
-          recorded_at: newer.recorded_at,
-        };
-      } catch {
-        merged = loc;
+  /**
+   * Generic projection view of one space. Without `spaceId` it is a read-only view over every space
+   * in this store; writes need a space and the committing transaction id.
+   */
+  projections(spaceId?: string, txnId?: string): ProjectionStore {
+    const db = this.db;
+    const scope = spaceId === undefined ? '' : ' AND space_id = ?';
+    const scopeArgs = spaceId === undefined ? [] : [spaceId];
+    const writable = (): { space: string; txn: string } => {
+      if (spaceId === undefined || txnId === undefined) {
+        throw new Error('projection writes require a space and a transaction id');
       }
-    }
-    this.db
-      .prepare(
-        `INSERT INTO transcript_locators(
-          locator_key, locator_id, thread_id, stream_id, anchor_id, source_label, host_kind,
-          machine_hostname, machine_device_id, file_path, cloud_provider, host_session_id,
-          remote_uri, uploaded_blob_sha256, uploaded_blob_rel, uploaded_filename,
-          locator_json, recorded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(locator_key) DO UPDATE SET
-          locator_id = excluded.locator_id,
-          stream_id = excluded.stream_id,
-          anchor_id = COALESCE(excluded.anchor_id, transcript_locators.anchor_id),
-          source_label = excluded.source_label,
-          machine_hostname = COALESCE(excluded.machine_hostname, transcript_locators.machine_hostname),
-          machine_device_id = COALESCE(excluded.machine_device_id, transcript_locators.machine_device_id),
-          file_path = COALESCE(excluded.file_path, transcript_locators.file_path),
-          cloud_provider = COALESCE(excluded.cloud_provider, transcript_locators.cloud_provider),
-          host_session_id = COALESCE(excluded.host_session_id, transcript_locators.host_session_id),
-          remote_uri = COALESCE(excluded.remote_uri, transcript_locators.remote_uri),
-          uploaded_blob_sha256 = COALESCE(excluded.uploaded_blob_sha256, transcript_locators.uploaded_blob_sha256),
-          uploaded_blob_rel = COALESCE(excluded.uploaded_blob_rel, transcript_locators.uploaded_blob_rel),
-          uploaded_filename = COALESCE(excluded.uploaded_filename, transcript_locators.uploaded_filename),
-          locator_json = excluded.locator_json,
-          recorded_at = excluded.recorded_at`,
-      )
-      .run(
-        key,
-        merged.locator_id,
-        threadId,
-        merged.stream_id,
-        merged.anchor_id ?? null,
-        merged.source_label,
-        merged.host_kind,
-        merged.machine_hostname ?? null,
-        merged.machine_device_id ?? null,
-        merged.file_path ?? null,
-        merged.cloud_provider ?? null,
-        merged.host_session_id ?? null,
-        merged.remote_uri ?? null,
-        merged.uploaded_blob_sha256 ?? null,
-        merged.uploaded_blob_rel ?? null,
-        merged.uploaded_filename ?? null,
-        JSON.stringify(merged),
-        merged.recorded_at,
-      );
-  }
-
-  listTranscriptLocators(threadId?: string): HostTranscriptLocator[] {
-    const rows = (threadId
-      ? this.db
+      return { space: spaceId, txn: txnId };
+    };
+    return {
+      get: <T>(projection: string, key: string): T | undefined => {
+        const row = db
           .prepare(
-            'SELECT locator_key, locator_json FROM transcript_locators WHERE thread_id = ?',
+            `SELECT value_json FROM projections WHERE projection_name = ? AND proj_key = ?${scope} ORDER BY space_id LIMIT 1`,
           )
-          .all(threadId)
-      : this.db
-          .prepare('SELECT locator_key, locator_json FROM transcript_locators')
-          .all()) as Array<{ locator_key: string; locator_json: string }>;
-    return rows
-      .map((r) => ({
-        key: r.locator_key,
-        loc: JSON.parse(r.locator_json) as HostTranscriptLocator,
-      }))
-      .sort((a, b) => {
-        const aMs = Date.parse(a.loc.recorded_at);
-        const bMs = Date.parse(b.loc.recorded_at);
-        if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
-          if (bMs !== aMs) return bMs - aMs;
-        } else {
-          const cmp = b.loc.recorded_at.localeCompare(a.loc.recorded_at);
-          if (cmp !== 0) return cmp;
-        }
-        return a.key.localeCompare(b.key);
-      })
-      .map((r) => r.loc);
+          .get(projection, key, ...scopeArgs) as { value_json: string } | undefined;
+        return row ? (JSON.parse(row.value_json) as T) : undefined;
+      },
+      list: <T>(projection: string) =>
+        (
+          db
+            .prepare(
+              `SELECT proj_key, value_json FROM projections WHERE projection_name = ?${scope} ORDER BY space_id, proj_key`,
+            )
+            .all(projection, ...scopeArgs) as Array<{ proj_key: string; value_json: string }>
+        ).map((r) => ({ key: r.proj_key, value: JSON.parse(r.value_json) as T })),
+      put: (projection, key, value) => {
+        const w = writable();
+        db.prepare(
+          `INSERT INTO projections(space_id, projection_name, proj_key, value_json, txn_id) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(space_id, projection_name, proj_key) DO UPDATE SET value_json = excluded.value_json, txn_id = excluded.txn_id`,
+        ).run(w.space, projection, key, canonicalJson(value), w.txn);
+      },
+      delete: (projection, key) => {
+        const w = writable();
+        db.prepare('DELETE FROM projections WHERE space_id = ? AND projection_name = ? AND proj_key = ?').run(
+          w.space,
+          projection,
+          key,
+        );
+      },
+      claimEpoch: (resourceId, epoch) => {
+        const w = writable();
+        this.claimResourceEpoch(resourceId, epoch, w.txn, '');
+      },
+    };
   }
 
   hasConsumedConfirmationNonce(nonce: string): boolean {

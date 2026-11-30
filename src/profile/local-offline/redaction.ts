@@ -1,5 +1,5 @@
 import type { RedactionHook, RedactionResult } from '../../core/ports.js';
-import type { BlobManifestEntry } from '../../core/types.js';
+import type { BlobManifestEntry, WorkspaceManifest } from '../../core/types.js';
 
 interface SecretPattern {
   name: string;
@@ -219,4 +219,17 @@ export function assertOutboundEgressSafe(
     }
   }
   return outboundText;
+}
+
+export function sanitizeWorkspaceManifest(ws: WorkspaceManifest, scrub: (s: string) => string): WorkspaceManifest {
+  const opt = (s: string | undefined) => (s ? scrub(s) : undefined);
+  return {
+    ...ws,
+    root_hint: opt(ws.root_hint),
+    remote_url: ws.remote_url ? scrub(redactRemoteUrlCredentials(ws.remote_url)) : undefined,
+    branch: opt(ws.branch),
+    dirty_files: ws.dirty_files.map(scrub),
+    untracked_files: ws.untracked_files.map(scrub),
+    blind_spots: ws.blind_spots.map(scrub),
+  };
 }

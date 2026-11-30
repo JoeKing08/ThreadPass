@@ -1,0 +1,164 @@
+import { sha256Hex } from '../../core/canonical.js';
+import type { ProjectionContext, ProjectionStore } from '../../core/registry.js';
+import type { HostTranscriptLocator, HostWindowMigrationRecord } from '../../core/types.js';
+
+export const HOST_BINDING_PROJECTION = 'threadpass.host_binding';
+export const HOST_WINDOW_PROJECTION = 'threadpass.host_window';
+export const TRANSCRIPT_LOCATOR_PROJECTION = 'threadpass.transcript_locator';
+
+export interface HostBindingRow {
+  host_session_id: string;
+  project_id: string;
+  thread_id: string;
+  stream_id: string;
+  binding_epoch: number;
+  bound_at: string;
+}
+
+export interface HostWindowRow {
+  epoch: number;
+  /** Empty when the stream's window was taken by a migration and it has no active window. */
+  host_session_id: string;
+  migrated_at: string;
+}
+
+export function lookupHostBinding(store: ProjectionStore, hostSessionId: string): HostBindingRow | null {
+  return store.get<HostBindingRow>(HOST_BINDING_PROJECTION, hostSessionId) ?? null;
+}
+
+export function getHostWindow(store: ProjectionStore, streamId: string): HostWindowRow | null {
+  return store.get<HostWindowRow>(HOST_WINDOW_PROJECTION, streamId) ?? null;
+}
+
+/** Highest binding epoch wins; at equal epochs the first binding stays (initial adopt/init bindings are epoch 0). */
+export function projectHostBinding(ctx: ProjectionContext, row: HostBindingRow): void {
+  const cur = lookupHostBinding(ctx.store, row.host_session_id);
+  if (cur && cur.binding_epoch >= row.binding_epoch) return;
+  ctx.store.put(HOST_BINDING_PROJECTION, row.host_session_id, row);
+}
+
+function projectHostWindow(ctx: ProjectionContext, streamId: string, row: HostWindowRow): void {
+  const cur = getHostWindow(ctx.store, streamId);
+  if (cur && cur.epoch >= row.epoch) return;
+  ctx.store.put(HOST_WINDOW_PROJECTION, streamId, row);
+}
+
+/** Every write is gated on its own epoch, so any replay order rebuilds the same ownership. */
+export function projectHostWindowMigration(ctx: ProjectionContext, m: HostWindowMigrationRecord): void {
+  projectHostWindow(ctx, m.stream_id, {
+    epoch: m.host_window_epoch,
+    host_session_id: m.host_session_id,
+    migrated_at: m.migrated_at,
+  });
+  ctx.store.claimEpoch(`host_window:${m.stream_id}`, m.host_window_epoch);
+  if (m.displaced_stream) {
+    projectHostWindow(ctx, m.displaced_stream.stream_id, {
+      epoch: m.displaced_stream.host_window_epoch,
+      host_session_id: '',
+      migrated_at: m.migrated_at,
+    });
+    ctx.store.claimEpoch(`host_window:${m.displaced_stream.stream_id}`, m.displaced_stream.host_window_epoch);
+  }
+  projectHostBinding(ctx, {
+    host_session_id: m.host_session_id,
+    project_id: ctx.namespace_id,
+    thread_id: ctx.space_id,
+    stream_id: m.stream_id,
+    binding_epoch: m.binding_epoch,
+    bound_at: m.migrated_at,
+  });
+  ctx.store.claimEpoch(`host_binding:${m.host_session_id}`, m.binding_epoch);
+}
+
+export function computeTranscriptLocatorKey(loc: HostTranscriptLocator): string {
+  const sid = loc.stream_id;
+  if (loc.host_kind === 'local_file' && loc.file_path) {
+    const normPath = loc.file_path.trim().replace(/\\/g, '/');
+    const origin = loc.locator_origin ?? 'operator_verified';
+    return sha256Hex(
+      `local|${sid}|${origin}|${(loc.machine_device_id ?? '').trim()}|${(loc.machine_hostname ?? '').trim()}|${normPath}`,
+    );
+  }
+  if (loc.host_kind === 'web_uploaded_blob' && loc.uploaded_blob_sha256) {
+    return sha256Hex(`blob|${sid}|${loc.uploaded_blob_sha256}`);
+  }
+  if (loc.host_kind === 'cloud_remote') {
+    const origin = loc.locator_origin ?? 'operator_verified';
+    const ident = (loc.host_session_id ?? loc.remote_uri ?? loc.stream_id).trim();
+    return sha256Hex(`cloud|${sid}|${origin}|${(loc.cloud_provider ?? '').trim()}|${ident}`);
+  }
+  return sha256Hex(`placeholder|${sid}|${loc.source_label}`);
+}
+
+function recordedMs(loc: HostTranscriptLocator): number {
+  return Date.parse(loc.recorded_at);
+}
+
+function isNewerOrEqual(a: HostTranscriptLocator, b: HostTranscriptLocator): boolean {
+  const aMs = recordedMs(a);
+  const bMs = recordedMs(b);
+  return Number.isFinite(aMs) && Number.isFinite(bMs) ? aMs >= bMs : a.recorded_at >= b.recorded_at;
+}
+
+const ORIGIN_RANK: Record<string, number> = {
+  operator_verified: 5,
+  system_prompt_provided: 4,
+  model_probed: 3,
+  model_reported: 2,
+  unknown_null: 1,
+};
+
+function mergeTranscriptLocators(a: HostTranscriptLocator, b: HostTranscriptLocator): HostTranscriptLocator {
+  const newer = isNewerOrEqual(b, a) ? b : a;
+  const older = newer === b ? a : b;
+  const rank = (o?: HostTranscriptLocator['locator_origin']) => (o ? (ORIGIN_RANK[o] ?? 0) : 0);
+  const pick = <K extends keyof HostTranscriptLocator>(k: K) => newer[k] ?? older[k];
+  return {
+    ...older,
+    ...newer,
+    locator_origin:
+      rank(older.locator_origin) > rank(newer.locator_origin)
+        ? older.locator_origin
+        : (newer.locator_origin ?? older.locator_origin),
+    anchor_id: pick('anchor_id'),
+    machine_hostname: pick('machine_hostname'),
+    machine_device_id: pick('machine_device_id'),
+    machine_fingerprint: pick('machine_fingerprint'),
+    recorded_by_hostname: pick('recorded_by_hostname'),
+    recorded_by_device_id: pick('recorded_by_device_id'),
+    recorded_by_machine_fingerprint: pick('recorded_by_machine_fingerprint'),
+    file_path: pick('file_path'),
+    cloud_provider: pick('cloud_provider'),
+    host_session_id: pick('host_session_id'),
+    remote_uri: pick('remote_uri'),
+    uploaded_blob_sha256: pick('uploaded_blob_sha256'),
+    uploaded_blob_rel: pick('uploaded_blob_rel'),
+    uploaded_filename: pick('uploaded_filename'),
+    note: pick('note'),
+    recorded_at: newer.recorded_at,
+  };
+}
+
+export function projectTranscriptLocator(ctx: ProjectionContext, loc: HostTranscriptLocator): void {
+  const key = computeTranscriptLocatorKey(loc);
+  const existing = ctx.store.get<HostTranscriptLocator>(TRANSCRIPT_LOCATOR_PROJECTION, key);
+  ctx.store.put(TRANSCRIPT_LOCATOR_PROJECTION, key, existing ? mergeTranscriptLocators(existing, loc) : loc);
+}
+
+/** Newest first; ties broken by locator key for determinism. */
+export function listTranscriptLocators(store: ProjectionStore): HostTranscriptLocator[] {
+  return store
+    .list<HostTranscriptLocator>(TRANSCRIPT_LOCATOR_PROJECTION)
+    .sort((a, b) => {
+      const aMs = recordedMs(a.value);
+      const bMs = recordedMs(b.value);
+      if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+        if (bMs !== aMs) return bMs - aMs;
+      } else {
+        const cmp = b.value.recorded_at.localeCompare(a.value.recorded_at);
+        if (cmp !== 0) return cmp;
+      }
+      return a.key.localeCompare(b.key);
+    })
+    .map((r) => r.value);
+}

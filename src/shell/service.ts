@@ -90,6 +90,8 @@ import {
   transcriptLocateMarker,
   type TranscriptMarkerMatch,
 } from './locate.js';
+import { getHostWindow, listTranscriptLocators, lookupHostBinding } from '../apps/threadpass/projections.js';
+import { hostBindingControl, threadpassEngineOptions } from '../apps/threadpass/registry.js';
 import { HumanArbiter, isArbitrationCertificate } from './arbiters.js';
 import {
   computeTrustTier,
@@ -203,7 +205,7 @@ export class ThreadPassService {
   public readonly engine: LocalOfflineEngine;
 
   constructor(engineOptions?: ConstructorParameters<typeof LocalOfflineEngine>[0]) {
-    this.engine = new LocalOfflineEngine(engineOptions);
+    this.engine = new LocalOfflineEngine(threadpassEngineOptions(engineOptions));
   }
 
   private sanitizeTextList(items: readonly string[]): { items: string[]; redactedCount: number } {
@@ -344,7 +346,7 @@ export class ThreadPassService {
       if (!fs.existsSync(otherDb)) continue;
       const otherStore = new StateStore(otherDb);
       try {
-        const hb = otherStore.lookupHostBinding(hostSessionId);
+        const hb = lookupHostBinding(otherStore.projections(), hostSessionId);
         if (hb) return { thread_id: hb.thread_id, stream_id: hb.stream_id };
       } finally {
         otherStore.close();
@@ -378,7 +380,7 @@ export class ThreadPassService {
   private readHostWindowEpoch(projectId: string, threadId: string, streamId: string): number {
     const store = this.engine.openExistingStore(projectId, threadId);
     try {
-      return store.getHostWindow(streamId)?.epoch ?? 0;
+      return getHostWindow(store.projections(), streamId)?.epoch ?? 0;
     } finally {
       store.close();
     }
@@ -740,14 +742,14 @@ export class ThreadPassService {
           expected_parent_head: null,
           anchor,
           events: [initEvent],
-          ...(transcriptArtifacts.controls.length > 0 ? { controls: transcriptArtifacts.controls } : {}),
+          controls: [
+            ...transcriptArtifacts.controls,
+            ...(safeHostSessionId ? [hostBindingControl(mainStreamId, safeHostSessionId, nowIso)] : []),
+          ],
         },
       ],
       journal_events: [mainDesigEvent],
       ...(Object.keys(transcriptArtifacts.blobs).length > 0 ? { blobs: transcriptArtifacts.blobs } : {}),
-      ...(safeHostSessionId
-        ? { host_bindings: [{ host_session_id: safeHostSessionId, stream_id: mainStreamId }] }
-        : {}),
     });
 
     return {
@@ -772,7 +774,7 @@ export class ThreadPassService {
       const pendingMailbox = store.db
         .prepare("SELECT * FROM mailbox_proj WHERE status != 'committed_receipt'")
         .all();
-      const transcriptLocators = store.listTranscriptLocators(threadId);
+      const transcriptLocators = listTranscriptLocators(store.projections(threadId));
       const layout = this.engine.getLayout(projectId, threadId);
       return {
         device_id: this.engine.identity.device_id,
@@ -1001,7 +1003,7 @@ export class ThreadPassService {
       }
 
       if (operatorHostSessionId) {
-        const hb = store.lookupHostBinding(operatorHostSessionId);
+        const hb = lookupHostBinding(store.projections(), operatorHostSessionId);
         if (hb && hb.thread_id === params.threadId) {
           throw new DuplicateAdoptionError(
             `host_session_id ${operatorHostSessionId} is already bound to stream ${hb.stream_id} in same thread ${params.threadId}`,
@@ -1029,7 +1031,7 @@ export class ThreadPassService {
           const otherStore = new StateStore(otherDb);
           try {
             if (operatorHostSessionId) {
-              const otherHb = otherStore.lookupHostBinding(operatorHostSessionId);
+              const otherHb = lookupHostBinding(otherStore.projections(), operatorHostSessionId);
               if (otherHb && !params.allowForeignCanonical) {
                 throw new ForeignCanonicalDetectedError(
                   `host_session_id ${operatorHostSessionId} belongs to another canonical thread ${otherHb.thread_id} (${otherHb.stream_id}); re-run as foreign_canonical fixed snapshot without stealing active host binding`,
@@ -1166,7 +1168,11 @@ export class ThreadPassService {
           anchor,
           events,
           invocations: [invocation],
-          controls: [adoptedCtrl, ...transcriptArtifacts.controls],
+          controls: [
+            adoptedCtrl,
+            ...transcriptArtifacts.controls,
+            ...(hostIdToBind ? [hostBindingControl(streamId, hostIdToBind, nowIso)] : []),
+          ],
         },
       ],
       journal_events: [journalEv],
@@ -1178,9 +1184,6 @@ export class ThreadPassService {
         },
         ...transcriptArtifacts.blobs,
       },
-      host_bindings: hostIdToBind
-        ? [{ host_session_id: hostIdToBind, stream_id: streamId }]
-        : undefined,
     });
 
     return {
@@ -1361,7 +1364,7 @@ export class ThreadPassService {
         (id) => store.getAnchor(id)?.parents ?? null,
       );
       commonAncestors = [...preAnalysis.common];
-      transcriptLocators = store.listTranscriptLocators(params.threadId);
+      transcriptLocators = listTranscriptLocators(store.projections(params.threadId));
     } finally {
       store.close();
     }
@@ -1977,8 +1980,8 @@ export class ThreadPassService {
       const a = store.getAnchor(sRow.head_anchor_id);
       if (!a) throw new Error(`Head anchor ${sRow.head_anchor_id} missing`);
       headAnchor = a;
-      previousHost = store.getHostWindow(desc.stream_id)?.host_session_id;
-      const hb = store.lookupHostBinding(desc.host_session_id);
+      previousHost = getHostWindow(store.projections(), desc.stream_id)?.host_session_id;
+      const hb = lookupHostBinding(store.projections(), desc.host_session_id);
       if (hb && hb.stream_id !== desc.stream_id) {
         if (!params.targetHarvested) {
           throw new Error(
@@ -1986,7 +1989,7 @@ export class ThreadPassService {
           );
         }
         targetPreviousStream = hb.stream_id;
-        const tw = store.getHostWindow(hb.stream_id);
+        const tw = getHostWindow(store.projections(), hb.stream_id);
         if (!tw || tw.host_session_id === desc.host_session_id) {
           displaced = {
             stream_id: hb.stream_id,
@@ -2151,7 +2154,7 @@ export class ThreadPassService {
            WHERE target_stream_id = ? AND status IN ('pending', 'offered')`,
         )
         .all(targetStreamId) as typeof pendingMsgs;
-      transcriptLocators = store.listTranscriptLocators(params.threadId);
+      transcriptLocators = listTranscriptLocators(store.projections(params.threadId));
     } finally {
       store.close();
     }
@@ -2362,7 +2365,7 @@ export class ThreadPassService {
       }
       headAnchorId = sRow.head_anchor_id;
       lastSeq = sRow.last_seq;
-      const hostWindow = store.getHostWindow(params.streamId);
+      const hostWindow = getHostWindow(store.projections(), params.streamId);
       if (hostWindow && hostWindow.host_session_id === '') {
         throw new StaleHostWindowError(
           `Stream ${params.streamId} lost its active host window to a migration (epoch ${hostWindow.epoch}); migrate a window to it before checkpointing`,
@@ -2697,7 +2700,7 @@ export class ThreadPassService {
       coordSnapshotText = this.engine.redactor.sanitizeText(
         canonicalJson(snapshotObj),
       ).sanitized;
-      existingLocators = store.listTranscriptLocators(params.threadId);
+      existingLocators = listTranscriptLocators(store.projections(params.threadId));
       const proofEval = this.evaluateConfirmationProof(
         store,
         params.projectId,

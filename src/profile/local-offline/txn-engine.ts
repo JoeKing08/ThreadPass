@@ -57,9 +57,12 @@ import {
   type LocalDeviceIdentity,
   type LocalMachineIdentity,
 } from './crypto-keys.js';
-import { isOpaqueBinary, redactRemoteUrlCredentials, SlidingWindowRedactor } from './redaction.js';
+import { isOpaqueBinary, sanitizeWorkspaceManifest, SlidingWindowRedactor } from './redaction.js';
 import { GlobalConfirmationNonceStore, StateStore, SystemClock } from './state-store.js';
-import { operationPolicy, UndeclaredOperationPolicyError } from '../../core/consistency.js';
+import { UndeclaredOperationPolicyError } from '../../core/consistency.js';
+import { coreRecordTypes } from '../../core/core-types.js';
+import { CommitConflictError } from '../../core/errors.js';
+import { type ProjectionContext, RecordTypeRegistry } from '../../core/registry.js';
 
 export class FencingViolationError extends Error {
   constructor(message: string) {
@@ -68,12 +71,7 @@ export class FencingViolationError extends Error {
   }
 }
 
-export class CommitConflictError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'CommitConflictError';
-  }
-}
+export { CommitConflictError };
 
 export class SimulatedCrashError extends Error {
   constructor(message: string) {
@@ -107,7 +105,6 @@ export interface TransactionSpec {
   blobs?: Record<string, StagedBlobInput>;
   input_dependency_manifests?: InputDependencyManifest[];
   provenance_refs?: string[];
-  host_bindings?: Array<{ host_session_id: string; stream_id: string }>;
   /** Fencing-generation CAS checked and claimed under the commit lock: each resource moves expected -> expected+1. */
   resource_epoch_claims?: Array<{ resource_id: string; expected_epoch: number }>;
 }
@@ -180,50 +177,28 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
-/** Every operation must declare a consistency policy; certificate-carrying ones must match it. */
-function assertSpecOperationPolicies(spec: TransactionSpec): void {
-  for (const je of spec.journal_events ?? []) operationPolicy('journal', je.event_type);
+/** Every record must be a registered type; certificate-carrying ones must verify against their epoch claims. */
+function assertSpecOperationPolicies(registry: RecordTypeRegistry, spec: TransactionSpec): void {
+  for (const je of spec.journal_events ?? []) registry.get('journal', je.event_type);
   for (const sInput of spec.affected_streams) {
+    for (const ev of sInput.events) registry.get('event', ev.payload.type);
     for (const ctrl of sInput.controls ?? []) {
-      const pol = operationPolicy('control', ctrl.payload.type);
-      if (!pol.requires_certificate) continue;
-      if (ctrl.payload.type !== 'host_window_migration') {
+      const def = registry.get('control', ctrl.payload.type);
+      if (!def.policy.requires_certificate) continue;
+      if (!def.verifyCertificate) {
         throw new UndeclaredOperationPolicyError(
-          `control ${ctrl.payload.type} requires a certificate but has no certificate carrier`,
+          `control ${ctrl.payload.type} requires a certificate but registers no verifier`,
         );
       }
-      const m = ctrl.payload.migration;
-      const claims = spec.resource_epoch_claims ?? [];
-      const claimed = (resource: string, epoch: number) =>
-        claims.some((c) => c.resource_id === resource && c.expected_epoch + 1 === epoch);
-      if (
-        !claimed(`host_window:${m.stream_id}`, m.host_window_epoch) ||
-        !claimed(`host_binding:${m.host_session_id}`, m.binding_epoch) ||
-        (m.displaced_stream &&
-          !claimed(`host_window:${m.displaced_stream.stream_id}`, m.displaced_stream.host_window_epoch))
-      ) {
-        throw new CommitConflictError(
-          `host_window_migration for stream ${m.stream_id} must claim every epoch it advances (resource_epoch_claims)`,
-        );
-      }
-      const cert = m.certificate;
-      if (
-        cert?.kind !== 'arbitration_certificate' ||
-        cert.arbiter_kind !== pol.arbiter ||
-        cert.epoch !== m.host_window_epoch ||
-        cert.resource_id !== `host_window:${m.stream_id}` ||
-        cert.proof_nonce !== m.confirmation_proof?.nonce ||
-        cert.content_sha256 !== m.confirmation_proof?.content_sha256
-      ) {
-        throw new CommitConflictError(
-          `host_window_migration for stream ${m.stream_id} lacks a matching ${pol.arbiter} ArbitrationCertificate`,
-        );
-      }
+      def.verifyCertificate(ctrl.payload, spec.resource_epoch_claims ?? []);
     }
   }
 }
 
-function collectSpecConfirmationProofs(spec: TransactionSpec): ConfirmationProof[] {
+function collectSpecConfirmationProofs(
+  registry: RecordTypeRegistry,
+  spec: TransactionSpec,
+): ConfirmationProof[] {
   const byNonce = new Map<string, ConfirmationProof>();
   const register = (proof?: ConfirmationProof) => {
     if (!proof?.nonce) return;
@@ -248,8 +223,10 @@ function collectSpecConfirmationProofs(spec: TransactionSpec): ConfirmationProof
     for (const ctrl of sInput.controls ?? []) {
       if (ctrl.payload.type === 'reconciliation_record') {
         register(ctrl.payload.record.confirmation_proof);
-      } else if (ctrl.payload.type === 'host_window_migration') {
-        register(ctrl.payload.migration.confirmation_proof);
+      } else {
+        for (const proof of registry.get('control', ctrl.payload.type).evidence?.(ctrl.payload) ?? []) {
+          register(proof);
+        }
       }
     }
   }
@@ -333,12 +310,19 @@ export class ThreadDirLayout {
   }
 }
 
+export interface LineageIndexExporter {
+  file_name: string;
+  build(projections: ProjectionContext['store'], machine: Record<string, unknown>): unknown;
+}
+
 export class LocalOfflineEngine {
   public readonly homeDir: string;
   public readonly clock: ClockPort;
   public readonly identity: LocalDeviceIdentity;
   public readonly machine: LocalMachineIdentity;
   public readonly redactor: SlidingWindowRedactor;
+  public readonly registry: RecordTypeRegistry;
+  private readonly lineageIndexes: readonly LineageIndexExporter[];
   private readonly verifiedAclDirs = new Set<string>();
   private readonly probedHardLinkDirs = new Set<string>();
   private verifiedGlobalNonceDbAcl = false;
@@ -347,7 +331,13 @@ export class LocalOfflineEngine {
     homeDir?: string;
     clock?: ClockPort;
     customSecrets?: readonly string[];
+    /** Application record types; defaults to the Core types only. */
+    registry?: RecordTypeRegistry;
+    /** Application files rebuilt next to lineage.json from the space's projections. */
+    lineageIndexes?: readonly LineageIndexExporter[];
   } = {}) {
+    this.registry = options.registry ?? new RecordTypeRegistry(coreRecordTypes());
+    this.lineageIndexes = options.lineageIndexes ?? [];
     this.homeDir = resolveThreadPassHome(options.homeDir);
     this.clock = options.clock ?? new SystemClock();
     this.ensureDirAclCached(this.homeDir);
@@ -945,46 +935,11 @@ export class LocalOfflineEngine {
       }
       if (sInput.controls) {
         for (const ctrl of sInput.controls) {
-          if (ctrl.payload.type === 'workspace_manifest') {
-            lines.push({
-              ...ctrl,
-              commit_txn_id: txnId,
-              payload: {
-                type: 'workspace_manifest',
-                manifest: this.sanitizeWorkspaceManifest(ctrl.payload.manifest),
-              },
-            });
-          } else if (ctrl.payload.type === 'transcript_locator') {
-            lines.push({
-              ...ctrl,
-              commit_txn_id: txnId,
-              payload: {
-                type: 'transcript_locator',
-                locator: this.sanitizeTranscriptLocator(ctrl.payload.locator),
-              },
-            });
-          } else {
-            lines.push({ ...ctrl, commit_txn_id: txnId });
-          }
-        }
-      }
-      for (const hb of ctx.spec.host_bindings ?? []) {
-        if (
-          hb.stream_id === sInput.stream_id ||
-          (!affectedStreamSet.has(hb.stream_id) && !attachedSharedControls)
-        ) {
+          const def = this.registry.get('control', ctrl.payload.type);
           lines.push({
-            schema_version: SCHEMA_VERSION,
-            kind: 'control',
-            control_id: newId('ctrl', 8),
-            stream_id: hb.stream_id,
+            ...ctrl,
             commit_txn_id: txnId,
-            created_at: nowIso,
-            payload: {
-              type: 'host_binding',
-              host_session_id: hb.host_session_id,
-              stream_id: hb.stream_id,
-            },
+            payload: def.sanitize ? def.sanitize(ctrl.payload, this.scrub) : ctrl.payload,
           });
         }
       }
@@ -1013,7 +968,7 @@ export class LocalOfflineEngine {
           });
         }
       }
-      const safeWs = this.sanitizeWorkspaceManifest(sInput.anchor.workspace_manifest);
+      const safeWs = sanitizeWorkspaceManifest(sInput.anchor.workspace_manifest, this.scrub);
       const safeAnchor: LineageAnchor = {
         ...sInput.anchor,
         workspace_manifest: safeWs,
@@ -1132,62 +1087,11 @@ export class LocalOfflineEngine {
     ctx.staged_blobs = stagedBlobs;
   }
 
-  private sanitizeWorkspaceManifest(ws: WorkspaceManifest): WorkspaceManifest {
-    const scrub = (s: string) => this.redactor.sanitizeText(s).sanitized;
-    return {
-      ...ws,
-      root_hint: ws.root_hint ? scrub(ws.root_hint) : undefined,
-      remote_url: ws.remote_url ? scrub(redactRemoteUrlCredentials(ws.remote_url)) : undefined,
-      branch: ws.branch ? scrub(ws.branch) : undefined,
-      dirty_files: ws.dirty_files.map(scrub),
-      untracked_files: ws.untracked_files.map(scrub),
-      blind_spots: ws.blind_spots.map(scrub),
-    };
-  }
-
-  private sanitizeTranscriptLocator(loc: HostTranscriptLocator): HostTranscriptLocator {
-    const scrub = (s: string) => this.redactor.sanitizeText(s).sanitized;
-    return {
-      ...loc,
-      source_label: scrub(loc.source_label),
-      file_path: loc.file_path ? scrub(loc.file_path) : undefined,
-      cloud_provider: loc.cloud_provider ? scrub(loc.cloud_provider) : undefined,
-      host_session_id: loc.host_session_id ? scrub(loc.host_session_id) : undefined,
-      remote_uri: loc.remote_uri ? scrub(redactRemoteUrlCredentials(loc.remote_uri)) : undefined,
-      uploaded_filename: loc.uploaded_filename ? scrub(loc.uploaded_filename) : undefined,
-      note: loc.note ? scrub(loc.note) : undefined,
-    };
-  }
+  private readonly scrub = (s: string): string => this.redactor.sanitizeText(s).sanitized;
 
   private sanitizeEventPayload(payload: EventRecord['payload']): EventRecord['payload'] {
-    if (payload.type === 'human_message') {
-      return { ...payload, text: this.redactor.sanitizeText(payload.text).sanitized };
-    }
-    if (payload.type === 'assistant_part') {
-      return {
-        ...payload,
-        text: payload.text ? this.redactor.sanitizeText(payload.text).sanitized : undefined,
-        args_json: payload.args_json
-          ? this.redactor.sanitizeText(payload.args_json).sanitized
-          : undefined,
-      };
-    }
-    if (payload.type === 'tool_result') {
-      return {
-        ...payload,
-        text: payload.text ? this.redactor.sanitizeText(payload.text).sanitized : undefined,
-      };
-    }
-    if (payload.type === 'coordinator_inject') {
-      return {
-        ...payload,
-        summary_text: this.redactor.sanitizeText(payload.summary_text).sanitized,
-      };
-    }
-    return {
-      ...payload,
-      text: payload.text ? this.redactor.sanitizeText(payload.text).sanitized : undefined,
-    };
+    const def = this.registry.get('event', payload.type);
+    return def.sanitize ? def.sanitize(payload, this.scrub) : payload;
   }
 
   /**
@@ -1260,7 +1164,7 @@ export class LocalOfflineEngine {
       // Atomically claim any single-use confirmation proof nonces inside BOTH thread-local SQLite
       // (`BEGIN IMMEDIATE` + strict PK insert) AND device-wide `confirmation-nonces.sqlite`
       // to eliminate both intra-thread concurrent TOCTOU races and cross-thread/project replays.
-      const specProofs = collectSpecConfirmationProofs(ctx.spec);
+      const specProofs = collectSpecConfirmationProofs(this.registry, ctx.spec);
       for (const cp of specProofs) {
         if (!store.claimConfirmationNonceStrict(cp, nowIso)) {
           throw new CommitConflictError(
@@ -1458,9 +1362,6 @@ export class LocalOfflineEngine {
           layout,
           parsedManifest,
           nowIso,
-          undefined,
-          undefined,
-          ctx.spec.host_bindings,
         );
       });
     } finally {
@@ -1491,7 +1392,7 @@ export class LocalOfflineEngine {
     manifest: TransactionManifest;
     certificate: TransactionFinalizationCertificate;
   } {
-    assertSpecOperationPolicies(spec);
+    assertSpecOperationPolicies(this.registry, spec);
     const store = this.openStore(projectId, spec.thread_id);
     let ctx: PreparedTxnContext | undefined;
     try {
@@ -1545,7 +1446,6 @@ export class LocalOfflineEngine {
     nowIso: string,
     extraHealthByStream?: Map<string, StreamProjectionHealth>,
     divergentHeadsByStream?: Map<string, string[]>,
-    hostBindings?: Array<{ host_session_id: string; stream_id: string }>,
   ): void {
     const existingThread = store.getThread(manifest.thread_id);
     let mainStreamId = existingThread?.main_stream_id ?? '';
@@ -1697,32 +1597,19 @@ export class LocalOfflineEngine {
             }
           } else if (rec.payload.type === 'notify_receipt') {
             this.applyNotifyReceiptProj(store, rec.payload.receipt);
-          } else if (rec.payload.type === 'transcript_locator') {
-            store.upsertTranscriptLocator(manifest.thread_id, rec.payload.locator);
-          } else if (rec.payload.type === 'host_window_migration') {
-            const proof = rec.payload.migration.confirmation_proof;
-            store.consumeConfirmationNonce(proof, rec.created_at);
-            shardConfirmationProofs.push({ proof, consumedAt: rec.created_at });
-            store.applyHostWindowMigration(
-              manifest.project_id,
-              manifest.thread_id,
-              rec.payload.migration,
-              rec.commit_txn_id,
-            );
-          } else if (rec.payload.type === 'host_binding') {
-            store.db
-              .prepare(
-                `INSERT INTO host_bindings(host_session_id, project_id, thread_id, stream_id, bound_at)
-                 VALUES (?, ?, ?, ?, ?)
-                 ON CONFLICT(host_session_id) DO NOTHING`,
-              )
-              .run(
-                rec.payload.host_session_id,
-                manifest.project_id,
-                manifest.thread_id,
-                rec.payload.stream_id,
-                rec.created_at,
-              );
+          } else {
+            const def = this.registry.find('control', rec.payload.type);
+            for (const proof of def?.evidence?.(rec.payload) ?? []) {
+              store.consumeConfirmationNonce(proof, rec.created_at);
+              shardConfirmationProofs.push({ proof, consumedAt: rec.created_at });
+            }
+            def?.project?.(rec.payload, {
+              namespace_id: manifest.project_id,
+              space_id: manifest.thread_id,
+              txn_id: rec.commit_txn_id,
+              recorded_at: rec.created_at,
+              store: store.projections(manifest.thread_id, rec.commit_txn_id),
+            });
           }
         }
       }
@@ -1814,17 +1701,6 @@ export class LocalOfflineEngine {
       );
 
     store.db.prepare('DELETE FROM stream_leases WHERE txn_id = ?').run(manifest.txn_id);
-
-    if (hostBindings && hostBindings.length > 0) {
-      const bindStmt = store.db.prepare(
-        `INSERT INTO host_bindings(host_session_id, project_id, thread_id, stream_id, bound_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(host_session_id) DO NOTHING`,
-      );
-      for (const hb of hostBindings) {
-        bindStmt.run(hb.host_session_id, manifest.project_id, manifest.thread_id, hb.stream_id, nowIso);
-      }
-    }
   }
 
   private applyNotifyReceiptProj(store: StateStore, receipt: NotifyReceiptRecord): void {
@@ -2139,22 +2015,23 @@ export class LocalOfflineEngine {
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
     fs.renameSync(tmp, layout.lineageJsonPath);
 
-    const locators = store.listTranscriptLocators();
-    const indexData = {
-      schema_version: SCHEMA_VERSION,
-      generated_at: generatedAt,
-      current_machine: {
-        hostname: this.machine.hostname,
-        device_id: this.identity.device_id,
-        machine_fingerprint: this.machine.machine_fingerprint,
-        fingerprint_source: this.machine.fingerprint_source,
-      },
-      total_locators: locators.length,
-      locators,
+    const machine = {
+      hostname: this.machine.hostname,
+      device_id: this.identity.device_id,
+      machine_fingerprint: this.machine.machine_fingerprint,
+      fingerprint_source: this.machine.fingerprint_source,
     };
-    const idxTmp = path.join(layout.rootDir, `.transcript-index.${newId('tmp', 6)}.tmp`);
-    fs.writeFileSync(idxTmp, JSON.stringify(indexData, null, 2), 'utf8');
-    fs.renameSync(idxTmp, layout.transcriptIndexJsonPath);
+    for (const exporter of this.lineageIndexes) {
+      const target = path.join(layout.rootDir, exporter.file_name);
+      const body = {
+        schema_version: SCHEMA_VERSION,
+        generated_at: generatedAt,
+        ...(exporter.build(store.projections(layout.threadId), machine) as object),
+      };
+      const idxTmp = path.join(layout.rootDir, `.${exporter.file_name}.${newId('tmp', 6)}.tmp`);
+      fs.writeFileSync(idxTmp, JSON.stringify(body, null, 2), 'utf8');
+      fs.renameSync(idxTmp, target);
+    }
   }
 
   /**

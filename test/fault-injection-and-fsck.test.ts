@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { getHostWindow, listTranscriptLocators, lookupHostBinding, projectHostWindowMigration, projectTranscriptLocator } from '../src/apps/threadpass/projections.js';
+import { threadpassEngineOptions } from '../src/apps/threadpass/registry.js';
 import { canonicalSha256, deterministicEventId, newId, sha256Hex } from '../src/core/canonical.js';
 import type { ClockPort } from '../src/core/ports.js';
 import {
@@ -174,7 +176,7 @@ test('Stale paused process waking after recovery bumps fencing_epoch is blocked 
   const home = makeTempHome('stale-fence');
   const clock = new MockClock();
   try {
-    const engine = new LocalOfflineEngine({ homeDir: home, clock });
+    const engine = new LocalOfflineEngine(threadpassEngineOptions({ homeDir: home, clock }));
     const svc = new ThreadPassService({ homeDir: home, clock });
     const init = svc.initThread({ projectId: 'proj_f1', threadId: 'thr_f1' });
 
@@ -235,7 +237,7 @@ test('Lease handles boot_epoch reboot cleanup and suspend unknown arbitration vi
   const home = makeTempHome('lease-sleep');
   const clock = new MockClock();
   try {
-    const engine = new LocalOfflineEngine({ homeDir: home, clock });
+    const engine = new LocalOfflineEngine(threadpassEngineOptions({ homeDir: home, clock }));
     const svc = new ThreadPassService({ homeDir: home, clock });
     const init = svc.initThread({ projectId: 'proj_l1', threadId: 'thr_l1' });
     const store = engine.openStore('proj_l1', 'thr_l1');
@@ -555,7 +557,7 @@ test('runFsck detects offline divergent heads on same stream_id without silent w
 
     // Copy thread directory from Device A to Device B & pin Device A+B keys on Device A
     const layoutA = svcA.engine.getLayout('proj_div', 'thr_div');
-    const layoutB = new LocalOfflineEngine({ homeDir: homeB }).getLayout('proj_div', 'thr_div');
+    const layoutB = new LocalOfflineEngine(threadpassEngineOptions({ homeDir: homeB })).getLayout('proj_div', 'thr_div');
     fs.mkdirSync(path.dirname(layoutB.rootDir), { recursive: true });
     fs.cpSync(layoutA.rootDir, layoutB.rootDir, { recursive: true });
 
@@ -666,7 +668,7 @@ test('host_bindings survive fsck --rebuild and Profile Conformance ports work', 
     assert.equal(rebuilt.ok, true);
 
     const storeAfter = svc.engine.openExistingStore('proj_hb', 'thr_hb1');
-    assert.equal(storeAfter.lookupHostBinding('HS_REBUILD_42')?.stream_id, adopted.stream_id);
+    assert.equal(lookupHostBinding(storeAfter.projections(), 'HS_REBUILD_42')?.stream_id, adopted.stream_id);
     storeAfter.close();
 
     // Cross-thread adoption MUST still detect ForeignCanonicalDetectedError after rebuild!
@@ -701,7 +703,7 @@ test('reserveTransaction refuses to steal an unknown lease of a live owner and c
   const home = makeTempHome('lease-steal-guard');
   const clock = new MockClock();
   try {
-    const engine = new LocalOfflineEngine({ homeDir: home, clock });
+    const engine = new LocalOfflineEngine(threadpassEngineOptions({ homeDir: home, clock }));
     const svc = new ThreadPassService({ homeDir: home, clock });
     const init = svc.initThread({ projectId: 'proj_ls', threadId: 'thr_ls' });
     const store = engine.openExistingStore('proj_ls', 'thr_ls');
@@ -1108,7 +1110,7 @@ test('upsertTranscriptLocator preserves optional locator_json metadata on partia
     });
     const store = svc.engine.openExistingStore('proj_loc', 'thr_loc');
     try {
-      store.upsertTranscriptLocator('thr_loc', {
+      projectTranscriptLocator({ namespace_id: 'p', space_id: 'thr_loc', txn_id: 'txn', recorded_at: '', store: store.projections('thr_loc', 'txn') }, {
         locator_id: 'loc_1',
         stream_id: 'strm_cloud_1',
         anchor_id: 'anc_1',
@@ -1123,7 +1125,7 @@ test('upsertTranscriptLocator preserves optional locator_json metadata on partia
       });
 
       // Partial re-upsert omitting optional metadata (same cloud_provider + host_session_id so locator_key matches, remote_uri & note omitted)
-      store.upsertTranscriptLocator('thr_loc', {
+      projectTranscriptLocator({ namespace_id: 'p', space_id: 'thr_loc', txn_id: 'txn', recorded_at: '', store: store.projections('thr_loc', 'txn') }, {
         locator_id: 'loc_2',
         stream_id: 'strm_cloud_1',
         source_label: 'claude_cloud',
@@ -1135,7 +1137,7 @@ test('upsertTranscriptLocator preserves optional locator_json metadata on partia
       });
 
       // Out-of-order older record replay MUST NOT overwrite newer locator_id / source_label
-      store.upsertTranscriptLocator('thr_loc', {
+      projectTranscriptLocator({ namespace_id: 'p', space_id: 'thr_loc', txn_id: 'txn', recorded_at: '', store: store.projections('thr_loc', 'txn') }, {
         locator_id: 'loc_stale_0',
         stream_id: 'strm_cloud_1',
         source_label: 'claude_stale',
@@ -1148,7 +1150,7 @@ test('upsertTranscriptLocator preserves optional locator_json metadata on partia
 
       // Out-of-order older record with non-UTC offset (2026-01-02T01:00:00+08:00 == 2026-01-01T17:00:00Z < 2026-01-02T00:00:00.000Z)
       // must NOT win chronologically over the UTC midnight record
-      store.upsertTranscriptLocator('thr_loc', {
+      projectTranscriptLocator({ namespace_id: 'p', space_id: 'thr_loc', txn_id: 'txn', recorded_at: '', store: store.projections('thr_loc', 'txn') }, {
         locator_id: 'loc_tz_older',
         stream_id: 'strm_cloud_1',
         source_label: 'claude_tz_older',
@@ -1159,7 +1161,7 @@ test('upsertTranscriptLocator preserves optional locator_json metadata on partia
         locator_origin: 'operator_verified',
       });
 
-      const locators = store.listTranscriptLocators('thr_loc');
+      const locators = listTranscriptLocators(store.projections('thr_loc'));
       assert.equal(locators.length, 1);
       assert.equal(locators[0].locator_id, 'loc_2');
       assert.equal(locators[0].source_label, 'claude_cloud');
@@ -1171,7 +1173,7 @@ test('upsertTranscriptLocator preserves optional locator_json metadata on partia
       assert.equal(locators[0].recorded_at, '2026-01-02T00:00:00.000Z');
 
       // Newer model_reported placeholder must not downgrade operator_verified origin
-      store.upsertTranscriptLocator('thr_loc', {
+      projectTranscriptLocator({ namespace_id: 'p', space_id: 'thr_loc', txn_id: 'txn', recorded_at: '', store: store.projections('thr_loc', 'txn') }, {
         locator_id: 'loc_ph_verified',
         stream_id: 'strm_ph_1',
         source_label: 'ph_source',
@@ -1180,7 +1182,7 @@ test('upsertTranscriptLocator preserves optional locator_json metadata on partia
         recorded_at: '2026-01-01T00:00:00.000Z',
         locator_origin: 'operator_verified',
       });
-      store.upsertTranscriptLocator('thr_loc', {
+      projectTranscriptLocator({ namespace_id: 'p', space_id: 'thr_loc', txn_id: 'txn', recorded_at: '', store: store.projections('thr_loc', 'txn') }, {
         locator_id: 'loc_ph_model',
         stream_id: 'strm_ph_1',
         source_label: 'ph_source',
@@ -1188,13 +1190,13 @@ test('upsertTranscriptLocator preserves optional locator_json metadata on partia
         recorded_at: '2026-01-03T00:00:00.000Z',
         locator_origin: 'model_reported',
       });
-      const phLocs = store.listTranscriptLocators('thr_loc').filter((l) => l.stream_id === 'strm_ph_1');
+      const phLocs = listTranscriptLocators(store.projections('thr_loc')).filter((l) => l.stream_id === 'strm_ph_1');
       assert.equal(phLocs.length, 1);
       assert.equal(phLocs[0].locator_origin, 'operator_verified');
       assert.equal(phLocs[0].note, 'Verified placeholder');
 
       // listTranscriptLocators respects timezone-aware chronological DESC order (+08:00 vs Z)
-      store.upsertTranscriptLocator('thr_loc', {
+      projectTranscriptLocator({ namespace_id: 'p', space_id: 'thr_loc', txn_id: 'txn', recorded_at: '', store: store.projections('thr_loc', 'txn') }, {
         locator_id: 'loc_tz_early',
         stream_id: 'strm_tz_early',
         source_label: 'tz_early',
@@ -1202,7 +1204,7 @@ test('upsertTranscriptLocator preserves optional locator_json metadata on partia
         recorded_at: '2026-01-02T01:00:00+08:00', // == 2026-01-01T17:00:00Z
         locator_origin: 'operator_verified',
       });
-      store.upsertTranscriptLocator('thr_loc', {
+      projectTranscriptLocator({ namespace_id: 'p', space_id: 'thr_loc', txn_id: 'txn', recorded_at: '', store: store.projections('thr_loc', 'txn') }, {
         locator_id: 'loc_utc_later',
         stream_id: 'strm_utc_later',
         source_label: 'utc_later',
@@ -1210,7 +1212,7 @@ test('upsertTranscriptLocator preserves optional locator_json metadata on partia
         recorded_at: '2026-01-01T18:00:00.000Z', // strictly newer than +08:00 01:00
         locator_origin: 'operator_verified',
       });
-      const orderedIds = store.listTranscriptLocators('thr_loc').map((l) => l.stream_id);
+      const orderedIds = listTranscriptLocators(store.projections('thr_loc')).map((l) => l.stream_id);
       assert.ok(orderedIds.indexOf('strm_utc_later') < orderedIds.indexOf('strm_tz_early'));
     } finally {
       store.close();

@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { getHostWindow, listTranscriptLocators, lookupHostBinding, projectHostWindowMigration, projectTranscriptLocator } from '../src/apps/threadpass/projections.js';
+import { threadpassEngineOptions } from '../src/apps/threadpass/registry.js';
 import {
   CONTROL_PAYLOAD_POLICIES,
   JOURNAL_EVENT_POLICIES,
@@ -229,11 +231,11 @@ test('host window projection is independent of replay order', async () => {
     const results = [[toM, toA], [toA, toM]].map((order, i) => {
       const store = new StateStore(path.join(dir, `${i}.sqlite`));
       try {
-        for (const m of order) store.applyHostWindowMigration('p', 't', m, `txn${m.binding_epoch}`);
+        for (const m of order) projectHostWindowMigration({ namespace_id: 'p', space_id: 't', txn_id: `txn${m.binding_epoch}`, recorded_at: 't', store: store.projections('t', `txn${m.binding_epoch}`) }, m);
         return {
-          binding: store.lookupHostBinding('h')?.stream_id,
-          m: store.getHostWindow('m'),
-          a: store.getHostWindow('a'),
+          binding: lookupHostBinding(store.projections(), 'h')?.stream_id,
+          m: getHostWindow(store.projections(), 'm'),
+          a: getHostWindow(store.projections(), 'a'),
           epoch: store.currentResourceEpoch('host_binding:h'),
         };
       } finally {
@@ -242,7 +244,7 @@ test('host window projection is independent of replay order', async () => {
     });
     assert.deepEqual(results[0], results[1]);
     assert.equal(results[0].binding, 'a');
-    assert.deepEqual(results[0].m, { epoch: 2, host_session_id: '' });
+    assert.deepEqual(results[0].m, { epoch: 2, host_session_id: '', migrated_at: 't' });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
