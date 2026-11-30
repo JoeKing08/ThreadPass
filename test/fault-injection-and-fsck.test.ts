@@ -1287,6 +1287,44 @@ test('read and sync paths enforce required input dependency closure', () => {
   }
 });
 
+test('read and sync paths enforce record-required snapshot blob closure', () => {
+  const home = makeTempHome('read-sync-snapshot-closure');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_snap_closure', threadId: 'thr_snap_closure' });
+    const missingSha = 'e'.repeat(64);
+    const child = svc.engine.executeTransaction('proj_snap_closure', {
+      space_id: 'thr_snap_closure',
+      affected_lineages: [{
+        lineage_id: init.main_stream_id,
+        expected_parent_head: init.anchor_id,
+        anchor: {
+          anchor_id: 'anc_snapshot_closure_child', space_id: 'thr_snap_closure', lineage_id: init.main_stream_id,
+          parents: [init.anchor_id], workspace_manifest: captureWorkspaceManifest(), summary: 'missing adopted snapshot',
+          head_event_ids: [], created_at: new Date().toISOString(),
+        },
+        events: [],
+        controls: [{
+          schema_version: SCHEMA_VERSION, kind: 'control', control_id: 'ctrl_missing_snapshot', lineage_id: init.main_stream_id,
+          commit_txn_id: 'pending', created_at: new Date().toISOString(),
+          payload: { type: 'core:adopted_source_manifest', manifest: {
+            adopted_manifest_id: 'adm_missing_snapshot',
+            sources: [{ source_kind: 'foreign_canonical', source_namespace_id: 'foreign', source_space_id: 'foreign', source_lineage_id: 'foreign', source_anchor_id: 'foreign', ancestor_ids: [], snapshot_blob_ref: missingSha, manifest_sha256: missingSha, completeness: 'complete', trust_tier: 'untrusted_peer' }],
+          } },
+        }],
+      }],
+    });
+    const activeLines = svc.engine.readCommittedLineageLines('proj_snap_closure', 'thr_snap_closure', init.main_stream_id);
+    assert.equal(activeLines.some((line) => line.commit_txn_id === child.txn_id), false);
+    assert.equal(svc.engine.runFsck('proj_snap_closure', 'thr_snap_closure').txn_reports.find((r) => r.txn_id === child.txn_id)?.status, 'broken_dependency_closure');
+    const whitelist = svc.engine.collectSyncableWhitelist('proj_snap_closure', 'thr_snap_closure');
+    assert.ok(!whitelist.files.some((rel) => rel.includes(child.txn_id)));
+    assert.ok(whitelist.excludedInvalidTxns.includes(child.txn_id));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('read and sync paths enforce causal anchor closure before activating child artifacts', () => {
   const home = makeTempHome('read-sync-anchor-closure');
   try {

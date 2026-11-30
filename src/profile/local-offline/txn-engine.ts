@@ -288,6 +288,7 @@ function filterAnchorClosureVerifiedTxns<
     anchors: LineageAnchor[];
     journalEvents?: JournalEventRecord[];
     shardLinesByLineage?: Map<string, LineageShardLine[]>;
+    requiredBlobRefs?: string[];
   },
 >(txns: readonly T[]): T[] {
   const anchorToTxn = new Map<string, string>();
@@ -351,6 +352,9 @@ function filterAnchorClosureVerifiedTxns<
           );
         }),
       );
+      const missingRequiredBlob = (txn.requiredBlobRefs ?? []).some(
+        (sha) => !verifiedBlobSet.has(sha) && !localOnlyBlobSet.has(sha),
+      );
       const missingInputDependency = inputDependenciesOf(txn).some((dep) =>
         dep.items.some((item) => {
           if (!item.required_for_recovery) return false;
@@ -373,7 +377,8 @@ function filterAnchorClosureVerifiedTxns<
         missingParent ||
         hasDuplicateJournal ||
         missingJournalPredecessor ||
-        missingInputDependency
+        missingInputDependency ||
+        missingRequiredBlob
       ) {
         broken.add(txnId);
         changed = true;
@@ -3013,6 +3018,7 @@ export class LocalOfflineEngine {
     shardLinesByLineage: Map<string, LineageShardLine[]>;
     anchors: LineageAnchor[];
     journalEvents: JournalEventRecord[];
+    requiredBlobRefs: string[];
   } | null {
     if (!isSafeTxnComponent(txnId)) return null;
     const committedDir = layout.txnsCommittedDir;
@@ -3051,6 +3057,7 @@ export class LocalOfflineEngine {
     const shardLinesByLineage = new Map<string, LineageShardLine[]>();
     const anchors: LineageAnchor[] = [];
     const journalEvents: JournalEventRecord[] = [];
+    const requiredBlobRefs: string[] = [];
 
     for (const shard of manifest.shards) {
       if (!shard.lineage_id || !affectedLineageSet.has(shard.lineage_id)) return null;
@@ -3073,6 +3080,13 @@ export class LocalOfflineEngine {
           return null;
         }
         if (rec.lineage_id !== shard.lineage_id) return null;
+        if (rec.kind === 'event') {
+          const def = this.registry.find('event', rec.payload.type);
+          requiredBlobRefs.push(...(def?.requiredBlobRefs?.(rec.payload) ?? []));
+        } else if (rec.kind === 'control') {
+          const def = this.registry.find('control', rec.payload.type);
+          requiredBlobRefs.push(...(def?.requiredBlobRefs?.(rec.payload) ?? []));
+        }
         if (rec.kind === 'control' && rec.payload.type === 'core:anchor') {
           anchorCount += 1;
           const anchor = (rec.payload as Extract<CoreControlPayload, { type: 'core:anchor' }>).anchor;
@@ -3102,6 +3116,8 @@ export class LocalOfflineEngine {
           const journalEvent = JSON.parse(row) as JournalEventRecord;
           if (journalEvent.space_id !== spaceId) return null;
           journalEvents.push(journalEvent);
+          const def = this.registry.find('journal', journalEvent.event_type);
+          requiredBlobRefs.push(...(def?.requiredBlobRefs?.(journalEvent.data) ?? []));
         } catch {
           return null;
         }
@@ -3117,7 +3133,7 @@ export class LocalOfflineEngine {
       }
     }
 
-    return { cert, manifest, shardLinesByLineage, anchors, journalEvents };
+    return { cert, manifest, shardLinesByLineage, anchors, journalEvents, requiredBlobRefs };
   }
 
   /** Active-context reads additionally require an out-of-band trusted device key. */
@@ -3131,6 +3147,7 @@ export class LocalOfflineEngine {
     shardLinesByLineage: Map<string, LineageShardLine[]>;
     anchors: LineageAnchor[];
     journalEvents: JournalEventRecord[];
+    requiredBlobRefs: string[];
   } | null {
     const artifact = this.loadStructurallyValidCommittedTxn(layout, namespaceId, spaceId, txnId);
     if (!artifact) return null;
@@ -3147,6 +3164,7 @@ export class LocalOfflineEngine {
       shardLinesByLineage: artifact.shardLinesByLineage,
       anchors: artifact.anchors,
       journalEvents: artifact.journalEvents,
+      requiredBlobRefs: artifact.requiredBlobRefs,
     };
   }
 
