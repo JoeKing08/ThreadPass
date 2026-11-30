@@ -217,6 +217,12 @@ export function verifyCommitIntentProofSignature(
   if (!proof.signature_b64 || !proof.public_key_spki_b64) {
     return { valid: false, reason: 'Missing Ed25519 signature or public key' };
   }
+  if (proof.txn_id !== txnId || proof.namespace_id !== namespaceId || proof.space_id !== spaceId) {
+    return {
+      valid: false,
+      reason: `Commit intent proof scope mismatch for txn ${txnId}`,
+    };
+  }
 
   const keyEntry = trustedKeys.find(
     (k) =>

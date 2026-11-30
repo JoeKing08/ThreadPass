@@ -1028,6 +1028,61 @@ test('fsck quarantines a signed but lineage-invalid committed shard instead of r
     assert.equal(rebuilt.getLineage('strm_unleased'), null);
     assert.equal(rebuilt.getLineage(init.main_stream_id)!.head_anchor_id, head);
     rebuilt.close();
+
+    const readableLines = svc.engine.readCommittedLineageLines('proj_fc', 'thr_fc', init.main_stream_id);
+    assert.equal(
+      readableLines.some((line) => line.commit_txn_id === committed.txn_id),
+      false,
+      'active-context reads must exclude signed but lineage-invalid committed artifacts',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+
+
+test('renamed committed transaction artifacts fail scope validation instead of replaying', () => {
+  const home = makeTempHome('txn-scope-rename');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_scope', threadId: 'thr_scope' });
+    const layout = svc.engine.getLayout('proj_scope', 'thr_scope');
+    const originalTxn = fs
+      .readdirSync(layout.txnsCommittedDir)
+      .find((name) => name.endsWith('.manifest.json'))!
+      .slice(0, -'.manifest.json'.length);
+    for (const suffix of ['manifest.json', 'finalized.json']) {
+      fs.copyFileSync(
+        path.join(layout.txnsCommittedDir, `${originalTxn}.${suffix}`),
+        path.join(layout.txnsCommittedDir, `txn_renamed_copy.${suffix}`),
+      );
+    }
+
+    const report = svc.engine.runFsck('proj_scope', 'thr_scope');
+    const copied = report.txn_reports.find((r) => r.txn_id === 'txn_renamed_copy')!;
+    assert.equal(copied.status, 'incomplete_unverified_txn');
+    assert.match(copied.reason ?? '', /scope does not match/);
+
+    const lines = svc.engine.readCommittedLineageLines('proj_scope', 'thr_scope', init.main_stream_id);
+    assert.ok(lines.some((line) => line.commit_txn_id === originalTxn));
+    assert.equal(lines.some((line) => line.commit_txn_id === 'txn_renamed_copy'), false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('readCommittedLineageLines skips malformed proof files instead of throwing', () => {
+  const home = makeTempHome('read-malformed-proof');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_rm', threadId: 'thr_rm' });
+    const layout = svc.engine.getLayout('proj_rm', 'thr_rm');
+    fs.writeFileSync(path.join(layout.txnsCommittedDir, 'txn_badjson.manifest.json'), '{not json');
+    fs.writeFileSync(path.join(layout.txnsCommittedDir, 'txn_badjson.finalized.json'), '{not json');
+    const lines = svc.engine.readCommittedLineageLines('proj_rm', 'thr_rm', init.main_stream_id);
+    assert.ok(lines.length > 0);
+    assert.equal(lines.some((line) => line.commit_txn_id === 'txn_badjson'), false);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

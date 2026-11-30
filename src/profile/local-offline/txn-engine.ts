@@ -2288,6 +2288,18 @@ export class LocalOfflineEngine {
         continue;
       }
 
+      if (
+        cert.txn_id !== txnId ||
+        manifest.txn_id !== txnId ||
+        manifest.namespace_id !== namespaceId ||
+        manifest.space_id !== spaceId
+      ) {
+        report.status = 'incomplete_unverified_txn';
+        report.reason = 'Transaction artifact scope does not match filename/namespace/space';
+        txnData.set(txnId, { ...entry, cert, manifest });
+        continue;
+      }
+
       report.affected_lineages = [...manifest.affected_lineages];
 
       // Step 1: Verify commit_intent_proof signature against trusted_device_keys
@@ -2756,6 +2768,133 @@ export class LocalOfflineEngine {
     };
   }
 
+  private parseJsonFileForRead<T>(filePath: string): T | null {
+    try {
+      return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Fail-closed committed-artifact admission for active-context reads.
+   * `.finalized.json` existence is only a commit marker, not proof that a synced or
+   * locally tampered artifact satisfies the transaction contract.
+   */
+  private loadVerifiedCommittedTxnForRead(
+    layout: SpaceDirLayout,
+    namespaceId: string,
+    spaceId: string,
+    txnId: string,
+  ): {
+    manifest: TransactionManifest;
+    shardLinesByLineage: Map<string, LineageShardLine[]>;
+    anchors: LineageAnchor[];
+  } | null {
+    const committedDir = layout.txnsCommittedDir;
+    const certPath = path.join(committedDir, `${txnId}.finalized.json`);
+    const manifestPath = path.join(committedDir, `${txnId}.manifest.json`);
+    if (!fs.existsSync(certPath) || !fs.existsSync(manifestPath)) return null;
+    const cert = this.parseJsonFileForRead<TransactionFinalizationCertificate>(certPath);
+    const manifest = this.parseJsonFileForRead<TransactionManifest>(manifestPath);
+    if (!cert || !manifest) return null;
+    if (
+      cert.txn_id !== txnId ||
+      manifest.txn_id !== txnId ||
+      manifest.namespace_id !== namespaceId ||
+      manifest.space_id !== spaceId
+    ) {
+      return null;
+    }
+
+    const sigCheck = verifyCommitIntentProofSignature(
+      cert.commit_intent_proof,
+      loadTrustedDeviceKeys(this.homeDir).keys,
+      txnId,
+      namespaceId,
+      spaceId,
+    );
+    if (!sigCheck.valid) return null;
+
+    const { manifest_hash: manifestHash, ...unsignedManifest } = manifest;
+    if (
+      manifestDigestPayload(unsignedManifest) !== manifestHash ||
+      cert.manifest_hash !== manifestHash ||
+      cert.commit_intent_proof.manifest_hash !== manifestHash
+    ) {
+      return null;
+    }
+
+    const affectedLineageSet = new Set(manifest.affected_lineages);
+    if (affectedLineageSet.size !== manifest.affected_lineages.length) return null;
+    const seenShardLineages = new Set<string>();
+    const shardLinesByLineage = new Map<string, LineageShardLine[]>();
+    const anchors: LineageAnchor[] = [];
+
+    for (const shard of manifest.shards) {
+      if (!shard.lineage_id || !affectedLineageSet.has(shard.lineage_id)) return null;
+      if (seenShardLineages.has(shard.lineage_id)) return null;
+      seenShardLineages.add(shard.lineage_id);
+      if (!Object.hasOwn(manifest.expected_parent_heads, shard.lineage_id)) return null;
+      const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
+      if (!fs.existsSync(shardPath)) return null;
+      const bytes = fs.readFileSync(shardPath);
+      if (sha256Hex(bytes) !== shard.sha256) return null;
+      const rows: LineageShardLine[] = [];
+      let anchorCount = 0;
+      for (const row of bytes.toString('utf8').split(/\r?\n/)) {
+        if (!row.trim()) continue;
+        let rec: LineageShardLine;
+        try {
+          rec = JSON.parse(row) as LineageShardLine;
+        } catch {
+          return null;
+        }
+        if (rec.lineage_id !== shard.lineage_id) return null;
+        if (rec.kind === 'control' && rec.payload.type === 'core:anchor') {
+          anchorCount += 1;
+          const anchor = (rec.payload as Extract<CoreControlPayload, { type: 'core:anchor' }>).anchor;
+          if (anchor.space_id !== spaceId || anchor.lineage_id !== shard.lineage_id) return null;
+          const expectedParent = manifest.expected_parent_heads[shard.lineage_id];
+          if (expectedParent !== null && !anchor.parents.includes(expectedParent)) return null;
+          anchors.push(anchor);
+        }
+        rows.push(rec);
+      }
+      if (anchorCount !== 1) return null;
+      shardLinesByLineage.set(shard.lineage_id, rows);
+    }
+    for (const lineage of affectedLineageSet) {
+      if (!seenShardLineages.has(lineage)) return null;
+    }
+
+    if (manifest.journal_shard) {
+      const journalPath = path.join(layout.rootDir, ...manifest.journal_shard.relative_path.split('/'));
+      if (!fs.existsSync(journalPath)) return null;
+      const bytes = fs.readFileSync(journalPath);
+      if (sha256Hex(bytes) !== manifest.journal_shard.sha256) return null;
+      for (const row of bytes.toString('utf8').split(/\r?\n/)) {
+        if (!row.trim()) continue;
+        try {
+          const journalEvent = JSON.parse(row) as JournalEventRecord;
+          if (journalEvent.space_id !== spaceId) return null;
+        } catch {
+          return null;
+        }
+      }
+    }
+
+    for (const blob of manifest.blobs) {
+      if (blob.manifest.sync_policy !== 'approved') continue;
+      const blobPath = path.join(layout.rootDir, ...blob.relative_path.split('/'));
+      if (!fs.existsSync(blobPath) || sha256Hex(fs.readFileSync(blobPath)) !== blob.manifest.sha256) {
+        return null;
+      }
+    }
+
+    return { manifest, shardLinesByLineage, anchors };
+  }
+
   /**
    * Reads all committed immutable shard lines for a stream (or across lineages)
    * filtered by verified `.finalized.json` transactions.
@@ -2778,33 +2917,12 @@ export class LocalOfflineEngine {
     for (const f of entries) {
       if (!f.endsWith('.manifest.json')) continue;
       const txnId = f.slice(0, -'.manifest.json'.length);
-      if (!fs.existsSync(path.join(layout.txnsCommittedDir, `${txnId}.finalized.json`))) {
-        continue; // Never expose uncommitted/unfinalized shards as active context
-      }
-      const manifest = JSON.parse(
-        fs.readFileSync(path.join(layout.txnsCommittedDir, f), 'utf8'),
-      ) as TransactionManifest;
-      const shardLinesByLineage = new Map<string, LineageShardLine[]>();
-      const anchors: LineageAnchor[] = [];
-      for (const s of manifest.shards) {
-        if (lineageId && s.lineage_id !== lineageId) continue;
-        const sp = path.join(layout.rootDir, ...s.relative_path.split('/'));
-        if (!fs.existsSync(sp)) continue;
-        const shardLines: LineageShardLine[] = [];
-        for (const row of fs.readFileSync(sp, 'utf8').split(/\r?\n/)) {
-          if (!row.trim()) continue;
-          const parsed = JSON.parse(row) as LineageShardLine;
-          shardLines.push(parsed);
-          if (parsed.kind === 'control' && parsed.payload.type === 'core:anchor') {
-            const anc = (parsed.payload as Extract<CoreControlPayload, { type: 'core:anchor' }>).anchor;
-            anchors.push(anc);
-            anchorToTxn.set(anc.anchor_id, manifest.txn_id);
-          }
-        }
-        shardLinesByLineage.set(s.lineage_id ?? '', shardLines);
-      }
-      if (shardLinesByLineage.size > 0) {
-        parsedTxns.push({ manifest, shardLinesByLineage, anchors });
+      const verified = this.loadVerifiedCommittedTxnForRead(layout, namespaceId, spaceId, txnId);
+      if (!verified) continue;
+      if (lineageId && ![...verified.shardLinesByLineage.keys()].includes(lineageId)) continue;
+      parsedTxns.push(verified);
+      for (const anchor of verified.anchors) {
+        anchorToTxn.set(anchor.anchor_id, verified.manifest.txn_id);
       }
     }
 
