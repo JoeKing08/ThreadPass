@@ -54,6 +54,7 @@ import {
   pinTrustedDeviceKey,
   resolveMachineFingerprint,
   signCommitIntentProof,
+  verifyCommitIntentProofCryptographicBinding,
   verifyCommitIntentProofSignature,
   type LocalDeviceIdentity,
   type LocalMachineIdentity,
@@ -222,6 +223,54 @@ function assertStagedTransactionContracts(spec: TransactionSpec): void {
         `Journal event ${je.journal_event_id} space_id ${JSON.stringify(je.space_id)} does not match transaction space ${JSON.stringify(spec.space_id)}`,
       );
     }
+  }
+}
+
+function isSafeTxnComponent(value: string): boolean {
+  try {
+    assertSafeIdentifier('txn_component', value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function paddedShardSeq(seq: number | undefined): string | null {
+  if (!Number.isInteger(seq) || seq === undefined || seq <= 0) return null;
+  return String(seq).padStart(6, '0');
+}
+
+function canonicalLineageShardPath(shard: ShardEntry, txnId: string): string | null {
+  if (!shard.lineage_id || !isSafeTxnComponent(shard.lineage_id)) return null;
+  const seq = paddedShardSeq(shard.seq);
+  if (!seq) return null;
+  return path.posix.join('history', 'committed', shard.lineage_id, `${seq}_${txnId}.jsonl`);
+}
+
+function canonicalJournalShardPath(shard: ShardEntry, txnId: string): string | null {
+  const seq = paddedShardSeq(shard.seq);
+  if (!seq) return null;
+  return path.posix.join('coordination', 'journal', 'committed', `${seq}_${txnId}.jsonl`);
+}
+
+function canonicalBlobObjectPath(blob: { relative_path: string; manifest: BlobManifestEntry }): string | null {
+  const sha = blob.manifest.sha256;
+  if (!/^[0-9a-f]{64}$/.test(sha)) return null;
+  return path.posix.join('blobs', 'objects', sha.slice(0, 2), sha);
+}
+
+/** Resolves a canonical artifact path without following final symlinks or symlinked parents outside the thread root. */
+function existingRegularFileInsideRoot(rootDir: string, relativePath: string): string | null {
+  const absolute = path.join(rootDir, ...relativePath.split('/'));
+  try {
+    if (!fs.lstatSync(absolute).isFile()) return null;
+    const realRoot = fs.realpathSync(rootDir);
+    const realTarget = fs.realpathSync(absolute);
+    const relCheck = path.relative(realRoot, realTarget);
+    if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) return null;
+    return absolute;
+  } catch {
+    return null;
   }
 }
 
@@ -719,15 +768,11 @@ export class LocalOfflineEngine {
           const txnId = f.slice(0, -'.manifest.json'.length);
           const certPath = path.join(layout.txnsCommittedDir, `${txnId}.finalized.json`);
           if (!fs.existsSync(certPath)) continue;
-          const manifest = JSON.parse(
-            fs.readFileSync(path.join(layout.txnsCommittedDir, f), 'utf8'),
-          ) as TransactionManifest;
-          const cert = JSON.parse(
-            fs.readFileSync(certPath, 'utf8'),
-          ) as TransactionFinalizationCertificate;
-          manifests.push(manifest);
-          certificates.push(cert);
-          for (const b of manifest.blobs) {
+          const artifact = this.loadStructurallyValidCommittedTxn(layout, namespaceId, spaceId, txnId);
+          if (!artifact) continue;
+          manifests.push(artifact.manifest);
+          certificates.push(artifact.cert);
+          for (const b of artifact.manifest.blobs) {
             if (b.manifest.sync_policy === 'approved') {
               approvedBlobHashes.add(b.manifest.sha256);
             } else {
@@ -2360,9 +2405,13 @@ export class LocalOfflineEngine {
           incompleteReason = `Manifest missing expected parent head for shard lineage ${s.lineage_id}`;
           break;
         }
-        const sp = path.join(layout.rootDir, ...s.relative_path.split('/'));
-        if (!fs.existsSync(sp)) {
-          incompleteReason = `Missing shard ${s.relative_path}`;
+        if (s.relative_path !== canonicalLineageShardPath(s, txnId)) {
+          incompleteReason = `Shard ${s.relative_path} is not the canonical immutable shard path for txn ${txnId}`;
+          break;
+        }
+        const sp = existingRegularFileInsideRoot(layout.rootDir, s.relative_path);
+        if (!sp) {
+          incompleteReason = `Missing or non-regular shard ${s.relative_path}`;
           break;
         }
         const bytes = fs.readFileSync(sp);
@@ -2423,24 +2472,28 @@ export class LocalOfflineEngine {
       }
 
       if (!incompleteReason && manifest.journal_shard) {
-        const jp = path.join(layout.rootDir, ...manifest.journal_shard.relative_path.split('/'));
-        if (!fs.existsSync(jp)) {
-          incompleteReason = `Missing journal shard ${manifest.journal_shard.relative_path}`;
+        if (manifest.journal_shard.relative_path !== canonicalJournalShardPath(manifest.journal_shard, txnId)) {
+          incompleteReason = `Journal shard ${manifest.journal_shard.relative_path} is not the canonical immutable path for txn ${txnId}`;
         } else {
-          const jBytes = fs.readFileSync(jp);
-          if (sha256Hex(jBytes) !== manifest.journal_shard.sha256) {
-            incompleteReason = `SHA-256 mismatch on journal shard`;
+          const jp = existingRegularFileInsideRoot(layout.rootDir, manifest.journal_shard.relative_path);
+          if (!jp) {
+            incompleteReason = `Missing or non-regular journal shard ${manifest.journal_shard.relative_path}`;
           } else {
-            for (const l of jBytes.toString('utf8').split(/\r?\n/)) {
-              if (!l.trim()) continue;
-              const journalEvent = JSON.parse(l) as JournalEventRecord;
-              if (journalEvent.space_id !== spaceId) {
-                incompleteReason = `Journal event ${journalEvent.journal_event_id} belongs to foreign space ${journalEvent.space_id}`;
-                break;
+            const jBytes = fs.readFileSync(jp);
+            if (sha256Hex(jBytes) !== manifest.journal_shard.sha256) {
+              incompleteReason = `SHA-256 mismatch on journal shard`;
+            } else {
+              for (const l of jBytes.toString('utf8').split(/\r?\n/)) {
+                if (!l.trim()) continue;
+                const journalEvent = JSON.parse(l) as JournalEventRecord;
+                if (journalEvent.space_id !== spaceId) {
+                  incompleteReason = `Journal event ${journalEvent.journal_event_id} belongs to foreign space ${journalEvent.space_id}`;
+                  break;
+                }
+                entry.journalEvents.push(journalEvent);
+                const def = this.registry.find('journal', journalEvent.event_type);
+                entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(journalEvent.data) ?? []));
               }
-              entry.journalEvents.push(journalEvent);
-              const def = this.registry.find('journal', journalEvent.event_type);
-              entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(journalEvent.data) ?? []));
             }
           }
         }
@@ -2448,15 +2501,19 @@ export class LocalOfflineEngine {
 
       if (!incompleteReason) {
         for (const b of manifest.blobs) {
-          const bp = path.join(layout.rootDir, ...b.relative_path.split('/'));
-          if (!fs.existsSync(bp)) {
+          if (b.relative_path !== canonicalBlobObjectPath(b)) {
+            incompleteReason = `Blob ${b.manifest.sha256} does not use the canonical content-addressed object path`;
+            break;
+          }
+          const bp = existingRegularFileInsideRoot(layout.rootDir, b.relative_path);
+          if (!bp) {
             if (
               b.manifest.sync_policy === 'local_only' ||
               b.manifest.sync_policy === 'unscannable_binary'
             ) {
               report.missing_local_only_blobs.push(b.manifest.sha256);
             } else {
-              incompleteReason = `Missing approved blob ${b.manifest.sha256}`;
+              incompleteReason = `Missing or non-regular approved blob ${b.manifest.sha256}`;
               break;
             }
           } else if (sha256Hex(fs.readFileSync(bp)) !== b.manifest.sha256) {
@@ -2777,20 +2834,24 @@ export class LocalOfflineEngine {
   }
 
   /**
-   * Fail-closed committed-artifact admission for active-context reads.
-   * `.finalized.json` existence is only a commit marker, not proof that a synced or
-   * locally tampered artifact satisfies the transaction contract.
+   * Fail-closed committed-artifact structural admission: parses proof files safely,
+   * verifies scope, manifest/cert hash binding, proof cryptographic binding, canonical
+   * object paths, object hashes, shard lineage/anchor contracts, and journal space.
+   * This deliberately does not decide trusted-device activation; sync and read callers
+   * layer their own trust policy on top.
    */
-  private loadVerifiedCommittedTxnForRead(
+  private loadStructurallyValidCommittedTxn(
     layout: SpaceDirLayout,
     namespaceId: string,
     spaceId: string,
     txnId: string,
   ): {
+    cert: TransactionFinalizationCertificate;
     manifest: TransactionManifest;
     shardLinesByLineage: Map<string, LineageShardLine[]>;
     anchors: LineageAnchor[];
   } | null {
+    if (!isSafeTxnComponent(txnId)) return null;
     const committedDir = layout.txnsCommittedDir;
     const certPath = path.join(committedDir, `${txnId}.finalized.json`);
     const manifestPath = path.join(committedDir, `${txnId}.manifest.json`);
@@ -2802,19 +2863,15 @@ export class LocalOfflineEngine {
       cert.txn_id !== txnId ||
       manifest.txn_id !== txnId ||
       manifest.namespace_id !== namespaceId ||
-      manifest.space_id !== spaceId
+      manifest.space_id !== spaceId ||
+      cert.commit_intent_proof.txn_id !== txnId ||
+      cert.commit_intent_proof.namespace_id !== namespaceId ||
+      cert.commit_intent_proof.space_id !== spaceId
     ) {
       return null;
     }
 
-    const sigCheck = verifyCommitIntentProofSignature(
-      cert.commit_intent_proof,
-      loadTrustedDeviceKeys(this.homeDir).keys,
-      txnId,
-      namespaceId,
-      spaceId,
-    );
-    if (!sigCheck.valid) return null;
+    if (!verifyCommitIntentProofCryptographicBinding(cert.commit_intent_proof)) return null;
 
     const { manifest_hash: manifestHash, ...unsignedManifest } = manifest;
     if (
@@ -2836,8 +2893,9 @@ export class LocalOfflineEngine {
       if (seenShardLineages.has(shard.lineage_id)) return null;
       seenShardLineages.add(shard.lineage_id);
       if (!Object.hasOwn(manifest.expected_parent_heads, shard.lineage_id)) return null;
-      const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
-      if (!fs.existsSync(shardPath)) return null;
+      if (shard.relative_path !== canonicalLineageShardPath(shard, txnId)) return null;
+      const shardPath = existingRegularFileInsideRoot(layout.rootDir, shard.relative_path);
+      if (!shardPath) return null;
       const bytes = fs.readFileSync(shardPath);
       if (sha256Hex(bytes) !== shard.sha256) return null;
       const rows: LineageShardLine[] = [];
@@ -2869,8 +2927,9 @@ export class LocalOfflineEngine {
     }
 
     if (manifest.journal_shard) {
-      const journalPath = path.join(layout.rootDir, ...manifest.journal_shard.relative_path.split('/'));
-      if (!fs.existsSync(journalPath)) return null;
+      if (manifest.journal_shard.relative_path !== canonicalJournalShardPath(manifest.journal_shard, txnId)) return null;
+      const journalPath = existingRegularFileInsideRoot(layout.rootDir, manifest.journal_shard.relative_path);
+      if (!journalPath) return null;
       const bytes = fs.readFileSync(journalPath);
       if (sha256Hex(bytes) !== manifest.journal_shard.sha256) return null;
       for (const row of bytes.toString('utf8').split(/\r?\n/)) {
@@ -2885,14 +2944,43 @@ export class LocalOfflineEngine {
     }
 
     for (const blob of manifest.blobs) {
+      if (blob.relative_path !== canonicalBlobObjectPath(blob)) return null;
       if (blob.manifest.sync_policy !== 'approved') continue;
-      const blobPath = path.join(layout.rootDir, ...blob.relative_path.split('/'));
-      if (!fs.existsSync(blobPath) || sha256Hex(fs.readFileSync(blobPath)) !== blob.manifest.sha256) {
+      const blobPath = existingRegularFileInsideRoot(layout.rootDir, blob.relative_path);
+      if (!blobPath || sha256Hex(fs.readFileSync(blobPath)) !== blob.manifest.sha256) {
         return null;
       }
     }
 
-    return { manifest, shardLinesByLineage, anchors };
+    return { cert, manifest, shardLinesByLineage, anchors };
+  }
+
+  /** Active-context reads additionally require an out-of-band trusted device key. */
+  private loadVerifiedCommittedTxnForRead(
+    layout: SpaceDirLayout,
+    namespaceId: string,
+    spaceId: string,
+    txnId: string,
+  ): {
+    manifest: TransactionManifest;
+    shardLinesByLineage: Map<string, LineageShardLine[]>;
+    anchors: LineageAnchor[];
+  } | null {
+    const artifact = this.loadStructurallyValidCommittedTxn(layout, namespaceId, spaceId, txnId);
+    if (!artifact) return null;
+    const sigCheck = verifyCommitIntentProofSignature(
+      artifact.cert.commit_intent_proof,
+      loadTrustedDeviceKeys(this.homeDir).keys,
+      txnId,
+      namespaceId,
+      spaceId,
+    );
+    if (!sigCheck.valid) return null;
+    return {
+      manifest: artifact.manifest,
+      shardLinesByLineage: artifact.shardLinesByLineage,
+      anchors: artifact.anchors,
+    };
   }
 
   /**
@@ -2982,20 +3070,24 @@ export class LocalOfflineEngine {
   }
 
   /**
-   * Collects only finalized, sync_policy='approved' objects into an offline sync descriptor.
+   * Collects structurally valid, cryptographically self-consistent committed objects
+   * into an offline sync descriptor. Trust activation remains the receiver's fsck
+   * decision because trusted_device_keys are out-of-band and host-local.
    */
   collectSyncableWhitelist(namespaceId: string, spaceId: string): {
     files: string[];
     excludedLocalOnlyBlobs: string[];
     excludedUnfinalizedTxns: string[];
+    excludedInvalidTxns: string[];
   } {
     const layout = this.getLayout(namespaceId, spaceId);
     const files: string[] = [];
     const excludedLocalOnlyBlobs: string[] = [];
     const excludedUnfinalizedTxns: string[] = [];
+    const excludedInvalidTxns: string[] = [];
 
     if (!fs.existsSync(layout.txnsCommittedDir)) {
-      return { files, excludedLocalOnlyBlobs, excludedUnfinalizedTxns };
+      return { files, excludedLocalOnlyBlobs, excludedUnfinalizedTxns, excludedInvalidTxns };
     }
     for (const f of fs.readdirSync(layout.txnsCommittedDir).sort()) {
       if (!f.endsWith('.manifest.json')) continue;
@@ -3005,14 +3097,16 @@ export class LocalOfflineEngine {
         excludedUnfinalizedTxns.push(txnId);
         continue;
       }
-      const manifest = JSON.parse(
-        fs.readFileSync(path.join(layout.txnsCommittedDir, f), 'utf8'),
-      ) as TransactionManifest;
+      const artifact = this.loadStructurallyValidCommittedTxn(layout, namespaceId, spaceId, txnId);
+      if (!artifact) {
+        excludedInvalidTxns.push(txnId);
+        continue;
+      }
       files.push(path.posix.join('transactions', 'committed', `${txnId}.manifest.json`));
       files.push(path.posix.join('transactions', 'committed', `${txnId}.finalized.json`));
-      for (const s of manifest.shards) files.push(s.relative_path);
-      if (manifest.journal_shard) files.push(manifest.journal_shard.relative_path);
-      for (const b of manifest.blobs) {
+      for (const s of artifact.manifest.shards) files.push(s.relative_path);
+      if (artifact.manifest.journal_shard) files.push(artifact.manifest.journal_shard.relative_path);
+      for (const b of artifact.manifest.blobs) {
         if (b.manifest.sync_policy === 'approved') {
           files.push(b.relative_path);
         } else {
@@ -3024,6 +3118,7 @@ export class LocalOfflineEngine {
       files: [...new Set(files)],
       excludedLocalOnlyBlobs: [...new Set(excludedLocalOnlyBlobs)],
       excludedUnfinalizedTxns,
+      excludedInvalidTxns: [...new Set(excludedInvalidTxns)],
     };
   }
 

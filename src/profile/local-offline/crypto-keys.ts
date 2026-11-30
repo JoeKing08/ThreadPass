@@ -197,6 +197,33 @@ export function signCommitIntentProof(
   };
 }
 
+/**
+ * Verifies only the cryptographic binding between a proof and its embedded public key.
+ * This is integrity validation, not a trust decision; callers must separately check
+ * trusted_device_keys when activating committed state.
+ */
+export function verifyCommitIntentProofCryptographicBinding(proof: CommitIntentProof): boolean {
+  if (proof.mode !== 'ed25519_signed' || !proof.signature_b64 || !proof.public_key_spki_b64) {
+    return false;
+  }
+  const { signature_b64, ...unsigned } = proof;
+  try {
+    const pubKey = createPublicKey({
+      key: Buffer.from(proof.public_key_spki_b64, 'base64'),
+      format: 'der',
+      type: 'spki',
+    });
+    return cryptoVerify(
+      null,
+      commitIntentSigningPayload(unsigned),
+      pubKey,
+      Buffer.from(signature_b64, 'base64'),
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function verifyCommitIntentProofSignature(
   proof: CommitIntentProof,
   trustedKeys: readonly TrustedDeviceKey[],
@@ -243,24 +270,7 @@ export function verifyCommitIntentProofSignature(
     };
   }
 
-  const { signature_b64, ...unsigned } = proof;
-  let sigValid = false;
-  try {
-    const pubKey = createPublicKey({
-      key: Buffer.from(keyEntry.public_key_spki_b64, 'base64'),
-      format: 'der',
-      type: 'spki',
-    });
-    sigValid = cryptoVerify(
-      null,
-      commitIntentSigningPayload(unsigned),
-      pubKey,
-      Buffer.from(signature_b64, 'base64'),
-    );
-  } catch {
-    sigValid = false;
-  }
-
+  const sigValid = verifyCommitIntentProofCryptographicBinding(proof);
   if (!sigValid) {
     return {
       valid: false,

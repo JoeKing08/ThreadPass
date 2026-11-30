@@ -1042,6 +1042,86 @@ test('fsck quarantines a signed but lineage-invalid committed shard instead of r
 
 
 
+test('sync whitelist rejects canonical-path escape and malformed artifacts without throwing', () => {
+  const home = makeTempHome('sync-whitelist-admission');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_sw', threadId: 'thr_sw' });
+    const store = svc.engine.openStore('proj_sw', 'thr_sw');
+    const head = store.getLineage(init.main_stream_id)!.head_anchor_id!;
+    store.close();
+
+    const committed = svc.engine.executeTransaction('proj_sw', {
+      space_id: 'thr_sw',
+      affected_lineages: [
+        {
+          lineage_id: init.main_stream_id,
+          expected_parent_head: head,
+          anchor: {
+            anchor_id: 'anc_sync_path_base',
+            space_id: 'thr_sw',
+            lineage_id: init.main_stream_id,
+            parents: [head],
+            workspace_manifest: captureWorkspaceManifest(),
+            summary: 'valid before sync path mutation',
+            head_event_ids: [],
+            created_at: new Date().toISOString(),
+          },
+          events: [],
+        },
+      ],
+    });
+
+    const layout = svc.engine.getLayout('proj_sw', 'thr_sw');
+    const manifestPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.manifest.json`);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest;
+    manifest.shards[0].relative_path = '../../../../device-identity/device-key.json';
+    const { manifest_hash: _oldHash, ...unsignedManifest } = manifest;
+    const mutatedManifestHash = manifestDigestPayload(unsignedManifest);
+    manifest.manifest_hash = mutatedManifestHash;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
+
+    const certPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.finalized.json`);
+    const cert = JSON.parse(fs.readFileSync(certPath, 'utf8')) as TransactionFinalizationCertificate;
+    cert.manifest_hash = mutatedManifestHash;
+    cert.commit_intent_proof = signCommitIntentProof(svc.engine.identity, {
+      txn_id: committed.txn_id,
+      namespace_id: 'proj_sw',
+      space_id: 'thr_sw',
+      manifest_hash: mutatedManifestHash,
+      expected_parent_heads: manifest.expected_parent_heads,
+      expected_journal_head: manifest.expected_journal_head,
+      fencing_epoch: cert.commit_intent_proof.fencing_epoch,
+      issued_at: cert.commit_intent_proof.issued_at,
+    });
+    cert.publication_closure_proof = {
+      ...cert.publication_closure_proof,
+      manifest_hash: mutatedManifestHash,
+    };
+    fs.writeFileSync(certPath, JSON.stringify(cert), 'utf8');
+
+    fs.writeFileSync(path.join(layout.txnsCommittedDir, 'txn_malformed.manifest.json'), '{bad json', 'utf8');
+    fs.writeFileSync(path.join(layout.txnsCommittedDir, 'txn_malformed.finalized.json'), '{}', 'utf8');
+
+    const whitelist = svc.engine.collectSyncableWhitelist('proj_sw', 'thr_sw');
+    assert.ok(whitelist.excludedInvalidTxns.includes(committed.txn_id));
+    assert.ok(whitelist.excludedInvalidTxns.includes('txn_malformed'));
+    assert.ok(!whitelist.files.some((rel) => rel.includes('..') || rel.includes('device-key.json')));
+    assert.ok(whitelist.files.includes(path.posix.join('transactions', 'committed', `${init.txn_id}.manifest.json`)));
+
+    const fsck = svc.engine.runFsck('proj_sw', 'thr_sw');
+    const invalidReport = fsck.txn_reports.find((r) => r.txn_id === committed.txn_id)!;
+    assert.equal(invalidReport.status, 'incomplete_unverified_txn');
+    assert.match(invalidReport.reason ?? '', /not the canonical immutable shard path/);
+
+    const descriptor = svc.engine.createCorePorts('proj_sw', 'thr_sw').collectSyncableWhitelist('thr_sw');
+    assert.ok(!descriptor.manifests.some((m) => m.txn_id === committed.txn_id));
+    assert.ok(descriptor.manifests.some((m) => m.txn_id === init.txn_id));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('renamed committed transaction artifacts fail scope validation instead of replaying', () => {
   const home = makeTempHome('txn-scope-rename');
   try {
