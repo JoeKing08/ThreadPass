@@ -52,7 +52,7 @@
 ## 4. 设备身份、受信任密钥与机器指纹
 
 - **设备身份（`loadOrCreateDeviceIdentity`）**：首次启动在 `<homeDir>/device-identity/device-key.json` 生成 Ed25519 密钥对与 `dev_<16hex>` 设备 ID，用于签发 `CommitIntentProof` 与一次性人工确认凭证。
-- **带外公钥钉扎（`trusted-device-keys.json`）**：跨设备同步场景下，通过 `pinTrustedDeviceKey` / `updateTrustedDeviceKeyStatus` 管理设备公钥状态（`active` / `retired` / `revoked`）及历史审计白名单 `pinned_txn_ids`。
+- **带外公钥钉扎（`trusted-device-keys.json`）**：跨设备同步场景下，通过 `pinTrustedDeviceKey` / `updateTrustedDeviceKeyStatus` 管理设备公钥状态（`active` / `retired` / `revoked`）及历史审计白名单 `pinned_txn_ids`；重复钉入不得替换既有设备身份的公钥材料，生命周期只允许 `active -> retired -> revoked` 前向迁移。
 - **OS 安装级机器指纹（`resolveMachineFingerprint`）**：基于操作系统安装唯一标识（Windows `MachineGuid`、Linux `/etc/machine-id`、macOS `IOPlatformUUID`；测试可由 `THREADPASS_MACHINE_ID_SEED` 覆写）做单向 SHA-256 截断派生 `mach_<12hex>`，同一物理机跨不同 `THREADPASS_HOME` 保持稳定。
 
 ## 5. 介质无关离线同步白名单

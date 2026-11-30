@@ -334,6 +334,21 @@ export function pinTrustedDeviceKey(
       k.space_id === entry.space_id,
   );
   if (existing) {
+    if (existing.public_key_spki_b64 !== entry.public_key_spki_b64) {
+      throw new Error(
+        `Trusted device key ${entry.device_id} is already pinned with different public key material; rotate by pinning a new device identity and retiring/revoking the old one`,
+      );
+    }
+    if (existing.status !== 'active' && entry.status === 'active') {
+      throw new Error(
+        `Trusted device key ${entry.device_id} is ${existing.status} and cannot be reactivated through pin; revocation/retirement is forward-only`,
+      );
+    }
+    if (existing.status !== entry.status) {
+      throw new Error(
+        `Trusted device key ${entry.device_id} status must transition through updateTrustedDeviceKeyStatus, not pin`,
+      );
+    }
     const incomingNote = entry.note ?? existing.note;
     const newTxns = entry.pinned_txn_ids ?? [];
     const mergedTxns =
@@ -341,15 +356,11 @@ export function pinTrustedDeviceKey(
         ? [...new Set([...existing.pinned_txn_ids, ...newTxns])]
         : existing.pinned_txn_ids;
     const unchanged =
-      existing.public_key_spki_b64 === entry.public_key_spki_b64 &&
-      existing.status === entry.status &&
       existing.note === incomingNote &&
       mergedTxns.length === existing.pinned_txn_ids.length;
     if (unchanged) {
       return existing;
     }
-    existing.public_key_spki_b64 = entry.public_key_spki_b64;
-    existing.status = entry.status;
     existing.note = incomingNote;
     existing.pinned_txn_ids = mergedTxns;
     saveTrustedDeviceKeys(homeDir, reg);
@@ -379,6 +390,15 @@ export function updateTrustedDeviceKeyStatus(
   if (!found) {
     throw new Error(
       `Trusted device key ${deviceId} not found for namespace ${namespaceId}`,
+    );
+  }
+  const forwardOnly =
+    (found.status === 'active' && (status === 'retired' || status === 'revoked')) ||
+    (found.status === 'retired' && status === 'revoked') ||
+    found.status === status;
+  if (!forwardOnly) {
+    throw new Error(
+      `Invalid trusted device key lifecycle transition ${found.status} -> ${status}; lifecycle is forward-only active -> retired -> revoked`,
     );
   }
   found.status = status;

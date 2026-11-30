@@ -23,7 +23,7 @@ import {
   ImmutableTargetCorruptedError,
   publishImmutable,
 } from '../src/profile/local-offline/acl-and-fs.js';
-import { loadOrCreateDeviceIdentity, loadTrustedDeviceKeys, signCommitIntentProof } from '../src/profile/local-offline/crypto-keys.js';
+import { loadOrCreateDeviceIdentity, loadTrustedDeviceKeys, signCommitIntentProof, updateTrustedDeviceKeyStatus } from '../src/profile/local-offline/crypto-keys.js';
 import {
   EgressBlockedError,
   SlidingWindowRedactor,
@@ -2387,5 +2387,60 @@ test('GPT P2-B fix: confirmation_proof nonce is globally single-use across threa
     );
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+
+test('device key pinning cannot overwrite key material or reactivate revoked keys', () => {
+  const home = makeTempHome('device-key-lifecycle-forward-only');
+  const peerHome = makeTempHome('device-key-lifecycle-peer');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const peer = new ThreadPassService({ homeDir: peerHome });
+    const params = {
+      projectId: 'proj_key_lifecycle',
+      deviceId: 'dev_peer_lifecycle',
+      publicKeySpkiB64: peer.engine.identity.public_key_spki_b64,
+    };
+    const pinProof = (text: string) =>
+      svc.issueConfirmationProofForTrustedChannel(text, 'authorize_instruction', 'local_cli');
+    const desc = svc.describeDevicePinOperation(params);
+    svc.pinDeviceKey(params.projectId, params.deviceId, params.publicKeySpkiB64, undefined, pinProof(desc.authorization_text));
+
+    const overwriteParams = { ...params, publicKeySpkiB64: svc.engine.identity.public_key_spki_b64 };
+    const overwriteDesc = svc.describeDevicePinOperation(overwriteParams);
+    assert.throws(
+      () => svc.pinDeviceKey(
+        overwriteParams.projectId,
+        overwriteParams.deviceId,
+        overwriteParams.publicKeySpkiB64,
+        undefined,
+        pinProof(overwriteDesc.authorization_text),
+      ),
+      /different public key material/,
+    );
+
+    const revokeDesc = svc.describeDeviceRevokeOperation({ projectId: params.projectId, deviceId: params.deviceId, status: 'revoked' });
+    svc.revokeOrRetireDeviceKey(
+      params.projectId,
+      params.deviceId,
+      'revoked',
+      [],
+      pinProof(revokeDesc.authorization_text),
+    );
+    assert.throws(
+      () => svc.pinDeviceKey(params.projectId, params.deviceId, params.publicKeySpkiB64, undefined, pinProof(desc.authorization_text)),
+      /cannot be reactivated|forward-only/,
+    );
+    assert.throws(
+      () => updateTrustedDeviceKeyStatus(home, params.deviceId, params.projectId, 'active'),
+      /forward-only/,
+    );
+    const stored = loadTrustedDeviceKeys(home).keys.find((k) => k.device_id === params.deviceId && k.namespace_id === params.projectId)!;
+    assert.equal(stored.status, 'revoked');
+    assert.equal(stored.public_key_spki_b64, peer.engine.identity.public_key_spki_b64);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(peerHome, { recursive: true, force: true });
   }
 });
