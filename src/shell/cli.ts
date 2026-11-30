@@ -30,6 +30,7 @@ const BOOLEAN_FLAGS = new Set([
   'confirm-all',
   'no-confirm-conflicts',
   'dry-run',
+  'target-harvested',
 ]);
 
 const TRANSCRIPT_FLAGS = [
@@ -65,11 +66,22 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
     ...TRANSCRIPT_FLAGS,
   ],
   'handoff pack': ['project', 'thread', 'stream', 'goal', ...PACK_FLAGS],
+  'handoff migrate': [
+    'project',
+    'thread',
+    'stream',
+    'host-session-id',
+    'target-harvested',
+    'authorize',
+    'goal',
+    ...PACK_FLAGS,
+  ],
   ingest: [
     'project',
     'thread',
     'stream',
     'base-anchor',
+    'host-window-epoch',
     'authorize',
     'ack-batch',
     'ack-msgs',
@@ -195,6 +207,15 @@ function readInputText(parsed: ParsedArgs): string {
   throw new Error('Provide input via --file <path> (repeatable for multipart outputs), --text <string>, or stdin');
 }
 
+function parseHostWindowEpochFlag(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n)) {
+    throw new Error('--host-window-epoch must be a non-negative integer');
+  }
+  return n;
+}
+
 async function maybeIssueCliConfirmationProof(
   svc: ThreadPassService,
   flags: Record<string, string | boolean>,
@@ -279,7 +300,8 @@ Usage:
   thp reconcile pack --project <id> --thread <id> [--sources s1,s2,...] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp reconcile commit --project <id> --thread <id> [--pack <envelope_id>] [--sources s1,s2,...] (--file <path>... | --text <str>) [--authorize] [--confirm-topics <t1,t2> | --confirm-all | --no-confirm-conflicts] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp handoff pack --project <id> --thread <id> [--stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
-  thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
+  thp handoff migrate --project <id> --thread <id> --host-session-id <id> --authorize [--stream <id>] [--target-harvested] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
+  thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--host-window-epoch <n>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--disaster-verified] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate]
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>]
@@ -427,6 +449,34 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'handoff' && sub === 'migrate') {
+    const desc = svc.describeHostWindowMigration({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      streamId: strFlag(flags, 'stream'),
+      hostSessionId: reqFlag(flags, 'host-session-id'),
+    });
+    const proof = await maybeIssueCliConfirmationProof(svc, flags, desc.confirmation_text);
+    if (!proof) {
+      throw new Error('handoff migrate is a certified operation and requires --authorize (interactive human review)');
+    }
+    const out = svc.migrateHostWindow({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      streamId: desc.stream_id,
+      hostSessionId: desc.host_session_id,
+      confirmationProof: proof,
+      targetHarvested: flags['target-harvested'] === true,
+      goalOverride: strFlag(flags, 'goal'),
+      workspaceDir: strFlag(flags, 'workspace'),
+      budget: readBudgetOption(flags),
+      writeAttachment: flags.attachment === true,
+      writePartAttachments: flags['attachment-parts'] === true,
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
   if (cmd === 'ingest') {
     const rawText = readInputText(parsed);
     const proof = await maybeIssueCliConfirmationProof(svc, flags, rawText);
@@ -439,6 +489,7 @@ async function main(): Promise<void> {
       streamId: reqFlag(flags, 'stream'),
       rawText,
       expectedBaseAnchorId: strFlag(flags, 'base-anchor'),
+      hostWindowEpoch: parseHostWindowEpochFlag(strFlag(flags, 'host-window-epoch')),
       confirmationProof: proof,
       ackBatchId: ackBatch,
       ackMessageIds: ackMsgs ? ackMsgs.split(',').filter(Boolean) : undefined,

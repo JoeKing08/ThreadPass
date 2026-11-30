@@ -306,6 +306,7 @@ function renderHtmlPage(
         <div style="flex:1; min-width:130px;"><label>Hostname（可选）</label><input id="ckptMachine" type="text" placeholder="可选主机名" /></div>
         <div style="flex:1; min-width:140px;"><label>Machine Fingerprint（可选）</label><input id="ckptMachineFp" type="text" placeholder="mach_xxx" /></div>
         <div style="flex:1; min-width:160px;"><label>Remote URI（可选）</label><input id="ckptRemoteUri" type="text" placeholder="可选远程 URI" /></div>
+        <div style="flex:1; min-width:140px;"><label>Host Window Epoch（JSON 缺失时补填）</label><input id="ckptHostWindowEpoch" type="text" placeholder="例如 1" /></div>
       </div>
     </details>
     <div class="row" style="margin-top:8px;">
@@ -333,6 +334,13 @@ function renderHtmlPage(
       <button onclick="runUiAction('hoOut', packHandoff)">打包续聊 Handoff</button>
       <button class="sec" onclick="downloadBundleFull('handoff')">导出完整 .md</button>
       <button class="sec" onclick="downloadBundleParts('handoff')">导出全部分片 .md</button>
+    </div>
+    <div class="row" style="margin-top:8px; gap:12px;">
+      <div style="flex:1; min-width:180px;"><label>迁移到的宿主会话 ID（Host Session ID）</label><input id="hoMigrateHost" type="text" placeholder="目标窗口的 host_session_id" /></div>
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+        <input id="hoTargetHarvested" type="checkbox" /> 目标窗口原绑定流已先 checkpoint 收割
+      </label>
+      <button onclick="runUiAction('hoOut', migrateHostWindow)">迁移活跃窗口 (Migrate)</button>
     </div>
     <div id="hoParts"></div>
 
@@ -895,11 +903,42 @@ async function doIngest() {
   const upload = await readOptionalUpload('ckptUploadFile');
   const res = await api('/api/ingest', {
     projectId, threadId, streamId, rawText, expectedBaseAnchorId, workspaceDir,
-    ackBatchId, ackMessageIds, ...authFields,
+    ackBatchId, ackMessageIds, hostWindowEpoch: valOrUndef('ckptHostWindowEpoch'), ...authFields,
     transcriptFilePath, cloudProvider, hostSessionId, machineHostname, machineFingerprint, remoteUri, ...upload
   });
   document.getElementById('hoOut').textContent = JSON.stringify(res, null, 2);
   showAlert('已提交检查点存档到流 ' + streamId, 'ok');
+  await refreshStatus();
+}
+
+async function migrateHostWindow() {
+  const { projectId, threadId } = getIds();
+  const streamId = valOrUndef('hoStream');
+  const hostSessionId = valOrUndef('hoMigrateHost');
+  if (!hostSessionId) throw new Error('请填写迁移目标窗口的 Host Session ID');
+  const desc = await api('/api/handoff/migrate/describe', { projectId, threadId, streamId, hostSessionId });
+  const authFields = await prepareWebAuthChallenge(desc.confirmation_text);
+  const res = await api('/api/handoff/migrate', {
+    projectId, threadId, streamId, hostSessionId,
+    targetHarvested: Boolean(document.getElementById('hoTargetHarvested').checked),
+    goalOverride: valOrUndef('hoGoal'),
+    workspaceDir: valOrUndef('hoWorkspace'),
+    perTurnLimit: Number(document.getElementById('hoLimit').value) || 24000,
+    writeAttachment: Boolean(document.getElementById('hoWriteAtt').checked),
+    writePartAttachments: Boolean(document.getElementById('hoWriteParts').checked),
+    ...authFields
+  });
+  const baseName = (res.stream_id || 'handoff') + '.' + (res.anchor_id || 'head');
+  latestBundles.handoff = { baseName, fullMarkdown: res.full_markdown, parts: res.parts || [] };
+  renderParts('hoParts', res.parts || [], baseName);
+  document.getElementById('hoOut').textContent = JSON.stringify({
+    stream_id: res.stream_id,
+    anchor_id: res.anchor_id,
+    host_window_epoch: res.host_window_epoch,
+    target_previous_stream_id: res.target_previous_stream_id,
+    parts: (res.parts || []).length,
+  }, null, 2);
+  showAlert('已迁移活跃窗口，epoch=' + res.host_window_epoch + '；旧窗口的 checkpoint 将被拒绝', 'ok');
   await refreshStatus();
 }
 
@@ -1156,6 +1195,13 @@ export async function startThreadPassWeb(
     return undefined;
   };
 
+  const parseWebHostWindowEpoch = (val: unknown): number | undefined => {
+    const raw = typeof val === 'number' ? String(val) : typeof val === 'string' ? val.trim() : '';
+    if (!raw) return undefined;
+    if (!/^\d+$/.test(raw)) throw new Error('hostWindowEpoch must be a non-negative integer');
+    return Number(raw);
+  };
+
   const trimStr = (val: unknown): string | undefined =>
     typeof val === 'string' && val.trim() ? val.trim() : undefined;
 
@@ -1342,6 +1388,7 @@ export async function startThreadPassWeb(
               streamId: reqBodyStr(body, 'streamId'),
               rawText,
               expectedBaseAnchorId: trimStr(body.expectedBaseAnchorId),
+              hostWindowEpoch: parseWebHostWindowEpoch(body.hostWindowEpoch),
               confirmationProof: proof,
               ackBatchId: trimStr(body.ackBatchId),
               ackMessageIds: Array.isArray(body.ackMessageIds)
@@ -1457,6 +1504,40 @@ export async function startThreadPassWeb(
               projectId: reqBodyStr(body, 'projectId'),
               threadId: reqBodyStr(body, 'threadId'),
               streamId: trimStr(body.streamId),
+              goalOverride: trimStr(body.goalOverride),
+              workspaceDir: trimStr(body.workspaceDir),
+              budget: parseWebBudget(body),
+              writeAttachment: Boolean(body.writeAttachment),
+              writePartAttachments: Boolean(body.writePartAttachments),
+            }),
+          );
+          return;
+        }
+        if (
+          reqUrl.pathname === '/api/handoff/migrate/describe' ||
+          reqUrl.pathname === '/api/handoff/migrate'
+        ) {
+          const desc = svc.describeHostWindowMigration({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            streamId: trimStr(body.streamId),
+            hostSessionId: reqBodyStr(body, 'hostSessionId'),
+          });
+          if (reqUrl.pathname === '/api/handoff/migrate/describe') {
+            sendJson(res, 200, desc);
+            return;
+          }
+          const proof = consumeWebChallengeProof(svc, body, desc.confirmation_text);
+          sendJson(
+            res,
+            200,
+            svc.migrateHostWindow({
+              projectId: reqBodyStr(body, 'projectId'),
+              threadId: reqBodyStr(body, 'threadId'),
+              streamId: desc.stream_id,
+              hostSessionId: desc.host_session_id,
+              confirmationProof: proof,
+              targetHarvested: body.targetHarvested === true,
               goalOverride: trimStr(body.goalOverride),
               workspaceDir: trimStr(body.workspaceDir),
               budget: parseWebBudget(body),

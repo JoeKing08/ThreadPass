@@ -113,6 +113,7 @@ export function renderCheckpointPrompt(params: {
   pendingMessageIds?: readonly string[];
   locateMarker?: string;
   locateCommand?: string;
+  hostWindowEpoch?: number;
 }): string {
   const locateLines = params.locateMarker
     ? [
@@ -131,6 +132,11 @@ export function renderCheckpointPrompt(params: {
     `- **thread_id:** \`${params.threadId}\``,
     `- **stream_id:** \`${params.streamId}\``,
     `- **base_anchor_id:** \`${params.anchorId}\``,
+    ...(params.hostWindowEpoch
+      ? [
+          `- **host_window_epoch:** \`${params.hostWindowEpoch}\` (copy into the JSON exactly; ThreadPass rejects checkpoints from a window holding an older epoch)`,
+        ]
+      : []),
     `- **available_event_ids (cite ONLY from this list or omit):** ${params.recentEventIds.length > 0 ? params.recentEventIds.join(', ') : '(none yet)'}`,
     ...locateLines,
     ``,
@@ -142,6 +148,7 @@ export function renderCheckpointPrompt(params: {
     `  "handoff_mode": "model_authored",`,
     `  "source_label": ${JSON.stringify(params.streamId)},`,
     `  "base_anchor_id": ${JSON.stringify(params.anchorId)},`,
+    ...(params.hostWindowEpoch ? [`  "host_window_epoch": ${params.hostWindowEpoch},`] : []),
     `  "transcript_file_path": null,`,
     `  "transcript_path_origin": "unknown_null",`,
     `  "machine_hostname": null,`,
@@ -783,6 +790,7 @@ export function packHandoffEnvelope(params: {
   summaryHeadEventIds?: readonly string[];
   locateMarker?: string;
   locateCommand?: string;
+  hostWindowEpoch?: number;
   budget?: HostBudgetSpec;
 }): PackedEnvelopeResult {
   const envelopeId = newId('env', 8);
@@ -880,6 +888,20 @@ export function packHandoffEnvelope(params: {
       title: 'Transcript Locate Marker',
       body: locateBody,
       content_hash: sha256Hex(locateBody),
+    });
+  }
+
+  if (params.hostWindowEpoch) {
+    const hostWindowBody = [
+      `- **host_window_epoch:** \`${params.hostWindowEpoch}\``,
+      `- This window is the active host window for stream \`${params.streamId}\`. Include \`"host_window_epoch": ${params.hostWindowEpoch}\` in every ThreadPass checkpoint JSON you emit; checkpoints from windows holding an older epoch are rejected.`,
+    ].join('\n');
+    sections.push({
+      key: 'host_window_epoch',
+      priority: 1,
+      title: 'Active Host Window Epoch',
+      body: hostWindowBody,
+      content_hash: sha256Hex(hostWindowBody),
     });
   }
 

@@ -16,6 +16,8 @@ import {
 } from '../core/state-machine.js';
 import {
   SCHEMA_VERSION,
+  type ArbitrationCertificate,
+  type HostWindowMigrationRecord,
   type AdoptedSourceManifest,
   type ConfirmationProof,
   type ConfirmationPurpose,
@@ -87,6 +89,7 @@ import {
   transcriptLocateMarker,
   type TranscriptMarkerMatch,
 } from './locate.js';
+import { HumanArbiter, isArbitrationCertificate } from './arbiters.js';
 import {
   computeTrustTier,
   formatOriginLabel,
@@ -104,6 +107,30 @@ export class DuplicateAdoptionError extends Error {
     super(message);
     this.name = 'DuplicateAdoptionError';
   }
+}
+
+export class StaleHostWindowError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StaleHostWindowError';
+  }
+}
+
+function hostWindowMigrationText(p: {
+  projectId: string;
+  threadId: string;
+  streamId: string;
+  hostSessionId: string;
+  epoch: number;
+}): string {
+  return [
+    'ThreadPass active host window migration',
+    `project_id: ${p.projectId}`,
+    `thread_id: ${p.threadId}`,
+    `stream_id: ${p.streamId}`,
+    `host_session_id: ${p.hostSessionId}`,
+    `host_window_epoch: ${p.epoch}`,
+  ].join('\n');
 }
 
 export class ForeignCanonicalDetectedError extends Error {
@@ -276,6 +303,39 @@ export class ThreadPassService {
     };
     const trustTier = computeTrustTier(provenance, exactSha, verifier);
     return { trustTier, proofAccepted: trustTier === 'human_authority' };
+  }
+
+  private humanArbiter(store: StateStore, projectId: string, threadId: string): HumanArbiter {
+    return new HumanArbiter({
+      arbiterId: this.engine.identity.device_id,
+      now: () => this.engine.clock.wallIso(),
+      verify: (proof, contentSha256) => {
+        const r = this.evaluateConfirmationProof(
+          store,
+          projectId,
+          threadId,
+          proof,
+          {
+            capture_origin: 'thp_arbiter',
+            verification_method: 'unverified_text_import',
+            source_event_ref: `arbiter:${proof.nonce}`,
+            adapter_version: TRUST_ADAPTER_VERSION,
+            confirmation_proof: proof,
+          },
+          contentSha256,
+        );
+        return { accepted: r.proofAccepted, warning: r.warning };
+      },
+    });
+  }
+
+  private readHostWindowEpoch(projectId: string, threadId: string, streamId: string): number {
+    const store = this.engine.openExistingStore(projectId, threadId);
+    try {
+      return store.getHostWindow(streamId)?.epoch ?? 0;
+    } finally {
+      store.close();
+    }
   }
 
   private getTranscriptFormatContext(
@@ -755,6 +815,7 @@ export class ThreadPassService {
       pendingMessageIds,
       locateMarker: transcriptLocateMarker(projectId, threadId, targetStreamId),
       locateCommand: transcriptLocateCommand(projectId, threadId, targetStreamId),
+      hostWindowEpoch: this.readHostWindowEpoch(projectId, threadId, targetStreamId) || undefined,
     });
 
     return {
@@ -1604,6 +1665,28 @@ export class ThreadPassService {
       };
     });
 
+    const confirmedTopics = sanitizedConflicts.filter((c) => c.human_confirmed).map((c) => c.topic);
+    let arbitrationCertificate: ArbitrationCertificate | undefined;
+    if (confirmedTopics.length > 0 && proofAccepted && params.confirmationProof) {
+      // Proof was already verified as human_authority above; the arbiter only certifies the outcome.
+      const verdict = new HumanArbiter({
+        arbiterId: this.engine.identity.device_id,
+        now: () => nowIso,
+        verify: () => ({ accepted: true }),
+      }).arbitrate(
+        {
+          resource_id: `reconcile:${threadRow.main_stream_id}`,
+          epoch: 0,
+          fact_ids: confirmedTopics,
+          outcome: 'conflicts_confirmed',
+          policy: 'certified',
+          content_sha256: params.confirmationProof.content_sha256,
+        },
+        { proof: params.confirmationProof },
+      );
+      if (isArbitrationCertificate(verdict)) arbitrationCertificate = verdict;
+    }
+
     const recRecord: ReconciliationRecord = {
       reconciliation_id: reconciliationId,
       thread_id: params.threadId,
@@ -1626,6 +1709,7 @@ export class ThreadPassService {
           }
         : {}),
       confirmation_proof: proofAccepted ? params.confirmationProof : undefined,
+      ...(arbitrationCertificate ? { arbitration_certificate: arbitrationCertificate } : {}),
       created_at: nowIso,
     };
 
@@ -1748,6 +1832,174 @@ export class ThreadPassService {
    * Packs a handoff prompt for continuing any canonical stream (including Main after reconcile),
    * attaching any pending asynchronous mailbox messages with a committed `offered` batch_id.
    */
+  describeHostWindowMigration(params: {
+    projectId: string;
+    threadId: string;
+    streamId?: string;
+    hostSessionId: string;
+  }): { stream_id: string; host_session_id: string; next_epoch: number; confirmation_text: string } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    const hostSessionId = normalizeHostSessionId(params.hostSessionId);
+    if (!hostSessionId) throw new Error('Host window migration requires a valid hostSessionId');
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    let streamId: string;
+    let epoch: number;
+    try {
+      const threadRow = store.getThread(params.threadId);
+      if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
+      streamId = params.streamId ?? threadRow.main_stream_id;
+      if (!store.getStream(streamId)?.head_anchor_id) {
+        throw new Error(`Stream ${streamId} has no published head anchor`);
+      }
+      epoch = store.getHostWindow(streamId)?.epoch ?? 0;
+    } finally {
+      store.close();
+    }
+    const nextEpoch = epoch + 1;
+    return {
+      stream_id: streamId,
+      host_session_id: hostSessionId,
+      next_epoch: nextEpoch,
+      confirmation_text: hostWindowMigrationText({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        streamId,
+        hostSessionId,
+        epoch: nextEpoch,
+      }),
+    };
+  }
+
+  /**
+   * Certified move of a stream's active host window (baseline §7.5.9): bumps `host_window_epoch`,
+   * rebinds `hostSessionId` to the stream, and returns a handoff carrying the new epoch.
+   */
+  migrateHostWindow(params: {
+    projectId: string;
+    threadId: string;
+    streamId?: string;
+    hostSessionId: string;
+    confirmationProof?: ConfirmationProof;
+    targetHarvested?: boolean;
+    goalOverride?: string;
+    workspaceDir?: string;
+    budget?: HostBudgetSpec;
+    writeAttachment?: boolean;
+    writePartAttachments?: boolean;
+  }): ReturnType<ThreadPassService['packHandoff']> & {
+    host_window_epoch: number;
+    migration_txn_id: string;
+    certificate: ArbitrationCertificate;
+    target_previous_stream_id?: string;
+  } {
+    const desc = this.describeHostWindowMigration(params);
+    const contentSha = sha256Hex(normalizeConfirmationText(desc.confirmation_text));
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    let headAnchor: LineageAnchor;
+    let previousHost: string | undefined;
+    let targetPreviousStream: string | undefined;
+    let verdict: ReturnType<HumanArbiter['arbitrate']>;
+    try {
+      const sRow = store.getStream(desc.stream_id);
+      if (!sRow?.head_anchor_id) throw new Error(`Stream ${desc.stream_id} has no published head anchor`);
+      if (sRow.health === 'quarantined' || sRow.health === 'divergent_heads') {
+        throw new Error(`Stream ${desc.stream_id} has health=${sRow.health}; resolve before migrating`);
+      }
+      const a = store.getAnchor(sRow.head_anchor_id);
+      if (!a) throw new Error(`Head anchor ${sRow.head_anchor_id} missing`);
+      headAnchor = a;
+      previousHost = store.getHostWindow(desc.stream_id)?.host_session_id;
+      const hb = store.lookupHostBinding(desc.host_session_id);
+      if (hb && hb.stream_id !== desc.stream_id) {
+        if (!params.targetHarvested) {
+          throw new Error(
+            `host_session_id ${desc.host_session_id} is bound to stream ${hb.stream_id}; checkpoint that window into ${hb.stream_id} (and reconcile if needed) first, then confirm targetHarvested / --target-harvested`,
+          );
+        }
+        targetPreviousStream = hb.stream_id;
+      }
+      verdict = this.humanArbiter(store, params.projectId, params.threadId).arbitrate(
+        {
+          resource_id: `host_window:${desc.stream_id}`,
+          epoch: desc.next_epoch,
+          fact_ids: [desc.host_session_id],
+          outcome: 'migrate_active_host_window',
+          policy: 'certified',
+          content_sha256: contentSha,
+        },
+        { proof: params.confirmationProof },
+      );
+    } finally {
+      store.close();
+    }
+    if (!isArbitrationCertificate(verdict) || !params.confirmationProof) {
+      throw new Error(
+        `Host window migration not certified: ${isArbitrationCertificate(verdict) ? 'missing proof' : verdict.reason}`,
+      );
+    }
+    const nowIso = this.engine.clock.wallIso();
+    const migration: HostWindowMigrationRecord = {
+      stream_id: desc.stream_id,
+      host_session_id: desc.host_session_id,
+      host_window_epoch: desc.next_epoch,
+      ...(previousHost ? { previous_host_session_id: previousHost } : {}),
+      ...(targetPreviousStream ? { target_previous_stream_id: targetPreviousStream } : {}),
+      confirmation_proof: params.confirmationProof,
+      certificate: verdict,
+      migrated_at: nowIso,
+    };
+    const nextAnchor: LineageAnchor = {
+      anchor_id: newId('anc', 8),
+      thread_id: params.threadId,
+      stream_id: desc.stream_id,
+      parents: [headAnchor.anchor_id],
+      workspace_manifest: headAnchor.workspace_manifest,
+      summary: headAnchor.summary,
+      head_event_ids: [],
+      created_at: nowIso,
+    };
+    const res = this.engine.executeTransaction(params.projectId, {
+      thread_id: params.threadId,
+      affected_streams: [
+        {
+          stream_id: desc.stream_id,
+          expected_parent_head: headAnchor.anchor_id,
+          anchor: nextAnchor,
+          events: [],
+          controls: [
+            {
+              schema_version: SCHEMA_VERSION,
+              kind: 'control',
+              control_id: newId('ctrl', 8),
+              stream_id: desc.stream_id,
+              commit_txn_id: 'pending',
+              created_at: nowIso,
+              payload: { type: 'host_window_migration', migration },
+            },
+          ],
+        },
+      ],
+    });
+    const packed = this.packHandoff({
+      projectId: params.projectId,
+      threadId: params.threadId,
+      streamId: desc.stream_id,
+      goalOverride: params.goalOverride,
+      workspaceDir: params.workspaceDir,
+      budget: params.budget,
+      writeAttachment: params.writeAttachment,
+      writePartAttachments: params.writePartAttachments,
+    });
+    return {
+      ...packed,
+      host_window_epoch: desc.next_epoch,
+      migration_txn_id: res.txn_id,
+      certificate: verdict,
+      ...(targetPreviousStream ? { target_previous_stream_id: targetPreviousStream } : {}),
+    };
+  }
+
   packHandoff(params: {
     projectId: string;
     threadId: string;
@@ -1933,6 +2185,8 @@ export class ThreadPassService {
       summaryHeadEventIds,
       locateMarker: transcriptLocateMarker(params.projectId, params.threadId, targetStreamId),
       locateCommand: transcriptLocateCommand(params.projectId, params.threadId, targetStreamId),
+      hostWindowEpoch:
+        this.readHostWindowEpoch(params.projectId, params.threadId, targetStreamId) || undefined,
       budget: params.budget,
     });
 
@@ -1971,6 +2225,8 @@ export class ThreadPassService {
     ackMessageIds?: string[];
     workspaceDir?: string;
     hostSessionId?: string;
+    /** Operator-supplied host_window_epoch when the checkpoint JSON omitted it. */
+    hostWindowEpoch?: number;
   } & TranscriptInputOptions): {
     anchor_id: string;
     txn_id: string;
@@ -2018,6 +2274,22 @@ export class ThreadPassService {
       }
       headAnchorId = sRow.head_anchor_id;
       lastSeq = sRow.last_seq;
+      const expectedEpoch = store.getHostWindow(params.streamId)?.epoch ?? 0;
+      const claimedEpoch = pkg.host_window_epoch ?? params.hostWindowEpoch;
+      if (
+        params.hostWindowEpoch !== undefined &&
+        (!Number.isInteger(params.hostWindowEpoch) || params.hostWindowEpoch < 0)
+      ) {
+        throw new Error(`Invalid hostWindowEpoch ${params.hostWindowEpoch}: must be an integer >= 0`);
+      }
+      if (
+        (expectedEpoch > 0 && claimedEpoch !== expectedEpoch) ||
+        (expectedEpoch === 0 && claimedEpoch !== undefined && claimedEpoch !== 0)
+      ) {
+        throw new StaleHostWindowError(
+          `Checkpoint host_window_epoch (${claimedEpoch ?? 'missing'}) does not match stream ${params.streamId} active host window epoch (${expectedEpoch}); this window was superseded by a migration — re-pack the handoff in the active window`,
+        );
+      }
       if (headAnchorId && pkg.structured_json && !effectiveBaseAnchor) {
         throw new StaleCheckpointBaselineError(
           `Structured checkpoint ingest on stream ${params.streamId} requires base_anchor_id (in checkpoint JSON or via --base-anchor / expectedBaseAnchorId) matching current head ${headAnchorId}`,

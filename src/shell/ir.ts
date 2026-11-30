@@ -38,6 +38,8 @@ export interface ParsedAdoptPackage {
   continuity_level: ContinuityLevel;
   source_label: string;
   base_anchor_id?: string;
+  /** Active-host-window epoch the producing window was handed (fencing; see migrateHostWindow). */
+  host_window_epoch?: number;
   host_session_id?: string;
   transcript_file_path?: string;
   transcript_path_origin?: HostTranscriptSourceOrigin;
@@ -143,6 +145,7 @@ export const ADOPT_CONTINUATION_KEYS: readonly string[] = [
   'referenced_ids',
   'mailbox_ack',
   'base_anchor_id',
+  'host_window_epoch',
   'host_session_id',
   'transcript_file_path',
   'transcript_path_origin',
@@ -666,6 +669,7 @@ export function parseExternalConversationInput(
     let mode: HandoffMode = 'model_authored';
     let resolvedLabel: string | undefined;
     let baseAnchorId: string | undefined;
+    let hostWindowEpoch: number | undefined;
     let hostSessionId: string | undefined;
     let transcriptFilePath: string | undefined;
     let transcriptPathOrigin: HostTranscriptSourceOrigin | undefined;
@@ -714,6 +718,15 @@ export function parseExternalConversationInput(
           );
         }
         baseAnchorId = partBaseAnchor;
+      }
+      const partEpoch = obj.host_window_epoch;
+      if (typeof partEpoch === 'number' && Number.isInteger(partEpoch) && partEpoch >= 0) {
+        if (hostWindowEpoch !== undefined && hostWindowEpoch !== partEpoch) {
+          throw new IncompleteMultipartOutputError(
+            `Conflicting host_window_epoch across multipart output (${hostWindowEpoch} vs ${partEpoch})`,
+          );
+        }
+        hostWindowEpoch = partEpoch;
       }
       hostSessionId ??= normalizeHostSessionId(obj.host_session_id);
       transcriptFilePath ??= normalizeOptionalMetaString(obj.transcript_file_path);
@@ -832,6 +845,7 @@ export function parseExternalConversationInput(
         mode === 'evidence_based' ? 'Evidence Recovery' : 'Prompt Reconstruction',
       source_label: resolvedLabel ?? sourceLabel,
       ...(baseAnchorId ? { base_anchor_id: baseAnchorId } : {}),
+      ...(hostWindowEpoch !== undefined ? { host_window_epoch: hostWindowEpoch } : {}),
       host_session_id: hostSessionId,
       transcript_file_path: transcriptFilePath,
       ...(transcriptPathOrigin ? { transcript_path_origin: transcriptPathOrigin } : {}),
