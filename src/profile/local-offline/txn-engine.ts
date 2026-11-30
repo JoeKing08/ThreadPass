@@ -171,6 +171,7 @@ function assertRecordInStagedLineage(
  */
 function assertStagedTransactionContracts(spec: TransactionSpec): void {
   const seenLineages = new Set<string>();
+  const seenAnchorIds = new Set<string>();
   for (const sInput of spec.affected_lineages) {
     if (seenLineages.has(sInput.lineage_id)) {
       throw new TransactionContractError(
@@ -178,6 +179,12 @@ function assertStagedTransactionContracts(spec: TransactionSpec): void {
       );
     }
     seenLineages.add(sInput.lineage_id);
+    if (seenAnchorIds.has(sInput.anchor.anchor_id)) {
+      throw new TransactionContractError(
+        `Duplicate anchor_id ${sInput.anchor.anchor_id} in transaction`,
+      );
+    }
+    seenAnchorIds.add(sInput.anchor.anchor_id);
 
     if (sInput.anchor.space_id !== spec.space_id) {
       throw new TransactionContractError(
@@ -272,6 +279,41 @@ function existingRegularFileInsideRoot(rootDir: string, relativePath: string): s
   } catch {
     return null;
   }
+}
+
+/** Returns the subset whose anchor parent chain is fully present, propagating closure failures iteratively. */
+function filterAnchorClosureVerifiedTxns<T extends { manifest: TransactionManifest; anchors: LineageAnchor[] }>(
+  txns: readonly T[],
+): T[] {
+  const anchorToTxn = new Map<string, string>();
+  const anchorCounts = new Map<string, number>();
+  for (const txn of txns) {
+    for (const anchor of txn.anchors) {
+      anchorToTxn.set(anchor.anchor_id, txn.manifest.txn_id);
+      anchorCounts.set(anchor.anchor_id, (anchorCounts.get(anchor.anchor_id) ?? 0) + 1);
+    }
+  }
+  const broken = new Set<string>();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const txn of txns) {
+      const txnId = txn.manifest.txn_id;
+      if (broken.has(txnId)) continue;
+      const hasDuplicateAnchor = txn.anchors.some((anchor) => (anchorCounts.get(anchor.anchor_id) ?? 0) !== 1);
+      const missingParent = txn.anchors.some((anchor) =>
+        anchor.parents.some((parentId) => {
+          const parentTxn = anchorToTxn.get(parentId);
+          return !parentTxn || (anchorCounts.get(parentId) ?? 0) !== 1 || broken.has(parentTxn);
+        }),
+      );
+      if (hasDuplicateAnchor || missingParent) {
+        broken.add(txnId);
+        changed = true;
+      }
+    }
+  }
+  return txns.filter((txn) => !broken.has(txn.manifest.txn_id));
 }
 
 export interface PreparedTxnContext {
@@ -763,6 +805,11 @@ export class LocalOfflineEngine {
             excludedLocalOnlyHashes: [],
           };
         }
+        const artifacts: Array<{
+          cert: TransactionFinalizationCertificate;
+          manifest: TransactionManifest;
+          anchors: LineageAnchor[];
+        }> = [];
         for (const f of fs.readdirSync(layout.txnsCommittedDir).sort()) {
           if (!f.endsWith('.manifest.json')) continue;
           const txnId = f.slice(0, -'.manifest.json'.length);
@@ -770,6 +817,9 @@ export class LocalOfflineEngine {
           if (!fs.existsSync(certPath)) continue;
           const artifact = this.loadStructurallyValidCommittedTxn(layout, namespaceId, spaceId, txnId);
           if (!artifact) continue;
+          artifacts.push(artifact);
+        }
+        for (const artifact of filterAnchorClosureVerifiedTxns(artifacts)) {
           manifests.push(artifact.manifest);
           certificates.push(artifact.cert);
           for (const b of artifact.manifest.blobs) {
@@ -1129,6 +1179,11 @@ export class LocalOfflineEngine {
     const affectedLineageSet = new Set(sortedLineages.map((s) => s.lineage_id));
     for (const sInput of sortedLineages) {
       const existingLineage = store.getLineage(sInput.lineage_id);
+      if (store.getAnchor(sInput.anchor.anchor_id)) {
+        throw new TransactionContractError(
+          `Anchor ${sInput.anchor.anchor_id} already exists in committed history`,
+        );
+      }
       const nextSeq = (existingLineage?.last_seq ?? 0) + 1;
       const lines: LineageShardLine[] = [];
       for (const ev of sInput.events) {
@@ -3006,20 +3061,25 @@ export class LocalOfflineEngine {
     const layout = this.getLayout(namespaceId, spaceId);
     if (!fs.existsSync(layout.txnsCommittedDir)) return [];
     const entries = fs.readdirSync(layout.txnsCommittedDir);
-    const parsedTxns: Array<{
+    const structurallyVerifiedTxns: Array<{
       manifest: TransactionManifest;
       shardLinesByLineage: Map<string, LineageShardLine[]>;
       anchors: LineageAnchor[];
     }> = [];
-    const anchorToTxn = new Map<string, string>();
 
     for (const f of entries) {
       if (!f.endsWith('.manifest.json')) continue;
       const txnId = f.slice(0, -'.manifest.json'.length);
       const verified = this.loadVerifiedCommittedTxnForRead(layout, namespaceId, spaceId, txnId);
       if (!verified) continue;
-      if (lineageId && ![...verified.shardLinesByLineage.keys()].includes(lineageId)) continue;
-      parsedTxns.push(verified);
+      structurallyVerifiedTxns.push(verified);
+    }
+
+    // Active reads must not activate a structurally valid child when its causal parent artifact
+    // is missing or failed admission; mirror fsck's anchor closure before ordering/replay.
+    const parsedTxns = filterAnchorClosureVerifiedTxns(structurallyVerifiedTxns);
+    const anchorToTxn = new Map<string, string>();
+    for (const verified of parsedTxns) {
       for (const anchor of verified.anchors) {
         anchorToTxn.set(anchor.anchor_id, verified.manifest.txn_id);
       }
@@ -3100,6 +3160,10 @@ export class LocalOfflineEngine {
     if (!fs.existsSync(layout.txnsCommittedDir)) {
       return { files, excludedLocalOnlyBlobs, excludedUnfinalizedTxns, excludedInvalidTxns };
     }
+    const structurallyValidArtifacts: Array<{
+      manifest: TransactionManifest;
+      anchors: LineageAnchor[];
+    }> = [];
     for (const f of fs.readdirSync(layout.txnsCommittedDir).sort()) {
       if (!f.endsWith('.manifest.json')) continue;
       const txnId = f.slice(0, -'.manifest.json'.length);
@@ -3113,6 +3177,18 @@ export class LocalOfflineEngine {
         excludedInvalidTxns.push(txnId);
         continue;
       }
+      structurallyValidArtifacts.push(artifact);
+    }
+
+    const closureVerifiedArtifacts = filterAnchorClosureVerifiedTxns(structurallyValidArtifacts);
+    const closureVerifiedTxnIds = new Set(closureVerifiedArtifacts.map((artifact) => artifact.manifest.txn_id));
+    for (const artifact of structurallyValidArtifacts) {
+      if (!closureVerifiedTxnIds.has(artifact.manifest.txn_id)) {
+        excludedInvalidTxns.push(artifact.manifest.txn_id);
+      }
+    }
+    for (const artifact of closureVerifiedArtifacts) {
+      const txnId = artifact.manifest.txn_id;
       files.push(path.posix.join('transactions', 'committed', `${txnId}.manifest.json`));
       files.push(path.posix.join('transactions', 'committed', `${txnId}.finalized.json`));
       for (const s of artifact.manifest.shards) files.push(s.relative_path);

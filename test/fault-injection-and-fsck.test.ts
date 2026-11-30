@@ -1228,6 +1228,83 @@ test('fsck quarantines malformed shard and journal JSONL instead of throwing', (
   }
 });
 
+test('read and sync paths enforce causal anchor closure before activating child artifacts', () => {
+  const home = makeTempHome('read-sync-anchor-closure');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_closure', threadId: 'thr_closure' });
+    const child = svc.engine.executeTransaction('proj_closure', {
+      space_id: 'thr_closure',
+      affected_lineages: [
+        {
+          lineage_id: init.main_stream_id,
+          expected_parent_head: init.anchor_id,
+          anchor: {
+            anchor_id: 'anc_closure_child',
+            space_id: 'thr_closure',
+            lineage_id: init.main_stream_id,
+            parents: [init.anchor_id],
+            workspace_manifest: captureWorkspaceManifest(),
+            summary: 'child depending on deleted parent',
+            head_event_ids: [],
+            created_at: new Date().toISOString(),
+          },
+          events: [],
+        },
+      ],
+    });
+
+    assert.throws(
+      () => svc.engine.executeTransaction('proj_closure', {
+        space_id: 'thr_closure',
+        affected_lineages: [
+          {
+            lineage_id: init.main_stream_id,
+            expected_parent_head: init.anchor_id,
+            anchor: {
+              anchor_id: init.anchor_id,
+              space_id: 'thr_closure',
+              lineage_id: init.main_stream_id,
+              parents: [init.anchor_id],
+              workspace_manifest: captureWorkspaceManifest(),
+              summary: 'forged duplicate anchor identity',
+              head_event_ids: [],
+              created_at: new Date().toISOString(),
+            },
+            events: [],
+          },
+        ],
+      }),
+      /already exists in committed history/,
+    );
+
+    const layout = svc.engine.getLayout('proj_closure', 'thr_closure');
+    fs.rmSync(path.join(layout.txnsCommittedDir, `${init.txn_id}.manifest.json`));
+    fs.rmSync(path.join(layout.txnsCommittedDir, `${init.txn_id}.finalized.json`));
+
+    assert.equal(
+      svc.engine.readCommittedLineageLines('proj_closure', 'thr_closure', init.main_stream_id).length,
+      0,
+      'child artifact must not become active when its parent artifact is missing',
+    );
+
+    const fsck = svc.engine.runFsck('proj_closure', 'thr_closure');
+    const childReport = fsck.txn_reports.find((r) => r.txn_id === child.txn_id)!;
+    assert.equal(childReport.status, 'broken_dependency_closure');
+    assert.match(childReport.reason ?? '', /Missing or unverified parent anchor/);
+
+    const whitelist = svc.engine.collectSyncableWhitelist('proj_closure', 'thr_closure');
+    assert.ok(!whitelist.files.some((rel) => rel.includes(child.txn_id)));
+    assert.ok(whitelist.excludedInvalidTxns.includes(child.txn_id));
+
+    const descriptor = svc.engine.createCorePorts('proj_closure', 'thr_closure').collectSyncableWhitelist('thr_closure');
+    assert.equal(descriptor.manifests.length, 0);
+    assert.equal(descriptor.certificates.length, 0);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('renamed committed transaction artifacts fail scope validation instead of replaying', () => {
   const home = makeTempHome('txn-scope-rename');
   try {
