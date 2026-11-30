@@ -187,9 +187,17 @@ export function extractMarkedConversations(text: string, marker: string): Marked
  * A saved ThreadPass bundle (.md/.txt) carries the marker as a raw multi-line section. Host transcripts
  * stored as JSON/JSONL escape newlines, so they never match this.
  */
+const THREADPASS_ARTIFACT_PREFIXES = [
+  '## Session Handoff Overview',
+  '[ThreadPass Part ',
+  'Please generate a ThreadPass checkpoint JSON block',
+];
+
 function isDownloadedThreadPassBundle(filePath: string, marker: string): boolean {
-  if (!['.md', '.txt'].includes(path.extname(filePath).toLowerCase())) return false;
-  const text = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+  if (!['.md', '.txt', '.log'].includes(path.extname(filePath).toLowerCase())) return false;
+  const text = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const head = text.trimStart();
+  if (THREADPASS_ARTIFACT_PREFIXES.some((p) => head.startsWith(p))) return true;
   return text.includes(`## Transcript Locate Marker\n\n- **transcript_locate_marker:** \`${marker}\``);
 }
 
