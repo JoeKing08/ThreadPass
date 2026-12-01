@@ -287,3 +287,79 @@ test('lifecycle observations are causal, queryable through CLI, and survive fsck
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('fixed InvocationRecord contract validates causal input refs and redacts invocation metadata', () => {
+  const home = makeTempHome('invocation-contract');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_inv', threadId: 'thr_inv', mainStreamId: 'strm_main' });
+    const adopted = svc.adoptExternal({
+      projectId: 'proj_inv',
+      threadId: 'thr_inv',
+      sourceLabel: 'ai_inv',
+      rawText: JSON.stringify({ threadpass_handoff: true, source_label: 'ai_inv', summary_text: 'invocation source', recent_turns: [{ role: 'user', text: 'hello' }] }),
+    });
+    const lines = svc.peekStream('proj_inv', 'thr_inv', adopted.stream_id);
+    const baseInvocation = lines.find((line) => line.kind === 'invocation');
+    assert.ok(baseInvocation && baseInvocation.kind === 'invocation');
+
+    const makeTxSpec = (invocation: typeof baseInvocation, suffix: string) => {
+      const store = svc.engine.openExistingStore('proj_inv', 'thr_inv');
+      try {
+        const stream = store.getLineage(adopted.stream_id);
+        assert.ok(stream?.head_anchor_id);
+        const parent = store.getAnchor(stream.head_anchor_id);
+        assert.ok(parent);
+        const now = new Date().toISOString();
+        return {
+          space_id: 'thr_inv',
+          affected_lineages: [{
+            lineage_id: adopted.stream_id,
+            expected_parent_head: stream.head_anchor_id,
+            anchor: {
+              anchor_id: `anc_inv_${suffix}`,
+              space_id: 'thr_inv',
+              lineage_id: adopted.stream_id,
+              parents: [stream.head_anchor_id],
+              workspace_manifest: parent.workspace_manifest,
+              summary: parent.summary,
+              head_event_ids: [],
+              control_only_kind: 'invocation_test',
+              created_at: now,
+            },
+            events: [],
+            invocations: [invocation],
+          }],
+        };
+      } finally {
+        store.close();
+      }
+    };
+
+    const badProjection = baseInvocation.input_projection[0];
+    assert.ok(badProjection);
+    const bad = {
+      ...baseInvocation,
+      invocation_id: 'inv_bad_contract',
+      input_projection: [{ ...badProjection, source_event_id: 'evt_missing_from_refs' }],
+    };
+    assert.throws(
+      () => svc.engine.executeTransaction('proj_inv', makeTxSpec(bad, 'bad')),
+      /outside input_refs/,
+    );
+
+    const good = {
+      ...baseInvocation,
+      invocation_id: 'inv_good_contract',
+      invocation_env_ref: 'env password=supersecret1',
+    };
+    const out = svc.engine.executeTransaction('proj_inv', makeTxSpec(good, 'good'));
+    assert.ok(out.certificate);
+    const committed = svc.peekStream('proj_inv', 'thr_inv', adopted.stream_id);
+    const committedInvocation = committed.find((line) => line.kind === 'invocation' && line.invocation_id === 'inv_good_contract');
+    assert.ok(committedInvocation && committedInvocation.kind === 'invocation');
+    assert.equal(committedInvocation.invocation_env_ref.includes('supersecret1'), false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

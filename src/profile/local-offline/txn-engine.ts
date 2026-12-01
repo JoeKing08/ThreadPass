@@ -31,6 +31,7 @@ import {
   type EventRecord,
   type FsckTxnStatus,
   type InputDependencyManifest,
+  type InvocationRecord,
   type JournalEventRecord,
   type LineageAnchor,
   type NotifyReceiptRecord,
@@ -115,7 +116,7 @@ export function recordRegistryFormatFingerprint(registry: RecordTypeRegistry): s
     .sort((a, b) => `${a.domain}:${a.namespace}:${a.type}`.localeCompare(`${b.domain}:${b.namespace}:${b.type}`));
   return sha256Hex(
     canonicalJson({
-      format_semantics_version: 3,
+      format_semantics_version: 4,
       sqlite_schema: STATE_SCHEMA_DDL.replace(/\s+/g, ' ').trim(),
       record_types: recordTypes,
     }),
@@ -210,6 +211,10 @@ function assertStagedTransactionContracts(spec: TransactionSpec): void {
     }
     for (const inv of sInput.invocations ?? []) {
       assertRecordInStagedLineage('invocation', inv.lineage_id, sInput.lineage_id);
+      if (inv.kind !== 'invocation') {
+        throw new TransactionContractError('staged invocation record kind mismatch');
+      }
+      validateInvocationRecordShape(inv);
     }
     for (const ctrl of sInput.controls ?? []) {
       assertRecordInStagedLineage('control', ctrl.lineage_id, sInput.lineage_id);
@@ -442,6 +447,95 @@ function scrubJsonValue<T>(value: T, scrub: (s: string) => string): T {
     return out as T;
   }
   return value;
+}
+
+function assertNonEmptyString(value: unknown, field: string): asserts value is string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new TransactionContractError(`InvocationRecord ${field} must be a non-empty string`);
+  }
+}
+
+function assertUniqueStringArray(value: unknown, field: string): asserts value is string[] {
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || !item.trim())) {
+    throw new TransactionContractError(`InvocationRecord ${field} must be an array of non-empty strings`);
+  }
+  if (new Set(value).size !== value.length) {
+    throw new TransactionContractError(`InvocationRecord ${field} must not contain duplicates`);
+  }
+}
+
+/** Fixed Core invocation contract: invocation metadata is validated and redacted like registered payloads. */
+function validateInvocationRecordShape(invocation: InvocationRecord): void {
+  if (invocation.kind !== 'invocation' || invocation.schema_version !== SCHEMA_VERSION) {
+    throw new TransactionContractError('InvocationRecord kind/schema_version mismatch');
+  }
+  for (const [field, value] of Object.entries({
+    invocation_id: invocation.invocation_id,
+    lineage_id: invocation.lineage_id,
+    invocation_env_ref: invocation.invocation_env_ref,
+    created_at: invocation.created_at,
+  })) {
+    assertNonEmptyString(value, field);
+  }
+  if (!['exact', 'inferred', 'partial', 'unobservable'].includes(invocation.input_scope)) {
+    throw new TransactionContractError('InvocationRecord input_scope is invalid');
+  }
+  if (
+    ![
+      'exact_observable_payload',
+      'structured_projection',
+      'reconstructed',
+      'unobservable',
+    ].includes(invocation.projection_fidelity)
+  ) {
+    throw new TransactionContractError('InvocationRecord projection_fidelity is invalid');
+  }
+  assertUniqueStringArray(invocation.input_refs, 'input_refs');
+  assertUniqueStringArray(invocation.output_refs, 'output_refs');
+  if (!Array.isArray(invocation.input_projection)) {
+    throw new TransactionContractError('InvocationRecord input_projection must be an array');
+  }
+  const inputRefs = new Set(invocation.input_refs);
+  const orderIndexes = new Set<number>();
+  for (const segment of invocation.input_projection) {
+    if (!segment || typeof segment !== 'object') {
+      throw new TransactionContractError('InvocationRecord input_projection entries must be objects');
+    }
+    assertNonEmptyString(segment.source_event_id, 'input_projection.source_event_id');
+    if (!inputRefs.has(segment.source_event_id)) {
+      throw new TransactionContractError(
+        `InvocationRecord input_projection references ${segment.source_event_id} outside input_refs`,
+      );
+    }
+    assertNonEmptyString(segment.projected_role, 'input_projection.projected_role');
+    assertNonEmptyString(segment.modality, 'input_projection.modality');
+    if (!Number.isInteger(segment.order_index) || segment.order_index < 0 || orderIndexes.has(segment.order_index)) {
+      throw new TransactionContractError('InvocationRecord input_projection order_index must be unique non-negative integers');
+    }
+    orderIndexes.add(segment.order_index);
+    if (!['verbatim', 'trimmed', 'summarized', 'role_mapped', 'omitted'].includes(segment.transform)) {
+      throw new TransactionContractError('InvocationRecord input_projection transform is invalid');
+    }
+    if (segment.part_selector !== undefined) assertNonEmptyString(segment.part_selector, 'input_projection.part_selector');
+    if (segment.omitted_reason !== undefined) assertNonEmptyString(segment.omitted_reason, 'input_projection.omitted_reason');
+  }
+  if (invocation.observable_payload_hash !== undefined && !/^[0-9a-f]{64}$/.test(invocation.observable_payload_hash)) {
+    throw new TransactionContractError('InvocationRecord observable_payload_hash must be a lowercase SHA-256 hex digest');
+  }
+}
+
+function sanitizeInvocationRecord(invocation: InvocationRecord, scrub: (s: string) => string): InvocationRecord {
+  return {
+    ...invocation,
+    invocation_env_ref: scrub(invocation.invocation_env_ref),
+    input_projection: invocation.input_projection.map((segment) => ({
+      ...segment,
+      projected_role: scrub(segment.projected_role),
+      modality: scrub(segment.modality),
+      ...(segment.part_selector ? { part_selector: scrub(segment.part_selector) } : {}),
+      ...(segment.omitted_reason ? { omitted_reason: scrub(segment.omitted_reason) } : {}),
+    })),
+  };
 }
 
 export function resolveThreadPassHome(explicitHome?: string): string {
@@ -1284,7 +1378,8 @@ export class LocalOfflineEngine {
       }
       if (sInput.invocations) {
         for (const inv of sInput.invocations) {
-          lines.push({ ...inv, commit_txn_id: txnId });
+          if (inv.kind !== 'invocation') throw new TransactionContractError('staged invocation record kind mismatch');
+          lines.push({ ...sanitizeInvocationRecord(inv, this.scrub), commit_txn_id: txnId });
         }
       }
       if (sInput.controls) {
@@ -2584,6 +2679,14 @@ export class LocalOfflineEngine {
             incompleteReason = `Shard ${s.relative_path} contains ${rec.kind} for unleased lineage ${rec.lineage_id}`;
             break;
           }
+          if (rec.kind === 'invocation') {
+            try {
+              validateInvocationRecordShape(rec);
+            } catch (error) {
+              incompleteReason = `Invalid invocation record ${rec.invocation_id}: ${(error as Error).message}`;
+              break;
+            }
+          }
           if (rec.kind === 'event') {
             const ep = rec.payload as EventPayload;
             const def = this.registry.find('event', ep.type);
@@ -3100,6 +3203,13 @@ export class LocalOfflineEngine {
           return null;
         }
         if (rec.lineage_id !== shard.lineage_id) return null;
+        if (rec.kind === 'invocation') {
+          try {
+            validateInvocationRecordShape(rec);
+          } catch {
+            return null;
+          }
+        }
         if (rec.kind === 'event') {
           const def = this.registry.find('event', rec.payload.type);
           requiredBlobRefs.push(...(def?.requiredBlobRefs?.(rec.payload) ?? []));
