@@ -70,6 +70,12 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
 
   activate(namespaceId: string, spaceId: string, txnId: string): { state: OnlineConsensusState; stale_read: boolean; as_of_certificate?: string } {
     if (!this.backend.quorumAvailable()) return { state: 'quorum_unavailable', stale_read: true };
+    const logEntries = this.backend.readLog(logId(namespaceId, spaceId)).value.map((bytes) => {
+      try { return JSON.parse(new TextDecoder().decode(bytes)) as { kind?: string; txn_id?: string }; } catch { return {}; }
+    });
+    const intentIndex = logEntries.findIndex((entry) => entry.kind === 'commit_intent' && entry.txn_id === txnId);
+    const finalizeIndex = logEntries.findIndex((entry) => entry.kind === 'finalize' && entry.txn_id === txnId);
+    if (intentIndex < 0 || finalizeIndex <= intentIndex) return { state: 'incomplete_closure', stale_read: false };
     const probe = this.bundleFromQuorum(namespaceId, spaceId, txnId);
     if (!probe) return { state: 'incomplete_closure', stale_read: false };
     try { validateTransactionArtifactBundle(probe); } catch { return { state: 'untrusted_or_invalid', stale_read: false }; }

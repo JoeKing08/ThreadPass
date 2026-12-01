@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc",
     "check:architecture": "node scripts/check-architecture.mjs",
-    "test": "node --test dist/test/core-state-machine.test.js dist/test/fault-injection-and-fsck.test.js dist/test/bootstrap-7ai-e2e.test.js dist/test/shell-hardening.test.js dist/test/transcript-locate.test.js dist/test/host-window-migration.test.js dist/test/registry-and-format.test.js dist/test/webauthn-confirmation.test.js dist/test/heterogeneous-conformance.test.js dist/test/reconciliation-matrix.test.js dist/test/wavevm-pasm-acceptance.test.js dist/test/host-routing-probe.test.js dist/test/shared-log-cloud-object-profile.test.js dist/test/low-latency-directory-profile.test.js dist/test/online-consensus-profile.test.js"
+    "test": "node --test dist/test/core-state-machine.test.js dist/test/fault-injection-and-fsck.test.js dist/test/bootstrap-7ai-e2e.test.js dist/test/shell-hardening.test.js dist/test/transcript-locate.test.js dist/test/host-window-migration.test.js dist/test/registry-and-format.test.js dist/test/webauthn-confirmation.test.js dist/test/heterogeneous-conformance.test.js dist/test/reconciliation-matrix.test.js dist/test/wavevm-pasm-acceptance.test.js dist/test/host-routing-probe.test.js dist/test/shared-log-cloud-object-profile.test.js dist/test/low-latency-directory-profile.test.js dist/test/online-consensus-profile.test.js dist/test/profile-migration.test.js"
   },
   "dependencies": {
     "@simplewebauthn/server": "^14.1.0"
