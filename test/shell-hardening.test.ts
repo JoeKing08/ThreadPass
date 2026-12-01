@@ -730,6 +730,9 @@ test('offline sync export/import round-trips canonical closure and detects packa
     assert.ok(imported.imported_files > 0);
     const peeked = svcB.peekStream('proj_sync', 'thr_sync', init.main_stream_id);
     assert.ok(peeked.some((line) => line.kind === 'control' && line.payload.type === 'core:session_lifecycle'));
+    const reimported = svcB.importSyncPackage('proj_sync', 'thr_sync', packageDir);
+    assert.equal(reimported.status, 'imported_verified');
+    assert.ok(reimported.idempotent_files > 0);
 
     const cliExportDir = path.join(outParent, 'pkg-cli');
     const cliExport = runCli(homeA, ['sync', 'export', '--project', 'proj_sync', '--thread', 'thr_sync', '--out', cliExportDir]);

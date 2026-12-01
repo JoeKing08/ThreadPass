@@ -178,6 +178,7 @@ export function issueTrustAdminAuthorization(params: {
   parentAuthorization?: DeviceTrustAdminAuthorization;
 }): DeviceTrustAdminAuthorization {
   const parent = params.parentAuthorization ?? ensureGenesisTrustAdminAuthorization(params.homeDir, params.identity, params.namespaceId, params.spaceId);
+  if (parent.grantee_device_id !== params.identity.device_id) throw new Error('parent trust-admin authorization does not belong to issuer');
   if (!parent.allowed_operations.includes('delegate')) throw new Error('parent trust-admin authorization does not allow delegate');
   if (!params.allowedOperations.every((op) => parent.allowed_operations.includes(op))) {
     throw new Error('delegated trust-admin authorization expands parent operations');
@@ -361,7 +362,7 @@ export function admitTrustEvidence(
       if (a.parent_authorization_ref) {
         const parent = validAuths.get(a.parent_authorization_ref);
         if (!parent) continue;
-        if (!parent.allowed_operations.includes('delegate') || parent.trust_domain_id !== a.trust_domain_id ||
+        if (!parent.allowed_operations.includes('delegate') || parent.grantee_device_id !== a.issuer_device_id || parent.trust_domain_id !== a.trust_domain_id ||
           !a.allowed_operations.every((op) => parent.allowed_operations.includes(op)) ||
           (parent.not_after && (!a.not_after || Date.parse(a.not_after) > Date.parse(parent.not_after)))) {
           quarantined.push({ ref: a.authorization_id, reason: 'delegated authorization does not monotonically narrow parent' }); continue;
@@ -407,7 +408,13 @@ export function admitTrustEvidence(
       if (existing.trust_epoch === t.trust_epoch && knownCanonicalTransitions.has(canonicalJson(t))) {
         accepted.push(t.transition_id);
       } else {
-        fail('non-monotonic trust_epoch');
+        const conflictsWithLocal = localEvidence.some((e) =>
+          (e as DeviceTrustTransition).schema_version === 'threadpass.device-trust.1' &&
+          (e as DeviceTrustTransition).subject_device_id === t.subject_device_id &&
+          (e as DeviceTrustTransition).trust_epoch === t.trust_epoch &&
+          canonicalJson(e) !== canonicalJson(t),
+        );
+        fail(conflictsWithLocal ? 'trust_transition_conflict' : 'non-monotonic trust_epoch');
       }
       continue;
     }
