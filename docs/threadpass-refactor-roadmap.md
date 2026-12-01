@@ -21,6 +21,7 @@
 | 第三层（子系统规范） | `docs/specs/heterogeneous-application-targets.md` | WaveVM / PASM 异构应用靶标、通用性验收矩阵与 Core 泄漏禁令 |
 | 第三层（子系统规范） | `docs/specs/reconciliation-scenario-matrix.md` | 多源重协调输入固定、采纳级别、冲突分类、人工门禁与标准场景矩阵 |
 | 第三层（子系统规范） | `docs/specs/host-extensions-and-native-resume.md` | 只读旁路采集、增量游标、空洞检测、Native Resume 写回门禁与回滚协议 |
+| 第三层（子系统规范） | `docs/specs/alternative-profile-contracts.md` | Shared-Log/Cloud-Object、Online-Consensus 与 Low-Latency Directory Profile 的部署前提、事务映射、故障边界与迁移验收 |
 
 ## 2. 分阶段实施顺序与当前状态
 
@@ -57,7 +58,7 @@
 
 ### 阶段 5：可选演进 Profile 与宿主外挂（规划中）
 
-- **演进 Profile**：`Shared-Log / Cloud-Object Profile`（云端条件写共享日志）、`Online-Consensus Profile`（在线多节点强定序）、`Low-Latency Directory Profile`（热路径证明摊销）。
+- **演进 Profile**：`docs/specs/alternative-profile-contracts.md` 已固化 `Shared-Log / Cloud-Object Profile`（云端条件写共享日志）、`Online-Consensus Profile`（在线多节点强定序）、`Low-Latency Directory Profile`（热路径证明摊销）的通用契约、故障边界、迁移与三层验收要求；实现时必须保持这些物理偏向不回流污染 `Pure Core`。
 - **可选宿主外挂**：`docs/specs/host-extensions-and-native-resume.md` 已固化只读旁路采集外挂与 `Native Resume` 原生写回的版本/锁/预算/授权/备份/回滚门禁；实现时必须保持通用粘贴路径为一等默认路径，任何不确定状态 fail-closed 回退。
 
 ## 3. 持续验证门禁（CI 与本地）

@@ -17,11 +17,12 @@ ThreadPass 架构宪章分为三个规范性设计层级：
 - `docs/specs/universal-distributed-kernel.md`
 - `docs/specs/heterogeneous-application-targets.md`（WaveVM / PASM 通用性证伪靶标）
 
-**内核抽象与默认 `Local-Offline Profile` / 会话域实例化协同规范（各自明确区分通用内核原语、默认配置档实现及领域映射接口）：**
+**内核抽象与可插拔 Profile / 会话域实例化协同规范（各自明确区分通用内核原语、物理配置档实现及领域映射接口）：**
 - `docs/specs/lineage-dag-transactions-and-mailbox.md`
 - `docs/specs/redaction-acl-and-blob-store.md`
 - `docs/specs/session-lifecycle-and-disaster-recovery.md`
 - `docs/specs/reconciliation-scenario-matrix.md`（多源重协调场景、冲突与人工裁决边界）
+- `docs/specs/alternative-profile-contracts.md`（可选 Shared-Log/Cloud-Object、Online-Consensus、Low-Latency Directory Profile）
 
 **ThreadPass 应用薄壳规范（AI 跨宿主协同参考应用）：**
 - `docs/specs/canonical-session-ir.md`
