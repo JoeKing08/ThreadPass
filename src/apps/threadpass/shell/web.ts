@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { canonicalJson, newHighEntropyToken, sha256Hex } from '../../../core/canonical.js';
 import { loadTrustedDeviceKeys } from '../../../profile/local-offline/crypto-keys.js';
@@ -7,6 +9,7 @@ import { bundledHostAdapters } from './host-adapters.js';
 import { routeHostWithProbe } from './host-probe.js';
 import { validateHostDescriptor } from './host-descriptor.js';
 import { evaluateExtensionRoute } from './host-extension.js';
+import { runProfileMigrationDrill } from './migration-drill.js';
 import type { ThreadPassService } from './service.js';
 import { renderOperationAuthorization } from './operation-auth.js';
 import { normalizeConfirmationText } from './trust.js';
@@ -200,6 +203,7 @@ function renderHtmlPage(
     <button class="tab" onclick="showTab('handoff', this)">3. 备份、续聊与派发 (Checkpoint / Handoff / Fork / Mailbox)</button>
     <button class="tab" onclick="showTab('fsck', this)">4. 谱系、校验与运维 (Lineage / fsck / Grant / Peek / GC / Device)</button>
     <button class="tab" onclick="showTab('lifecycle', this)">5. 生命周期与宿主运维 (Lifecycle / Recover / Harvest / Host / Native Resume)</button>
+    <button class="tab" onclick="showTab('deploy', this)">6. 同步、灾备与部署 Profile (Sync / Disaster / Migration)</button>
   </div>
 
   <section id="panel-adopt" class="card panel active">
@@ -608,6 +612,69 @@ function renderHtmlPage(
     </div>
 
     <pre id="lcOut" style="margin-top:12px;"></pre>
+  </section>
+
+  <section id="panel-deploy" class="card panel">
+    <h3>A. 部署 Profile 配置与镜像 (Profile List / Status / Set / Mirror)</h3>
+    <p style="color:#fbbf24;font-size:12px;margin:4px 0 10px;"><strong>诚实边界：</strong>online-consensus 与 shared-log-cloud-object 目前是 <strong>process-local in-memory simulation mirror</strong>，不是生产级分布式后端；Local-Offline 仍是持久权威。任何镜像失败都必须显式处理，不能把模拟后端误当真实云端/网络共识。</p>
+    <div class="row">
+      <div style="width:250px;"><label>Profile</label><select id="profileKind" style="width:100%;box-sizing:border-box;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:6px;padding:8px 10px;">
+        <option value="local-offline">local-offline (默认持久权威)</option>
+        <option value="online-consensus">online-consensus (内存 quorum simulation)</option>
+        <option value="shared-log-cloud-object">shared-log-cloud-object (内存 object/log simulation)</option>
+      </select></div>
+      <div style="align-self:flex-end;display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="sec" onclick="runUiAction('deployOut', doProfileList)">List</button>
+        <button class="sec" onclick="runUiAction('deployOut', doProfileStatus)">Status</button>
+        <button onclick="runUiAction('deployOut', doProfileSet)">Set Profile</button>
+        <button class="sec" onclick="runUiAction('deployOut', doProfileMirror)">Run Mirror</button>
+      </div>
+    </div>
+    <div id="profileSummary" class="part-box" style="display:none;margin-top:8px;"></div>
+
+    <hr style="border-color:#334155;margin:16px 0;" />
+    <h3>B. 离线同步包 (Sync Export / Import)</h3>
+    <p style="color:#94a3b8;font-size:12px;margin:4px 0 10px;">Export/Import 只移动 canonical artifacts 与显式信任证据；不会复制 SQLite、私钥或 nonce DB。Import 若携带 trust evidence/root pin，必须通过 Web 真人确认挑战。</p>
+    <div class="row">
+      <div style="flex:2;min-width:260px;"><label>Export 输出目录</label><input id="syncOutDir" type="text" placeholder="/tmp/threadpass-sync-package" /></div>
+      <div style="align-self:flex-end;"><button onclick="runUiAction('deployOut', doSyncExport)">导出 Sync Package</button></div>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <div style="flex:2;min-width:260px;"><label>Import Package 目录</label><input id="syncPackageDir" type="text" placeholder="/path/to/sync-package" /></div>
+      <div style="flex:2;min-width:260px;"><label>Trusted root authorization refs（逗号分隔，可选）</label><input id="syncTrustRefs" type="text" placeholder="auth_hash_1,auth_hash_2" /></div>
+      <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('deployOut', doSyncImport)">确认并导入</button></div>
+    </div>
+
+    <hr style="border-color:#334155;margin:16px 0;" />
+    <h3>C. 灾备证据与恢复演练 (Disaster Verify / Status / Drill)</h3>
+    <div class="row">
+      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('deployOut', doDisasterStatus)">查询结构化灾备状态</button></div>
+    </div>
+    <div id="disasterSummary" class="part-box" style="display:none;margin-top:8px;"></div>
+    <div class="row" style="margin-top:8px;">
+      <div style="flex:2;min-width:240px;"><label>副本 package/artifact 目录</label><input id="disPackageDir" type="text" placeholder="/path/to/replica-or-sync-package" /></div>
+      <div style="flex:1;min-width:180px;"><label>Replica Identity（独立故障域）</label><input id="disReplicaIdentity" type="text" placeholder="laptop-vm / usb-copy-01" /></div>
+      <div style="flex:1;min-width:160px;"><label>Replica Channel</label><input id="disReplicaChannel" type="text" placeholder="usb / ssh / shared-folder" /></div>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <button onclick="runUiAction('deployOut', doDisasterVerify)">验证并提交证据 (Verify)</button>
+      <button class="sec" onclick="runUiAction('deployOut', doDisasterDrill)">只演练不提交证据 (Drill)</button>
+    </div>
+    <p style="color:#94a3b8;font-size:12px;margin:6px 0 0;">Verify/Drill 在干净 THREADPASS_HOME 中独立导入并 fsck rebuild；不会复制 state.sqlite、私钥或 nonce DB。只有证据推导为 disaster_redundant 才能解除 fork 的灾备门禁。</p>
+
+    <hr style="border-color:#334155;margin:16px 0;" />
+    <h3>D. Profile 迁移往返演练 (Migrate Consensus / Shared-Log)</h3>
+    <p style="color:#94a3b8;font-size:12px;margin:4px 0 10px;">迁移演练验证 artifact migration semantics：Local-Offline export → simulated Profile import/activate → re-export → byte-for-byte roundtrip；它不是 live authority switching。</p>
+    <div class="row">
+      <div style="width:220px;"><label>目标 Profile</label><select id="migrateKind" style="width:100%;box-sizing:border-box;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:6px;padding:8px 10px;">
+        <option value="consensus">consensus</option>
+        <option value="shared-log">shared-log</option>
+      </select></div>
+      <div style="flex:2;min-width:260px;"><label>迁移输出目录（必须为空或不存在）</label><input id="migrateOutDir" type="text" placeholder="/tmp/threadpass-migration-drill" /></div>
+      <div style="align-self:flex-end;"><button onclick="runUiAction('deployOut', doMigrationDrill)">运行迁移演练</button></div>
+    </div>
+
+    <pre id="deployOut" style="margin-top:12px;"></pre>
   </section>
 </main>
 <script>
@@ -1529,6 +1596,161 @@ async function doNativeResumeWrite() {
   });
   document.getElementById('lcOut').textContent = JSON.stringify(res, null, 2);
   showAlert('写回结果: ' + res.outcome, res.outcome === 'written' ? 'ok' : 'err');
+}
+
+function writeDeployOutput(res) {
+  document.getElementById('deployOut').textContent = JSON.stringify(res, null, 2);
+}
+
+function renderKeyValueBox(id, title, rows) {
+  const box = document.getElementById(id);
+  if (!box) return;
+  box.style.display = 'block';
+  box.textContent = '';
+  const heading = document.createElement('strong');
+  heading.textContent = title;
+  box.appendChild(heading);
+  for (const row of rows) {
+    const div = document.createElement('div');
+    div.style.marginTop = '5px';
+    div.style.fontSize = '12px';
+    div.style.color = 'var(--fg)';
+    div.textContent = row[0] + ': ' + row[1];
+    box.appendChild(div);
+  }
+}
+
+function deployIds() {
+  const ids = getIds();
+  if (!ids.projectId || !ids.threadId) throw new Error('请先填写 Project ID 和 Thread ID');
+  return ids;
+}
+
+function renderProfileSummary(res) {
+  if (!res || !res.profile) return;
+  renderKeyValueBox('profileSummary', '当前部署 Profile', [
+    ['profile', String(res.profile)],
+    ['backend', String(res.backend || '-')],
+    ['updated_at', String(res.updated_at || '-')],
+    ['last_mirror', res.last_mirror ? JSON.stringify(res.last_mirror) : '(none)'],
+    ['honesty_notice', String(res.honesty_notice || 'alternative backends are simulations unless explicitly marked otherwise')],
+  ]);
+}
+
+async function doProfileList() {
+  const res = await api('/api/profile/list', {});
+  writeDeployOutput(res);
+}
+
+async function doProfileStatus() {
+  const { projectId, threadId } = deployIds();
+  const res = await api('/api/profile/status', { projectId, threadId });
+  writeDeployOutput(res);
+  renderProfileSummary(res);
+}
+
+async function doProfileSet() {
+  const { projectId, threadId } = deployIds();
+  const res = await api('/api/profile/set', {
+    projectId, threadId,
+    profile: document.getElementById('profileKind').value,
+  });
+  writeDeployOutput(res);
+  renderProfileSummary(res);
+  showAlert('已设置部署 Profile；请注意模拟后端边界。', 'ok');
+}
+
+async function doProfileMirror() {
+  const { projectId, threadId } = deployIds();
+  const res = await api('/api/profile/mirror', { projectId, threadId });
+  writeDeployOutput(res);
+  showAlert('Profile mirror 完成', 'ok');
+}
+
+async function doSyncExport() {
+  const { projectId, threadId } = deployIds();
+  const res = await api('/api/sync/export', {
+    projectId, threadId,
+    outDir: document.getElementById('syncOutDir').value.trim(),
+  });
+  writeDeployOutput(res);
+  showAlert('Sync package 导出完成', 'ok');
+}
+
+function syncImportParams() {
+  const { projectId, threadId } = deployIds();
+  return {
+    projectId, threadId,
+    packageDir: document.getElementById('syncPackageDir').value.trim(),
+    trustedRootAuthorizationRefs: (document.getElementById('syncTrustRefs').value || '')
+      .split(',').map((x) => x.trim()).filter(Boolean),
+  };
+}
+
+async function doSyncImport() {
+  const params = syncImportParams();
+  const desc = await api('/api/sync/import/describe', params);
+  const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
+  const res = await api('/api/sync/import', {
+    ...params,
+    operationConfirmChallengeId: operationChallenge.confirmChallengeId,
+    operationConfirmContentSha256: operationChallenge.confirmContentSha256,
+  });
+  writeDeployOutput(res);
+  showAlert('Sync package 导入完成：' + String(res.status || 'ok'), 'ok');
+  await refreshStatus();
+}
+
+function disasterParams() {
+  const { projectId, threadId } = deployIds();
+  return {
+    projectId, threadId,
+    packageDir: document.getElementById('disPackageDir').value.trim(),
+    replicaIdentity: document.getElementById('disReplicaIdentity').value.trim(),
+    replicaChannel: document.getElementById('disReplicaChannel').value.trim(),
+  };
+}
+
+function renderDisasterStatus(res) {
+  renderKeyValueBox('disasterSummary', '结构化灾备状态', [
+    ['state', String(res.state || '-')],
+    ['evidence_id', String(res.evidence_id || '(none)')],
+    ['evidence_count', String(res.evidence_count ?? 0)],
+    ['source_txn_closure_digest', String(res.source_txn_closure_digest || '-')],
+    ['gaps', Array.isArray(res.gaps) && res.gaps.length ? res.gaps.join('; ') : '(none)'],
+    ['invalid_reasons', Array.isArray(res.invalid_reasons) && res.invalid_reasons.length ? res.invalid_reasons.join('; ') : '(none)'],
+  ]);
+}
+
+async function doDisasterStatus() {
+  const { projectId, threadId } = deployIds();
+  const res = await api('/api/disaster/status', { projectId, threadId });
+  writeDeployOutput(res);
+  renderDisasterStatus(res);
+}
+
+async function doDisasterVerify() {
+  const res = await api('/api/disaster/verify', disasterParams());
+  writeDeployOutput(res);
+  showAlert('灾备验证完成，状态：' + String(res.state), res.state === 'disaster_redundant' ? 'ok' : 'err');
+  await doDisasterStatus();
+}
+
+async function doDisasterDrill() {
+  const res = await api('/api/disaster/drill', disasterParams());
+  writeDeployOutput(res);
+  showAlert('灾备演练完成，状态：' + String(res.state), res.state === 'disaster_redundant' ? 'ok' : 'err');
+}
+
+async function doMigrationDrill() {
+  const { projectId, threadId } = deployIds();
+  const res = await api('/api/migrate', {
+    projectId, threadId,
+    kind: document.getElementById('migrateKind').value,
+    outDir: document.getElementById('migrateOutDir').value.trim(),
+  });
+  writeDeployOutput(res);
+  showAlert('迁移演练完成，lossless=' + String(res.lossless_roundtrip), res.lossless_roundtrip ? 'ok' : 'err');
 }
 
 async function shutdownServer() {
@@ -2501,6 +2723,133 @@ export async function startThreadPassWeb(
             throw new Error('native-resume write requires an operation confirmation challenge bound to the exact write plan');
           }
           sendJson(res, 200, svc.writeNativeResume({ ...planInput, confirmationProof: operationProof }));
+          return;
+        }
+        if (reqUrl.pathname === '/api/profile/list') {
+          sendJson(res, 200, svc.listDeploymentProfiles());
+          return;
+        }
+        if (reqUrl.pathname === '/api/profile/status') {
+          sendJson(res, 200, svc.getDeploymentProfile(reqBodyStr(body, 'projectId'), reqBodyStr(body, 'threadId')));
+          return;
+        }
+        if (reqUrl.pathname === '/api/profile/set') {
+          const profile = reqBodyStr(body, 'profile');
+          if (!['local-offline', 'online-consensus', 'shared-log-cloud-object'].includes(profile)) {
+            throw new Error('profile must be local-offline, online-consensus, or shared-log-cloud-object');
+          }
+          const out = svc.setDeploymentProfile(
+            reqBodyStr(body, 'projectId'),
+            reqBodyStr(body, 'threadId'),
+            profile as 'local-offline' | 'online-consensus' | 'shared-log-cloud-object',
+          );
+          sendJson(res, 200, {
+            ...out,
+            honesty_notice: profile === 'local-offline'
+              ? 'local persistent authority'
+              : 'selected backend is an in-memory simulation mirror, not a production distributed backend; Local-Offline remains persistent authority',
+          });
+          return;
+        }
+        if (reqUrl.pathname === '/api/profile/mirror') {
+          sendJson(res, 200, svc.mirrorDeploymentProfile(reqBodyStr(body, 'projectId'), reqBodyStr(body, 'threadId')));
+          return;
+        }
+        if (reqUrl.pathname === '/api/sync/export') {
+          sendJson(res, 200, svc.exportSyncPackage(
+            reqBodyStr(body, 'projectId'),
+            reqBodyStr(body, 'threadId'),
+            reqBodyStr(body, 'outDir'),
+          ));
+          return;
+        }
+        if (reqUrl.pathname === '/api/sync/import/describe' || reqUrl.pathname === '/api/sync/import') {
+          const trustedRootAuthorizationRefs = Array.isArray(body.trustedRootAuthorizationRefs)
+            ? body.trustedRootAuthorizationRefs.map((x) => String(x).trim()).filter(Boolean).sort()
+            : [];
+          const importParams = {
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            packageDir: reqBodyStr(body, 'packageDir'),
+            trustedRootAuthorizationRefs,
+          };
+          const manifestPath = path.join(importParams.packageDir, 'sync-package.manifest.json');
+          if (!fs.existsSync(manifestPath)) throw new Error('sync package manifest not found');
+          const manifestBytes = fs.readFileSync(manifestPath);
+          let closureSha256 = '';
+          try {
+            const manifest = JSON.parse(manifestBytes.toString('utf8')) as { closure_sha256?: unknown };
+            closureSha256 = typeof manifest.closure_sha256 === 'string' ? manifest.closure_sha256 : '';
+          } catch {
+            throw new Error('sync package manifest is not valid JSON');
+          }
+          const authorizationText = renderOperationAuthorization({
+            operation: 'offline_sync_import',
+            project_id: importParams.projectId,
+            thread_id: importParams.threadId,
+            package_dir: importParams.packageDir,
+            package_manifest_sha256: sha256Hex(manifestBytes),
+            package_closure_sha256: closureSha256,
+            trusted_root_authorization_refs: trustedRootAuthorizationRefs,
+          });
+          if (reqUrl.pathname === '/api/sync/import/describe') {
+            sendJson(res, 200, {
+              authorization_text: authorizationText,
+              content_sha256: sha256Hex(normalizeConfirmationText(authorizationText)),
+            });
+            return;
+          }
+          const operationProof = consumeWebChallengeProof(
+            svc,
+            body,
+            authorizationText,
+            'operationConfirmChallengeId',
+            'operationConfirmContentSha256',
+          );
+          if (!operationProof) {
+            throw new Error('sync import requires an operation confirmation challenge bound to the exact package and trust-root decision');
+          }
+          sendJson(res, 200, svc.importSyncPackage(
+            importParams.projectId,
+            importParams.threadId,
+            importParams.packageDir,
+            importParams.trustedRootAuthorizationRefs,
+          ));
+          return;
+        }
+        if (reqUrl.pathname === '/api/disaster/status') {
+          sendJson(res, 200, svc.getDisasterStatus(reqBodyStr(body, 'projectId'), reqBodyStr(body, 'threadId')));
+          return;
+        }
+        if (reqUrl.pathname === '/api/disaster/verify' || reqUrl.pathname === '/api/disaster/drill') {
+          const params = {
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            packageDir: reqBodyStr(body, 'packageDir'),
+            replicaIdentity: reqBodyStr(body, 'replicaIdentity'),
+            replicaChannel: reqBodyStr(body, 'replicaChannel'),
+          };
+          sendJson(
+            res,
+            200,
+            reqUrl.pathname === '/api/disaster/verify'
+              ? svc.verifyDisasterReplica(params)
+              : svc.drillDisasterReplica(params),
+          );
+          return;
+        }
+        if (reqUrl.pathname === '/api/migrate') {
+          const kind = reqBodyStr(body, 'kind');
+          if (kind !== 'consensus' && kind !== 'shared-log') {
+            throw new Error('migration kind must be consensus or shared-log');
+          }
+          sendJson(res, 200, runProfileMigrationDrill(
+            svc,
+            kind,
+            reqBodyStr(body, 'projectId'),
+            reqBodyStr(body, 'threadId'),
+            reqBodyStr(body, 'outDir'),
+          ));
           return;
         }
         if (reqUrl.pathname === '/api/shutdown') {
