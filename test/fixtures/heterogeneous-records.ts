@@ -329,3 +329,71 @@ export const pasmAssetTransferType = {
     });
   },
 };
+
+export const pasmTerrainSagaStepType = {
+  domain: 'event' as const,
+  type: 'pasm:terrain_saga_step',
+  namespace: 'pasm',
+  contract_version: 'pasm.fixture.1',
+  policy: { policy: 'provisional' as const, latency: 'sync' as const },
+  validate(payload: { saga_id?: unknown; step_index?: unknown; chunk_id?: unknown; idempotency_key?: unknown }) {
+    if (typeof payload.saga_id !== 'string' || !payload.saga_id) throw new Error('saga_id required');
+    if (!Number.isInteger(payload.step_index) || (payload.step_index as number) < 0) throw new Error('non-negative step_index required');
+    if (typeof payload.chunk_id !== 'string' || !payload.chunk_id) throw new Error('chunk_id required');
+    if (typeof payload.idempotency_key !== 'string' || !payload.idempotency_key) throw new Error('idempotency_key required');
+  },
+  project(payload: { saga_id: string; step_index: number; chunk_id: string; idempotency_key: string }, ctx: ProjectionContext) {
+    const stepKey = `${payload.saga_id}/${payload.step_index}`;
+    if (!ctx.store.get('pasm.saga_step', stepKey)) {
+      ctx.store.put('pasm.saga_step', stepKey, {
+        saga_id: payload.saga_id,
+        step_index: payload.step_index,
+        chunk_id: payload.chunk_id,
+        idempotency_key: payload.idempotency_key,
+        status: 'pending',
+      });
+    }
+    if (!ctx.store.get('pasm.saga', payload.saga_id)) {
+      ctx.store.put('pasm.saga', payload.saga_id, { saga_id: payload.saga_id, status: 'pending' });
+    }
+  },
+};
+
+export function pasmSagaOutcomeContentSha256(input: { saga_id: string; outcome: string; epoch: number }): string {
+  return canonicalSha256({
+    type: 'pasm:terrain_saga_outcome',
+    saga_id: input.saga_id,
+    outcome: input.outcome,
+    epoch: input.epoch,
+  });
+}
+
+export const pasmTerrainSagaOutcomeType = {
+  domain: 'journal' as const,
+  type: 'pasm:terrain_saga_outcome',
+  namespace: 'pasm',
+  contract_version: 'pasm.fixture.1',
+  policy: { policy: 'certified' as const, latency: 'sync' as const, arbiter: 'owner_lease' as const, requires_certificate: true },
+  validate(data: { saga_id?: unknown; outcome?: unknown; epoch?: unknown }) {
+    if (typeof data.saga_id !== 'string' || !data.saga_id) throw new Error('saga_id required');
+    if (typeof data.outcome !== 'string' || !['completed', 'compensated'].includes(data.outcome)) throw new Error('outcome must be completed|compensated');
+    if (typeof data.epoch !== 'number' || !Number.isInteger(data.epoch) || data.epoch <= 0) throw new Error('positive epoch required');
+  },
+  verifyCertificate(data: { saga_id: string; outcome: string; epoch: number; certificate?: ArbitrationCertificate }, claims: readonly EpochClaim[]) {
+    assertCertificateMatches(data, claims, {
+      resource_id: `pasm:saga:${data.saga_id}`,
+      epoch: data.epoch,
+      outcome: 'commit_saga_outcome',
+      content_sha256: pasmSagaOutcomeContentSha256(data),
+      fact_ids: [data.saga_id, data.outcome],
+    });
+  },
+  project(data: { saga_id: string; outcome: string; completed_steps?: number[]; compensated_steps?: number[] }, ctx: ProjectionContext) {
+    ctx.store.put('pasm.saga', data.saga_id, {
+      saga_id: data.saga_id,
+      status: data.outcome,
+      completed_steps: data.completed_steps ?? [],
+      compensated_steps: data.compensated_steps ?? [],
+    });
+  },
+};
