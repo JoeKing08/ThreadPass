@@ -569,7 +569,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
    - `coordinator_epoch`：记录某一具体 Main 会话在其当前规范控制库内的协调写入世代及其本地 fencing 依据；不得跨新旧 Main 继承或用于推断不同 Main 的权威高低；
    - `notify_receipt`：**跨流信箱投递提案与回执的唯一权威记录**，不可变写入目标流已提交分片，记录 `offered` 批次提案（高熵 `batch_id`）与 `committed_receipt` 消息级送达确认；Coordinator Journal 不维护第二份信箱回执权威，SQLite 队列/游标与 `fsck` 仅据其投影重建；
    - `transaction_manifest` / `transaction_finalization_cert`：分别对应独立持久化在 `transactions/committed/` 的 `Transaction Manifest`（事务全量对象清单与哈希闭包）与 `Transaction Finalization Certificate`（包含 `commit_intent_proof` 签名声明 `Signed Attestation` 与 `publication_closure_proof` 的不可变提交证明——按证书即提交语义，经 `PublishImmutable` 落盘即构成跨设备可验证的事务最终提交事实，SQLite 活跃头仅为本地可重建投影）；
-   - `unknown`：封装暂未建模的宿主协议或高版本扩展字段（大块或二进制转存 `blobs/`），默认 `trust_tier = untrusted_unknown`，确保零静默丢失且严禁自动作为可信指令投喂模型。
+   - `core:unknown`：本地导入适配器显式封装暂未建模的宿主协议或高版本扩展字段（大块或二进制转存 `blobs/`），默认 `trust_tier = untrusted_unknown`，确保零静默丢失且严禁自动作为可信指令投喂模型；该类型不得用于擦除远端已提交未知记录的原始 domain/type。
 
 #### 6.1.1 规范记录、Journal 事件与投影权威映射表（Canonical Event Registry）
 

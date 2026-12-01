@@ -62,4 +62,4 @@
 
 ## 5. 未知块保真契约
 
-遇到当前应用未建模的外部宿主结构或扩展记录时，封装为 `{ type: 'core:unknown', original_type, raw_json, blob_ref? }`，默认 `trust_tier = 'untrusted_unknown'`：归档层完整留存不丢弃，但永不自动作为可信指令投喂给接手模型。
+本地导入时若遇到当前应用未建模的外部宿主结构或扩展块，适配器可显式封装为 `{ type: 'core:unknown', original_type, raw_json, blob_ref? }`，默认 `trust_tier = 'untrusted_unknown'`：归档层完整留存不丢弃，但永不自动作为可信指令投喂给接手模型。该包装只适用于本地导入决策；接收端处理外部已提交 artifact 的未知 Event/Control/Journal 类型时，必须按原 domain/原 wire type 保真，不得自动改写为 `core:unknown`（见 `docs/specs/offline-sync-and-trust-propagation.md` 第 8 章）。

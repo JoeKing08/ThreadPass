@@ -13,7 +13,7 @@
 | `unverified_import` | 外部导入或模型自述摘要，尚未经本机真人签发确认 | `init` / `adopt` / `ingest` / `reconcile` / `fork` / `mailbox` 未授权时的默认保守等级 |
 | `untrusted_peer` | 来自平行子流或外部协作分支的未经核验消息/回执 | 跨流信箱与未授权派发的默认等级 |
 | `untrusted_observation` | 工具输出、只读日志或宿主旁路观测 | 工具日志与外部环境观察 |
-| `untrusted_unknown` | 未知扩展块或无法验证结构的原始数据 | `control.payload.type = 'core:unknown'` 固定等级 |
+| `untrusted_unknown` | 未知扩展块或无法验证结构的原始数据 | 本地显式包装为 `control.payload.type = 'core:unknown'` 时固定为该等级；远端未知类型保真记录同样不得提升信任 |
 
 `VerificationMethod` 在 Core 中是不透明字符串；ThreadPass 应用层目前使用 `native_structured_role`、`local_cli_direct`、`unverified_text_import` 与 `model_reported`。`ingestReply` 等入口始终忽略外部调用方自填的 `verificationMethod`，统一按系统实际校验结果派生。
 

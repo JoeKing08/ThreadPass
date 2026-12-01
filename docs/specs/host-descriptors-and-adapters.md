@@ -109,13 +109,14 @@ export interface HostDescriptor {
 
 ## 2. 宿主会话转录定位符与四档来源分级
 
-`HostTranscriptLocator` 记录某条规范谱系对应的原生宿主转录位置，按路径可信度严格分为四档（兼容历史别名 `model_reported`）：
+`HostTranscriptLocator` 记录某条规范谱系对应的原生宿主转录位置。当前存储格式保留五个 `locator_origin` 枚举，但安全语义上只有四类：**操作者验证、系统提示词转述、模型探测/泛化模型报告、诚实未知**。`model_reported` 是模型来源不明或历史数据无法细分时的保守 fallback，不是比 `model_probed` 更强的独立可信等级。
 
 | `locator_origin` | 来源说明 | 权限与可达性处理 |
 | --- | --- | --- |
 | `operator_verified` | 本机操作者经 CLI/Web 显式提供，或由本机 `thp locate` 命中标记核验 | **唯一**允许触发本机 `fs.existsSync` 可达性检查与 `host_bindings` 绑定的来源 |
 | `system_prompt_provided` | 模型转述宿主系统提示词给出的路径/ID | 标为 `SYSTEM_PROMPT_PATH_UNVERIFIED`，不自动打开或绑定 |
 | `model_probed` | 模型声称在本机通过只读工具探测到的路径 | 标为 `MODEL_PROBED_PATH_UNVERIFIED`，不自动打开或绑定 |
+| `model_reported` | 模型报告但无法细分来源，或历史兼容数据 | 标为 `MODEL_REPORTED_PATH_UNVERIFIED`，不自动打开或绑定；合并排序低于 `model_probed` |
 | `unknown_null` | 纯云端/网页/沙箱等确实无本地路径可读时诚实留空 | 标为 `NO_TRANSCRIPT_FILE / UNKNOWN_NULL` 或 `CLOUD_ONLY` |
 
 - **防越权声明**：模型 JSON 无论如何声明 `operator_verified`，入库解析一律降级为 `model_reported` 并告警。
@@ -156,5 +157,11 @@ export interface HostDescriptor {
 本地只读旁路采集与原生写回（`Native Resume`）均为非必需可选外挂，接入时须满足：
 1. **只读旁路采集**：遵守“只旁听不插嘴、只读不抢锁、事件驱动低频增量同步”，永不修改宿主私有库或抢占宿主进程锁。
 2. **原生写回门禁**：写回前必须通过宿主版本验证、预算预检、运行态锁冲突检测及事务前验证；任一项不满足立即安全回退至通用 Prompt 路径，绝不损坏宿主原生会话库。
+
+### 5.1 `HostDescriptor` 与 `HostExtensionDescriptor` 的分工
+
+- `HostDescriptor` 是宿主级、版本化的通用路由声明，回答“这个宿主理论上能怎么读、怎么写、预算多少、隔离边界是什么”。
+- `HostExtensionDescriptor` 是具体可选外挂适配器的执行契约，回答“用哪种只读采集源、锁探针、游标、写回原子事务与回滚协议来实现其中一部分能力”。
+- 路由层必须先验证 `HostDescriptor`，再选择匹配的外挂描述符；任一字段冲突、版本指纹不吻合、锁/隔离状态未知或外挂 contract 不支持当前宿主时，均 fail-closed 回退 manual prompt/attachment。`HostExtensionDescriptor` 不得反向提升 `HostDescriptor` 中未声明或未动态验证的能力。
 
 以上外挂的完整 `HostExtensionDescriptor`、采集游标、空洞检测、Native Resume 原子写回、备份回滚、并发冲突与 CLI/Web 验收要求见 `docs/specs/host-extensions-and-native-resume.md`；本文只定义宿主描述与能力路由入口。
