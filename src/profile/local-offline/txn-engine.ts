@@ -1972,6 +1972,17 @@ export class LocalOfflineEngine {
         canonicalJson(je),
         je.created_at,
       );
+      const journalDef = this.registry.find('journal', je.event_type);
+      for (const proof of journalDef?.evidence?.(je.data) ?? []) {
+        store.consumeConfirmationNonce(proof, je.created_at);
+      }
+      journalDef?.project?.(je.data, {
+        namespace_id: manifest.namespace_id,
+        space_id: manifest.space_id,
+        txn_id: manifest.txn_id,
+        recorded_at: je.created_at,
+        store: store.projections(manifest.space_id, manifest.txn_id),
+      });
     }
 
     // Register blobs

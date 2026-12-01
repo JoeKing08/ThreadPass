@@ -183,3 +183,149 @@ export const wavevmFailoverJournalType = {
     });
   },
 };
+
+export const wavevmMigrationProposedType = {
+  domain: 'event' as const,
+  type: 'wavevm:migration_proposed',
+  namespace: 'wavevm',
+  contract_version: 'wavevm.fixture.1',
+  policy: { policy: 'provisional' as const, latency: 'sync' as const },
+  validate(payload: { migration_id?: unknown; vm_id?: unknown; target_node_id?: unknown }) {
+    if (typeof payload.migration_id !== 'string' || !payload.migration_id) throw new Error('migration_id required');
+    if (typeof payload.vm_id !== 'string' || !payload.vm_id) throw new Error('vm_id required');
+    if (typeof payload.target_node_id !== 'string' || !payload.target_node_id) throw new Error('target_node_id required');
+  },
+  project(payload: { migration_id: string; vm_id: string; target_node_id: string }, ctx: ProjectionContext) {
+    const current = ctx.store.get<{ status: string }>('wavevm.migration', payload.migration_id);
+    if (!current) {
+      ctx.store.put('wavevm.migration', payload.migration_id, {
+        status: 'pending',
+        vm_id: payload.vm_id,
+        target_node_id: payload.target_node_id,
+      });
+    }
+  },
+};
+
+export const wavevmMigrationCommittedType = {
+  domain: 'journal' as const,
+  type: 'wavevm:migration_committed',
+  namespace: 'wavevm',
+  contract_version: 'wavevm.fixture.1',
+  policy: { policy: 'certified' as const, latency: 'sync' as const, arbiter: 'owner_lease' as const, requires_certificate: true },
+  validate(data: { migration_id?: unknown; vm_id?: unknown; result?: unknown; epoch?: unknown }) {
+    if (typeof data.migration_id !== 'string' || !data.migration_id) throw new Error('migration_id required');
+    if (typeof data.vm_id !== 'string' || !data.vm_id) throw new Error('vm_id required');
+    if (typeof data.result !== 'string' || !['completed', 'aborted'].includes(data.result)) throw new Error('result must be completed|aborted');
+    if (typeof data.epoch !== 'number' || !Number.isInteger(data.epoch) || data.epoch <= 0) throw new Error('positive epoch required');
+  },
+  verifyCertificate(data: { migration_id: string; vm_id: string; epoch: number; certificate?: ArbitrationCertificate }, claims: readonly EpochClaim[]) {
+    assertCertificateMatches(data, claims, {
+      resource_id: `wavevm:vm:${data.vm_id}`,
+      epoch: data.epoch,
+      outcome: 'commit_migration',
+      content_sha256: canonicalSha256({
+        type: 'wavevm:migration_committed',
+        migration_id: data.migration_id,
+        vm_id: data.vm_id,
+        epoch: data.epoch,
+      }),
+      fact_ids: [data.migration_id, data.vm_id],
+    });
+  },
+  project(data: { migration_id: string; vm_id: string; result: string }, ctx: ProjectionContext) {
+    ctx.store.put('wavevm.migration', data.migration_id, {
+      status: data.result,
+      vm_id: data.vm_id,
+    });
+  },
+};
+
+export const wavevmHotPathCheckpointType = {
+  domain: 'event' as const,
+  type: 'wavevm:hot_path_checkpoint',
+  namespace: 'wavevm',
+  contract_version: 'wavevm.fixture.1',
+  policy: { policy: 'monotonic' as const, latency: 'async_bounded' as const },
+  validate(payload: { batch_id?: unknown; start_tick?: unknown; end_tick?: unknown; state_root_sha256?: unknown }) {
+    if (typeof payload.batch_id !== 'string' || !payload.batch_id) throw new Error('batch_id required');
+    if (typeof payload.start_tick !== 'number' || !Number.isInteger(payload.start_tick) || payload.start_tick < 0) throw new Error('start_tick required');
+    if (typeof payload.end_tick !== 'number' || !Number.isInteger(payload.end_tick) || payload.end_tick < (payload.start_tick as number)) throw new Error('end_tick must be >= start_tick');
+    if (typeof payload.state_root_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(payload.state_root_sha256)) throw new Error('state_root_sha256 must be sha256 hex');
+  },
+  requiredBlobRefs(payload: { proof_blob_ref?: string }) {
+    return payload.proof_blob_ref ? [payload.proof_blob_ref] : [];
+  },
+  project(payload: { batch_id: string; end_tick: number }, ctx: ProjectionContext) {
+    const current = ctx.store.get<{ end_tick: number }>('wavevm.hotpath_latest', 'hotpath');
+    if (!current || current.end_tick < payload.end_tick) {
+      ctx.store.put('wavevm.hotpath_latest', 'hotpath', { end_tick: payload.end_tick, batch_id: payload.batch_id });
+    }
+  },
+};
+
+export const pasmChunkWriteType = {
+  domain: 'event' as const,
+  type: 'pasm:chunk_condition_write',
+  namespace: 'pasm',
+  contract_version: 'pasm.fixture.1',
+  policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+  validate(payload: { chunk_id?: unknown; expected_version?: unknown; content_sha256?: unknown }) {
+    if (typeof payload.chunk_id !== 'string' || !payload.chunk_id) throw new Error('chunk_id required');
+    if (typeof payload.expected_version !== 'number' || !Number.isInteger(payload.expected_version) || payload.expected_version < 1) throw new Error('positive expected_version required');
+    if (typeof payload.content_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(payload.content_sha256)) throw new Error('content_sha256 must be sha256 hex');
+  },
+  project(payload: { chunk_id: string; expected_version: number; content_sha256: string }, ctx: ProjectionContext) {
+    const current = ctx.store.get<{ version: number }>('pasm.chunk_state', payload.chunk_id);
+    const currentVersion = current?.version ?? 0;
+    if (payload.expected_version === currentVersion + 1) {
+      ctx.store.put('pasm.chunk_state', payload.chunk_id, {
+        version: payload.expected_version,
+        content_sha256: payload.content_sha256,
+      });
+    } else {
+      ctx.store.put('pasm.chunk_conflict', payload.chunk_id, {
+        conflict_at_version: payload.expected_version,
+        current_version: currentVersion,
+      });
+    }
+  },
+};
+
+export const pasmAssetTransferType = {
+  domain: 'journal' as const,
+  type: 'pasm:asset_transfer_committed',
+  namespace: 'pasm',
+  contract_version: 'pasm.fixture.1',
+  policy: { policy: 'certified' as const, latency: 'sync' as const, arbiter: 'owner_lease' as const, requires_certificate: true },
+  validate(data: { asset_id?: unknown; to_owner?: unknown; epoch?: unknown }) {
+    if (typeof data.asset_id !== 'string' || !data.asset_id) throw new Error('asset_id required');
+    if (typeof data.to_owner !== 'string' || !data.to_owner) throw new Error('to_owner required');
+    if (typeof data.epoch !== 'number' || !Number.isInteger(data.epoch) || data.epoch <= 0) throw new Error('positive epoch required');
+  },
+  verifyCertificate(data: { asset_id: string; to_owner: string; epoch: number; certificate?: ArbitrationCertificate }, claims: readonly EpochClaim[]) {
+    assertCertificateMatches(data, claims, {
+      resource_id: `pasm:asset:${data.asset_id}`,
+      epoch: data.epoch,
+      outcome: 'commit_asset_transfer',
+      content_sha256: canonicalSha256({
+        type: 'pasm:asset_transfer_committed',
+        asset_id: data.asset_id,
+        to_owner: data.to_owner,
+        epoch: data.epoch,
+      }),
+      fact_ids: [data.asset_id, data.to_owner],
+    });
+  },
+  project(data: { asset_id: string; to_owner: string; epoch: number; certificate?: ArbitrationCertificate }, ctx: ProjectionContext) {
+    ctx.store.putCertified('pasm.asset_owner', data.asset_id, {
+      owner: data.to_owner,
+      epoch: data.epoch,
+    }, {
+      resource_id: `pasm:asset:${data.asset_id}`,
+      epoch: data.epoch,
+      certificate_sha256: data.certificate ? canonicalSha256(data.certificate) : 'missing',
+      outcome: 'commit_asset_transfer',
+    });
+  },
+};
