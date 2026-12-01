@@ -50,9 +50,10 @@
   1. `docs/specs/heterogeneous-application-targets.md` 已定义 WaveVM / PASM 的最小验收靶标、资源模型、注册记录、证明摊销映射与 Core/Profile 泄漏硬门禁。
   2. `docs/specs/reconciliation-scenario-matrix.md` 已定义多源重协调场景矩阵、输入固定、四级采纳状态、冲突分类与人工确认边界。
 - **待落地项**：
-  1. **通用投影同 epoch 冲突证书隔离**：当前应用投影器在同 epoch 写入时保留先到记录，需升级为按 `(resource_id, epoch)` 检测同 epoch 不同证书并显式隔离冲突。
+  1. **通用证书/投影冲突隔离**：当前证书强制校验主要覆盖 Control 记录，Event/Journal 的 `certified` 语义尚未统一执行；同时应用投影器在同 epoch 写入时保留先到记录，需升级为按 `(resource_id, epoch)` 检测同 epoch 不同证书并显式隔离冲突。
   2. **第二与第三异构应用靶标实现验证**：按靶标规范在 `Pure Core` 零改动前提下实现 WaveVM 页/vCPU 所有权与故障切换模型及 PASM Authority Cell 与持久化模型，三应用通过同一套 Core DST 与 `Profile Conformance` 测试；现有 `test/heterogeneous-conformance.test.ts` 只是最小 fixture 契约，不等于靶标验收完成。
   3. **多源重协调模型实证**：把场景矩阵落成可执行的端到端/fixture 测试，覆盖普通分叉、部分采纳、部分共享祖先、野生收编、含语义冲突的多路归并。
+  4. **生命周期/灾备产品化闭环**：`docs/specs/session-lifecycle-and-disaster-recovery.md` 第 7–9 节已固化观测、恢复、复活对账、`disaster_redundant` 证据模型与恢复演练契约；当前实现仍只有较粗的 `local_committed` / `disaster_redundant` 标位，尚需实现显式 lifecycle/recover 命令、独立副本证据对象与恢复演练验证。
 
 ### 阶段 5：可选演进 Profile 与宿主外挂（规划中）
 

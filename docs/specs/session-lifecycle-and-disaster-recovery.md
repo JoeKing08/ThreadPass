@@ -119,18 +119,18 @@ Core 的 `projectLifecycle` 只提供确定性状态判定；应用层必须把�
 
 - 若原分支状态与恢复分支无冲突：二者作为平行谱系保留，应用层显示来源关系与各自头锚点。
 - 若二者都声称同一活跃宿主窗口：按 `host_window_epoch` 与证书裁决；旧 epoch 输入 fail-closed。
-- 若二者产出需要合并：必须走第 5 章重协调场景矩阵，不得按“恢复分支更新/更新近/更接近 Main”自动胜出。
+- 若二者产出需要合并：必须按 `docs/specs/reconciliation-scenario-matrix.md` 的重协调场景矩阵显式处理，不得按“恢复分支更新/更新近/更接近 Main”自动胜出。
 - 迟到 `notify_receipt` 只在其目标批次确实存在于对应目标流时生效；过期回执不能反向证明原分支一直存活。
 
 ## 8. `disaster_redundant` 证据模型
 
-`disaster_redundant` 不是调用方自填 checkbox，而是由副本证据推导出的状态。证据对象可以是控制记录或独立审计 artifact，但至少包含：
+`disaster_redundant` 不是调用方自填 checkbox，而是由副本证据推导出的状态。证据对象必须是不可变、可哈希、可独立校验的 artifact；若选择进入规范历史，应注册为通用 `core:durability_evidence` 控制记录（Profile 特定报告细节放入其 `profile_evidence` 子对象），不得以 ThreadPass 业务类型冒充通用灾备事实。无论采用控制记录还是独立审计 artifact，至少包含：
 
 | 字段 | 要求 |
 | --- | --- |
-| `evidence_id` | 唯一 ID |
+| `evidence_id` / `evidence_version` | 唯一 ID 与证据 schema/摘要算法版本；算法变化必须升版本 |
 | `namespace_id/space_id` | 被验证空间 |
-| `source_txn_closure_digest` | 源端已验证事务清单集合、Manifest hash 与 Journal/anchor 闭包摘要 |
+| `source_txn_closure_digest` | 对源端已验证事务清单集合、各 Manifest hash 与 Journal/anchor 闭包摘要按 canonical JSON 排序序列化后的 SHA-256；算法版本必须随证据记录 |
 | `replica_identity` | 副本所在独立故障域标识（机器指纹、存储桶/卷、介质或异地描述） |
 | `replica_channel` | `git` / `rsync` / `object_store` / `removable_media` / `manual_copy` 等 |
 | `copied_object_manifest_sha256` | 接收端实际落盘对象清单哈希 |

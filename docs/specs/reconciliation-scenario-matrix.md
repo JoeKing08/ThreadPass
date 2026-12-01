@@ -21,12 +21,12 @@
 
 | 字段 | 要求 |
 | --- | --- |
-| `pack_id` | 本次打包唯一身份；用于后续 drift check |
+| `envelope_id` | 本次打包唯一身份；用于后续 drift check |
 | `namespace_id/space_id` | 输出所属协作空间 |
-| `coordinator_base_anchor_id` | 输出主线基线锚点 |
-| `inputs[]` | 每项含 `lineage_id/anchor_id/anchor_sha256/completeness/source_space_id/origin_kind` |
-| `payload_manifest_hash` | 全部规范化输入载荷与附件清单哈希 |
-| `created_by/created_at` | 打包者身份与本地时间；时间仅审计，不参与因果裁决 |
+| `coordinator_base_anchor_id` | 输出主线基线锚点；无基线时必须显式为 `null` |
+| `sources[]` | 每项含 `lineage_id/anchor_id/anchor_sha256/completeness`；跨空间来源在应用元数据中另附来源空间与 origin kind，不得塞进 Core 共识字段 |
+| `payload_manifest_hash` / `pack_manifest_hash` | 全部规范化输入载荷哈希与整份包清单哈希 |
+| `created_at` | 打包者本地时间；仅审计展示，不参与因果裁决 |
 
 提交 `reconciliation_record` 前必须重新读取当前主线头和输入锚点：
 
@@ -67,6 +67,8 @@
 | `unknown_unobservable` | 输入缺失、隐藏上下文、不可观测副作用 | 不得推断兼容 | 标 `unknown` 并提示补证据 |
 
 `human_confirmed` 只允许由本机确认闭环派生；模型 JSON 自填永远无效。语义/权威类冲突的确认凭证必须绑定规范化冲突主题、双方来源与所选 resolution，不是一个笼统的“确认全部”。
+
+持久化兼容规则：当前 `ReconciliationConflict.kind` 的规范枚举仍只使用 `causal` / `structural` / `semantic` / `unknown` 四个 Core 值；上表更细的 `category` 是应用层审计分类，映射为 `monotonic_duplicate/commutative_verified → causal`、`authority_conflict → structural`（若涉及权限意图冲突可同时标 semantic 证据）、`unknown_unobservable → unknown`。若未来要扩展 Core enum，必须提升 `contract_version` 并纳入格式指纹，不得在旧版本记录中静默写入新枚举。
 
 ## 5. 标准场景矩阵
 
@@ -116,7 +118,7 @@
 
 正式 `reconciliation_record` 必须包含：
 
-1. `reconciliation_id`、输出 `space_id/lineage_id/anchor_id`、输入 `pack_id`；
+1. `reconciliation_id`、输出 `space_id/lineage_id/anchor_id`、输入包 `envelope_id`；
 2. 全部输入的固定身份、哈希、完整性与信任级；
 3. `adopted_items/partial_items/excluded_items/provenance_only_refs` 及每项 selector；
 4. 每条冲突的 `topic/kind/positions/resolution/human_confirmed/confirmation_proof_nonce`；

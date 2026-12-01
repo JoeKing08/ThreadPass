@@ -15,17 +15,20 @@ ThreadPass 架构宪章分为三个规范性设计层级：
 
 **纯抽象分布式内核规范（业务与具体物理部署均无关，不感知 Prompt / LLM / Agent 语义）：**
 - `docs/specs/universal-distributed-kernel.md`
+- `docs/specs/heterogeneous-application-targets.md`（WaveVM / PASM 通用性证伪靶标）
 
 **内核抽象与默认 `Local-Offline Profile` / 会话域实例化协同规范（各自明确区分通用内核原语、默认配置档实现及领域映射接口）：**
 - `docs/specs/lineage-dag-transactions-and-mailbox.md`
 - `docs/specs/redaction-acl-and-blob-store.md`
 - `docs/specs/session-lifecycle-and-disaster-recovery.md`
+- `docs/specs/reconciliation-scenario-matrix.md`（多源重协调场景、冲突与人工裁决边界）
 
 **ThreadPass 应用薄壳规范（AI 跨宿主协同参考应用）：**
 - `docs/specs/canonical-session-ir.md`
 - `docs/specs/completeness-floor-and-host-budget.md`
 - `docs/specs/prompt-handoff-trust-and-harvest.md`
 - `docs/specs/host-descriptors-and-adapters.md`
+- `docs/specs/host-extensions-and-native-resume.md`（可选旁路采集与 Native Resume 外挂）
 
 现有代码仅反映已观测行为，不构成目标架构的规范定义。规范中缺失的细节须先在归属规范中明确决策再变更边界，不得照搬历史点对点转换器的偶发约束或引入第二套会话语义路径。
 
