@@ -3,12 +3,14 @@
 归属层级：`Local-Offline Profile` 同步/恢复契约，辅以 `Pure Core` 的因果与未知类型边界。
 适用范围：定义用户可执行的端到端离线同步包导出、介质无关传输、接收端导入、`fsck` 验证、缺片/失败状态、外来未知类型保真，以及 trusted device key 准入、退休、撤销与 `pinned_txn_ids` 证据的跨设备传播。
 
+> 本文是目标协议规范；当前实现仅覆盖对象级同步白名单、设备 key 生命周期与 fsck 基础验证，完整 `sync export/import` 与 trust transition 证据链实现状态以 `docs/threadpass-refactor-roadmap.md` 为准。
+
 ## 1. 信任与传输总原则
 
 1. **传输只搬运字节，不产生信任。** Git、rsync、对象存储、网盘、共享目录、可移动介质或手工压缩包都只是 bit transport；它们不决定 artifact 是否可信。
 2. **信任根不随包自举。** 接收端永不得因为同步包里出现某个公钥、`trusted-device-keys.json` 片段或自述声明就自动信任新设备。初始设备公钥只能来自本机 genesis 或操作者带外显式 pin。
 3. **信任变更可以作为证据传播，但不能伪造因果。** retire/revoke/pin 证据必须签名、版本化并携带因果前驱；滞后、冲突或不可验证的元数据只能导致 fail-closed 状态，不得覆盖本地前向生命周期。
-4. ** revocation 不是在线即时生效。** 离线设备在收到撤销证据前可能继续产出签名 artifact；接收端按因果闭包与 pinned 历史白名单判定，不按墙钟假装全网同时看到撤销。
+4. **revocation 不是在线即时生效。** 离线设备在收到撤销证据前可能继续产出签名 artifact；接收端按因果闭包与 pinned 历史白名单判定，不按墙钟假装全网同时看到撤销。
 5. **未知远端类型不是本地未注册写入的例外。** 本地新写入未注册类型仍必须在提交前拒绝；外来已提交 artifact 中的未知类型按原 domain 与原 wire record 保真留存，但永不投影、永不授信、永不当成本地指令。
 
 ## 2. 同步对象与禁止对象
