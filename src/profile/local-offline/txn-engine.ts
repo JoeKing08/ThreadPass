@@ -1555,6 +1555,11 @@ export class LocalOfflineEngine {
    */
   commitIntentTransaction(store: StateStore, ctx: PreparedTxnContext): CommitIntentProof {
     const nowIso = this.clock.wallIso();
+    const selfTrust = loadTrustedDeviceKeys(this.homeDir).keys.find((k) =>
+      k.device_id === this.identity.device_id &&
+      k.namespace_id === ctx.manifest.namespace_id &&
+      (k.space_id === undefined || k.space_id === ctx.space_id),
+    );
     const proof = signCommitIntentProof(this.identity, {
       txn_id: ctx.txn_id,
       namespace_id: ctx.manifest.namespace_id,
@@ -1563,6 +1568,7 @@ export class LocalOfflineEngine {
       expected_parent_heads: ctx.manifest.expected_parent_heads,
       expected_journal_head: ctx.manifest.expected_journal_head,
       fencing_epoch: ctx.fencing_epoch,
+      ...(selfTrust?.trust_epoch !== undefined ? { observed_trust_epoch: selfTrust.trust_epoch } : {}),
       issued_at: nowIso,
     });
 

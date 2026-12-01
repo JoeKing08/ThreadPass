@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalJson, canonicalSha256, newId, sha256Hex } from '../../core/canonical.js';
 import { publishImmutable } from './acl-and-fs.js';
+import { canonicalObjectHash } from './crypto-keys.js';
 import type { LocalOfflineEngine } from './txn-engine.js';
-import { admitTrustEvidence, trustDomainId, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from './trust-evidence.js';
+import { admitTrustEvidence, trustAuthorizationPath, trustDomainId, trustTransitionPath, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from './trust-evidence.js';
 
 export interface SyncPackageManifest {
   schema_version: 'threadpass.syncpkg.1';
@@ -34,6 +35,8 @@ export interface SyncExportReport {
   artifact_count: number;
   blob_count: number;
   trust_evidence_count: number;
+  trust_evidence_refs: string[];
+  trust_admin_authorization_refs: string[];
   excluded: Array<{ ref: string; reason: string }>;
   closure_sha256: string;
 }
@@ -153,18 +156,29 @@ export function exportSyncPackage(
     }
     const trustRoot = path.join(engine.homeDir, 'trust-evidence');
     const trustRefs: string[] = [];
+    const authRefs: string[] = [];
     if (fs.existsSync(trustRoot)) {
       const expectedDomain = trustDomainId(namespaceId, spaceId);
       for (const rel of listFiles(trustRoot).map((r) => path.posix.join('trust-evidence', r))) {
         if (!safeRelPath(rel)) continue;
         const src = path.join(engine.homeDir, ...rel.split('/'));
-        const obj = readJsonFile<{ transition_id?: string; authorization_id?: string; trust_domain_id?: string }>(src);
+        const obj = readJsonFile<DeviceTrustTransition | DeviceTrustAdminAuthorization>(src);
         if (obj?.trust_domain_id !== expectedDomain) continue;
+        const expectedPath = obj.schema_version === 'threadpass.device-trust.1'
+          ? trustTransitionPath(obj as DeviceTrustTransition)
+          : obj.schema_version === 'threadpass.trust-admin-auth.1'
+            ? trustAuthorizationPath(obj as DeviceTrustAdminAuthorization)
+            : '';
+        if (!expectedPath || expectedPath !== rel) continue;
         const bytes = fs.readFileSync(src);
         copyFileAtomicBytes(src, path.join(stagingDir, ...rel.split('/')));
         entries.push({ path: rel, sha256: sha256Hex(bytes), byte_length: bytes.length, kind: 'trust_evidence' });
-        const ref = obj?.transition_id ?? obj?.authorization_id;
+        const ref = (obj as DeviceTrustTransition | undefined)?.transition_id ?? (obj as DeviceTrustAdminAuthorization | undefined)?.authorization_id;
         if (ref) trustRefs.push(ref);
+        if ((obj as { schema_version?: string; parent_authorization_ref?: string } | null)?.schema_version === 'threadpass.trust-admin-auth.1' &&
+          !(obj as { parent_authorization_ref?: string }).parent_authorization_ref) {
+          authRefs.push(canonicalObjectHash(obj as never));
+        }
       }
     }
     entries.sort((a, b) => a.path.localeCompare(b.path));
@@ -185,7 +199,6 @@ export function exportSyncPackage(
     };
     fs.writeFileSync(path.join(stagingDir, 'sync-package.manifest.json'), `${canonicalJson(manifest)}\n`, { mode: 0o600 });
     fs.writeFileSync(path.join(stagingDir, '.complete'), `${canonicalSha256(manifest)}\n`, { mode: 0o600 });
-    fs.rmSync(finalDir, { recursive: true, force: true });
     fs.renameSync(stagingDir, finalDir);
     return {
       package_id: packageId,
@@ -195,6 +208,8 @@ export function exportSyncPackage(
       artifact_count: entries.length,
       blob_count: entries.filter((e) => e.kind === 'blob').length,
       trust_evidence_count: entries.filter((e) => e.kind === 'trust_evidence').length,
+      trust_evidence_refs: manifest.trust_evidence_refs,
+      trust_admin_authorization_refs: [...new Set(authRefs)].sort(),
       excluded,
       closure_sha256: manifest.closure_sha256,
     };
@@ -221,15 +236,55 @@ function scanUnknownRecordTypes(engine: LocalOfflineEngine, root: string): numbe
   return count;
 }
 
+function copyPackageIntoIsolatedStaging(sourceDir: string, stagingDir: string): void {
+  fs.mkdirSync(stagingDir, { recursive: true });
+  const walk = (src: string, dst: string) => {
+    for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
+      const sp = path.join(src, ent.name);
+      const dp = path.join(dst, ent.name);
+      if (ent.isSymbolicLink()) throw new Error(`sync package contains symlink ${ent.name}`);
+      if (ent.isDirectory()) {
+        fs.mkdirSync(dp, { recursive: true });
+        walk(sp, dp);
+      } else if (ent.isFile()) {
+        fs.copyFileSync(sp, dp);
+      }
+    }
+  };
+  walk(sourceDir, stagingDir);
+}
+
 /** Import an offline sync package with manifest closure validation, immutable no-replace publication and independent fsck. */
 export function importSyncPackage(
   engine: LocalOfflineEngine,
   namespaceId: string,
   spaceId: string,
   packageDirInput: string,
+  options: { trustedRootAuthorizationRefs?: readonly string[] } = {},
 ): SyncImportReport {
-  const packageDir = path.resolve(packageDirInput);
+  const sourcePackageDir = path.resolve(packageDirInput);
+  const stagingPackageDir = path.join(engine.homeDir, 'sync-import-staging', `pkg-${newId('import', 8)}`);
   const errors: string[] = [];
+  try {
+    copyPackageIntoIsolatedStaging(sourcePackageDir, stagingPackageDir);
+  } catch (error) {
+    return {
+      package_id: path.basename(sourcePackageDir),
+      status: 'import_invalid',
+      imported_files: 0,
+      idempotent_files: 0,
+      missing_pieces: [],
+      unexpected_pieces: [],
+      corrupt_pieces: [],
+      trust_evidence: [],
+      trust_stale_unknown: false,
+      uninterpreted_remote_records: 0,
+      fsck_ok: false,
+      fsck_statuses: [],
+      errors: [`failed to isolate sync package staging: ${(error as Error).message}`],
+    };
+  }
+  const packageDir = stagingPackageDir;
   const missing: string[] = [];
   const unexpected: string[] = [];
   const corrupt: string[] = [];
@@ -282,9 +337,7 @@ export function importSyncPackage(
 
   const layout = engine.getLayout(namespaceId, spaceId);
   layout.ensureDirectories();
-  const importStaging = path.join(engine.homeDir, 'sync-import-staging', manifest.package_id);
-  fs.rmSync(importStaging, { recursive: true, force: true });
-  fs.mkdirSync(importStaging, { recursive: true });
+  const importStaging = stagingPackageDir;
   let imported = 0;
   let idempotent = 0;
   try {
@@ -303,8 +356,13 @@ export function importSyncPackage(
   for (const entry of manifest.artifact_entries.filter((e) => e.kind === 'trust_evidence')) {
     const obj = readJsonFile<DeviceTrustTransition | DeviceTrustAdminAuthorization>(path.join(packageDir, ...entry.path.split('/')));
     const ref = (obj as DeviceTrustTransition | undefined)?.transition_id ?? (obj as DeviceTrustAdminAuthorization | undefined)?.authorization_id;
-    if (!obj || !ref || !manifest.trust_evidence_refs.includes(ref)) {
-      trustReport.push({ ref: entry.path, status: 'quarantined', reason: 'malformed or unreferenced trust evidence' });
+    const expectedPath = obj?.schema_version === 'threadpass.device-trust.1'
+      ? trustTransitionPath(obj as DeviceTrustTransition)
+      : obj?.schema_version === 'threadpass.trust-admin-auth.1'
+        ? trustAuthorizationPath(obj as DeviceTrustAdminAuthorization)
+        : '';
+    if (!obj || !ref || !manifest.trust_evidence_refs.includes(ref) || !expectedPath || expectedPath !== entry.path) {
+      trustReport.push({ ref: entry.path, status: 'quarantined', reason: 'malformed, unreferenced, or non-canonical trust evidence' });
     } else {
       evidenceObjects.push(obj);
     }
@@ -312,7 +370,9 @@ export function importSyncPackage(
   const existingTxnIds = fs.existsSync(layout.txnsCommittedDir)
     ? fs.readdirSync(layout.txnsCommittedDir).filter((f) => f.endsWith('.finalized.json')).map((f) => f.slice(0, -'.finalized.json'.length))
     : [];
-  const admission = admitTrustEvidence(engine.homeDir, namespaceId, spaceId, evidenceObjects, [...new Set([...existingTxnIds, ...manifest.included_txn_ids])]);
+  const preTrustFsck = engine.runFsck(namespaceId, spaceId, { rebuildSqlite: false, requireTrustedSignature: false });
+  const closureVerifiedTxnIds = preTrustFsck.txn_reports.filter((r) => r.status === 'verified').map((r) => r.txn_id);
+  const admission = admitTrustEvidence(engine.homeDir, namespaceId, spaceId, evidenceObjects, [...new Set([...existingTxnIds, ...manifest.included_txn_ids])], { ...options, closureVerifiedTxnIds });
   const quarantineByRef = new Map(admission.quarantined.map((q) => [q.ref, q.reason]));
   for (const entry of manifest.artifact_entries.filter((e) => e.kind === 'trust_evidence')) {
     const obj = readJsonFile<DeviceTrustTransition | DeviceTrustAdminAuthorization>(path.join(packageDir, ...entry.path.split('/')));

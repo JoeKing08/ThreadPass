@@ -461,6 +461,8 @@ export interface CommitIntentProof {
   expected_parent_heads: Record<string, string | null>;
   expected_journal_head: string | null;
   fencing_epoch: number;
+  /** Highest locally observed trust epoch for signer_device_id in this exact trust domain when signed. */
+  observed_trust_epoch?: number;
   signer_device_id: string;
   public_key_spki_b64?: string;
   signature_b64?: string;

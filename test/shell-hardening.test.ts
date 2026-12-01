@@ -7,8 +7,14 @@ import test from 'node:test';
 import { parseExternalConversationInput, TEMPLATE_PLACEHOLDER_TEXTS } from '../src/apps/threadpass/shell/ir.js';
 import { renderAdoptExtractPrompt, renderCheckpointPrompt } from '../src/apps/threadpass/shell/prompts.js';
 import { routeHostCapabilities, validateHostDescriptor, type HostDescriptor } from '../src/apps/threadpass/shell/host-descriptor.js';
-import { pinTrustedDeviceKey } from '../src/profile/local-offline/crypto-keys.js';
+import { canonicalObjectHash, pinTrustedDeviceKey, signCanonicalObject } from '../src/profile/local-offline/crypto-keys.js';
+import { canonicalJson } from '../src/core/canonical.js';
+import { issueTrustAdminAuthorization, issueTrustTransition, readTrustEvidence, trustAuthorizationPath, trustTransitionPath, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from '../src/profile/local-offline/trust-evidence.js';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { threadpassRegistry } from '../src/apps/threadpass/registry.js';
+import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
+import { exportSyncPackage } from '../src/profile/local-offline/sync-package.js';
+import { SCHEMA_VERSION } from '../src/core/types.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 
 const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
@@ -701,6 +707,11 @@ test('offline sync export/import round-trips canonical closure and detects packa
     const init = svcA.initThread({ projectId: 'proj_sync', threadId: 'thr_sync', mainStreamId: 'strm_main' });
     svcA.observeLifecycle({ projectId: 'proj_sync', threadId: 'thr_sync', streamId: init.main_stream_id, state: 'active', source: 'sync-test' });
     const packageDir = path.join(outParent, 'pkg');
+    const nonEmptyOut = path.join(outParent, 'pkg-nonempty');
+    fs.mkdirSync(nonEmptyOut, { recursive: true });
+    fs.writeFileSync(path.join(nonEmptyOut, 'keep.txt'), 'do-not-overwrite');
+    assert.throws(() => svcA.exportSyncPackage('proj_sync', 'thr_sync', nonEmptyOut), /non-empty/);
+    assert.equal(fs.readFileSync(path.join(nonEmptyOut, 'keep.txt'), 'utf8'), 'do-not-overwrite');
     const exported = svcA.exportSyncPackage('proj_sync', 'thr_sync', packageDir);
     assert.ok(exported.included_txn_ids.length >= 2);
     assert.ok(exported.artifact_count > 0);
@@ -761,10 +772,72 @@ test('offline sync export/import round-trips canonical closure and detects packa
   }
 });
 
+test('offline sync preserves unknown remote record types without projecting or erasing them', () => {
+  const homeA = makeTempHome('sync-unknown-src');
+  const homeB = makeTempHome('sync-unknown-dst');
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-sync-unknown-out-'));
+  try {
+    const foreignType = {
+      domain: 'event' as const,
+      type: 'foreign:experimental_block',
+      namespace: 'foreign',
+      contract_version: 'foreign.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+    };
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: threadpassRegistry().register(foreignType) });
+    const now = new Date().toISOString();
+    engineA.executeTransaction('proj_unknown', {
+      space_id: 'thr_unknown',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_unknown_1', space_id: 'thr_unknown', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: 'evt_unknown_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now,
+          payload: { type: 'foreign:experimental_block', opaque: { wire: 'preserve-me' } },
+        }],
+      }],
+    });
+    const pkg = exportSyncPackage(engineA, 'proj_unknown', 'thr_unknown', path.join(transfer, 'pkg'));
+
+    const svcB = new ThreadPassService({ homeDir: homeB });
+    pinTrustedDeviceKey(homeB, {
+      device_id: engineA.identity.device_id,
+      namespace_id: 'proj_unknown',
+      public_key_spki_b64: engineA.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    const imported = svcB.importSyncPackage('proj_unknown', 'thr_unknown', pkg.package_dir);
+    assert.equal(imported.status, 'imported_verified');
+    assert.equal(imported.uninterpreted_remote_records, 1);
+    const layout = engineA.getLayout('proj_unknown', 'thr_unknown');
+    const relShard = fs.readdirSync(path.join(layout.historyCommittedDir, 'strm_main')).find((f) => f.endsWith('.jsonl'));
+    assert.ok(relShard);
+    const dstShard = path.join(homeB, 'namespaces', 'proj_unknown', 'spaces', 'thr_unknown', 'history', 'committed', 'strm_main', relShard);
+    const raw = fs.readFileSync(dstShard, 'utf8');
+    assert.ok(raw.includes('foreign:experimental_block'));
+    assert.ok(raw.includes('preserve-me'));
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
+  }
+});
+
 test('offline sync propagates signed device trust evidence and pinned revoked history across devices', () => {
   const homeA = makeTempHome('sync-trust-a');
   const homeB = makeTempHome('sync-trust-b');
   const homeC = makeTempHome('sync-trust-c');
+  const attackerHome = makeTempHome('sync-trust-attacker');
+  const delegatedHome = makeTempHome('sync-trust-delegated');
   const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-sync-trust-out-'));
   try {
     const svcA = new ThreadPassService({ homeDir: homeA });
@@ -779,10 +852,99 @@ test('offline sync propagates signed device trust evidence and pinned revoked hi
       'proj_trust', svcB.engine.identity.device_id, svcB.engine.identity.public_key_spki_b64, 'thr_trust',
       svcA.issueConfirmationProofForTrustedChannel(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'),
     );
-    const firstPackage = svcA.exportSyncPackage('proj_trust', 'thr_trust', path.join(transfer, 'a-to-b'));
-    assert.ok(firstPackage.trust_evidence_count >= 2);
+    // Add attacker-signed revoke evidence at a canonical path. It references the genuine root authorization,
+    // but the attacker is not the authorization grantee, so import must quarantine it without polluting trust state.
+    const svcM = new ThreadPassService({ homeDir: attackerHome });
+    const localEvidence = readTrustEvidence(homeA);
+    const rootAuth = localEvidence.find((e): e is DeviceTrustAdminAuthorization =>
+      (e as DeviceTrustAdminAuthorization).schema_version === 'threadpass.trust-admin-auth.1' &&
+      !(e as DeviceTrustAdminAuthorization).parent_authorization_ref,
+    );
+    const validPin = localEvidence.find((e): e is DeviceTrustTransition => (e as DeviceTrustTransition).schema_version === 'threadpass.device-trust.1');
+    assert.ok(rootAuth && validPin);
 
-    // B receives A's package after an operator out-of-band pin of A, then writes a new artifact signed by B.
+    // A delegated authorization chain can pin a third device when it is narrower than the root.
+    const svcN = new ThreadPassService({ homeDir: delegatedHome });
+    const delegatedAuth = issueTrustAdminAuthorization({
+      homeDir: homeA,
+      identity: svcA.engine.identity,
+      namespaceId: 'proj_trust',
+      spaceId: 'thr_trust',
+      granteeDeviceId: svcA.engine.identity.device_id,
+      allowedOperations: ['pin'],
+    });
+    issueTrustTransition({
+      homeDir: homeA,
+      identity: svcA.engine.identity,
+      namespaceId: 'proj_trust',
+      spaceId: 'thr_trust',
+      subjectDeviceId: svcN.engine.identity.device_id,
+      subjectPublicKeySpkiB64: svcN.engine.identity.public_key_spki_b64,
+      transition: 'pin',
+      toStatus: 'active',
+      authorization: delegatedAuth,
+    });
+
+    // A wider-than-parent delegated authorization is signed evidence but must be quarantined.
+    const wideningUnsigned: Omit<DeviceTrustAdminAuthorization, 'signature_b64'> = {
+      schema_version: 'threadpass.trust-admin-auth.1',
+      authorization_id: 'tauth_widening_evil',
+      trust_domain_id: rootAuth.trust_domain_id,
+      grantee_device_id: svcA.engine.identity.device_id,
+      issuer_device_id: svcA.engine.identity.device_id,
+      parent_authorization_ref: canonicalObjectHash(delegatedAuth),
+      allowed_operations: ['pin', 'revoke'],
+      causal_predecessors: [delegatedAuth.authorization_id],
+      issued_at: new Date().toISOString(),
+    };
+    const widening = signCanonicalObject(svcA.engine.identity, wideningUnsigned);
+    const wideningRel = trustAuthorizationPath(widening);
+    const wideningTarget = path.join(homeA, ...wideningRel.split('/'));
+    fs.mkdirSync(path.dirname(wideningTarget), { recursive: true });
+    fs.writeFileSync(wideningTarget, `${canonicalJson(widening)}\n`, { mode: 0o600 });
+
+    const evilUnsigned: Omit<DeviceTrustTransition, 'signature_b64'> = {
+      schema_version: 'threadpass.device-trust.1',
+      transition_id: 'trusttx_unauthorized_evil',
+      trust_domain_id: validPin.trust_domain_id,
+      subject_device_id: svcB.engine.identity.device_id,
+      subject_public_key_spki_b64: svcB.engine.identity.public_key_spki_b64,
+      transition: 'revoke',
+      from_status: 'active',
+      to_status: 'revoked',
+      trust_epoch: 2,
+      causal_predecessors: [validPin.transition_id],
+      pinned_txn_ids: [],
+      issuer_device_id: svcM.engine.identity.device_id,
+      trust_admin_authorization_ref: canonicalObjectHash(rootAuth),
+      issued_at: new Date().toISOString(),
+    };
+    const evil = signCanonicalObject(svcM.engine.identity, evilUnsigned);
+    const evilRel = trustTransitionPath(evil);
+    const evilTarget = path.join(homeA, ...evilRel.split('/'));
+    fs.mkdirSync(path.dirname(evilTarget), { recursive: true });
+    fs.writeFileSync(evilTarget, `${canonicalJson(evil)}\n`, { mode: 0o600 });
+
+    const firstPackage = svcA.exportSyncPackage('proj_trust', 'thr_trust', path.join(transfer, 'a-to-b'));
+    assert.ok(firstPackage.trust_evidence_count >= 3);
+
+    // An out-of-band artifact signer pin alone must not activate the root trust-admin authorization.
+    const homeD = makeTempHome('sync-trust-no-root');
+    const svcD = new ThreadPassService({ homeDir: homeD });
+    pinTrustedDeviceKey(homeD, {
+      device_id: svcA.engine.identity.device_id,
+      namespace_id: 'proj_trust',
+      space_id: 'thr_trust',
+      public_key_spki_b64: svcA.engine.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    const noRootImport = svcD.importSyncPackage('proj_trust', 'thr_trust', firstPackage.package_dir);
+    assert.ok(noRootImport.trust_evidence.some((e) => e.status === 'quarantined' && /root trust-admin|unverified authorization chain/.test(e.reason ?? '')));
+    const trustedD = JSON.parse(fs.readFileSync(path.join(homeD, 'trusted-device-keys.json'), 'utf8')) as { keys: Array<{ device_id: string }> };
+    assert.equal(trustedD.keys.some((k) => k.device_id === svcB.engine.identity.device_id), false);
+    fs.rmSync(homeD, { recursive: true, force: true });
+
+    // B receives A's package after an operator out-of-band pin of A plus explicit root evidence pin, then writes a new artifact signed by B.
     pinTrustedDeviceKey(homeB, {
       device_id: svcA.engine.identity.device_id,
       namespace_id: 'proj_trust',
@@ -790,10 +952,26 @@ test('offline sync propagates signed device trust evidence and pinned revoked hi
       public_key_spki_b64: svcA.engine.identity.public_key_spki_b64,
       status: 'active',
     });
-    const importB = svcB.importSyncPackage('proj_trust', 'thr_trust', firstPackage.package_dir);
+    pinTrustedDeviceKey(homeB, {
+      device_id: svcM.engine.identity.device_id,
+      namespace_id: 'proj_trust',
+      space_id: 'thr_trust',
+      public_key_spki_b64: svcM.engine.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    const importB = svcB.importSyncPackage('proj_trust', 'thr_trust', firstPackage.package_dir, firstPackage.trust_admin_authorization_refs);
     assert.equal(importB.status, 'imported_verified');
     assert.ok(importB.trust_evidence.some((e) => e.status === 'accepted'));
+    assert.ok(importB.trust_evidence.some((e) => e.status === 'quarantined' && /trust-admin authorization/.test(e.reason ?? '')));
+    const trustedBAfterImport = JSON.parse(fs.readFileSync(path.join(homeB, 'trusted-device-keys.json'), 'utf8')) as {
+      keys: Array<{ device_id: string; status: string }>;
+    };
+    assert.equal(trustedBAfterImport.keys.find((k) => k.device_id === svcB.engine.identity.device_id)?.status, 'active');
+    assert.equal(fs.existsSync(path.join(homeB, ...evilRel.split('/'))), false);
+    assert.ok(importB.trust_evidence.some((e) => e.ref === 'tauth_widening_evil' && e.status === 'quarantined' && /monotonically narrow/.test(e.reason ?? '')));
+    assert.equal(trustedBAfterImport.keys.find((k) => k.device_id === svcN.engine.identity.device_id)?.status, 'active');
     const bObservation = svcB.observeLifecycle({ projectId: 'proj_trust', threadId: 'thr_trust', streamId: init.main_stream_id, state: 'active', source: 'device-b' });
+    const concurrentUnpinned = svcB.observeLifecycle({ projectId: 'proj_trust', threadId: 'thr_trust', streamId: init.main_stream_id, state: 'active', source: 'concurrent-unpinned-use' });
     const secondPackage = svcB.exportSyncPackage('proj_trust', 'thr_trust', path.join(transfer, 'b-to-a'));
 
     // A receives B's artifact, pins that exact historical txn, and revokes B with signed evidence.
@@ -808,6 +986,15 @@ test('offline sync propagates signed device trust evidence and pinned revoked hi
     );
     const finalPackage = svcA.exportSyncPackage('proj_trust', 'thr_trust', path.join(transfer, 'a-to-c'));
 
+    // Once B imports the revocation evidence, a new B-signed transaction declares the post-revocation
+    // trust epoch in its commit proof. Receivers must reject that post-revocation use even though the
+    // signature itself is cryptographically valid.
+    const importRevocationOnB = svcB.importSyncPackage('proj_trust', 'thr_trust', finalPackage.package_dir, finalPackage.trust_admin_authorization_refs);
+    assert.equal(importRevocationOnB.status, 'imported_quarantined');
+    assert.match(importRevocationOnB.fsck_statuses.find((r) => r.txn_id === concurrentUnpinned.txn_id)?.reason ?? '', /trust_concurrent_unknown/);
+    const postRevocationUse = svcB.observeLifecycle({ projectId: 'proj_trust', threadId: 'thr_trust', streamId: init.main_stream_id, state: 'active', source: 'post-revocation-use' });
+    const postRevocationPackage = svcB.exportSyncPackage('proj_trust', 'thr_trust', path.join(transfer, 'b-post-revocation'));
+
     // C only pins A out-of-band. B must become trusted solely through the signed, authorized evidence chain.
     const svcC = new ThreadPassService({ homeDir: homeC });
     pinTrustedDeviceKey(homeC, {
@@ -817,8 +1004,13 @@ test('offline sync propagates signed device trust evidence and pinned revoked hi
       public_key_spki_b64: svcA.engine.identity.public_key_spki_b64,
       status: 'active',
     });
-    const importC = svcC.importSyncPackage('proj_trust', 'thr_trust', finalPackage.package_dir);
-    assert.equal(importC.status, 'imported_verified');
+    const importC = svcC.importSyncPackage('proj_trust', 'thr_trust', finalPackage.package_dir, finalPackage.trust_admin_authorization_refs);
+    assert.equal(importC.status, 'imported_quarantined');
+    const concurrentStatus = importC.fsck_statuses.find((r) => r.txn_id === concurrentUnpinned.txn_id);
+    assert.equal(concurrentStatus?.status, 'untrusted_unverified_txn');
+    assert.match(concurrentStatus?.reason ?? '', /trust_concurrent_unknown/);
+    const pinnedStatus = importC.fsck_statuses.find((r) => r.txn_id === bObservation.txn_id);
+    assert.equal(pinnedStatus?.status, 'verified');
     const trustedC = JSON.parse(fs.readFileSync(path.join(homeC, 'trusted-device-keys.json'), 'utf8')) as {
       keys: Array<{ device_id: string; status: string; pinned_txn_ids: string[]; trust_epoch?: number }>;
     };
@@ -827,10 +1019,29 @@ test('offline sync propagates signed device trust evidence and pinned revoked hi
     assert.ok(keyB?.pinned_txn_ids.includes(bObservation.txn_id));
     assert.ok((keyB?.trust_epoch ?? 0) >= 2);
     assert.ok(importC.trust_evidence.some((e) => e.status === 'accepted'));
+    const statusC = svcC.getStatus('proj_trust', 'thr_trust') as {
+      offline_sync: {
+        trust_transition_count: number;
+        trusted_admin_root_count: number;
+        trusted_devices: Array<{ device_id: string; status: string; trust_epoch: number | null }>;
+      };
+    };
+    assert.ok(statusC.offline_sync.trust_transition_count >= 2);
+    assert.ok(statusC.offline_sync.trusted_admin_root_count >= 1);
+    assert.equal(statusC.offline_sync.trusted_devices.find((d) => d.device_id === svcB.engine.identity.device_id)?.status, 'revoked');
+
+    const postImportC = svcC.importSyncPackage('proj_trust', 'thr_trust', postRevocationPackage.package_dir, postRevocationPackage.trust_admin_authorization_refs);
+    assert.equal(postImportC.status, 'imported_quarantined');
+    const postStatus = postImportC.fsck_statuses.find((r) => r.txn_id === postRevocationUse.txn_id);
+    assert.equal(postStatus?.status, 'untrusted_unverified_txn');
+    assert.match(postStatus?.reason ?? '', /post_revoked_use/);
+    assert.equal(svcC.peekStream('proj_trust', 'thr_trust', init.main_stream_id).some((line) => JSON.stringify(line).includes('post-revocation-use')), false);
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });
     fs.rmSync(homeB, { recursive: true, force: true });
     fs.rmSync(homeC, { recursive: true, force: true });
+    fs.rmSync(attackerHome, { recursive: true, force: true });
+    fs.rmSync(delegatedHome, { recursive: true, force: true });
     fs.rmSync(transfer, { recursive: true, force: true });
   }
 });

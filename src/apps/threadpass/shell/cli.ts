@@ -116,7 +116,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   locate: ['project', 'thread', 'stream', 'roots', 'dry-run'],
   fsck: ['project', 'thread', 'rebuild'],
   'sync export': ['project', 'thread', 'out'],
-  'sync import': ['project', 'thread', 'package'],
+  'sync import': ['project', 'thread', 'package', 'trust-evidence'],
   gc: ['project', 'thread', 'grace-ms'],
   'device show': [],
   'device pin': ['project', 'device', 'pubkey', 'thread', 'authorize'],
@@ -324,7 +324,7 @@ Usage:
   thp locate --project <id> --thread <id> [--stream <id>] [--roots <dir1>${path.delimiter}<dir2>...] [--dry-run]
   thp fsck --project <id> --thread <id> [--rebuild]
   thp sync export --project <id> --thread <id> --out <dir>
-  thp sync import --project <id> --thread <id> --package <dir>
+  thp sync import --project <id> --thread <id> --package <dir> [--trust-evidence <root_auth_hash>]
   thp gc --project <id> --thread <id> [--grace-ms <ms>]
   thp device show | pin --project <id> --device <id> --pubkey <b64> [--thread <id>] [--authorize] | revoke --project <id> --device <id> [--pin-txns t1,t2] [--authorize] | retire --project <id> --device <id> [--pin-txns t1,t2] [--authorize]
   thp web [--project <id>] [--thread <id>] [--idle-ms <ms>]
@@ -757,7 +757,8 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'sync' && sub === 'import') {
-    const out = svc.importSyncPackage(reqFlag(flags, 'project'), reqFlag(flags, 'thread'), reqFlag(flags, 'package'));
+    const trustRefs = (strFlag(flags, 'trust-evidence') ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+    const out = svc.importSyncPackage(reqFlag(flags, 'project'), reqFlag(flags, 'thread'), reqFlag(flags, 'package'), trustRefs);
     console.log(JSON.stringify(out, null, 2));
     return;
   }

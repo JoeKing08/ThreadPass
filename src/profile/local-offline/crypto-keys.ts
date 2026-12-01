@@ -297,10 +297,9 @@ export function verifyCommitIntentProofSignature(
   }
 
   const keyEntry = trustedKeys.find(
-    (k) =>
-      k.device_id === proof.signer_device_id &&
-      k.namespace_id === namespaceId &&
-      (k.space_id === undefined || k.space_id === spaceId),
+    (k) => k.device_id === proof.signer_device_id && k.namespace_id === namespaceId && k.space_id === spaceId,
+  ) ?? trustedKeys.find(
+    (k) => k.device_id === proof.signer_device_id && k.namespace_id === namespaceId && k.space_id === undefined,
   );
   if (!keyEntry) {
     return {
@@ -326,6 +325,15 @@ export function verifyCommitIntentProofSignature(
   if (keyEntry.status === 'active') {
     return { valid: true, keyStatus: 'active' };
   }
+  const trustOrderingReason = (status: 'retired' | 'revoked'): string => {
+    if (proof.observed_trust_epoch === undefined) {
+      return `legacy_trust_unlinked: txn ${txnId} has no observed_trust_epoch and key ${proof.signer_device_id} is ${status}`;
+    }
+    if (keyEntry.trust_epoch !== undefined && proof.observed_trust_epoch >= keyEntry.trust_epoch) {
+      return `post_${status}_use: txn ${txnId} observed trust_epoch ${proof.observed_trust_epoch} for ${proof.signer_device_id}`;
+    }
+    return `trust_concurrent_unknown: txn ${txnId} observed trust_epoch ${proof.observed_trust_epoch}, local key epoch ${keyEntry.trust_epoch ?? 'unknown'}`;
+  };
   if (keyEntry.status === 'retired') {
     if (keyEntry.pinned_txn_ids.includes(txnId)) {
       return { valid: true, keyStatus: 'retired' };
@@ -333,7 +341,7 @@ export function verifyCommitIntentProofSignature(
     return {
       valid: false,
       keyStatus: 'retired',
-      reason: `Key ${proof.signer_device_id} is retired and txn ${txnId} is not in pinned_txn_ids`,
+      reason: `${trustOrderingReason('retired')}; txn is not in pinned_txn_ids`,
     };
   }
   // revoked: fail-closed unless explicitly checkpoint-pinned before compromise audit
@@ -343,7 +351,7 @@ export function verifyCommitIntentProofSignature(
   return {
     valid: false,
     keyStatus: 'revoked',
-    reason: `Key ${proof.signer_device_id} is revoked and txn ${txnId} is not checkpoint-pinned`,
+    reason: `${trustOrderingReason('revoked')}; txn is not checkpoint-pinned`,
   };
 }
 
@@ -427,11 +435,19 @@ export function updateTrustedDeviceKeyStatus(
   namespaceId: string,
   status: DeviceKeyStatus,
   addPinnedTxnIds: readonly string[] = [],
+  spaceId?: string,
 ): TrustedDeviceKey {
   const reg = loadTrustedDeviceKeys(homeDir);
-  const found = reg.keys.find(
-    (k) => k.device_id === deviceId && k.namespace_id === namespaceId,
-  );
+  let found = spaceId
+    ? reg.keys.find((k) => k.device_id === deviceId && k.namespace_id === namespaceId && k.space_id === spaceId)
+    : reg.keys.find((k) => k.device_id === deviceId && k.namespace_id === namespaceId);
+  if (spaceId && !found) {
+    const namespaceWide = reg.keys.find((k) => k.device_id === deviceId && k.namespace_id === namespaceId && k.space_id === undefined);
+    if (namespaceWide) {
+      found = { ...namespaceWide, space_id: spaceId, pinned_txn_ids: [...namespaceWide.pinned_txn_ids] };
+      reg.keys.push(found);
+    }
+  }
   if (!found) {
     throw new Error(
       `Trusted device key ${deviceId} not found for namespace ${namespaceId}`,

@@ -54,7 +54,7 @@ import {
   type StagedBlobInput,
 } from '../../../profile/local-offline/txn-engine.js';
 import { exportSyncPackage, importSyncPackage } from '../../../profile/local-offline/sync-package.js';
-import { issueTrustTransition } from '../../../profile/local-offline/trust-evidence.js';
+import { issueTrustTransition, loadTrustedAdminRoots, readTrustEvidence, trustDomainId, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from '../../../profile/local-offline/trust-evidence.js';
 import {
   DEFAULT_HOST_BUDGET,
   splitMarkdownIntoEnvelopeParts,
@@ -973,6 +973,46 @@ export class ThreadPassService {
         .all();
       const transcriptLocators = listTranscriptLocators(store.projections(threadId));
       const layout = this.engine.getLayout(projectId, threadId);
+      const domain = trustDomainId(projectId, threadId);
+      const trustEvidence = readTrustEvidence(this.engine.homeDir).filter((e) =>
+        ((e as DeviceTrustTransition | DeviceTrustAdminAuthorization).trust_domain_id) === domain,
+      );
+      const trustedDevices = loadTrustedDeviceKeys(this.engine.homeDir).keys
+        .filter((k) => k.namespace_id === projectId && (!k.space_id || k.space_id === threadId))
+        .map((k) => ({
+          device_id: k.device_id,
+          space_id: k.space_id,
+          status: k.status,
+          trust_epoch: k.trust_epoch ?? null,
+          pinned_txn_count: k.pinned_txn_ids.length,
+        }));
+      const countFiles = (dir: string, suffix: string): number => {
+        let count = 0;
+        const walk = (cur: string) => {
+          for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+            const p = path.join(cur, ent.name);
+            if (ent.isDirectory()) walk(p);
+            else if (ent.isFile() && ent.name.endsWith(suffix)) count++;
+          }
+        };
+        try {
+          if (fs.existsSync(dir)) walk(dir);
+        } catch {
+          return count;
+        }
+        return count;
+      };
+      const offlineSync = {
+        trust_domain_id: domain,
+        committed_transaction_count: countFiles(layout.txnsCommittedDir, '.finalized.json'),
+        history_shard_count: countFiles(layout.historyCommittedDir, '.jsonl'),
+        journal_shard_count: countFiles(layout.journalCommittedDir, '.jsonl'),
+        trust_evidence_count: trustEvidence.length,
+        trust_transition_count: trustEvidence.filter((e) => (e as DeviceTrustTransition).schema_version === 'threadpass.device-trust.1').length,
+        trust_admin_authorization_count: trustEvidence.filter((e) => (e as DeviceTrustAdminAuthorization).schema_version === 'threadpass.trust-admin-auth.1').length,
+        trusted_admin_root_count: loadTrustedAdminRoots(this.engine.homeDir).roots.filter((r) => r.trust_domain_id === domain).length,
+        trusted_devices: trustedDevices,
+      };
       return {
         device_id: this.engine.identity.device_id,
         machine_fingerprint: this.engine.machine.machine_fingerprint,
@@ -987,6 +1027,7 @@ export class ThreadPassService {
         pending_mailbox: pendingMailbox,
         transcript_locators: transcriptLocators,
         transcript_index_path: layout.transcriptIndexJsonPath,
+        offline_sync: offlineSync,
       };
     } finally {
       store.close();
@@ -4588,11 +4629,11 @@ export class ThreadPassService {
     return exportSyncPackage(this.engine, projectId, threadId, outDir);
   }
 
-  importSyncPackage(projectId: string, threadId: string, packageDir: string) {
+  importSyncPackage(projectId: string, threadId: string, packageDir: string, trustedRootAuthorizationRefs: readonly string[] = []) {
     assertSafeIdentifier('project_id', projectId);
     assertSafeIdentifier('thread_id', threadId);
     if (!packageDir.trim() || hasUnsafeControlChars(packageDir)) throw new Error('sync import requires a safe package directory');
-    return importSyncPackage(this.engine, projectId, threadId, packageDir);
+    return importSyncPackage(this.engine, projectId, threadId, packageDir, { trustedRootAuthorizationRefs });
   }
 
   runFsck(
