@@ -53,6 +53,7 @@ import {
   type FsckReport,
   type StagedBlobInput,
 } from '../../../profile/local-offline/txn-engine.js';
+import { exportSyncPackage, importSyncPackage } from '../../../profile/local-offline/sync-package.js';
 import {
   DEFAULT_HOST_BUDGET,
   splitMarkdownIntoEnvelopeParts,
@@ -4577,6 +4578,20 @@ export class ThreadPassService {
 
   peekStream(projectId: string, threadId: string, streamId: string): LineageShardLine[] {
     return this.engine.readCommittedLineageLines(projectId, threadId, streamId) as ThreadPassShardLine[];
+  }
+
+  exportSyncPackage(projectId: string, threadId: string, outDir: string) {
+    assertSafeIdentifier('project_id', projectId);
+    assertSafeIdentifier('thread_id', threadId);
+    if (!outDir.trim() || hasUnsafeControlChars(outDir)) throw new Error('sync export requires a safe output directory');
+    return exportSyncPackage(this.engine, projectId, threadId, outDir);
+  }
+
+  importSyncPackage(projectId: string, threadId: string, packageDir: string) {
+    assertSafeIdentifier('project_id', projectId);
+    assertSafeIdentifier('thread_id', threadId);
+    if (!packageDir.trim() || hasUnsafeControlChars(packageDir)) throw new Error('sync import requires a safe package directory');
+    return importSyncPackage(this.engine, projectId, threadId, packageDir);
   }
 
   runFsck(

@@ -115,6 +115,8 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   peek: ['project', 'thread', 'stream'],
   locate: ['project', 'thread', 'stream', 'roots', 'dry-run'],
   fsck: ['project', 'thread', 'rebuild'],
+  'sync export': ['project', 'thread', 'out'],
+  'sync import': ['project', 'thread', 'package'],
   gc: ['project', 'thread', 'grace-ms'],
   'device show': [],
   'device pin': ['project', 'device', 'pubkey', 'thread', 'authorize'],
@@ -321,6 +323,8 @@ Usage:
   thp peek --project <id> --thread <id> --stream <id>
   thp locate --project <id> --thread <id> [--stream <id>] [--roots <dir1>${path.delimiter}<dir2>...] [--dry-run]
   thp fsck --project <id> --thread <id> [--rebuild]
+  thp sync export --project <id> --thread <id> --out <dir>
+  thp sync import --project <id> --thread <id> --package <dir>
   thp gc --project <id> --thread <id> [--grace-ms <ms>]
   thp device show | pin --project <id> --device <id> --pubkey <b64> [--thread <id>] [--authorize] | revoke --project <id> --device <id> [--pin-txns t1,t2] [--authorize] | retire --project <id> --device <id> [--pin-txns t1,t2] [--authorize]
   thp web [--project <id>] [--thread <id>] [--idle-ms <ms>]
@@ -742,6 +746,18 @@ async function main(): Promise<void> {
       reqFlag(flags, 'thread'),
       reqFlag(flags, 'stream'),
     );
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'sync' && sub === 'export') {
+    const out = svc.exportSyncPackage(reqFlag(flags, 'project'), reqFlag(flags, 'thread'), reqFlag(flags, 'out'));
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'sync' && sub === 'import') {
+    const out = svc.importSyncPackage(reqFlag(flags, 'project'), reqFlag(flags, 'thread'), reqFlag(flags, 'package'));
     console.log(JSON.stringify(out, null, 2));
     return;
   }

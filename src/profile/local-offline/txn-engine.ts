@@ -774,6 +774,10 @@ export class LocalOfflineEngine {
     this.verifiedAclDirs.add(dirPath);
   }
 
+  getFormatFingerprint(): string {
+    return this.formatFingerprint;
+  }
+
   get globalNonceDbPath(): string {
     return path.join(this.homeDir, 'confirmation-nonces.sqlite');
   }

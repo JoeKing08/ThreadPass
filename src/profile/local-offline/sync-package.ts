@@ -1,0 +1,331 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { canonicalJson, canonicalSha256, newId, sha256Hex } from '../../core/canonical.js';
+import { publishImmutable } from './acl-and-fs.js';
+import type { LocalOfflineEngine } from './txn-engine.js';
+
+export interface SyncPackageManifest {
+  schema_version: 'threadpass.syncpkg.1';
+  package_id: string;
+  namespace_id: string;
+  space_id: string;
+  created_by_device_id: string;
+  created_at: string;
+  source_format_fingerprint: string;
+  artifact_entries: Array<{
+    path: string;
+    sha256: string;
+    byte_length: number;
+    kind: 'transaction_manifest' | 'finalization_certificate' | 'history_shard' | 'journal_shard' | 'blob' | 'trust_evidence';
+    txn_id?: string;
+  }>;
+  included_txn_ids: string[];
+  excluded: Array<{ ref: string; reason: string }>;
+  trust_evidence_refs: string[];
+  closure_sha256: string;
+}
+
+export interface SyncExportReport {
+  package_id: string;
+  package_dir: string;
+  manifest_path: string;
+  included_txn_ids: string[];
+  artifact_count: number;
+  blob_count: number;
+  trust_evidence_count: number;
+  excluded: Array<{ ref: string; reason: string }>;
+  closure_sha256: string;
+}
+
+export interface SyncImportReport {
+  package_id: string;
+  status: 'imported_verified' | 'imported_quarantined' | 'partial_blobs_local_only' | 'package_partial' | 'import_invalid';
+  imported_files: number;
+  idempotent_files: number;
+  missing_pieces: string[];
+  unexpected_pieces: string[];
+  corrupt_pieces: string[];
+  trust_evidence: Array<{ ref: string; status: 'accepted' | 'quarantined'; reason?: string }>;
+  trust_stale_unknown: boolean;
+  uninterpreted_remote_records: number;
+  fsck_ok: boolean;
+  fsck_statuses: Array<{ txn_id: string; status: string; reason?: string }>;
+  errors: string[];
+}
+
+function safeRelPath(value: string): boolean {
+  return Boolean(value) &&
+    !value.includes('\\') &&
+    !value.startsWith('/') &&
+    !/^[A-Za-z]:/.test(value) &&
+    !value.split('/').some((part) => !part || part === '.' || part === '..' || /[\u0000-\u001f\u007f]/.test(part));
+}
+
+function kindForPath(rel: string): SyncPackageManifest['artifact_entries'][number]['kind'] | null {
+  if (/^transactions\/committed\/[^/]+\.manifest\.json$/.test(rel)) return 'transaction_manifest';
+  if (/^transactions\/committed\/[^/]+\.finalized\.json$/.test(rel)) return 'finalization_certificate';
+  if (/^history\/committed\/[^/]+\/[^/]+\.jsonl$/.test(rel)) return 'history_shard';
+  if (/^coordination\/journal\/committed\/[^/]+\.jsonl$/.test(rel)) return 'journal_shard';
+  if (/^blobs\/objects\/[0-9a-f]{2}\/[0-9a-f]{64}$/.test(rel)) return 'blob';
+  if (rel.startsWith('trust-evidence/')) return 'trust_evidence';
+  return null;
+}
+
+function txnForPath(rel: string): string | undefined {
+  const base = path.posix.basename(rel);
+  const m = /^(.+?)\.(?:manifest|finalized)\.json$/.exec(base) ?? /^[0-9]+_(.+?)\.jsonl$/.exec(base);
+  return m?.[1];
+}
+
+function copyFileAtomicBytes(src: string, dst: string): void {
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  const tmp = `${dst}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
+  fs.copyFileSync(src, tmp);
+  fs.renameSync(tmp, dst);
+}
+
+function entryClosure(entries: SyncPackageManifest['artifact_entries']): string {
+  return canonicalSha256(entries.map((e) => ({ ...e })).sort((a, b) => a.path.localeCompare(b.path)));
+}
+
+function readJsonFile<T>(file: string): T | null {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')) as T; } catch { return null; }
+}
+
+function listFiles(root: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(p);
+      else if (ent.isFile()) out.push(path.relative(root, p).split(path.sep).join('/'));
+    }
+  };
+  if (fs.existsSync(root)) walk(root);
+  return out.sort();
+}
+
+function validateManifestShape(manifest: unknown): manifest is SyncPackageManifest {
+  if (!manifest || typeof manifest !== 'object') return false;
+  const m = manifest as SyncPackageManifest;
+  return m.schema_version === 'threadpass.syncpkg.1' &&
+    typeof m.package_id === 'string' && typeof m.namespace_id === 'string' && typeof m.space_id === 'string' &&
+    typeof m.created_by_device_id === 'string' && typeof m.created_at === 'string' &&
+    typeof m.source_format_fingerprint === 'string' && Array.isArray(m.artifact_entries) &&
+    Array.isArray(m.included_txn_ids) && Array.isArray(m.excluded) && Array.isArray(m.trust_evidence_refs) &&
+    typeof m.closure_sha256 === 'string';
+}
+
+/** Export a finalized, closure-verified canonical artifact set as an atomic offline sync package directory. */
+export function exportSyncPackage(
+  engine: LocalOfflineEngine,
+  namespaceId: string,
+  spaceId: string,
+  outDir: string,
+): SyncExportReport {
+  const layout = engine.getLayout(namespaceId, spaceId);
+  const whitelist = engine.collectSyncableWhitelist(namespaceId, spaceId);
+  const packageId = newId('syncpkg', 8);
+  const finalDir = path.resolve(outDir);
+  if (fs.existsSync(finalDir) && fs.readdirSync(finalDir).length > 0) {
+    throw new Error(`sync export output directory already exists and is non-empty: ${finalDir}`);
+  }
+  const stagingDir = path.join(path.dirname(finalDir), `.threadpass-sync-staging-${packageId}`);
+  fs.rmSync(stagingDir, { recursive: true, force: true });
+  fs.mkdirSync(stagingDir, { recursive: true });
+  const entries: SyncPackageManifest['artifact_entries'] = [];
+  const excluded = [
+    ...whitelist.excludedLocalOnlyBlobs.map((ref) => ({ ref, reason: 'sync_policy_not_approved' })),
+    ...whitelist.excludedUnfinalizedTxns.map((ref) => ({ ref, reason: 'unfinalized_transaction' })),
+    ...whitelist.excludedInvalidTxns.map((ref) => ({ ref, reason: 'invalid_or_broken_closure_transaction' })),
+  ];
+  try {
+    for (const rel of whitelist.files) {
+      if (!safeRelPath(rel) || rel.startsWith('trust-evidence/')) throw new Error(`unsafe sync artifact path ${rel}`);
+      const kind = kindForPath(rel);
+      if (!kind) throw new Error(`non-canonical sync artifact path ${rel}`);
+      const src = path.join(layout.rootDir, ...rel.split('/'));
+      if (!fs.existsSync(src) || !fs.statSync(src).isFile()) throw new Error(`missing export artifact ${rel}`);
+      const bytes = fs.readFileSync(src);
+      copyFileAtomicBytes(src, path.join(stagingDir, ...rel.split('/')));
+      entries.push({ path: rel, sha256: sha256Hex(bytes), byte_length: bytes.length, kind, ...(txnForPath(rel) ? { txn_id: txnForPath(rel) } : {}) });
+    }
+    const trustRoot = path.join(engine.homeDir, 'trust-evidence');
+    const trustRefs: string[] = [];
+    if (fs.existsSync(trustRoot)) {
+      for (const rel of listFiles(trustRoot).map((r) => path.posix.join('trust-evidence', r))) {
+        if (!safeRelPath(rel)) continue;
+        const src = path.join(engine.homeDir, ...rel.split('/'));
+        const bytes = fs.readFileSync(src);
+        copyFileAtomicBytes(src, path.join(stagingDir, ...rel.split('/')));
+        entries.push({ path: rel, sha256: sha256Hex(bytes), byte_length: bytes.length, kind: 'trust_evidence' });
+        const obj = readJsonFile<{ transition_id?: string; authorization_id?: string }>(src);
+        const ref = obj?.transition_id ?? obj?.authorization_id;
+        if (ref) trustRefs.push(ref);
+      }
+    }
+    entries.sort((a, b) => a.path.localeCompare(b.path));
+    const included = [...new Set(entries.filter((e) => e.txn_id && e.kind !== 'trust_evidence').map((e) => e.txn_id!))].sort();
+    const manifest: SyncPackageManifest = {
+      schema_version: 'threadpass.syncpkg.1',
+      package_id: packageId,
+      namespace_id: namespaceId,
+      space_id: spaceId,
+      created_by_device_id: engine.identity.device_id,
+      created_at: engine.clock.wallIso(),
+      source_format_fingerprint: engine.getFormatFingerprint(),
+      artifact_entries: entries,
+      included_txn_ids: included,
+      excluded,
+      trust_evidence_refs: [...new Set(trustRefs)].sort(),
+      closure_sha256: entryClosure(entries),
+    };
+    fs.writeFileSync(path.join(stagingDir, 'sync-package.manifest.json'), `${canonicalJson(manifest)}\n`, { mode: 0o600 });
+    fs.writeFileSync(path.join(stagingDir, '.complete'), `${canonicalSha256(manifest)}\n`, { mode: 0o600 });
+    fs.rmSync(finalDir, { recursive: true, force: true });
+    fs.renameSync(stagingDir, finalDir);
+    return {
+      package_id: packageId,
+      package_dir: finalDir,
+      manifest_path: path.join(finalDir, 'sync-package.manifest.json'),
+      included_txn_ids: included,
+      artifact_count: entries.length,
+      blob_count: entries.filter((e) => e.kind === 'blob').length,
+      trust_evidence_count: entries.filter((e) => e.kind === 'trust_evidence').length,
+      excluded,
+      closure_sha256: manifest.closure_sha256,
+    };
+  } catch (error) {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function scanUnknownRecordTypes(engine: LocalOfflineEngine, root: string): number {
+  let count = 0;
+  for (const rel of listFiles(root).filter((r) => r.endsWith('.jsonl') && !r.startsWith('trust-evidence/'))) {
+    const isJournal = rel.startsWith('coordination/journal/');
+    for (const line of fs.readFileSync(path.join(root, rel), 'utf8').split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const rec = JSON.parse(line) as { kind?: string; payload?: { type?: string }; event_type?: string };
+        if (isJournal) {
+          if (rec.event_type && !engine.registry.find('journal', rec.event_type)) count++;
+        } else if ((rec.kind === 'event' || rec.kind === 'control') && rec.payload?.type && !engine.registry.find(rec.kind, rec.payload.type)) count++;
+      } catch { /* fsck owns malformed-piece reporting */ }
+    }
+  }
+  return count;
+}
+
+/** Import an offline sync package with manifest closure validation, immutable no-replace publication and independent fsck. */
+export function importSyncPackage(
+  engine: LocalOfflineEngine,
+  namespaceId: string,
+  spaceId: string,
+  packageDirInput: string,
+): SyncImportReport {
+  const packageDir = path.resolve(packageDirInput);
+  const errors: string[] = [];
+  const missing: string[] = [];
+  const unexpected: string[] = [];
+  const corrupt: string[] = [];
+  const trustReport: SyncImportReport['trust_evidence'] = [];
+  const manifestPath = path.join(packageDir, 'sync-package.manifest.json');
+  const manifest = fs.existsSync(manifestPath) ? readJsonFile<SyncPackageManifest>(manifestPath) : null;
+  const baseReport = {
+    package_id: manifest?.package_id ?? path.basename(packageDir),
+    imported_files: 0,
+    idempotent_files: 0,
+    missing_pieces: missing,
+    unexpected_pieces: unexpected,
+    corrupt_pieces: corrupt,
+    trust_evidence: trustReport,
+    trust_stale_unknown: false,
+    uninterpreted_remote_records: 0,
+    fsck_ok: false,
+    fsck_statuses: [] as SyncImportReport['fsck_statuses'],
+    errors,
+  };
+  if (!manifest || !validateManifestShape(manifest) || !fs.existsSync(path.join(packageDir, '.complete'))) {
+    errors.push('missing/invalid sync package manifest or commit marker');
+    return { ...baseReport, status: 'import_invalid' };
+  }
+  if (manifest.namespace_id !== namespaceId || manifest.space_id !== spaceId) {
+    errors.push(`package scope mismatch ${manifest.namespace_id}/${manifest.space_id}`);
+    return { ...baseReport, package_id: manifest.package_id, status: 'import_invalid' };
+  }
+  const seen = new Set<string>();
+  for (const entry of manifest.artifact_entries) {
+    if (!safeRelPath(entry.path) || seen.has(entry.path) || kindForPath(entry.path) !== entry.kind || !/^[0-9a-f]{64}$/.test(entry.sha256) || !Number.isSafeInteger(entry.byte_length) || entry.byte_length < 0) {
+      errors.push(`invalid manifest entry ${entry.path}`);
+      continue;
+    }
+    seen.add(entry.path);
+    const p = path.join(packageDir, ...entry.path.split('/'));
+    if (!fs.existsSync(p)) missing.push(entry.path);
+    else {
+      const bytes = fs.readFileSync(p);
+      if (bytes.length !== entry.byte_length || sha256Hex(bytes) !== entry.sha256) corrupt.push(entry.path);
+    }
+  }
+  for (const rel of listFiles(packageDir).filter((r) => r !== 'sync-package.manifest.json' && r !== '.complete' && !seen.has(r))) {
+    unexpected.push(rel);
+  }
+  if (entryClosure(manifest.artifact_entries) !== manifest.closure_sha256) errors.push('closure_sha256 mismatch');
+  if (missing.length || unexpected.length || corrupt.length || errors.length) {
+    return { ...baseReport, package_id: manifest.package_id, status: missing.length || unexpected.length || corrupt.length ? 'package_partial' : 'import_invalid' };
+  }
+
+  const layout = engine.getLayout(namespaceId, spaceId);
+  layout.ensureDirectories();
+  const importStaging = path.join(engine.homeDir, 'sync-import-staging', manifest.package_id);
+  fs.rmSync(importStaging, { recursive: true, force: true });
+  fs.mkdirSync(importStaging, { recursive: true });
+  let imported = 0;
+  let idempotent = 0;
+  try {
+    for (const entry of manifest.artifact_entries.filter((e) => e.kind !== 'trust_evidence')) {
+      const bytes = fs.readFileSync(path.join(packageDir, ...entry.path.split('/')));
+      const result = publishImmutable(importStaging, path.join(layout.rootDir, ...entry.path.split('/')), bytes, entry.sha256);
+      if (result.status === 'created') imported++; else idempotent++;
+    }
+  } catch (error) {
+    errors.push((error as Error).message);
+    return { ...baseReport, package_id: manifest.package_id, status: 'import_invalid' };
+  }
+
+  // Trust evidence is preserved in the home-level evidence area only after schema/signature-independent structural screening.
+  for (const entry of manifest.artifact_entries.filter((e) => e.kind === 'trust_evidence')) {
+    const obj = readJsonFile<{ transition_id?: string; authorization_id?: string; trust_domain_id?: string }>(path.join(packageDir, ...entry.path.split('/')));
+    const ref = obj?.transition_id ?? obj?.authorization_id;
+    if (!obj || !ref || !obj.trust_domain_id || !manifest.trust_evidence_refs.includes(ref)) {
+      trustReport.push({ ref: entry.path, status: 'quarantined', reason: 'malformed or unreferenced trust evidence' });
+      continue;
+    }
+    const target = path.join(engine.homeDir, ...entry.path.split('/'));
+    try {
+      publishImmutable(importStaging, target, fs.readFileSync(path.join(packageDir, ...entry.path.split('/'))), entry.sha256);
+      trustReport.push({ ref, status: 'accepted' });
+    } catch (error) {
+      trustReport.push({ ref, status: 'quarantined', reason: (error as Error).message });
+    }
+  }
+
+  const fsck = engine.runFsck(namespaceId, spaceId, { rebuildSqlite: true });
+  const unknownCount = scanUnknownRecordTypes(engine, layout.rootDir);
+  const partial = fsck.txn_reports.some((r) => r.missing_local_only_blobs.length > 0) || manifest.excluded.some((e) => e.reason === 'sync_policy_not_approved');
+  const quarantined = fsck.txn_reports.some((r) => r.status !== 'verified');
+  return {
+    ...baseReport,
+    package_id: manifest.package_id,
+    status: quarantined ? 'imported_quarantined' : partial ? 'partial_blobs_local_only' : 'imported_verified',
+    imported_files: imported,
+    idempotent_files: idempotent,
+    trust_evidence: trustReport,
+    trust_stale_unknown: trustReport.some((r) => r.status === 'quarantined'),
+    uninterpreted_remote_records: unknownCount,
+    fsck_ok: fsck.ok,
+    fsck_statuses: fsck.txn_reports.map((r) => ({ txn_id: r.txn_id, status: r.status, ...(r.reason ? { reason: r.reason } : {}) })),
+  };
+}

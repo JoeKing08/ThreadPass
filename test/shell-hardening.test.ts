@@ -7,6 +7,7 @@ import test from 'node:test';
 import { parseExternalConversationInput, TEMPLATE_PLACEHOLDER_TEXTS } from '../src/apps/threadpass/shell/ir.js';
 import { renderAdoptExtractPrompt, renderCheckpointPrompt } from '../src/apps/threadpass/shell/prompts.js';
 import { routeHostCapabilities, validateHostDescriptor, type HostDescriptor } from '../src/apps/threadpass/shell/host-descriptor.js';
+import { pinTrustedDeviceKey } from '../src/profile/local-offline/crypto-keys.js';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 
@@ -688,5 +689,74 @@ test('native write module: post-verify mismatch rolls back or reports unknown, n
     assert.equal(fs.readFileSync(target, 'utf8'), 'original\nappended\n');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('offline sync export/import round-trips canonical closure and detects package piece corruption', () => {
+  const homeA = makeTempHome('sync-src');
+  const homeB = makeTempHome('sync-dst');
+  const outParent = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-sync-out-'));
+  try {
+    const svcA = new ThreadPassService({ homeDir: homeA });
+    const init = svcA.initThread({ projectId: 'proj_sync', threadId: 'thr_sync', mainStreamId: 'strm_main' });
+    svcA.observeLifecycle({ projectId: 'proj_sync', threadId: 'thr_sync', streamId: init.main_stream_id, state: 'active', source: 'sync-test' });
+    const packageDir = path.join(outParent, 'pkg');
+    const exported = svcA.exportSyncPackage('proj_sync', 'thr_sync', packageDir);
+    assert.ok(exported.included_txn_ids.length >= 2);
+    assert.ok(exported.artifact_count > 0);
+    assert.ok(fs.existsSync(path.join(packageDir, '.complete')));
+
+    const svcB = new ThreadPassService({ homeDir: homeB });
+    pinTrustedDeviceKey(homeB, {
+      device_id: svcA.engine.identity.device_id,
+      namespace_id: 'proj_sync',
+      public_key_spki_b64: svcA.engine.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    const imported = svcB.importSyncPackage('proj_sync', 'thr_sync', packageDir);
+    assert.equal(imported.status, 'imported_verified');
+    assert.equal(imported.fsck_ok, true);
+    assert.ok(imported.imported_files > 0);
+    const peeked = svcB.peekStream('proj_sync', 'thr_sync', init.main_stream_id);
+    assert.ok(peeked.some((line) => line.kind === 'control' && line.payload.type === 'core:session_lifecycle'));
+
+    const cliExportDir = path.join(outParent, 'pkg-cli');
+    const cliExport = runCli(homeA, ['sync', 'export', '--project', 'proj_sync', '--thread', 'thr_sync', '--out', cliExportDir]);
+    assert.equal(cliExport.status, 0, cliExport.stderr);
+    const homeC = makeTempHome('sync-cli-dst');
+    const cliImport = runCli(homeC, ['sync', 'import', '--project', 'proj_sync', '--thread', 'thr_sync', '--package', cliExportDir]);
+    assert.equal(cliImport.status, 0, cliImport.stderr);
+    assert.equal((JSON.parse(cliImport.stdout) as { status: string }).status, 'imported_quarantined');
+    fs.rmSync(homeC, { recursive: true, force: true });
+
+    const corruptDir = path.join(outParent, 'pkg-corrupt');
+    fs.cpSync(packageDir, corruptDir, { recursive: true });
+    const manifest = JSON.parse(fs.readFileSync(path.join(corruptDir, 'sync-package.manifest.json'), 'utf8')) as {
+      artifact_entries: Array<{ path: string; kind: string }>;
+    };
+    const shard = manifest.artifact_entries.find((entry) => entry.kind === 'history_shard');
+    assert.ok(shard);
+    fs.appendFileSync(path.join(corruptDir, ...shard.path.split('/')), 'tamper\n');
+    const corruptReport = svcB.importSyncPackage('proj_sync', 'thr_sync', corruptDir);
+    assert.equal(corruptReport.status, 'package_partial');
+    assert.deepEqual(corruptReport.corrupt_pieces, [shard.path]);
+
+    const missingDir = path.join(outParent, 'pkg-missing');
+    fs.cpSync(packageDir, missingDir, { recursive: true });
+    fs.unlinkSync(path.join(missingDir, ...shard.path.split('/')));
+    const missingReport = svcB.importSyncPackage('proj_sync', 'thr_sync', missingDir);
+    assert.equal(missingReport.status, 'package_partial');
+    assert.deepEqual(missingReport.missing_pieces, [shard.path]);
+
+    const extraDir = path.join(outParent, 'pkg-extra');
+    fs.cpSync(packageDir, extraDir, { recursive: true });
+    fs.writeFileSync(path.join(extraDir, 'unexpected.txt'), 'x');
+    const extraReport = svcB.importSyncPackage('proj_sync', 'thr_sync', extraDir);
+    assert.equal(extraReport.status, 'package_partial');
+    assert.deepEqual(extraReport.unexpected_pieces, ['unexpected.txt']);
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(outParent, { recursive: true, force: true });
   }
 });
