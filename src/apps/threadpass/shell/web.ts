@@ -1316,12 +1316,12 @@ async function doDevicePin() {
 }
 
 async function doDeviceRevoke() {
-  const { projectId } = getIds();
+  const { projectId, threadId } = getIds();
   const deviceId = document.getElementById('devRevId').value.trim();
   const status = document.getElementById('devRevStatus').value;
   const pinnedTxnIds = (document.getElementById('devRevPinnedTxns').value || '')
     .split(',').map((x) => x.trim()).filter(Boolean);
-  const revokeParams = { projectId, deviceId, status, pinnedTxnIds };
+  const revokeParams = { projectId, threadId, deviceId, status, pinnedTxnIds };
   const desc = await api('/api/device/describe-revoke', revokeParams);
   const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
   const res = await api('/api/device/revoke', {
@@ -2197,14 +2197,14 @@ export async function startThreadPassWeb(
             throw new Error("device status must be 'revoked' or 'retired'");
           }
           const pinnedTxnIds = Array.isArray(body.pinnedTxnIds) ? body.pinnedTxnIds.map((x) => String(x)).filter(Boolean) : [];
-          const revokeParams = { projectId: reqBodyStr(body, 'projectId'), deviceId: reqBodyStr(body, 'deviceId'), status: status as 'revoked' | 'retired', pinnedTxnIds };
+          const revokeParams = { projectId: reqBodyStr(body, 'projectId'), deviceId: reqBodyStr(body, 'deviceId'), status: status as 'revoked' | 'retired', pinnedTxnIds, threadId: typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim() : undefined };
           const desc = svc.describeDeviceRevokeOperation(revokeParams);
           if (reqUrl.pathname === '/api/device/describe-revoke') {
             sendJson(res, 200, desc);
             return;
           }
           const operationProof = consumeWebChallengeProof(svc, body, desc.authorization_text, 'operationConfirmChallengeId', 'operationConfirmContentSha256');
-          sendJson(res, 200, svc.revokeOrRetireDeviceKey(revokeParams.projectId, revokeParams.deviceId, revokeParams.status, pinnedTxnIds, operationProof));
+          sendJson(res, 200, svc.revokeOrRetireDeviceKey(revokeParams.projectId, revokeParams.deviceId, revokeParams.status, pinnedTxnIds, operationProof, revokeParams.threadId));
           return;
         }
         if (reqUrl.pathname === '/api/shutdown') {

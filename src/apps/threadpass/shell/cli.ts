@@ -120,8 +120,8 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   gc: ['project', 'thread', 'grace-ms'],
   'device show': [],
   'device pin': ['project', 'device', 'pubkey', 'thread', 'authorize'],
-  'device revoke': ['project', 'device', 'pin-txns', 'authorize'],
-  'device retire': ['project', 'device', 'pin-txns', 'authorize'],
+  'device revoke': ['project', 'device', 'thread', 'pin-txns', 'authorize'],
+  'device retire': ['project', 'device', 'thread', 'pin-txns', 'authorize'],
   web: ['project', 'thread', 'idle-ms'],
 };
 
@@ -326,7 +326,7 @@ Usage:
   thp sync export --project <id> --thread <id> --out <dir>
   thp sync import --project <id> --thread <id> --package <dir> [--trust-evidence <root_auth_hash>]
   thp gc --project <id> --thread <id> [--grace-ms <ms>]
-  thp device show | pin --project <id> --device <id> --pubkey <b64> [--thread <id>] [--authorize] | revoke --project <id> --device <id> [--pin-txns t1,t2] [--authorize] | retire --project <id> --device <id> [--pin-txns t1,t2] [--authorize]
+  thp device show | pin --project <id> --device <id> --pubkey <b64> [--thread <id>] [--authorize] | revoke --project <id> --device <id> [--thread <id>] [--pin-txns t1,t2] [--authorize] | retire --project <id> --device <id> [--thread <id>] [--pin-txns t1,t2] [--authorize]
   thp web [--project <id>] [--thread <id>] [--idle-ms <ms>]
 `);
 }
@@ -819,6 +819,7 @@ async function main(): Promise<void> {
         deviceId: reqFlag(flags, 'device'),
         status: sub === 'revoke' ? ('revoked' as const) : ('retired' as const),
         pinnedTxnIds,
+        threadId: strFlag(flags, 'thread'),
       };
       const desc = svc.describeDeviceRevokeOperation(revokeParams);
       const operationProof = await maybeIssueCliConfirmationProof(svc, flags, desc.authorization_text);
@@ -828,6 +829,7 @@ async function main(): Promise<void> {
         revokeParams.status,
         pinnedTxnIds,
         operationProof,
+        revokeParams.threadId,
       );
       console.log(JSON.stringify(out, null, 2));
       return;

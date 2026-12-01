@@ -4681,12 +4681,14 @@ export class ThreadPassService {
     deviceId: string;
     status: 'retired' | 'revoked';
     pinnedTxnIds?: readonly string[];
+    threadId?: string;
   }) {
     const authorization_text = renderOperationAuthorization({
       operation: 'device_revoke_or_retire',
       namespace_id: params.projectId,
       device_id: params.deviceId,
       status: params.status,
+      ...(params.threadId ? { space_id: params.threadId } : {}),
       pinned_txn_ids: [...(params.pinnedTxnIds ?? [])].sort(),
     });
     return { authorization_text, content_sha256: sha256Hex(normalizeConfirmationText(authorization_text)) };
@@ -4736,24 +4738,32 @@ export class ThreadPassService {
     status: 'retired' | 'revoked',
     pinnedTxnIds: readonly string[] = [],
     operationProof?: ConfirmationProof,
+    threadId?: string,
   ) {
-    const desc = this.describeDeviceRevokeOperation({ projectId, deviceId, status, pinnedTxnIds });
-    const proof = this.requireOperationProof(undefined, projectId, '', operationProof, desc.authorization_text, 'device_revoke_or_retire');
-    this.consumeStandaloneOperationProof(projectId, '', proof, 'device_revoke_or_retire');
-    const previous = loadTrustedDeviceKeys(this.engine.homeDir).keys.find((k) => k.device_id === deviceId && k.namespace_id === projectId);
+    if (threadId) assertSafeIdentifier('thread_id', threadId);
+    const desc = this.describeDeviceRevokeOperation({ projectId, deviceId, status, pinnedTxnIds, threadId });
+    const proof = this.requireOperationProof(undefined, projectId, threadId ?? '', operationProof, desc.authorization_text, 'device_revoke_or_retire');
+    this.consumeStandaloneOperationProof(projectId, threadId ?? '', proof, 'device_revoke_or_retire');
+    const allKeys = loadTrustedDeviceKeys(this.engine.homeDir).keys;
+    const previous = threadId
+      ? allKeys.find((k) => k.device_id === deviceId && k.namespace_id === projectId && k.space_id === threadId) ??
+        allKeys.find((k) => k.device_id === deviceId && k.namespace_id === projectId && k.space_id === undefined)
+      : allKeys.find((k) => k.device_id === deviceId && k.namespace_id === projectId);
     const out = updateTrustedDeviceKeyStatus(
       this.engine.homeDir,
       deviceId,
       projectId,
       status,
       pinnedTxnIds,
+      threadId,
     );
-    if (out.space_id) {
+    const evidenceSpaceId = threadId ?? out.space_id;
+    if (evidenceSpaceId) {
       issueTrustTransition({
         homeDir: this.engine.homeDir,
         identity: this.engine.identity,
         namespaceId: projectId,
-        spaceId: out.space_id,
+        spaceId: evidenceSpaceId,
         subjectDeviceId: deviceId,
         subjectPublicKeySpkiB64: out.public_key_spki_b64,
         transition: status === 'retired' ? 'retire' : 'revoke',

@@ -305,9 +305,16 @@ export function importSyncPackage(
     fsck_statuses: [] as SyncImportReport['fsck_statuses'],
     errors,
   };
-  if (!manifest || !validateManifestShape(manifest) || !fs.existsSync(path.join(packageDir, '.complete'))) {
+  const completeMarker = fs.existsSync(path.join(packageDir, '.complete'))
+    ? fs.readFileSync(path.join(packageDir, '.complete'), 'utf8').trim()
+    : '';
+  if (!manifest || !validateManifestShape(manifest) || !completeMarker) {
     errors.push('missing/invalid sync package manifest or commit marker');
     return { ...baseReport, status: 'import_invalid' };
+  }
+  if (completeMarker !== canonicalSha256(manifest)) {
+    errors.push('sync package commit marker does not match manifest');
+    return { ...baseReport, package_id: manifest.package_id, status: 'import_invalid' };
   }
   if (manifest.namespace_id !== namespaceId || manifest.space_id !== spaceId) {
     errors.push(`package scope mismatch ${manifest.namespace_id}/${manifest.space_id}`);
@@ -331,6 +338,19 @@ export function importSyncPackage(
     unexpected.push(rel);
   }
   if (entryClosure(manifest.artifact_entries) !== manifest.closure_sha256) errors.push('closure_sha256 mismatch');
+  const manifestEvidenceRefs = [...manifest.trust_evidence_refs].sort();
+  const packageEvidenceRefs: string[] = [];
+  for (const entry of manifest.artifact_entries.filter((e) => e.kind === 'trust_evidence' && !missing.includes(e.path) && !corrupt.includes(e.path))) {
+    const obj = readJsonFile<DeviceTrustTransition | DeviceTrustAdminAuthorization>(path.join(packageDir, ...entry.path.split('/')));
+    const ref = (obj as DeviceTrustTransition | undefined)?.transition_id ?? (obj as DeviceTrustAdminAuthorization | undefined)?.authorization_id;
+    if (ref) packageEvidenceRefs.push(ref);
+  }
+  packageEvidenceRefs.sort();
+  if (new Set(manifestEvidenceRefs).size !== manifestEvidenceRefs.length ||
+    new Set(packageEvidenceRefs).size !== packageEvidenceRefs.length ||
+    canonicalJson(manifestEvidenceRefs) !== canonicalJson(packageEvidenceRefs)) {
+    errors.push('trust_evidence_refs do not exactly match packaged trust evidence primary keys');
+  }
   if (missing.length || unexpected.length || corrupt.length || errors.length) {
     return { ...baseReport, package_id: manifest.package_id, status: missing.length || unexpected.length || corrupt.length ? 'package_partial' : 'import_invalid' };
   }

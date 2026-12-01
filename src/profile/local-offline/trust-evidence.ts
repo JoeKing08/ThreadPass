@@ -320,8 +320,10 @@ export function admitTrustEvidence(
   const auths = evidence.filter((e): e is DeviceTrustAdminAuthorization => (e as DeviceTrustAdminAuthorization).schema_version === 'threadpass.trust-admin-auth.1');
   const transitions = evidence.filter((e): e is DeviceTrustTransition => (e as DeviceTrustTransition).schema_version === 'threadpass.device-trust.1');
   const localEvidence = readTrustEvidence(homeDir);
-  const knownTransitionIds = new Set(localEvidence.map((e) => (e as DeviceTrustTransition).transition_id).filter(Boolean));
-  const knownAuthorizationIds = new Set(localEvidence.map((e) => (e as DeviceTrustAdminAuthorization).authorization_id).filter(Boolean));
+  const localTransitionIds = new Set(localEvidence.map((e) => (e as DeviceTrustTransition).transition_id).filter(Boolean));
+  const localAuthorizationIds = new Set(localEvidence.map((e) => (e as DeviceTrustAdminAuthorization).authorization_id).filter(Boolean));
+  const knownTransitionIds = new Set(localTransitionIds);
+  const knownAuthorizationIds = new Set(localAuthorizationIds);
   const knownCanonicalTransitions = new Set(
     localEvidence
       .filter((e) => (e as DeviceTrustTransition).schema_version === 'threadpass.device-trust.1')
@@ -348,6 +350,7 @@ export function admitTrustEvidence(
       if (validAuths.has(ref)) continue;
       if (!validAuthorizationShape(a, namespaceId, spaceId)) { quarantined.push({ ref: a.authorization_id ?? 'unknown-auth', reason: 'invalid authorization schema/domain' }); continue; }
       if (quarantined.some((q) => q.ref === a.authorization_id)) continue;
+      if (!a.causal_predecessors.every((pred) => localAuthorizationIds.has(pred) || accepted.includes(pred))) continue;
       const issuerKey = keyFor(keys, a.issuer_device_id, namespaceId, spaceId);
       if (!issuerKey || issuerKey.status !== 'active' || !verifyCanonicalObjectSignature(a, issuerKey.public_key_spki_b64)) continue;
       if (a.not_after && Date.parse(a.not_after) <= Date.now()) { quarantined.push({ ref: a.authorization_id, reason: 'authorization expired at local admission' }); continue; }
@@ -390,6 +393,7 @@ export function admitTrustEvidence(
     const fail = (reason: string) => quarantined.push({ ref: t.transition_id, reason });
     if (!validTransitionShape(t, namespaceId, spaceId)) { fail('invalid transition schema/domain'); continue; }
     if (quarantined.some((q) => q.ref === t.transition_id && q.reason === 'missing trust transition causal predecessor')) continue;
+    if (!t.causal_predecessors.every((pred) => localTransitionIds.has(pred) || accepted.includes(pred))) { fail('unverified trust transition causal predecessor'); continue; }
     if (!t.pinned_txn_ids.every((id) => availableTxnIds.includes(id))) { fail('pinned txn evidence missing from synchronized closure'); continue; }
     if (!t.pinned_txn_ids.every((id) => pinnedTxnSignatureValid(homeDir, namespaceId, spaceId, t, id))) { fail('pinned txn signature/key validation failed'); continue; }
     if (options.closureVerifiedTxnIds && !t.pinned_txn_ids.every((id) => options.closureVerifiedTxnIds?.includes(id))) {
