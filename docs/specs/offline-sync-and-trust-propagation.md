@@ -3,8 +3,6 @@
 归属层级：`Local-Offline Profile` 同步/恢复契约，辅以 `Pure Core` 的因果与未知类型边界。
 适用范围：定义用户可执行的端到端离线同步包导出、介质无关传输、接收端导入、`fsck` 验证、缺片/失败状态、外来未知类型保真，以及 trusted device key 准入、退休、撤销与 `pinned_txn_ids` 证据的跨设备传播。
 
-> 本文是目标协议规范；当前实现仅覆盖对象级同步白名单、设备 key 生命周期与 fsck 基础验证，完整 `sync export/import` 与 trust transition 证据链实现状态以 `docs/threadpass-refactor-roadmap.md` 为准。
-
 ## 1. 信任与传输总原则
 
 1. **传输只搬运字节，不产生信任。** Git、rsync、对象存储、网盘、共享目录、可移动介质或手工压缩包都只是 bit transport；它们不决定 artifact 是否可信。
@@ -91,7 +89,7 @@ export interface SyncPackageManifest {
 
 ## 6. 设备信任传播模型
 
-`trust_domain_id` 是对授权适用范围的密码学绑定，不是随意显示名。v1 只支持精确 space 级域：`td_<sha256(canonicalJSON({schema_version:'threadpass.trust-domain.1', namespace_id, space_id}))>`。暂不支持通配、跨 namespace 继承或层级化“更小域”；若未来引入层级域，必须升级 schema 并显式定义包含关系。
+`trust_domain_id` 是对授权适用范围的密码学绑定，不是随意显示名，其规范形式为精确 space 级域：`td_<sha256(canonicalJSON({schema_version:'threadpass.trust-domain.1', namespace_id, space_id}))>`。接收端必须拒绝任何不符合该形式的 trust domain、跨 domain 的授权引用，以及试图凭名称相似性推导的包含关系。
 
 ### 6.1 信任证据记录
 
@@ -145,10 +143,10 @@ export interface DeviceTrustAdminAuthorization {
 }
 ```
 
-授权链规则：`trust_admin_authorization_ref` 与 `parent_authorization_ref` 都必须等于对应授权事实移除 `signature_b64` 后 canonical JSON 的 SHA-256，不能只匹配可碰撞或可伪造的 `authorization_id` 字符串；使用该授权的 transition 还必须满足 `transition.issuer_device_id === authorization.grantee_device_id`。根授权只能来自本机 genesis 或操作者带外确认，绝不能由同步包自举；若根授权对象本身由 root key 自签，接收端接受它的依据必须是操作者带外 pin 的授权事实哈希或 genesis 中明确记录的 trust-admin 授权事实哈希，而不是“签名者恰好也是受信 artifact signer”这一推论。子授权只有在父授权允许 `delegate` 时有效，且 `allowed_operations` 必须是父授权子集、v1 中 `trust_domain_id` 必须与父授权完全相同、`not_after` 不得晚于父授权。`not_after` 只是接收端本地准入规则，不参与离线因果排序；历史 transition 是否有效仍按签署时可验证的授权链与因果闭包判定。授权事实与 transition 一样以 `kind='trust_evidence'` 保真传输，签名覆盖移除 `signature_b64` 后的 canonical JSON。
+授权链规则：`trust_admin_authorization_ref` 与 `parent_authorization_ref` 都必须等于对应授权事实移除 `signature_b64` 后 canonical JSON 的 SHA-256，不能只匹配可碰撞或可伪造的 `authorization_id` 字符串；使用该授权的 transition 还必须满足 `transition.issuer_device_id === authorization.grantee_device_id`。根授权只能来自本机 genesis 或操作者带外确认，绝不能由同步包自举；若根授权对象本身由 root key 自签，接收端接受它的依据必须是操作者带外 pin 的授权事实哈希或 genesis 中明确记录的 trust-admin 授权事实哈希，而不是“签名者恰好也是受信 artifact signer”这一推论。子授权只有在父授权允许 `delegate` 时有效，且 `allowed_operations` 必须是父授权子集、`trust_domain_id` 必须与父授权完全相同、`not_after` 不得晚于父授权。`not_after` 只是接收端本地准入规则，不参与离线因果排序；历史 transition 是否有效仍按签署时可验证的授权链与因果闭包判定。授权事实与 transition 一样以 `kind='trust_evidence'` 保真传输，签名覆盖移除 `signature_b64` 后的 canonical JSON。
 
 - 生命周期只允许 `active -> retired -> revoked` 前向迁移；任何回退、重置公钥或同设备替换 key material 都是无效证据。
-- `pin` 新设备可以由操作者带外完成，或由已受信设备在明确授权的信任域内签发；接收端必须把自动 pin 的适用域限制在同一 `trust_domain_id`，不得扩散到其他 namespace/space。这里“明确授权”必须是独立的 `trust_admin` 授权范围事实：初始授权只能来自 genesis/操作者带外根；v1 委派必须保持完全相同的 `trust_domain_id`，只允许收窄 `allowed_operations` 或缩短 `not_after`。能把 artifact 签进空间不等于能管理 trust，绝不能从普通设备信任反推出 trust-admin 能力。
+- `pin` 新设备可以由操作者带外完成，或由已受信设备在明确授权的信任域内签发；接收端必须把自动 pin 的适用域限制在同一 `trust_domain_id`，不得扩散到其他 namespace/space。这里“明确授权”必须是独立的 `trust_admin` 授权范围事实：初始授权只能来自 genesis/操作者带外根；委派必须保持完全相同的 `trust_domain_id`，只允许收窄 `allowed_operations` 或缩短 `not_after`。能把 artifact 签进空间不等于能管理 trust，绝不能从普通设备信任反推出 trust-admin 能力。
 - `retire` 表示不再接受该设备的新签名，但不抹除历史；`revoke` 表示密钥安全性或授权失效，同样不抹除已被 pinned 的历史 artifact。
 - `issued_at` 只作审计提示，不作离线因果排序。
 

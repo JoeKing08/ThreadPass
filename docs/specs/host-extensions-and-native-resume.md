@@ -3,8 +3,6 @@
 归属层级：`ThreadPass Application Shell` 可选外挂契约；不得进入 `Pure Core` 或默认 `Local-Offline Profile` 的必需路径。
 适用范围：定义本地宿主日志旁路采集（harvest）、增量游标、空洞检测、宿主版本/锁门禁、Native Resume 原生写回、备份回滚、失败恢复与 CLI/Web 安全交互。本文补充 `docs/specs/host-descriptors-and-adapters.md` 第 5 节；通用粘贴 Prompt 永远是一等默认路径。
 
-> 本文是目标外挂协议规范；当前实现仍以 Prompt/attachment 往返为一等路径，描述符注册/探测路由器与 Native Resume 写回实现状态以 `docs/threadpass-refactor-roadmap.md` 为准。
-
 ## 1. 设计目标与非目标
 
 目标：

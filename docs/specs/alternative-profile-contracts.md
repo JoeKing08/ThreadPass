@@ -3,8 +3,6 @@
 归属层级：`Pluggable Profile` 规范；不得把任一 Profile 的物理假设上移到 `Pure Core`。
 适用范围：定义三类可选演进 Profile 的部署前提、端口实现映射、事务/仲裁/恢复语义、故障边界、互通与验收要求。默认 `Local-Offline Profile` 仍是一等基线；本文不要求 ThreadPass 用户启用在线服务。
 
-> 本规范是架构契约与验收靶标，不代表三类 Profile 已经实现。实现状态以 `docs/threadpass-refactor-roadmap.md` 为准。
-
 ## 1. 共同 Profile 契约
 
 任何 Profile 都必须实现同一组 Core 端口与语义，而不是只实现相似存储 API：

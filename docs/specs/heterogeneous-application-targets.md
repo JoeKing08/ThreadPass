@@ -15,7 +15,7 @@
 
 **硬门禁：** 验收期间禁止把 `wavevm`、`pasm`、页、vCPU、Cell、Chunk、资产、游戏世界等应用词写入 `src/core/` 或 `src/profile/local-offline/`；应用词只允许出现在各自 `src/apps/<app>/`、独立应用仓库或测试 fixture 中。
 
-**与当前实现的差距口径：** 本规范中的 `certified` Event/Journal 场景假定 `OperationPolicy.requires_certificate` 对所有注册 domain 都有统一可执行语义。若当前实现仍只对 Control 记录强制证书校验，对应靶标结果必须诚实记为“内核通用能力缺口/未实现”，不得通过把证据检查硬编码进应用投影或事务引擎来伪装通过。
+**能力缺口诚实归因：** 本规范中的 `certified` Event/Journal 场景要求 `OperationPolicy.requires_certificate` 对所有注册 domain 都有统一可执行语义。验收时被测实现存在内核能力缺口的，对应靶标结果必须诚实记为“内核通用能力缺口/未通过”，不得通过把证据检查硬编码进应用投影或事务引擎来伪装通过。
 
 ## 2. 三个应用共用的一致性验收矩阵
 
