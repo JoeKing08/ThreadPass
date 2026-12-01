@@ -143,10 +143,10 @@ export interface DeviceTrustAdminAuthorization {
 }
 ```
 
-授权链规则：`trust_admin_authorization_ref` 与 `parent_authorization_ref` 都必须等于对应授权事实移除 `signature_b64` 后 canonical JSON 的 SHA-256，不能只匹配可碰撞或可伪造的 `authorization_id` 字符串；使用该授权的 transition 还必须满足 `transition.issuer_device_id === authorization.grantee_device_id`。根授权只能来自本机 genesis 或操作者带外确认，绝不能由同步包自举；若根授权对象本身由 root key 自签，接收端接受它的依据必须是操作者带外 pin 的授权事实哈希或 genesis 中明确记录的 trust-admin 授权事实哈希，而不是“签名者恰好也是受信 artifact signer”这一推论。子授权只有在父授权允许 `delegate` 时有效，且 `allowed_operations` 必须是父授权子集、`trust_domain_id` 必须与父授权完全相同、`not_after` 不得晚于父授权。`not_after` 只是接收端本地准入规则，不参与离线因果排序；历史 transition 是否有效仍按签署时可验证的授权链与因果闭包判定。授权事实与 transition 一样以 `kind='trust_evidence'` 保真传输，签名覆盖移除 `signature_b64` 后的 canonical JSON。
+授权链规则：`trust_admin_authorization_ref` 与 `parent_authorization_ref` 都必须等于对应授权事实移除 `signature_b64` 后 canonical JSON 的 SHA-256，不能只匹配可碰撞或可伪造的 `authorization_id` 字符串；使用该授权的 transition 还必须满足 `transition.issuer_device_id === authorization.grantee_device_id`。根授权只能来自本机 genesis 或操作者带外确认，不能由同步包自举；若根授权对象本身由 root key 自签，接收端接受它的依据必须是操作者带外 pin 的授权事实哈希或 genesis 中明确记录的 trust-admin 授权事实哈希，而不是“签名者恰好也是受信 artifact signer”这一推论。子授权只有在父授权允许 `delegate` 时有效，且 `allowed_operations` 必须是父授权子集、`trust_domain_id` 必须与父授权完全相同、`not_after` 不得晚于父授权。`not_after` 只是接收端本地准入规则，不参与离线因果排序；历史 transition 是否有效仍按签署时可验证的授权链与因果闭包判定。授权事实与 transition 一样以 `kind='trust_evidence'` 保真传输，签名覆盖移除 `signature_b64` 后的 canonical JSON。
 
 - 生命周期只允许 `active -> retired -> revoked` 前向迁移；任何回退、重置公钥或同设备替换 key material 都是无效证据。
-- `pin` 新设备可以由操作者带外完成，或由已受信设备在明确授权的信任域内签发；接收端必须把自动 pin 的适用域限制在同一 `trust_domain_id`，不得扩散到其他 namespace/space。这里“明确授权”必须是独立的 `trust_admin` 授权范围事实：初始授权只能来自 genesis/操作者带外根；委派必须保持完全相同的 `trust_domain_id`，只允许收窄 `allowed_operations` 或缩短 `not_after`。能把 artifact 签进空间不等于能管理 trust，绝不能从普通设备信任反推出 trust-admin 能力。
+- `pin` 新设备可以由操作者带外完成，或由已受信设备在明确授权的信任域内签发；接收端必须把自动 pin 的适用域限制在同一 `trust_domain_id`，不得扩散到其他 namespace/space。这里“明确授权”必须是独立的 `trust_admin` 授权范围事实：初始授权只能来自 genesis/操作者带外根；委派必须保持完全相同的 `trust_domain_id`，只允许收窄 `allowed_operations` 或缩短 `not_after`。能把 artifact 签进空间不等于能管理 trust，不能从普通设备信任反推出 trust-admin 能力。
 - `retire` 表示不再接受该设备的新签名，但不抹除历史；`revoke` 表示密钥安全性或授权失效，同样不抹除已被 pinned 的历史 artifact。
 - `issued_at` 只作审计提示，不作离线因果排序。
 

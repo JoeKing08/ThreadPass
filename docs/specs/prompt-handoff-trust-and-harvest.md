@@ -47,7 +47,7 @@ export interface ConfirmationProof {
 
 - **确认通道边界不得夸大**：`ConfirmationProof.channel` 是受信适配器写入的审计元数据，本身不是密码学证明。CLI TTY 的“人工输入 yes/code”无法被事后加密验证；进程内调用方若已能读取设备私钥，也总能绕过 JavaScript API 边界。因此服务层签发入口命名/文档必须明确它是 trusted-channel capability，而不是独立授权门禁。强证据只能来自 WebAuthn 这类外部 authenticator assertion 或其哈希绑定。
 - **全局单次消费防重放**：提交事务时在 SQLite `BEGIN IMMEDIATE` 锁内同时写入空间级 `consumed_confirmation_nonces` 与设备级 `GlobalConfirmationNonceStore`（`<homeDir>/confirmation-nonces.sqlite`），任一重复 nonce 跨事务、跨空间或跨命名空间均原子阻断。
-- **冲突确认由系统派生**：`reconciliation_record` 中各冲突条目的 `human_confirmed` 字段绝不信任模型 JSON 自填的 `true`，仅当本机人工审阅流程显式确认该冲突主题并绑定有效 `ConfirmationProof` 时，才由系统置为 `true`。
+- **冲突确认由系统派生**：`reconciliation_record` 中各冲突条目的 `human_confirmed` 字段不采信模型 JSON 自填的 `true`，仅当本机人工审阅流程显式确认该冲突主题并绑定有效 `ConfirmationProof` 时，才由系统置为 `true`。
 
 ### 2.2 `HumanArbiter`
 

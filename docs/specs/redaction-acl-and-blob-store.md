@@ -35,7 +35,7 @@
 - `publishImmutable` / `linkPreparedImmutable` 写入流程：
   1. 在目标所在同盘临时位置写入完整字节并执行 `fsync`。
   2. 以 `fs.linkSync(stagingPath, targetPath)` 执行原子无覆盖发布（`no-replace`）。
-  3. 若目标已存在（`EEXIST`）：读取已存在文件内容并比对 SHA-256——**哈希一致则视为幂等成功**；**哈希不一致则判定介质损坏或篡改，按 `fail-closed` 抛出错误**，绝不覆盖已有不可变对象。
+  3. 若目标已存在（`EEXIST`）：读取已存在文件内容并比对 SHA-256——**哈希一致则视为幂等成功**；**哈希不一致则判定介质损坏或篡改，按 `fail-closed` 抛出错误**，不覆盖已有不可变对象。
 
 ## 3. 内容寻址 Blob 存储与垃圾回收（GC）
 
