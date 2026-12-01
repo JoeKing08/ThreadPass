@@ -504,3 +504,75 @@ test('host descriptors validate fail-closed and route enhanced capabilities only
   };
   assert.equal(validateHostDescriptor(contradictory).valid, false);
 });
+
+test('passive harvest is read-only, incremental, idempotent, and survives cursor loss', async () => {
+  const home = makeTempHome('harvest');
+  const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-harvest-host-'));
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_hv', threadId: 'thr_hv', mainStreamId: 'strm_main' });
+    const { transcriptLocateMarker } = await import('../src/apps/threadpass/shell/locate.js');
+    const marker = transcriptLocateMarker('proj_hv', 'thr_hv', init.main_stream_id);
+    const hostFile = path.join(hostDir, 'session.jsonl');
+    const line1 = JSON.stringify({ type: 'user', message: { role: 'user', content: 'first question' } });
+    const line2 = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'first answer' }] } });
+    fs.writeFileSync(hostFile, `${marker}\n${line1}\n${line2}\n`);
+    const bytesBefore = fs.readFileSync(hostFile);
+
+    const first = svc.harvestTranscript({
+      projectId: 'proj_hv', threadId: 'thr_hv', streamId: init.main_stream_id, roots: [hostDir],
+    });
+    assert.equal(first.new_events, 2, `expected 2 harvested events, got ${first.new_events}: ${JSON.stringify(first)}`);
+    assert.deepEqual(fs.readFileSync(hostFile), bytesBefore, 'host file must be byte-identical after harvest');
+
+    const lines = svc.engine.readCommittedLineageLines('proj_hv', 'thr_hv', init.main_stream_id);
+    const harvested = lines.filter((l) => l.kind === 'event' && (l as { provenance?: { capture_origin?: string } }).provenance?.capture_origin === 'thp_harvest');
+    assert.equal(harvested.length, 2);
+    for (const ev of harvested) {
+      const rec = ev as { trust_tier: string; provenance: { verification_method: string } };
+      assert.equal(rec.trust_tier, 'untrusted_observation');
+      assert.equal(rec.provenance.verification_method, 'unverified_text_import');
+    }
+
+    // Re-run immediately: no duplicates.
+    const second = svc.harvestTranscript({
+      projectId: 'proj_hv', threadId: 'thr_hv', streamId: init.main_stream_id, roots: [hostDir],
+    });
+    assert.equal(second.new_events, 0);
+    assert.equal(second.duplicates_skipped, 0, 'cursor should prevent re-reading, not just dedupe');
+
+    // Append a new turn: only the new event is harvested.
+    const line3 = JSON.stringify({ type: 'user', message: { role: 'user', content: 'second question' } });
+    fs.appendFileSync(hostFile, `${line3}\n`);
+    const third = svc.harvestTranscript({
+      projectId: 'proj_hv', threadId: 'thr_hv', streamId: init.main_stream_id, roots: [hostDir],
+    });
+    assert.equal(third.new_events, 1);
+
+    // Cursor loss: re-scan is idempotent via committed content hashes.
+    const cursorFile = path.join(home, 'harvest-cursors', 'proj_hv', 'thr_hv', `${init.main_stream_id}.json`);
+    fs.rmSync(cursorFile, { force: true });
+    const fourth = svc.harvestTranscript({
+      projectId: 'proj_hv', threadId: 'thr_hv', streamId: init.main_stream_id, roots: [hostDir],
+    });
+    assert.equal(fourth.new_events, 0, 'cursor loss must not duplicate events');
+    assert.ok(fourth.duplicates_skipped >= 3);
+
+    // Rotation: shrink the file below cursor; gap must be reported, dedupe still holds.
+    fs.writeFileSync(hostFile, `${marker}\n`);
+    const fifth = svc.harvestTranscript({
+      projectId: 'proj_hv', threadId: 'thr_hv', streamId: init.main_stream_id, roots: [hostDir],
+    });
+    assert.ok(fifth.gaps.some((g) => g.startsWith('harvest_gap')), 'rotation gap must be explicit');
+    assert.equal(fifth.new_events, 0);
+
+    // CLI smoke.
+    const cli = runCli(home, ['harvest', '--project', 'proj_hv', '--thread', 'thr_hv', '--stream', init.main_stream_id, '--roots', hostDir]);
+    assert.equal(cli.status, 0, cli.stderr);
+    const cliOut = JSON.parse(cli.stdout) as { stream_id: string };
+    assert.equal(cliOut.stream_id, init.main_stream_id);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(hostDir, { recursive: true, force: true });
+  }
+});

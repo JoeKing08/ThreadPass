@@ -109,6 +109,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   'lifecycle observe': ['project', 'thread', 'stream', 'state', 'source', 'evidence-json'],
   'lifecycle status': ['project', 'thread', 'stream'],
   recover: ['project', 'thread', 'stream', 'recovery-stream', 'source-anchor', 'reason'],
+  harvest: ['project', 'thread', 'stream', 'roots', 'max-events'],
   peek: ['project', 'thread', 'stream'],
   locate: ['project', 'thread', 'stream', 'roots', 'dry-run'],
   fsck: ['project', 'thread', 'rebuild'],
@@ -312,6 +313,7 @@ Usage:
   thp lifecycle observe --project <id> --thread <id> --stream <id> --state <active|suspected_unavailable|unavailable|recovered> [--source <source>] [--evidence-json <json>]
   thp lifecycle status --project <id> --thread <id> --stream <id>
   thp recover --project <id> --thread <id> --stream <id> [--recovery-stream <id>] [--source-anchor <anchor_id>] [--reason <text>]
+  thp harvest --project <id> --thread <id> --stream <id> [--roots <dir1>${path.delimiter}<dir2>...] [--max-events <n>]
   thp peek --project <id> --thread <id> --stream <id>
   thp locate --project <id> --thread <id> [--stream <id>] [--roots <dir1>${path.delimiter}<dir2>...] [--dry-run]
   thp fsck --project <id> --thread <id> [--rebuild]
@@ -678,6 +680,19 @@ async function main(): Promise<void> {
       recoveryStreamId: strFlag(flags, 'recovery-stream'),
       sourceAnchorId: strFlag(flags, 'source-anchor'),
       reason: strFlag(flags, 'reason'),
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'harvest') {
+    const rootsRaw = strFlag(flags, 'roots');
+    const out = svc.harvestTranscript({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      streamId: reqFlag(flags, 'stream'),
+      roots: rootsRaw ? splitRootList(rootsRaw) : undefined,
+      maxEvents: intFlag(flags, 'max-events', 1),
     });
     console.log(JSON.stringify(out, null, 2));
     return;

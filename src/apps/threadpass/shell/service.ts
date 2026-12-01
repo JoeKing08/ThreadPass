@@ -89,6 +89,7 @@ import {
   transcriptLocateMarker,
   type TranscriptMarkerMatch,
 } from './locate.js';
+import { harvestCursorPath, harvestIncremental, loadHarvestCursors, saveHarvestCursors, type HarvestTurn } from './harvest.js';
 import { getHostWindow, listTranscriptLocators, lookupHostBinding } from '../projections.js';
 import { CORE_LIFECYCLE_OBSERVATIONS_PROJECTION, CORE_LIFECYCLE_PROJECTION } from '../../../core/core-types.js';
 import { hostBindingControl, threadpassEngineOptions } from '../registry.js';
@@ -1131,6 +1132,226 @@ export class ThreadPassService {
 
   getAdoptExtractPrompt(sourceLabel?: string): string {
     return renderAdoptExtractPrompt(sourceLabel);
+  }
+
+  /**
+   * Passive harvest: incrementally pulls new conversational turns from host transcript files
+   * located via the stream's locate marker. Read-only against host files; dedupe is content-hash
+   * based and survives cursor loss or log rotation. Harvested turns are always
+   * `untrusted_observation` / `unverified_text_import` — never human authority.
+   */
+  harvestTranscript(params: {
+    projectId: string;
+    threadId: string;
+    streamId: string;
+    roots?: readonly string[];
+    maxEvents?: number;
+  }): {
+    stream_id: string;
+    files_matched: number;
+    files_harvested: number;
+    new_events: number;
+    duplicates_skipped: number;
+    gaps: string[];
+    redacted_count: number;
+    anchor_id?: string;
+    txn_id?: string;
+    audit_notes: string[];
+  } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    assertSafeIdentifier('stream_id', params.streamId);
+
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    let streamRow: NonNullable<ReturnType<typeof store.getLineage>>;
+    try {
+      const row = store.getLineage(params.streamId);
+      if (!row || row.space_id !== params.threadId || !row.head_anchor_id) {
+        throw new Error(`Stream ${params.streamId} not found in thread ${params.threadId}`);
+      }
+      streamRow = row;
+    } finally {
+      store.close();
+    }
+
+    const marker = transcriptLocateMarker(params.projectId, params.threadId, params.streamId);
+    const roots = params.roots && params.roots.length > 0 ? [...params.roots] : defaultTranscriptRoots();
+    for (const r of roots) {
+      if (hasUnsafeControlChars(r)) throw new Error('Transcript root paths must not contain control characters');
+    }
+    const emitted = this.loadEmittedArtifacts();
+    const scan = scanTranscriptRootsForMarker({
+      marker,
+      roots,
+      excludeDirs: [this.engine.homeDir],
+      isEmittedArtifact: (sha) => emitted.has(sha),
+    });
+
+    const cursorFile = harvestCursorPath(this.engine.homeDir, params.projectId, params.threadId, params.streamId);
+    const cursors = loadHarvestCursors(cursorFile);
+    const gaps: string[] = [];
+    const auditNotes: string[] = [];
+    const pending: Array<{ turn: HarvestTurn; session_file_id: string }> = [];
+    let duplicates = 0;
+
+    const committedLines = this.engine.readCommittedLineageLines(params.projectId, params.threadId, params.streamId);
+    const alreadyCommitted = new Set<string>();
+    for (const line of committedLines) {
+      if (line.kind === 'event') {
+        const hash = (line.payload as { harvest_dedupe_sha256?: unknown }).harvest_dedupe_sha256;
+        if (typeof hash === 'string') alreadyCommitted.add(hash);
+      }
+    }
+
+    for (const match of scan.matches) {
+      if (match.conversations) {
+        auditNotes.push(`skipped ${match.file_path}: multi-conversation account export harvest not supported; use upload/adopt path`);
+        continue;
+      }
+      const cursor = cursors[match.session_file_id];
+      const result = harvestIncremental({
+        filePath: match.file_path,
+        sessionFileId: match.session_file_id,
+        cursorOffset: cursor?.line_offset ?? 0,
+        ...(params.maxEvents !== undefined ? { maxEvents: params.maxEvents } : {}),
+      });
+      gaps.push(...result.gaps);
+      if (result.rotation_detected) {
+        auditNotes.push(`rotation detected for ${match.file_path}; re-scanned from start, dedupe hashes prevent duplicates`);
+      }
+      for (const turn of result.turns) {
+        if (turn.text.includes(marker)) {
+          auditNotes.push(`skipped locate-marker line ${turn.line_no}: ThreadPass marker is not conversation content`);
+          continue;
+        }
+        if (alreadyCommitted.has(turn.dedupe_sha256)) {
+          duplicates += 1;
+          continue;
+        }
+        alreadyCommitted.add(turn.dedupe_sha256);
+        pending.push({ turn, session_file_id: match.session_file_id });
+      }
+      cursors[match.session_file_id] = {
+        session_file_id: match.session_file_id,
+        line_offset: result.new_cursor_offset,
+        last_seen_size: match.file_size,
+        last_seen_sha256: match.file_sha256,
+        updated_at: this.engine.clock.wallIso(),
+      };
+    }
+
+    if (pending.length === 0) {
+      saveHarvestCursors(cursorFile, cursors);
+      return {
+        stream_id: params.streamId,
+        files_matched: scan.matches.length,
+        files_harvested: scan.matches.filter((m) => !m.conversations).length,
+        new_events: 0,
+        duplicates_skipped: duplicates,
+        gaps,
+        redacted_count: 0,
+        audit_notes: auditNotes,
+      };
+    }
+
+    const nowIso = this.engine.clock.wallIso();
+    const events: ThreadPassEventRecord[] = [];
+    let redacted = 0;
+    let seqCursor = streamRow.last_seq;
+    for (const { turn, session_file_id } of pending) {
+      seqCursor += 1;
+      const sanitized = this.engine.redactor.sanitizeText(turn.text);
+      if (sanitized.redactedCount > 0) redacted += sanitized.redactedCount;
+      const base = {
+        harvest_dedupe_sha256: turn.dedupe_sha256,
+        harvest_source_file_id: session_file_id,
+        harvest_line_no: turn.line_no,
+      };
+      const payload =
+        turn.role === 'user'
+          ? { type: 'threadpass:human_message' as const, text: sanitized.sanitized, ...base }
+          : turn.role === 'tool'
+            ? {
+                type: 'threadpass:tool_result' as const,
+                call_id: `harv_line_${turn.line_no}`,
+                status: 'succeeded' as const,
+                is_error: false,
+                text: sanitized.sanitized,
+                ...base,
+              }
+            : {
+                type: 'threadpass:assistant_part' as const,
+                part_type: 'text' as const,
+                text: sanitized.sanitized,
+                ...base,
+              };
+      events.push({
+        schema_version: SCHEMA_VERSION,
+        kind: 'event',
+        event_id: newId('evt', 8),
+        lineage_id: params.streamId,
+        seq: seqCursor,
+        commit_txn_id: 'pending',
+        trust_tier: 'untrusted_observation',
+        provenance: {
+          capture_origin: 'thp_harvest',
+          verification_method: 'unverified_text_import',
+          source_event_ref: `harvest:${session_file_id}:${turn.line_no}`,
+          adapter_version: TRUST_ADAPTER_VERSION,
+        },
+        created_at: nowIso,
+        payload,
+      });
+    }
+
+    const headAnchor = (() => {
+      const s = this.engine.openExistingStore(params.projectId, params.threadId);
+      try {
+        const a = s.getAnchor(streamRow.head_anchor_id!);
+        if (!a) throw new Error(`Head anchor missing for stream ${params.streamId}`);
+        return a;
+      } finally {
+        s.close();
+      }
+    })();
+
+    const anchor: LineageAnchor = {
+      anchor_id: newId('anc', 8),
+      space_id: params.threadId,
+      lineage_id: params.streamId,
+      parents: [headAnchor.anchor_id],
+      workspace_manifest: headAnchor.workspace_manifest,
+      summary: headAnchor.summary,
+      head_event_ids: events.slice(-3).map((e) => e.event_id),
+      created_at: nowIso,
+    };
+
+    const res = this.engine.executeTransaction(params.projectId, {
+      space_id: params.threadId,
+      affected_lineages: [
+        {
+          lineage_id: params.streamId,
+          expected_parent_head: streamRow.head_anchor_id,
+          anchor,
+          events,
+          controls: [],
+        },
+      ],
+    });
+    saveHarvestCursors(cursorFile, cursors);
+
+    return {
+      stream_id: params.streamId,
+      files_matched: scan.matches.length,
+      files_harvested: scan.matches.filter((m) => !m.conversations).length,
+      new_events: events.length,
+      duplicates_skipped: duplicates,
+      gaps,
+      redacted_count: redacted,
+      anchor_id: anchor.anchor_id,
+      txn_id: res.txn_id,
+      audit_notes: auditNotes,
+    };
   }
 
   /**
