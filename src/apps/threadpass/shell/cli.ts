@@ -9,6 +9,9 @@ import { DEFAULT_HOST_BUDGET, type HostBudgetSpec } from './budget.js';
 import { ThreadPassService, type TranscriptInputOptions } from './service.js';
 import { normalizeConfirmationText } from './trust.js';
 import { startThreadPassWeb } from './web.js';
+import { bundledHostAdapters } from './host-adapters.js';
+import { validateHostDescriptor } from './host-descriptor.js';
+import { routeHostWithProbe } from './host-probe.js';
 
 interface ParsedArgs {
   positional: string[];
@@ -123,6 +126,9 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   'device pin': ['project', 'device', 'pubkey', 'thread', 'authorize'],
   'device revoke': ['project', 'device', 'thread', 'pin-txns', 'authorize'],
   'device retire': ['project', 'device', 'thread', 'pin-txns', 'authorize'],
+  'host list': [],
+  'host probe': ['product'],
+  'host route': ['product'],
   web: ['project', 'thread', 'idle-ms'],
 };
 
@@ -331,6 +337,7 @@ Usage:
   thp disaster status --project <id> --thread <id>
   thp gc --project <id> --thread <id> [--grace-ms <ms>]
   thp device show | pin --project <id> --device <id> --pubkey <b64> [--thread <id>] [--authorize] | revoke --project <id> --device <id> [--thread <id>] [--pin-txns t1,t2] [--authorize] | retire --project <id> --device <id> [--thread <id>] [--pin-txns t1,t2] [--authorize]
+  thp host list | probe [--product <id>] | route [--product <id>]
   thp web [--project <id>] [--thread <id>] [--idle-ms <ms>]
 `);
 }
@@ -865,6 +872,51 @@ async function main(): Promise<void> {
         revokeParams.threadId,
       );
       console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+  }
+
+  if (cmd === 'host') {
+    const adapters = bundledHostAdapters();
+    const selected = strFlag(flags, 'product')
+      ? adapters.filter(
+          (a) =>
+            a.descriptor.identity.product === strFlag(flags, 'product') ||
+            a.descriptor.descriptor_id === strFlag(flags, 'product'),
+        )
+      : adapters;
+    if (selected.length === 0) throw new Error(`No bundled host adapter matches --product ${strFlag(flags, 'product')}`);
+    if (sub === 'list') {
+      console.log(
+        JSON.stringify(
+          adapters.map((a) => ({
+            descriptor_id: a.descriptor.descriptor_id,
+            product: a.descriptor.identity.product,
+            binary: a.binary_name,
+            transcript_roots: a.transcript_roots,
+            validation: validateHostDescriptor(a.descriptor).valid ? 'valid' : 'invalid',
+          })),
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    if (sub === 'probe' || sub === 'route') {
+      const reports = selected.map((a) => {
+        const report = routeHostWithProbe(a.descriptor, {
+          transcript_roots: a.transcript_roots,
+          binary_name: a.binary_name,
+        });
+        return {
+          descriptor_id: a.descriptor.descriptor_id,
+          product: a.descriptor.identity.product,
+          binary_found: report.probe?.binary_found ?? false,
+          probe_details: report.probe?.details ?? [],
+          decision: report.decision,
+        };
+      });
+      console.log(JSON.stringify(sub === 'probe' ? reports.map(({ decision: _d, ...rest }) => rest) : reports, null, 2));
       return;
     }
   }
