@@ -63,7 +63,7 @@ export function renderAdoptExtractPrompt(sourceLabel = 'source_ai'): string {
     ``,
     `Extraction rules:`,
     `- Preserve the conversation's working language (e.g., keep Chinese technical prose in Chinese while keeping code, file paths, and identifiers exact).`,
-    `- Do NOT fabricate any ThreadPass IDs (\`thr_*\`, \`strm_*\`, \`anc_*\`) if none were provided; leave \`"host_session_id": null\` and \`"cloud_provider": null\` unless genuine values are explicitly known to you (never copy placeholder words).`,
+    `- Do not fabricate any ThreadPass IDs (\`thr_*\`, \`strm_*\`, \`anc_*\`) if none were provided; leave \`"host_session_id": null\` and \`"cloud_provider": null\` unless genuine values are explicitly known to you (never copy placeholder words).`,
     `- Session locator rules: never guess paths. If your host system prompt provides your conversation ID or transcript path (e.g. \`<conversation_transcript>\`), populate \`"transcript_file_path"\` and set \`"transcript_path_origin": "system_prompt_provided"\`. If you verified a local log file with read-only tools, populate it and set \`"transcript_path_origin": "model_probed"\`. Only when you genuinely cannot observe any local transcript path (e.g. cloud/web chat), leave \`"transcript_file_path": null\` and set \`"transcript_path_origin": "unknown_null"\`. Whenever \`"transcript_file_path"\` is non-null or your host hostname/machine tag is known, populate \`"machine_hostname"\` (and \`"machine_fingerprint"\` if known, else \`null\`).`,
     `- Usually output valid RFC-8259 JSON inside ONE \`\`\`json code block (no extra prose outside; escape newlines/quotes properly; avoid raw triple-backtick \`\`\` inside JSON strings).`,
     `- **Multipart option for long outputs:** If the export approaches your single-turn output limit, never cut a JSON object mid-brace. Instead, split across multiple standalone valid \`\`\`json objects, adding \`"part_group_id": "<short_id>"\`, \`"part_index": 1\`, \`"total_parts": N\` (or \`null\` until known), and \`"is_final": false\` (\`true\` on the final part), and ask the user to reply \`continue\` for the next part.`,
@@ -439,7 +439,7 @@ export function formatTranscriptLocatorsSection(params: {
   const currentMachDesc = `${context.currentHostname}/${context.currentMachineFingerprint ?? context.currentDeviceId} (device=${context.currentDeviceId})`;
   const visibilityNote =
     totalNonLocalOrUnavailable > 0
-      ? `Transcript reachability (current_machine=${currentMachDesc}): ${totalLocalReadable} source(s) directly greppable on this machine, while ${totalNonLocalOrUnavailable} source(s) are cloud-only/other-machine/missing/placeholder. A local AI on this machine has PARTIAL raw transcript visibility and CANNOT grep CLOUD_ONLY sessions (and vice versa unless your host accesses that provider/session_id). Rely on canonical ThreadPass summaries/events above for unreachable streams.`
+      ? `Transcript reachability (current_machine=${currentMachDesc}): ${totalLocalReadable} source(s) directly greppable on this machine, while ${totalNonLocalOrUnavailable} source(s) are cloud-only/other-machine/missing/placeholder. A local AI on this machine has PARTIAL raw transcript visibility and cannot grep CLOUD_ONLY sessions (and vice versa unless your host accesses that provider/session_id). Rely on canonical ThreadPass summaries/events above for unreachable streams.`
       : `Transcript reachability (current_machine=${currentMachDesc}): All ${totalLocalReadable} recorded transcript source(s) are directly readable/greppable on this machine if deeper line-level grep is needed.`;
 
   const supersededNote =
@@ -494,7 +494,7 @@ export function packReconcileEnvelope(params: {
   );
   if (params.targetWorkspace.dirty_files.length > 0 || params.targetWorkspace.untracked_files.length > 0) {
     wsWarnings.push(
-      `WARNING: Target workspace has dirty/untracked files (${params.targetWorkspace.dirty_files.length} dirty, ${params.targetWorkspace.untracked_files.length} untracked).`,
+      `Note: Target workspace has dirty/untracked files (${params.targetWorkspace.dirty_files.length} dirty, ${params.targetWorkspace.untracked_files.length} untracked).`,
     );
   }
   for (const s of params.sources) {
