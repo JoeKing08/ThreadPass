@@ -1,0 +1,227 @@
+import { canonicalJson, canonicalSha256, sha256Hex } from '../../core/canonical.js';
+
+/**
+ * Low-Latency Directory Profile: hot-path machinery that lives in front of Core.
+ *
+ * Per spec hard boundaries: Core never perceives micro-states; single-trust-domain local ordering
+ * is valid only inside that domain; cross-domain visibility requires a checkpoint certificate;
+ * uncovered intermediate states are never recoverable facts. This module implements the Hot Path
+ * Sequencer, Batch Proof Builder, Checkpoint emission, Release Barrier verification, and honest
+ * tail-loss recovery semantics. It carries no application vocabulary — applications bind their own
+ * resource scopes and register their own checkpoint record types.
+ */
+
+export const BATCH_PROOF_ALGORITHM = 'threadpass.batchproof.sha256-binary-merkle.1';
+
+export interface MicroTransition {
+  tick: number;
+  state_root_sha256: string;
+}
+
+export interface BatchProofBlob {
+  algorithm: typeof BATCH_PROOF_ALGORITHM;
+  trust_domain_id: string;
+  resource_scope: string;
+  start_tick: number;
+  end_tick: number;
+  transition_sha256s: string[];
+  merkle_nodes: string[];
+  state_root_sha256: string;
+}
+
+function assertSha256(value: unknown, name: string): asserts value is string {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) {
+    throw new Error(`${name} must be lowercase sha256 hex`);
+  }
+}
+
+function merkleRoot(leaves: readonly string[]): { root: string; nodes: string[] } {
+  if (leaves.length === 0) throw new Error('cannot build a batch proof over zero transitions');
+  const nodes: string[] = [];
+  let level = [...leaves];
+  while (level.length > 1) {
+    const next: string[] = [];
+    for (let i = 0; i < level.length; i += 2) {
+      const left = level[i];
+      const right = i + 1 < level.length ? level[i + 1] : level[i];
+      const parent = sha256Hex(`${left}${right}`);
+      nodes.push(parent);
+      next.push(parent);
+    }
+    level = next;
+  }
+  return { root: level[0], nodes };
+}
+
+/**
+ * Hot Path Sequencer: total ordering of micro-states inside exactly one trust domain.
+ * It never claims cross-domain consensus; ordering is a local optimization of fact production.
+ */
+export class HotPathSequencer {
+  private lastTick = -1;
+  private pending: MicroTransition[] = [];
+  private checkpointedTick = -1;
+
+  constructor(
+    public readonly trust_domain_id: string,
+    public readonly resource_scope: string,
+  ) {
+    if (!trust_domain_id.trim() || !resource_scope.trim()) {
+      throw new Error('trust_domain_id and resource_scope are required');
+    }
+  }
+
+  /** Records one micro-state. Ticks must strictly increase within the domain; anything else is a sequencing fault. */
+  record(tick: number, stateRootSha256: string): void {
+    if (!Number.isSafeInteger(tick) || tick < 0) throw new Error('tick must be a non-negative safe integer');
+    assertSha256(stateRootSha256, 'state_root_sha256');
+    if (tick <= this.lastTick) {
+      throw new Error(`hot path sequencing fault in ${this.trust_domain_id}: tick ${tick} does not strictly follow ${this.lastTick}`);
+    }
+    this.lastTick = tick;
+    this.pending.push({ tick, state_root_sha256: stateRootSha256 });
+  }
+
+  /** Transitions since the last checkpoint, in order. */
+  pendingTransitions(): readonly MicroTransition[] {
+    return this.pending;
+  }
+
+  /** Marks the pending prefix as checkpointed. Returns the sealed range, or null when empty. */
+  sealPending(): { start_tick: number; end_tick: number; transitions: MicroTransition[] } | null {
+    if (this.pending.length === 0) return null;
+    const transitions = [...this.pending];
+    const range = {
+      start_tick: this.checkpointedTick + 1 === transitions[0].tick ? transitions[0].tick : transitions[0].tick,
+      end_tick: transitions[transitions.length - 1].tick,
+      transitions,
+    };
+    this.checkpointedTick = range.end_tick;
+    this.pending = [];
+    return range;
+  }
+
+  /**
+   * Crash semantics: un-checkpointed tail states are honestly lost. Returns the count of dropped
+   * micro-states so callers can record the loss explicitly instead of silently continuing.
+   */
+  crashDropUncheckpointedTail(): { dropped: number; resumed_from_tick: number } {
+    const dropped = this.pending.length;
+    this.pending = [];
+    return { dropped, resumed_from_tick: this.checkpointedTick };
+  }
+
+  get lastCheckpointedTick(): number {
+    return this.checkpointedTick;
+  }
+}
+
+export interface CheckpointArtifact {
+  resource_scope: string;
+  trust_domain_id: string;
+  start_tick: number;
+  end_tick: number;
+  state_root_sha256: string;
+  proof_blob_ref: string;
+  proof_blob_bytes: Uint8Array;
+  batch_id: string;
+  proof_algorithm: typeof BATCH_PROOF_ALGORITHM;
+}
+
+/** Builds the batch proof blob and checkpoint artifact for a sealed tick range. */
+export function buildCheckpointArtifact(params: {
+  trust_domain_id: string;
+  resource_scope: string;
+  start_tick: number;
+  end_tick: number;
+  transitions: readonly MicroTransition[];
+}): CheckpointArtifact {
+  if (!Number.isSafeInteger(params.start_tick) || !Number.isSafeInteger(params.end_tick) || params.end_tick < params.start_tick) {
+    throw new Error('invalid tick range');
+  }
+  if (params.transitions.length === 0) throw new Error('cannot checkpoint an empty transition set');
+  const transitionHashes = params.transitions.map((t) =>
+    canonicalSha256({ tick: t.tick, state_root_sha256: t.state_root_sha256 }),
+  );
+  const { root, nodes } = merkleRoot(transitionHashes);
+  const blob: BatchProofBlob = {
+    algorithm: BATCH_PROOF_ALGORITHM,
+    trust_domain_id: params.trust_domain_id,
+    resource_scope: params.resource_scope,
+    start_tick: params.start_tick,
+    end_tick: params.end_tick,
+    transition_sha256s: transitionHashes,
+    merkle_nodes: nodes,
+    state_root_sha256: root,
+  };
+  const blobBytes = new TextEncoder().encode(canonicalJson(blob));
+  return {
+    resource_scope: params.resource_scope,
+    trust_domain_id: params.trust_domain_id,
+    start_tick: params.start_tick,
+    end_tick: params.end_tick,
+    state_root_sha256: root,
+    proof_blob_ref: sha256Hex(blobBytes),
+    proof_blob_bytes: blobBytes,
+    batch_id: `batch_${params.resource_scope}_${params.start_tick}_${params.end_tick}`,
+    proof_algorithm: BATCH_PROOF_ALGORITHM,
+  };
+}
+
+export type ProofVerification =
+  | { ok: true; state_root_sha256: string; end_tick: number }
+  | { ok: false; reason: string };
+
+/** Verifies a proof blob against the claimed checkpoint fact. Unknown algorithms fail closed. */
+export function verifyBatchProofBlob(blobBytes: Uint8Array, expected: {
+  resource_scope: string;
+  start_tick: number;
+  end_tick: number;
+  state_root_sha256: string;
+}): ProofVerification {
+  let blob: BatchProofBlob;
+  try {
+    blob = JSON.parse(new TextDecoder().decode(blobBytes)) as BatchProofBlob;
+  } catch {
+    return { ok: false, reason: 'proof blob is not parseable' };
+  }
+  if (blob.algorithm !== BATCH_PROOF_ALGORITHM) {
+    return { ok: false, reason: `unsupported proof algorithm ${String(blob.algorithm)}` };
+  }
+  if (blob.resource_scope !== expected.resource_scope) return { ok: false, reason: 'resource scope mismatch' };
+  if (blob.start_tick !== expected.start_tick || blob.end_tick !== expected.end_tick) {
+    return { ok: false, reason: 'tick range mismatch' };
+  }
+  if (!Array.isArray(blob.transition_sha256s) || blob.transition_sha256s.length === 0) {
+    return { ok: false, reason: 'proof blob covers zero transitions' };
+  }
+  const recomputed = merkleRoot(blob.transition_sha256s).root;
+  if (recomputed !== blob.state_root_sha256) return { ok: false, reason: 'merkle root does not recompute' };
+  if (blob.state_root_sha256 !== expected.state_root_sha256) return { ok: false, reason: 'state root mismatch with checkpoint fact' };
+  return { ok: true, state_root_sha256: blob.state_root_sha256, end_tick: blob.end_tick };
+}
+
+/**
+ * Release barrier: cross-domain consumers (reads, recovery, external effects) may consume a
+ * checkpoint only when the certificate fact and the full dependency closure are present and the
+ * proof verifies. Anything less is explicitly not a recoverable fact.
+ */
+export function releaseBarrierCheck(params: {
+  checkpoint_present: boolean;
+  proof_blob_bytes: Uint8Array | null;
+  resource_scope: string;
+  start_tick: number;
+  end_tick: number;
+  state_root_sha256: string;
+}): { release: true } | { release: false; reason: string } {
+  if (!params.checkpoint_present) return { release: false, reason: 'checkpoint fact is not certified/present' };
+  if (!params.proof_blob_bytes) return { release: false, reason: 'proof blob missing: dependency closure is broken' };
+  const verification = verifyBatchProofBlob(params.proof_blob_bytes, {
+    resource_scope: params.resource_scope,
+    start_tick: params.start_tick,
+    end_tick: params.end_tick,
+    state_root_sha256: params.state_root_sha256,
+  });
+  if (!verification.ok) return { release: false, reason: verification.reason };
+  return { release: true };
+}
