@@ -250,6 +250,8 @@ export interface LifecycleObservation {
   source: string;
   causal_predecessors: string[];
   observed_at: string;
+  /** Structured observation evidence (for example machine fingerprint, probe result, or operator note). */
+  evidence?: Record<string, unknown>;
 }
 
 export interface RecoveryRecord {

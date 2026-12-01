@@ -228,3 +228,62 @@ test('CLI parses dash-leading values, rejects unknown/unsupported options, and m
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('lifecycle observations are causal, queryable through CLI, and survive fsck rebuild', () => {
+  const home = makeTempHome('lifecycle-observe');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_lc', threadId: 'thr_lc', mainStreamId: 'strm_main' });
+    const first = svc.observeLifecycle({
+      projectId: 'proj_lc',
+      threadId: 'thr_lc',
+      streamId: init.main_stream_id,
+      state: 'unavailable',
+      source: 'operator-test',
+      evidence: { probe: 'process_missing' },
+    });
+    let status = svc.getLifecycleStatus('proj_lc', 'thr_lc', init.main_stream_id);
+    assert.equal(status.state, 'unavailable');
+    assert.deepEqual(status.observation_ids, [first.observation_id]);
+    assert.equal(status.observations[0].evidence?.probe, 'process_missing');
+
+    const second = svc.observeLifecycle({
+      projectId: 'proj_lc',
+      threadId: 'thr_lc',
+      streamId: init.main_stream_id,
+      state: 'recovered',
+      source: 'operator-test',
+    });
+    status = svc.getLifecycleStatus('proj_lc', 'thr_lc', init.main_stream_id);
+    assert.equal(status.state, 'recovered');
+    assert.deepEqual(status.observations.find((o) => o.observation_id === second.observation_id)?.causal_predecessors, [first.observation_id]);
+
+    const layout = svc.engine.getLayout('proj_lc', 'thr_lc');
+    for (const suffix of ['', '-wal', '-shm']) {
+      const file = `${layout.dbPath}${suffix}`;
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    }
+    const fsck = svc.runFsck('proj_lc', 'thr_lc', { rebuildSqlite: true });
+    assert.equal(fsck.ok, true);
+    status = svc.getLifecycleStatus('proj_lc', 'thr_lc', init.main_stream_id);
+    assert.equal(status.state, 'recovered');
+    assert.deepEqual(status.observation_ids.sort(), [first.observation_id, second.observation_id].sort());
+
+    const cliObserve = runCli(home, [
+      'lifecycle', 'observe', '--project', 'proj_lc', '--thread', 'thr_lc', '--stream', init.main_stream_id,
+      '--state', 'active', '--source', 'cli-test', '--evidence-json', '{"probe":"process_alive"}',
+    ]);
+    assert.equal(cliObserve.status, 0, cliObserve.stderr);
+    const cliObserved = JSON.parse(cliObserve.stdout) as { observation_id: string; state: string };
+    assert.equal(cliObserved.state, 'active');
+    const cliStatus = runCli(home, [
+      'lifecycle', 'status', '--project', 'proj_lc', '--thread', 'thr_lc', '--stream', init.main_stream_id,
+    ]);
+    assert.equal(cliStatus.status, 0, cliStatus.stderr);
+    const cliStatusJson = JSON.parse(cliStatus.stdout) as { state: string; observation_ids: string[] };
+    assert.equal(cliStatusJson.state, 'active');
+    assert.ok(cliStatusJson.observation_ids.includes(cliObserved.observation_id));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

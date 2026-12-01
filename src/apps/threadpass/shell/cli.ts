@@ -106,6 +106,8 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   'grant issue': ['project', 'thread', 'grantee', 'max-spawns', 'issuer', 'parent-grant', 'max-depth', 'can-redelegate', 'authorize'],
   'grant revoke': ['project', 'thread', 'grant', 'reason', 'authorize'],
   'mailbox send': ['project', 'thread', 'from', 'to', 'authorize', ...INPUT_FLAGS],
+  'lifecycle observe': ['project', 'thread', 'stream', 'state', 'source', 'evidence-json'],
+  'lifecycle status': ['project', 'thread', 'stream'],
   peek: ['project', 'thread', 'stream'],
   locate: ['project', 'thread', 'stream', 'roots', 'dry-run'],
   fsck: ['project', 'thread', 'rebuild'],
@@ -306,6 +308,8 @@ Usage:
   thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate] [--authorize]
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>] [--authorize]
   thp mailbox send --project <id> --thread <id> --from <stream> --to <stream> (--text <msg> | --file <path> | stdin) [--authorize]
+  thp lifecycle observe --project <id> --thread <id> --stream <id> --state <active|suspected_unavailable|unavailable|recovered> [--source <source>] [--evidence-json <json>]
+  thp lifecycle status --project <id> --thread <id> --stream <id>
   thp peek --project <id> --thread <id> --stream <id>
   thp locate --project <id> --thread <id> [--stream <id>] [--roots <dir1>${path.delimiter}<dir2>...] [--dry-run]
   thp fsck --project <id> --thread <id> [--rebuild]
@@ -628,6 +632,38 @@ async function main(): Promise<void> {
       roots: rootsRaw ? splitRootList(rootsRaw) : undefined,
       dryRun: flags['dry-run'] === true,
     });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'lifecycle' && sub === 'observe') {
+    const rawEvidence = strFlag(flags, 'evidence-json');
+    let evidence: Record<string, unknown> | undefined;
+    if (rawEvidence !== undefined) {
+      const parsedEvidence: unknown = JSON.parse(rawEvidence);
+      if (!parsedEvidence || typeof parsedEvidence !== 'object' || Array.isArray(parsedEvidence)) {
+        throw new Error('--evidence-json must be a JSON object');
+      }
+      evidence = parsedEvidence as Record<string, unknown>;
+    }
+    const out = svc.observeLifecycle({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      streamId: reqFlag(flags, 'stream'),
+      state: reqFlag(flags, 'state') as never,
+      source: strFlag(flags, 'source'),
+      ...(evidence ? { evidence } : {}),
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'lifecycle' && sub === 'status') {
+    const out = svc.getLifecycleStatus(
+      reqFlag(flags, 'project'),
+      reqFlag(flags, 'thread'),
+      reqFlag(flags, 'stream'),
+    );
     console.log(JSON.stringify(out, null, 2));
     return;
   }

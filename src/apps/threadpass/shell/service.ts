@@ -12,6 +12,7 @@ import {
 import {
   analyzeCommonAncestors,
   projectJournalState,
+  projectLifecycle,
   verifyMailboxReceiptAck,
 } from '../../../core/state-machine.js';
 import {
@@ -31,6 +32,8 @@ import {
   type NotifyReceiptRecord,
   type ProvenanceChain,
   type ReconciliationRecord,
+  type LifecycleObservation,
+  type LifecycleObservationValue,
   type LineageShardLine,
   type TrustTier,
 } from '../../../core/types.js';
@@ -86,6 +89,7 @@ import {
   type TranscriptMarkerMatch,
 } from './locate.js';
 import { getHostWindow, listTranscriptLocators, lookupHostBinding } from '../projections.js';
+import { CORE_LIFECYCLE_OBSERVATIONS_PROJECTION, CORE_LIFECYCLE_PROJECTION } from '../../../core/core-types.js';
 import { hostBindingControl, threadpassEngineOptions } from '../registry.js';
 import { HumanArbiter, isArbitrationCertificate } from './arbiters.js';
 import {
@@ -978,6 +982,146 @@ export class ThreadPassService {
         pending_mailbox: pendingMailbox,
         transcript_locators: transcriptLocators,
         transcript_index_path: layout.transcriptIndexJsonPath,
+      };
+    } finally {
+      store.close();
+    }
+  }
+
+  /**
+   * Appends a causal lifecycle observation as a control-only anchor transaction.
+   * The observation is evidence, not truth: contradictory offline observations remain concurrent.
+   */
+  observeLifecycle(params: {
+    projectId: string;
+    threadId: string;
+    streamId: string;
+    state: LifecycleObservationValue;
+    source?: string;
+    evidence?: Record<string, unknown>;
+  }): { observation_id: string; anchor_id: string; txn_id: string; state: LifecycleObservationValue } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    assertSafeIdentifier('stream_id', params.streamId);
+    if (!['active', 'suspected_unavailable', 'unavailable', 'recovered'].includes(params.state)) {
+      throw new Error(`Invalid lifecycle state ${params.state}`);
+    }
+    const source = params.source ?? 'operator';
+    if (!source.trim() || hasUnsafeControlChars(source)) {
+      throw new Error('Lifecycle observation source must be non-empty and contain no control characters');
+    }
+
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    let streamRow: NonNullable<ReturnType<typeof store.getLineage>>;
+    let parentAnchor: LineageAnchor;
+    let causalPredecessors: string[];
+    try {
+      const row = store.getLineage(params.streamId);
+      if (!row || row.space_id !== params.threadId || !row.head_anchor_id) {
+        throw new Error(`Stream ${params.streamId} not found in thread ${params.threadId}`);
+      }
+      streamRow = row;
+      const anchor = store.getAnchor(row.head_anchor_id);
+      if (!anchor) throw new Error(`Head anchor ${row.head_anchor_id} for stream ${params.streamId} is missing`);
+      parentAnchor = anchor;
+      const observations = store
+        .projections(params.threadId)
+        .list<LifecycleObservation>(CORE_LIFECYCLE_OBSERVATIONS_PROJECTION)
+        .map((entry) => entry.value)
+        .filter((obs) => obs.target_lineage_id === params.streamId);
+      const referencedAsPredecessor = new Set(observations.flatMap((obs) => obs.causal_predecessors));
+      causalPredecessors = observations
+        .filter((obs) => !referencedAsPredecessor.has(obs.observation_id))
+        .map((obs) => obs.observation_id)
+        .sort();
+    } finally {
+      store.close();
+    }
+
+    const nowIso = this.engine.clock.wallIso();
+    const observationId = newId('obs', 8);
+    const anchorId = newId('anc', 8);
+    const evidence = {
+      ...(params.evidence ?? {}),
+      machine_hostname: this.engine.machine.hostname,
+      machine_fingerprint: this.engine.machine.machine_fingerprint,
+      device_id: this.engine.identity.device_id,
+    };
+    const observation: LifecycleObservation = {
+      observation_id: observationId,
+      target_lineage_id: params.streamId,
+      state: params.state,
+      source,
+      causal_predecessors: causalPredecessors,
+      observed_at: nowIso,
+      evidence,
+    };
+    const anchor: LineageAnchor = {
+      anchor_id: anchorId,
+      space_id: params.threadId,
+      lineage_id: params.streamId,
+      parents: [parentAnchor.anchor_id],
+      workspace_manifest: parentAnchor.workspace_manifest,
+      summary: parentAnchor.summary,
+      head_event_ids: [],
+      control_only_kind: 'core:session_lifecycle',
+      created_at: nowIso,
+    };
+    const control: ThreadPassControlRecord = {
+      schema_version: SCHEMA_VERSION,
+      kind: 'control',
+      control_id: newId('ctrl', 8),
+      lineage_id: params.streamId,
+      commit_txn_id: 'pending',
+      created_at: nowIso,
+      payload: { type: 'core:session_lifecycle', observation },
+    };
+    const res = this.engine.executeTransaction(params.projectId, {
+      space_id: params.threadId,
+      affected_lineages: [
+        {
+          lineage_id: params.streamId,
+          expected_parent_head: streamRow.head_anchor_id,
+          anchor,
+          events: [],
+          controls: [control],
+        },
+      ],
+    });
+    return {
+      observation_id: observationId,
+      anchor_id: anchorId,
+      txn_id: res.txn_id,
+      state: params.state,
+    };
+  }
+
+  getLifecycleStatus(projectId: string, threadId: string, streamId: string): {
+    stream_id: string;
+    state: ReturnType<typeof projectLifecycle>;
+    observations: LifecycleObservation[];
+    observation_ids: string[];
+  } {
+    assertSafeIdentifier('project_id', projectId);
+    assertSafeIdentifier('thread_id', threadId);
+    assertSafeIdentifier('stream_id', streamId);
+    const store = this.engine.openExistingStore(projectId, threadId);
+    try {
+      const view = store.projections(threadId);
+      const observations = view
+        .list<LifecycleObservation>(CORE_LIFECYCLE_OBSERVATIONS_PROJECTION)
+        .map((entry) => entry.value)
+        .filter((obs) => obs.target_lineage_id === streamId)
+        .sort((a, b) => a.observation_id.localeCompare(b.observation_id));
+      const projected = view.get<{ state: ReturnType<typeof projectLifecycle>; observation_ids: string[] }>(
+        CORE_LIFECYCLE_PROJECTION,
+        streamId,
+      );
+      return {
+        stream_id: streamId,
+        state: projected?.state ?? projectLifecycle(observations),
+        observations,
+        observation_ids: projected?.observation_ids ?? observations.map((obs) => obs.observation_id),
       };
     } finally {
       store.close();
