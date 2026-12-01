@@ -127,6 +127,26 @@ test('Web parity: profile, sync, disaster, and migration drill endpoints expose 
     assert.equal(imported.status, 200, JSON.stringify(imported.json));
     assert.ok(['imported_verified', 'imported_partial'].includes(String(imported.json.status)));
 
+    // If the package bytes change after operator review, the exact manifest hash binding must reject the proof.
+    const tamperedDir = path.join(scratch, 'sync-package-tampered');
+    fs.cpSync(exportDir, tamperedDir, { recursive: true });
+    const tamperedParams = { ...importParams, packageDir: tamperedDir };
+    const tamperedDesc = await post('/api/sync/import/describe', tamperedParams);
+    assert.equal(tamperedDesc.status, 200);
+    const tamperedPrep = await post('/api/confirm/prepare', {
+      contentText: tamperedDesc.json.authorization_text as string,
+      purpose: 'authorize_instruction',
+    });
+    assert.equal(tamperedPrep.status, 200);
+    fs.appendFileSync(path.join(tamperedDir, 'sync-package.manifest.json'), '\n');
+    const mutatedImport = await post('/api/sync/import', {
+      ...tamperedParams,
+      operationConfirmChallengeId: tamperedPrep.json.challenge_id,
+      operationConfirmContentSha256: tamperedPrep.json.content_sha256,
+    });
+    assert.equal(mutatedImport.status, 400);
+    assert.match(String(mutatedImport.json.error), /content SHA-256 mismatch/);
+
     for (const kind of ['consensus', 'shared-log'] as const) {
       const outDir = path.join(scratch, `migration-${kind}`);
       const migration = await post('/api/migrate', {

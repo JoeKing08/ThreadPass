@@ -1664,6 +1664,8 @@ async function doProfileMirror() {
   const { projectId, threadId } = deployIds();
   const res = await api('/api/profile/mirror', { projectId, threadId });
   writeDeployOutput(res);
+  const status = await api('/api/profile/status', { projectId, threadId });
+  renderProfileSummary(status);
   showAlert('Profile mirror 完成', 'ok');
 }
 
@@ -1730,10 +1732,12 @@ async function doDisasterStatus() {
 }
 
 async function doDisasterVerify() {
-  const res = await api('/api/disaster/verify', disasterParams());
+  const params = disasterParams();
+  const res = await api('/api/disaster/verify', params);
   writeDeployOutput(res);
+  const status = await api('/api/disaster/status', { projectId: params.projectId, threadId: params.threadId });
+  renderDisasterStatus(status);
   showAlert('灾备验证完成，状态：' + String(res.state), res.state === 'disaster_redundant' ? 'ok' : 'err');
-  await doDisasterStatus();
 }
 
 async function doDisasterDrill() {
