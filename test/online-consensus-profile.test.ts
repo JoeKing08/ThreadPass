@@ -1,0 +1,150 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
+import type { TransactionFinalizationCertificate, TransactionManifest } from '../src/core/types.js';
+import { MemoryQuorumBackend, LeaderFencingError, QuorumCertificateError, QuorumUnavailableError } from '../src/profile/online-consensus/backend.js';
+import { ONLINE_CONSENSUS_PACELC, OnlineConsensusProfile, type ConsensusTransactionBundle } from '../src/profile/online-consensus/profile.js';
+
+function makeHome(): string { return fs.mkdtempSync(path.join(os.tmpdir(), 'tp-online-consensus-')); }
+function bundleForTxn(svc: ThreadPassService, home: string, txnId: string): ConsensusTransactionBundle {
+  const layout = svc.engine.getLayout('proj_online', 'thr_online');
+  const manifest = JSON.parse(fs.readFileSync(path.join(layout.txnsCommittedDir, `${txnId}.manifest.json`), 'utf8')) as TransactionManifest;
+  const certificate = JSON.parse(fs.readFileSync(path.join(layout.txnsCommittedDir, `${txnId}.finalized.json`), 'utf8')) as TransactionFinalizationCertificate;
+  const objects: Record<string, Uint8Array> = {};
+  for (const shard of manifest.shards) objects[shard.relative_path] = fs.readFileSync(path.join(layout.rootDir, ...shard.relative_path.split('/')));
+  if (manifest.journal_shard) objects[manifest.journal_shard.relative_path] = fs.readFileSync(path.join(layout.rootDir, ...manifest.journal_shard.relative_path.split('/')));
+  for (const blob of manifest.blobs) objects[blob.relative_path] = fs.readFileSync(path.join(layout.rootDir, ...blob.relative_path.split('/')));
+  return { manifest, certificate, objects, trustedKeys: loadTrustedDeviceKeys(home).keys };
+}
+function realBundle(home: string): { bundle: ConsensusTransactionBundle; svc: ThreadPassService; txnId: string } {
+  const svc = new ThreadPassService({ homeDir: home });
+  const init = svc.initThread({ projectId: 'proj_online', threadId: 'thr_online', mainStreamId: 'strm_main' });
+  return { bundle: bundleForTxn(svc, home, init.txn_id), svc, txnId: init.txn_id };
+}
+
+test('quorum certificate requires threshold signatures and minority cannot certify writes', () => {
+  const backend = MemoryQuorumBackend.create(3);
+  const subject = { kind: 'test_subject', value: 1 };
+  const cert = backend.requestCertificate(subject);
+  assert.equal(backend.verifyCertificate(cert, subject), true);
+  cert.signatures = cert.signatures.slice(0, 1);
+  assert.equal(backend.verifyCertificate(cert, subject), false);
+  backend.setReachableMembers(backend.memberIds().slice(0, 1));
+  assert.throws(() => backend.requestCertificate(subject), QuorumUnavailableError);
+});
+
+test('Online-Consensus Profile certifies before commit intent, publishes closure, and activates', () => {
+  const home = makeHome();
+  try {
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    const { bundle, txnId } = realBundle(home);
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    const submitted = profile.submitTransaction(bundle);
+    assert.equal(submitted.intent_seq, 1);
+    assert.equal(submitted.finalize_seq, 2);
+    assert.equal(backend.verifyCertificate(submitted.certificate, {
+      kind: 'consensus_commit_intent', txn_id: bundle.manifest.txn_id, namespace_id: bundle.manifest.namespace_id,
+      space_id: bundle.manifest.space_id, manifest_hash: bundle.manifest.manifest_hash,
+      expected_parent_heads: bundle.manifest.expected_parent_heads, expected_journal_head: bundle.manifest.expected_journal_head,
+      resource_epoch_claims: [], fencing_epoch: bundle.certificate.commit_intent_proof.fencing_epoch,
+    }), true);
+    assert.deepEqual(profile.activate('proj_online', 'thr_online', txnId), { state: 'active_committed', stale_read: false });
+    assert.equal(profile.isActivated(txnId), true);
+    assert.notEqual(profile.getLineageHead('strm_main'), null);
+    assert.notEqual(profile.getJournalHead('thr_online'), null);
+    const snapshot = profile.readSnapshot('proj_online', 'thr_online');
+    assert.equal(snapshot.stale_read, false);
+    assert.equal(snapshot.value.activated_txn_count, 1);
+    assert.equal(ONLINE_CONSENSUS_PACELC.async_bounded.includes('orthogonal'), true);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('sequential quorum transactions advance lineage and journal heads through CAS', () => {
+  const home = makeHome();
+  try {
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    const first = realBundle(home);
+    const observed = first.svc.observeLifecycle({
+      projectId: 'proj_online', threadId: 'thr_online', streamId: 'strm_main',
+      state: 'active', source: 'test', evidence: { purpose: 'second quorum transaction' },
+    });
+    const second = bundleForTxn(first.svc, home, observed.txn_id);
+    profile.setActivationTrustedKeys(first.bundle.trustedKeys);
+    profile.submitTransaction(first.bundle);
+    profile.activate('proj_online', 'thr_online', first.txnId);
+    profile.submitTransaction(second);
+    assert.equal(profile.activate('proj_online', 'thr_online', observed.txn_id).state, 'active_committed');
+    assert.equal(profile.isActivated(observed.txn_id), true);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('minority partition rejects certified transaction before any consensus mutation', () => {
+  const home = makeHome();
+  try {
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    const { bundle, txnId } = realBundle(home);
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    backend.setReachableMembers(backend.memberIds().slice(0, 1));
+    assert.throws(() => profile.submitTransaction(bundle), QuorumUnavailableError);
+    assert.deepEqual(profile.activate('proj_online', 'thr_online', txnId), { state: 'quorum_unavailable', stale_read: true });
+    assert.equal(profile.isActivated(txnId), false);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('quorum loss serves certified snapshot only as stale read/as-of evidence', () => {
+  const home = makeHome();
+  try {
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    const { bundle, txnId } = realBundle(home);
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    profile.submitTransaction(bundle);
+    profile.activate('proj_online', 'thr_online', txnId);
+    backend.setReachableMembers(backend.memberIds().slice(0, 1));
+    const snapshot = profile.readSnapshot('proj_online', 'thr_online');
+    assert.equal(snapshot.authoritative, false);
+    assert.equal(snapshot.stale_read, true);
+    assert.equal(typeof snapshot.as_of_certificate, 'string');
+    assert.equal(profile.activate('proj_online', 'thr_online', txnId).state, 'quorum_unavailable');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('reconfiguration requires old quorum certificate chain and old epoch certificates stop verifying', () => {
+  const backend = MemoryQuorumBackend.create(3);
+  const candidate = backend.makeReconfiguration(3);
+  const cert = backend.requestCertificate(candidate.subject);
+  backend.applyReconfiguration(candidate, cert);
+  assert.equal(backend.getConfig().quorum_epoch, 2);
+  assert.equal(backend.verifyCertificate(cert, candidate.subject), false);
+  const badCandidate = backend.makeReconfiguration(3);
+  const badCert = { ...backend.requestCertificate(badCandidate.subject), subject_hash: '0'.repeat(64) };
+  assert.throws(() => backend.applyReconfiguration(badCandidate, badCert), QuorumCertificateError);
+});
+
+test('leader lease is only an optimization and stale fencing epochs are rejected', () => {
+  const backend = MemoryQuorumBackend.create(3);
+  const lease = backend.getLeaderLease();
+  backend.advanceFencingEpoch();
+  assert.throws(() => backend.requestCertificate({ kind: 'x' }, lease), LeaderFencingError);
+  const unknown = { ...backend.getLeaderLease(), state: 'unknown' as const };
+  assert.throws(() => backend.requestCertificate({ kind: 'x' }, unknown), LeaderFencingError);
+});
+
+test('certificate-required artifacts never activate before quorum-certified publication', () => {
+  const home = makeHome();
+  try {
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    const { bundle, txnId } = realBundle(home);
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    assert.equal(profile.activate('proj_online', 'thr_online', txnId).state, 'incomplete_closure');
+    assert.equal(profile.isActivated(txnId), false);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});

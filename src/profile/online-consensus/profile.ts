@@ -1,0 +1,166 @@
+import { canonicalJson, canonicalSha256 } from '../../core/canonical.js';
+import type { JournalEventRecord, LineageAnchor, LineageShardLine, TrustedDeviceKey } from '../../core/types.js';
+import type { StoragePort } from '../../core/ports.js';
+import { CloudCasConflictError } from '../shared-log-cloud-object/backend.js';
+import { validateTransactionArtifactBundle, type CloudTransactionBundle } from '../shared-log-cloud-object/profile.js';
+import { MemoryQuorumBackend, QuorumCertificateError, QuorumUnavailableError, type QuorumCertificate, type QuorumRead } from './backend.js';
+
+export type ConsensusTransactionBundle = CloudTransactionBundle;
+export type OnlineConsensusState = 'active_committed' | 'provisional' | 'certified_pending_publish' | 'incomplete_closure' | 'untrusted_or_invalid' | 'quorum_unavailable' | 'stale_read';
+
+export const ONLINE_CONSENSUS_PACELC = {
+  monotonic: 'monotonic records may merge asynchronously; quorum order is not used as causal order',
+  certified: 'certified writes require a threshold-signed quorum certificate before commit intent and publication',
+  provisional: 'provisional/compensable state may be visible only while its declared partition policy permits it',
+  escrow: 'pre-split escrow may proceed within quota; exhaustion requires a new certified quorum decision',
+  sync: 'sync latency tier waits for certificate and quorum replication before activation',
+  async_bounded: 'async_bounded is an orthogonal latency tier and never converts a certified type into pre-certificate active state',
+} as const;
+
+function textBytes(value: unknown): Uint8Array { return new TextEncoder().encode(`${canonicalJson(value)}\n`); }
+function objectKey(namespaceId: string, spaceId: string, rel: string): string { return `spaces/${namespaceId}/${spaceId}/objects/${rel}`; }
+function headKey(namespaceId: string, spaceId: string, lineageId: string): string { return `spaces/${namespaceId}/${spaceId}/heads/${lineageId}`; }
+function journalHeadKey(namespaceId: string, spaceId: string): string { return `spaces/${namespaceId}/${spaceId}/heads/__journal__`; }
+function logId(namespaceId: string, spaceId: string): string { return `spaces/${namespaceId}/${spaceId}/consensus-log`; }
+
+/** Online-Consensus Profile. Safety is threshold-signed quorum certificates; leader lease only optimizes proposal. */
+export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead' | 'getJournalHead' | 'getAnchor'> {
+  private activated = new Map<string, ConsensusTransactionBundle>();
+  private certificates = new Map<string, QuorumCertificate>();
+  private lineageHeads = new Map<string, string>();
+  private journalHeads = new Map<string, string>();
+  trustedKeysForActivation: readonly TrustedDeviceKey[] | undefined;
+
+  constructor(public readonly backend: MemoryQuorumBackend) {}
+  setActivationTrustedKeys(keys: readonly TrustedDeviceKey[]): void { this.trustedKeysForActivation = keys; }
+
+  submitTransaction(bundle: ConsensusTransactionBundle): { txn_id: string; certificate: QuorumCertificate; intent_seq: number; finalize_seq: number } {
+    validateTransactionArtifactBundle(bundle);
+    const m = bundle.manifest;
+    const log = logId(m.namespace_id, m.space_id);
+    const subject = {
+      kind: 'consensus_commit_intent',
+      txn_id: m.txn_id,
+      namespace_id: m.namespace_id,
+      space_id: m.space_id,
+      manifest_hash: m.manifest_hash,
+      expected_parent_heads: m.expected_parent_heads,
+      expected_journal_head: m.expected_journal_head,
+      resource_epoch_claims: bundle.resource_epoch_claims ?? [],
+      fencing_epoch: bundle.certificate.commit_intent_proof.fencing_epoch,
+    };
+    const cert = this.backend.requestCertificate(subject, this.backend.getLeaderLease());
+    if (!this.backend.verifyCertificate(cert, subject)) throw new QuorumCertificateError();
+    const intentEntry = { ...subject, kind: 'commit_intent' as const, quorum_certificate: cert };
+    const nextSeq = this.backend.readLog(log).value.length + 1;
+    const intent = this.backend.appendIfSeq(log, nextSeq, textBytes(intentEntry), cert);
+    for (const shard of m.shards) this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, shard.relative_path), bundle.objects[shard.relative_path], cert);
+    if (m.journal_shard) this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, m.journal_shard.relative_path), bundle.objects[m.journal_shard.relative_path], cert);
+    for (const blob of m.blobs) this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, blob.relative_path), bundle.objects[blob.relative_path], cert);
+    this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, `transactions/committed/${m.txn_id}.manifest.json`), textBytes(m), cert);
+    this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, `transactions/committed/${m.txn_id}.finalized.json`), textBytes(bundle.certificate), cert);
+    const finalizeEntry = {
+      kind: 'finalize', txn_id: m.txn_id, manifest_hash: m.manifest_hash,
+      certificate_sha256: canonicalSha256(bundle.certificate), quorum_certificate_hash: this.backend.certificateHash(cert),
+    };
+    const finalize = this.backend.appendIfSeq(log, intent.seq + 1, textBytes(finalizeEntry), cert);
+    this.certificates.set(m.txn_id, cert);
+    return { txn_id: m.txn_id, certificate: cert, intent_seq: intent.seq, finalize_seq: finalize.seq };
+  }
+
+  activate(namespaceId: string, spaceId: string, txnId: string): { state: OnlineConsensusState; stale_read: boolean; as_of_certificate?: string } {
+    if (!this.backend.quorumAvailable()) return { state: 'quorum_unavailable', stale_read: true };
+    const probe = this.bundleFromQuorum(namespaceId, spaceId, txnId);
+    if (!probe) return { state: 'incomplete_closure', stale_read: false };
+    try { validateTransactionArtifactBundle(probe); } catch { return { state: 'untrusted_or_invalid', stale_read: false }; }
+    for (const [lineageId, anchor] of this.anchorsInBundle(probe)) {
+      const key = headKey(namespaceId, spaceId, lineageId);
+      const read = this.backend.readObject(key);
+      const current = read.value ? JSON.parse(new TextDecoder().decode(read.value)) as { head_anchor_id?: string; txn_id?: string } : null;
+      const expected = probe.manifest.expected_parent_heads[lineageId] ?? null;
+      const idempotent = current?.txn_id === txnId && current.head_anchor_id === anchor.anchor_id;
+      if (!idempotent && (current?.head_anchor_id ?? null) !== expected) throw new CloudCasConflictError(key);
+      if (!idempotent) this.backend.casObject(key, read.value ?? null, textBytes({ lineage_id: lineageId, head_anchor_id: anchor.anchor_id, txn_id: txnId }), this.certificates.get(txnId)!);
+      this.lineageHeads.set(`${namespaceId}/${spaceId}/${lineageId}`, anchor.anchor_id);
+    }
+    if (probe.manifest.journal_shard) {
+      const journalKey = journalHeadKey(namespaceId, spaceId);
+      const journalBytes = probe.objects[probe.manifest.journal_shard.relative_path];
+      const events = new TextDecoder().decode(journalBytes).trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as JournalEventRecord);
+      const last = events[events.length - 1];
+      const read = this.backend.readObject(journalKey);
+      const current = read.value ? JSON.parse(new TextDecoder().decode(read.value)) as { journal_head_id?: string; txn_id?: string } : null;
+      const idempotent = current?.txn_id === txnId;
+      if (!idempotent && (current?.journal_head_id ?? null) !== probe.manifest.expected_journal_head) throw new CloudCasConflictError(journalKey);
+      if (last && !idempotent) this.backend.casObject(journalKey, read.value ?? null, textBytes({ journal_head_id: last.journal_event_id, txn_id: txnId }), this.certificates.get(txnId)!);
+      if (last) this.journalHeads.set(`${namespaceId}/${spaceId}`, last.journal_event_id);
+    }
+    this.activated.set(txnId, probe);
+    return { state: 'active_committed', stale_read: false };
+  }
+
+  readSnapshot(namespaceId: string, spaceId: string): QuorumRead<{ keys: string[]; activated_txn_count: number }> {
+    const listed = this.backend.listObjects(`spaces/${namespaceId}/${spaceId}/objects/`);
+    return {
+      ...listed,
+      value: {
+        keys: listed.value.map((row) => row.key),
+        activated_txn_count: [...this.activated.values()].filter((b) => b.manifest.namespace_id === namespaceId && b.manifest.space_id === spaceId).length,
+      },
+    };
+  }
+
+  private bundleFromQuorum(namespaceId: string, spaceId: string, txnId: string): ConsensusTransactionBundle | null {
+    if (!this.trustedKeysForActivation) return null;
+    const prefix = objectKey(namespaceId, spaceId, '');
+    const listed = this.backend.listObjects(prefix);
+    const objects: Record<string, Uint8Array> = {};
+    for (const row of listed.value) objects[row.key.slice(prefix.length)] = row.bytes;
+    const manifestRel = `transactions/committed/${txnId}.manifest.json`;
+    const certRel = `transactions/committed/${txnId}.finalized.json`;
+    if (!objects[manifestRel] || !objects[certRel]) return null;
+    try {
+      return {
+        manifest: JSON.parse(new TextDecoder().decode(objects[manifestRel])),
+        certificate: JSON.parse(new TextDecoder().decode(objects[certRel])),
+        objects,
+        trustedKeys: this.trustedKeysForActivation,
+      } as ConsensusTransactionBundle;
+    } catch { return null; }
+  }
+
+  private anchorsInBundle(bundle: ConsensusTransactionBundle): Array<[string, LineageAnchor]> {
+    const out: Array<[string, LineageAnchor]> = [];
+    for (const shard of bundle.manifest.shards) {
+      const bytes = bundle.objects[shard.relative_path];
+      if (!bytes) continue;
+      for (const line of new TextDecoder().decode(bytes).trim().split(/\r?\n/).filter(Boolean)) {
+        const rec = JSON.parse(line) as LineageShardLine;
+        if (rec.kind === 'control' && rec.payload.type === 'core:anchor' && shard.lineage_id) {
+          out.push([shard.lineage_id, (rec.payload as { anchor: LineageAnchor }).anchor]);
+        }
+      }
+    }
+    return out;
+  }
+
+  isActivated(txnId: string): boolean { return this.activated.has(txnId); }
+  getLineageHead(lineageId: string): string | null { for (const [k, v] of this.lineageHeads) if (k.endsWith(`/${lineageId}`)) return v; return null; }
+  getJournalHead(spaceId: string): string | null { for (const [k, v] of this.journalHeads) if (k.endsWith(`/${spaceId}`)) return v; return null; }
+  getAnchor(anchorId: string): LineageAnchor | null {
+    for (const bundle of this.activated.values()) {
+      for (const shard of bundle.manifest.shards) {
+        const bytes = bundle.objects[shard.relative_path];
+        if (!bytes) continue;
+        for (const line of new TextDecoder().decode(bytes).trim().split(/\r?\n/).filter(Boolean)) {
+          const rec = JSON.parse(line) as LineageShardLine;
+          if (rec.kind === 'control' && rec.payload.type === 'core:anchor') {
+            const anchor = (rec.payload as { anchor: LineageAnchor }).anchor;
+            if (anchor.anchor_id === anchorId) return anchor;
+          }
+        }
+      }
+    }
+    return null;
+  }
+}

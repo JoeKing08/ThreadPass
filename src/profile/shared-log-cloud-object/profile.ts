@@ -65,6 +65,41 @@ function logIdFor(namespaceId: string, spaceId: string): string {
  * Shared-Log / Cloud-Object Profile. The backend is untrusted transport plus conditional
  * ordering; activation still requires hash/signature/certificate/object-closure validation.
  */
+export function validateTransactionArtifactBundle(bundle: CloudTransactionBundle): void {
+const { manifest_hash: manifestHash, ...unsigned } = bundle.manifest;
+  if (manifestDigestPayload(unsigned) !== manifestHash) throw new Error('manifest hash mismatch');
+  const cert = bundle.certificate;
+  const proof = cert.commit_intent_proof;
+  const closureProof = cert.publication_closure_proof;
+  if (cert.txn_id !== bundle.manifest.txn_id || cert.manifest_hash !== manifestHash) throw new Error('certificate does not bind manifest');
+  if (proof.txn_id !== bundle.manifest.txn_id || proof.namespace_id !== bundle.manifest.namespace_id || proof.space_id !== bundle.manifest.space_id || proof.manifest_hash !== manifestHash) {
+    throw new Error('commit intent proof does not bind transaction manifest');
+  }
+  if (closureProof.txn_id !== bundle.manifest.txn_id || closureProof.manifest_hash !== manifestHash) throw new Error('closure proof does not bind transaction manifest');
+  const sig = verifyCommitIntentProofSignature(cert.commit_intent_proof, bundle.trustedKeys, bundle.manifest.txn_id, bundle.manifest.namespace_id, bundle.manifest.space_id);
+  if (!sig.valid) throw new Error(`commit intent signature untrusted: ${sig.reason ?? 'invalid'}`);
+  const need = [
+    ...bundle.manifest.shards.map((s) => [s.relative_path, s.sha256] as const),
+    ...(bundle.manifest.journal_shard ? [[bundle.manifest.journal_shard.relative_path, bundle.manifest.journal_shard.sha256] as const] : []),
+  ];
+  for (const [rel, sha] of need) {
+    const bytes = bundle.objects[rel];
+    if (!bytes || sha256Hex(bytes) !== sha) throw new Error(`missing or corrupt closure object ${rel}`);
+  }
+  for (const blob of bundle.manifest.blobs) {
+    const bytes = bundle.objects[blob.relative_path];
+    if (!bytes || sha256Hex(bytes) !== blob.manifest.sha256) throw new Error(`missing or corrupt required blob ${blob.manifest.sha256}`);
+  }
+  const closureHashes = [
+    ...bundle.manifest.shards.map((shard) => shard.sha256),
+    ...(bundle.manifest.journal_shard ? [bundle.manifest.journal_shard.sha256] : []),
+    ...bundle.manifest.blobs.map((blob) => blob.manifest.sha256),
+  ];
+  if (closureProof.verified_objects_count !== closureHashes.length || closureProof.closure_digest !== sha256Hex(closureHashes.join('\n'))) {
+    throw new Error('publication closure proof mismatch');
+  }
+}
+
 export class SharedLogCloudObjectProfile implements StoragePort, SyncTransportPort {
   private activated = new Map<string, CloudTransactionBundle>();
   private lineageHeads = new Map<string, string>();
@@ -296,41 +331,7 @@ export class SharedLogCloudObjectProfile implements StoragePort, SyncTransportPo
     return true;
   }
 
-  private prepareValidate(bundle: CloudTransactionBundle): void {
-    const { manifest_hash: manifestHash, ...unsigned } = bundle.manifest;
-    if (manifestDigestPayload(unsigned) !== manifestHash) throw new Error('manifest hash mismatch');
-    const cert = bundle.certificate;
-    const proof = cert.commit_intent_proof;
-    const closureProof = cert.publication_closure_proof;
-    if (cert.txn_id !== bundle.manifest.txn_id || cert.manifest_hash !== manifestHash) throw new Error('certificate does not bind manifest');
-    if (proof.txn_id !== bundle.manifest.txn_id || proof.namespace_id !== bundle.manifest.namespace_id || proof.space_id !== bundle.manifest.space_id || proof.manifest_hash !== manifestHash) {
-      throw new Error('commit intent proof does not bind transaction manifest');
-    }
-    if (closureProof.txn_id !== bundle.manifest.txn_id || closureProof.manifest_hash !== manifestHash) throw new Error('closure proof does not bind transaction manifest');
-    const sig = verifyCommitIntentProofSignature(cert.commit_intent_proof, bundle.trustedKeys, bundle.manifest.txn_id, bundle.manifest.namespace_id, bundle.manifest.space_id);
-    if (!sig.valid) throw new Error(`commit intent signature untrusted: ${sig.reason ?? 'invalid'}`);
-    const need = [
-      ...bundle.manifest.shards.map((s) => [s.relative_path, s.sha256] as const),
-      ...(bundle.manifest.journal_shard ? [[bundle.manifest.journal_shard.relative_path, bundle.manifest.journal_shard.sha256] as const] : []),
-    ];
-    for (const [rel, sha] of need) {
-      const bytes = bundle.objects[rel];
-      if (!bytes || sha256Hex(bytes) !== sha) throw new Error(`missing or corrupt closure object ${rel}`);
-    }
-    for (const blob of bundle.manifest.blobs) {
-      const bytes = bundle.objects[blob.relative_path];
-      if (!bytes || sha256Hex(bytes) !== blob.manifest.sha256) throw new Error(`missing or corrupt required blob ${blob.manifest.sha256}`);
-    }
-    const closureHashes = [
-      ...bundle.manifest.shards.map((shard) => shard.sha256),
-      ...(bundle.manifest.journal_shard ? [bundle.manifest.journal_shard.sha256] : []),
-      ...bundle.manifest.blobs.map((blob) => blob.manifest.sha256),
-    ];
-    if (closureProof.verified_objects_count !== closureHashes.length || closureProof.closure_digest !== sha256Hex(closureHashes.join('\n'))) {
-      throw new Error('publication closure proof mismatch');
-    }
-  }
-
+  private prepareValidate(bundle: CloudTransactionBundle): void { validateTransactionArtifactBundle(bundle); }
   private bundleFromCloud(namespaceId: string, spaceId: string, txnId: string): CloudTransactionBundle | null {
     const prefix = `spaces/${namespaceId}/${spaceId}/objects/`;
     const objects: Record<string, Uint8Array> = {};
