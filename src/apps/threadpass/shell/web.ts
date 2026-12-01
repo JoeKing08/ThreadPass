@@ -412,9 +412,6 @@ function renderHtmlPage(
         <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
           <input id="forkRequireDisaster" type="checkbox" /> 要求独立灾备确认 (requireDisasterRedundant)
         </label>
-        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
-          <input id="forkDisasterVerified" type="checkbox" /> 已核验独立灾备 (disasterVerified)
-        </label>
       </div>
       <div class="row" style="margin-top:8px;">
         <div style="flex:1; min-width:130px;"><label>Host Session ID（可选）</label><input id="forkHostSess" type="text" placeholder="可选会话 ID" /></div>
@@ -1151,7 +1148,6 @@ async function doFork() {
   const writeAttachment = Boolean(document.getElementById('forkWriteAtt').checked);
   const writePartAttachments = Boolean(document.getElementById('forkWriteParts').checked);
   const requireDisasterRedundant = Boolean(document.getElementById('forkRequireDisaster').checked);
-  const disasterVerified = Boolean(document.getElementById('forkDisasterVerified').checked);
   if (!taskBrief.trim()) throw new Error('请填写子任务简述 (taskBrief)');
   const authFields = confirmFork ? await prepareWebAuthChallenge(taskBrief.trim()) : {};
   let operationAuthFields = {};
@@ -1176,7 +1172,7 @@ async function doFork() {
   const res = await api('/api/fork', {
     projectId, threadId, originStreamId, sourceAnchorId, workerStreamId, workspaceDir, taskBrief,
     perTurnLimit, writeAttachment, writePartAttachments,
-    requireDisasterRedundant, disasterVerified, actAsMain, ...authFields, ...operationAuthFields,
+    requireDisasterRedundant, actAsMain, ...authFields, ...operationAuthFields,
     transcriptFilePath, cloudProvider, hostSessionId, machineHostname, machineFingerprint, remoteUri, ...upload
   });
   const box = document.getElementById('forkPromptBox');
@@ -2037,7 +2033,6 @@ export async function startThreadPassWeb(
               writeAttachment: Boolean(body.writeAttachment),
               writePartAttachments: Boolean(body.writePartAttachments),
               requireDisasterRedundant: Boolean(body.requireDisasterRedundant),
-              disasterVerified: Boolean(body.disasterVerified),
               actAsMain,
               ...readWebTranscriptOptions(body),
             }),

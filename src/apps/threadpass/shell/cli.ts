@@ -23,7 +23,6 @@ const BOOLEAN_FLAGS = new Set([
   'attachment',
   'attachment-parts',
   'require-disaster-redundant',
-  'disaster-verified',
   'act-as-main',
   'rebuild',
   'can-redelegate',
@@ -99,8 +98,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
     'authorize',
     'act-as-main',
     'require-disaster-redundant',
-    'disaster-verified',
-    ...PACK_FLAGS,
+      ...PACK_FLAGS,
     ...TRANSCRIPT_FLAGS,
   ],
   'grant issue': ['project', 'thread', 'grantee', 'max-spawns', 'issuer', 'parent-grant', 'max-depth', 'can-redelegate', 'authorize'],
@@ -117,6 +115,9 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   fsck: ['project', 'thread', 'rebuild'],
   'sync export': ['project', 'thread', 'out'],
   'sync import': ['project', 'thread', 'package', 'trust-evidence'],
+  'disaster verify': ['project', 'thread', 'package', 'replica-identity', 'replica-channel'],
+  'disaster drill': ['project', 'thread', 'package', 'replica-identity', 'replica-channel'],
+  'disaster status': ['project', 'thread'],
   gc: ['project', 'thread', 'grace-ms'],
   'device show': [],
   'device pin': ['project', 'device', 'pubkey', 'thread', 'authorize'],
@@ -310,7 +311,7 @@ Usage:
   thp handoff pack --project <id> --thread <id> [--stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp handoff migrate --project <id> --thread <id> --host-session-id <id> --authorize [--stream <id>] [--target-harvested] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--host-window-epoch <n>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
-  thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--disaster-verified] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
+  thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate] [--authorize]
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>] [--authorize]
   thp mailbox send --project <id> --thread <id> --from <stream> --to <stream> (--text <msg> | --file <path> | stdin) [--authorize]
@@ -325,6 +326,9 @@ Usage:
   thp fsck --project <id> --thread <id> [--rebuild]
   thp sync export --project <id> --thread <id> --out <dir>
   thp sync import --project <id> --thread <id> --package <dir> [--trust-evidence <root_auth_hash>]
+  thp disaster verify --project <id> --thread <id> --package <dir> --replica-identity <id> --replica-channel <channel>
+  thp disaster drill --project <id> --thread <id> --package <dir> --replica-identity <id> --replica-channel <channel>
+  thp disaster status --project <id> --thread <id>
   thp gc --project <id> --thread <id> [--grace-ms <ms>]
   thp device show | pin --project <id> --device <id> --pubkey <b64> [--thread <id>] [--authorize] | revoke --project <id> --device <id> [--thread <id>] [--pin-txns t1,t2] [--authorize] | retire --project <id> --device <id> [--thread <id>] [--pin-txns t1,t2] [--authorize]
   thp web [--project <id>] [--thread <id>] [--idle-ms <ms>]
@@ -555,7 +559,6 @@ async function main(): Promise<void> {
       writeAttachment: flags.attachment === true,
       writePartAttachments: flags['attachment-parts'] === true,
       requireDisasterRedundant: flags['require-disaster-redundant'] === true,
-      disasterVerified: flags['disaster-verified'] === true,
       actAsMain,
       ...tOpts,
     });
@@ -759,6 +762,36 @@ async function main(): Promise<void> {
   if (cmd === 'sync' && sub === 'import') {
     const trustRefs = (strFlag(flags, 'trust-evidence') ?? '').split(',').map((x) => x.trim()).filter(Boolean);
     const out = svc.importSyncPackage(reqFlag(flags, 'project'), reqFlag(flags, 'thread'), reqFlag(flags, 'package'), trustRefs);
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'disaster' && sub === 'verify') {
+    const out = svc.verifyDisasterReplica({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      packageDir: reqFlag(flags, 'package'),
+      replicaIdentity: reqFlag(flags, 'replica-identity'),
+      replicaChannel: reqFlag(flags, 'replica-channel'),
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'disaster' && sub === 'drill') {
+    const out = svc.drillDisasterReplica({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      packageDir: reqFlag(flags, 'package'),
+      replicaIdentity: reqFlag(flags, 'replica-identity'),
+      replicaChannel: reqFlag(flags, 'replica-channel'),
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'disaster' && sub === 'status') {
+    const out = svc.getDisasterStatus(reqFlag(flags, 'project'), reqFlag(flags, 'thread'));
     console.log(JSON.stringify(out, null, 2));
     return;
   }

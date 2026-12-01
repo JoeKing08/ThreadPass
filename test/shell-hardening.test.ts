@@ -9,12 +9,13 @@ import { renderAdoptExtractPrompt, renderCheckpointPrompt } from '../src/apps/th
 import { routeHostCapabilities, validateHostDescriptor, type HostDescriptor } from '../src/apps/threadpass/shell/host-descriptor.js';
 import { canonicalObjectHash, pinTrustedDeviceKey, signCanonicalObject } from '../src/profile/local-offline/crypto-keys.js';
 import { canonicalJson } from '../src/core/canonical.js';
+import { assessDurabilityEvidence } from '../src/apps/threadpass/shell/disaster-recovery.js';
 import { issueTrustAdminAuthorization, issueTrustTransition, readTrustEvidence, trustAuthorizationPath, trustTransitionPath, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from '../src/profile/local-offline/trust-evidence.js';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { threadpassRegistry } from '../src/apps/threadpass/registry.js';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { exportSyncPackage } from '../src/profile/local-offline/sync-package.js';
-import { SCHEMA_VERSION } from '../src/core/types.js';
+import { SCHEMA_VERSION, type DurabilityEvidence, type LineageAnchor } from '../src/core/types.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 
 const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
@@ -1046,5 +1047,200 @@ test('offline sync propagates signed device trust evidence and pinned revoked hi
     fs.rmSync(attackerHome, { recursive: true, force: true });
     fs.rmSync(delegatedHome, { recursive: true, force: true });
     fs.rmSync(transfer, { recursive: true, force: true });
+  }
+});
+
+
+function appendDurabilityEvidenceControl(
+  svc: ThreadPassService,
+  projectId: string,
+  threadId: string,
+  evidence: DurabilityEvidence,
+): void {
+  const store = svc.engine.openExistingStore(projectId, threadId);
+  let streamRow: NonNullable<ReturnType<typeof store.getLineage>>;
+  let parentAnchor: LineageAnchor;
+  try {
+    const thread = store.getSpace(threadId);
+    assert.ok(thread);
+    const row = store.getLineage(thread.coordinator_lineage_id);
+    assert.ok(row?.head_anchor_id);
+    streamRow = row;
+    const anchor = store.getAnchor(row.head_anchor_id);
+    assert.ok(anchor);
+    parentAnchor = anchor;
+  } finally {
+    store.close();
+  }
+  const nowIso = new Date().toISOString();
+  const anchor: LineageAnchor = {
+    anchor_id: `anc_durev_test_${evidence.evidence_id}`,
+    space_id: threadId,
+    lineage_id: streamRow.lineage_id,
+    parents: [parentAnchor.anchor_id],
+    workspace_manifest: parentAnchor.workspace_manifest,
+    summary: parentAnchor.summary,
+    head_event_ids: [],
+    control_only_kind: 'core:durability_evidence',
+    created_at: nowIso,
+  };
+  svc.engine.executeTransaction(projectId, {
+    space_id: threadId,
+    affected_lineages: [{
+      lineage_id: streamRow.lineage_id,
+      expected_parent_head: streamRow.head_anchor_id,
+      anchor,
+      events: [],
+      controls: [{
+        schema_version: SCHEMA_VERSION,
+        kind: 'control',
+        control_id: `ctrl_durev_test_${evidence.evidence_id}`,
+        lineage_id: streamRow.lineage_id,
+        commit_txn_id: 'pending',
+        created_at: nowIso,
+        payload: { type: 'core:durability_evidence', evidence },
+      }],
+    }],
+  });
+}
+
+test('disaster recovery evidence derives durability state and controls the fork release gate', () => {
+  const home = makeTempHome('disaster-evidence');
+  const outParent = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-disaster-out-'));
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_disaster', threadId: 'thr_disaster', mainStreamId: 'strm_main' });
+    assert.equal(svc.getDisasterStatus('proj_disaster', 'thr_disaster').state, 'local_committed');
+    const gatedWithoutEvidence = svc.forkDispatch({
+      projectId: 'proj_disaster',
+      threadId: 'thr_disaster',
+      taskBrief: 'must stay gated',
+      requireDisasterRedundant: true,
+    });
+    assert.equal(gatedWithoutEvidence.release_gated, true);
+    assert.equal(gatedWithoutEvidence.worker_prompt, undefined);
+
+    const packageDir = path.join(outParent, 'pkg');
+    svc.exportSyncPackage('proj_disaster', 'thr_disaster', packageDir);
+    const drill = svc.drillDisasterReplica({
+      projectId: 'proj_disaster',
+      threadId: 'thr_disaster',
+      packageDir,
+      replicaIdentity: 'usb-replica-1',
+      replicaChannel: 'usb-media',
+    });
+    assert.equal(drill.state, 'disaster_redundant');
+    assert.equal(drill.fsck_ok, true);
+    assert.deepEqual(drill.gaps, []);
+
+    const rawReplicaDir = path.join(outParent, 'raw-space-copy');
+    const exportedManifest = JSON.parse(fs.readFileSync(path.join(packageDir, 'sync-package.manifest.json'), 'utf8')) as {
+      artifact_entries: Array<{ path: string }>;
+    };
+    for (const entry of exportedManifest.artifact_entries) {
+      const src = path.join(packageDir, ...entry.path.split('/'));
+      const dst = path.join(rawReplicaDir, ...entry.path.split('/'));
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(src, dst);
+    }
+    const rawDirectoryDrill = svc.drillDisasterReplica({
+      projectId: 'proj_disaster',
+      threadId: 'thr_disaster',
+      packageDir: rawReplicaDir,
+      replicaIdentity: 'usb-replica-1',
+      replicaChannel: 'manual_copy',
+    });
+    assert.equal(rawDirectoryDrill.state, 'disaster_redundant');
+
+    const cliDrill = runCli(home, [
+      'disaster', 'drill', '--project', 'proj_disaster', '--thread', 'thr_disaster',
+      '--package', packageDir, '--replica-identity', 'usb-replica-1', '--replica-channel', 'usb-media',
+    ]);
+    assert.equal(cliDrill.status, 0, cliDrill.stderr);
+    assert.equal((JSON.parse(cliDrill.stdout) as { state: string }).state, 'disaster_redundant');
+
+    const verified = svc.verifyDisasterReplica({
+      projectId: 'proj_disaster',
+      threadId: 'thr_disaster',
+      packageDir,
+      replicaIdentity: 'usb-replica-1',
+      replicaChannel: 'usb-media',
+    });
+    assert.equal(verified.state, 'disaster_redundant');
+    assert.equal(svc.getDisasterStatus('proj_disaster', 'thr_disaster').state, 'disaster_redundant');
+
+    // A later replica includes the earlier evidence audit transaction. Only the transaction
+    // carrying the newest evidence itself is outside that evidence's source closure.
+    const packageDirWithPriorEvidence = path.join(outParent, 'pkg-with-prior-evidence');
+    svc.exportSyncPackage('proj_disaster', 'thr_disaster', packageDirWithPriorEvidence);
+    const reverified = svc.verifyDisasterReplica({
+      projectId: 'proj_disaster',
+      threadId: 'thr_disaster',
+      packageDir: packageDirWithPriorEvidence,
+      replicaIdentity: 'usb-replica-1',
+      replicaChannel: 'usb-media',
+    });
+    assert.equal(reverified.state, 'disaster_redundant');
+    assert.equal(svc.getDisasterStatus('proj_disaster', 'thr_disaster').state, 'disaster_redundant');
+
+    const rebuilt = svc.runFsck('proj_disaster', 'thr_disaster', { rebuildSqlite: true });
+    assert.equal(rebuilt.ok, true);
+    assert.equal(svc.getDisasterStatus('proj_disaster', 'thr_disaster').state, 'disaster_redundant');
+    const cliStatus = runCli(home, ['disaster', 'status', '--project', 'proj_disaster', '--thread', 'thr_disaster']);
+    assert.equal(cliStatus.status, 0, cliStatus.stderr);
+    assert.equal((JSON.parse(cliStatus.stdout) as { state: string }).state, 'disaster_redundant');
+
+    const released = svc.forkDispatch({
+      projectId: 'proj_disaster',
+      threadId: 'thr_disaster',
+      taskBrief: 'evidence-derived release',
+      requireDisasterRedundant: true,
+    });
+    assert.equal(released.release_gated, false);
+    assert.equal(released.durability_state, 'disaster_redundant');
+    assert.ok(released.worker_prompt);
+
+    svc.observeLifecycle({
+      projectId: 'proj_disaster',
+      threadId: 'thr_disaster',
+      streamId: init.main_stream_id,
+      state: 'active',
+      source: 'disaster-test',
+    });
+    assert.equal(svc.getDisasterStatus('proj_disaster', 'thr_disaster').state, 'replica_stale');
+
+    for (const mutation of [
+      { ...verified.evidence, source_txn_closure_digest: '0'.repeat(64) },
+      { ...verified.evidence, receiver_fsck_report_sha256: '1'.repeat(64) },
+      { ...verified.evidence, signature_b64: Buffer.from('bad').toString('base64') },
+    ]) {
+      assert.equal(assessDurabilityEvidence(mutation, home).valid, false);
+    }
+
+    assert.ok(verified.txn_id);
+    const shardDir = path.join(home, 'namespaces', 'proj_disaster', 'spaces', 'thr_disaster', 'history', 'committed', 'strm_main');
+    const evidenceShard = fs.readdirSync(shardDir).find((name) => name.endsWith(`_${verified.txn_id}.jsonl`));
+    assert.ok(evidenceShard);
+    const evidenceShardPath = path.join(shardDir, evidenceShard);
+    const shardLines = fs.readFileSync(evidenceShardPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    const evidenceLine = shardLines.find((line) => line.kind === 'control' && (line.payload as { type?: unknown }).type === 'core:durability_evidence');
+    assert.ok(evidenceLine);
+    ((evidenceLine.payload as { evidence: { gaps: string[] } }).evidence.gaps).push('artifact tampered');
+    fs.writeFileSync(evidenceShardPath, `${shardLines.map((line) => JSON.stringify(line)).join('\n')}\n`);
+    assert.equal(svc.getDisasterStatus('proj_disaster', 'thr_disaster').state, 'evidence_invalid');
+
+    const tampered: DurabilityEvidence = {
+      ...verified.evidence,
+      evidence_id: 'durev_tampered_test',
+      verified_at: new Date(Date.parse(verified.evidence.verified_at) + 1000).toISOString(),
+      gaps: ['tampered gap'],
+    };
+    appendDurabilityEvidenceControl(svc, 'proj_disaster', 'thr_disaster', tampered);
+    const invalid = svc.getDisasterStatus('proj_disaster', 'thr_disaster');
+    assert.equal(invalid.state, 'evidence_invalid');
+    assert.ok(invalid.invalid_reasons.length > 0);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(outParent, { recursive: true, force: true });
   }
 });

@@ -269,7 +269,6 @@ test('ForeignCanonicalDetectedError triggers on cross-thread host_session_id col
       threadId: 'thr_1',
       taskBrief: 'Run isolated experiment',
       requireDisasterRedundant: true,
-      disasterVerified: false,
     });
     assert.equal(gated.release_gated, true);
     assert.equal(gated.durability_state, 'local_committed');
@@ -280,12 +279,12 @@ test('ForeignCanonicalDetectedError triggers on cross-thread host_session_id col
       threadId: 'thr_1',
       taskBrief: 'Run verified experiment',
       requireDisasterRedundant: true,
-      disasterVerified: true,
     });
-    assert.equal(allowed.release_gated, false);
-    assert.equal(allowed.durability_state, 'disaster_redundant');
-    assert.ok(allowed.worker_prompt?.includes('# Session Handoff Overview'));
-    assert.ok(allowed.worker_prompt?.includes('scoped_worker'));
+    // Caller self-certification is not authoritative: without evidence-derived
+    // disaster_redundant state, the Release Gate remains closed even if the legacy flag is set.
+    assert.equal(allowed.release_gated, true);
+    assert.equal(allowed.durability_state, 'local_committed');
+    assert.equal(allowed.worker_prompt, undefined);
 
     // Cross-thread adopt with colliding host_session_id MUST throw ForeignCanonicalDetectedError
     assert.throws(

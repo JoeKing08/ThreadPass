@@ -24,6 +24,7 @@ import {
   type ControlRecord,
   type CoreControlPayload,
   type DispatchRecoveryCapsule,
+  type DurabilityEvidence,
   type EventRecord,
   type GrantIssuedData,
   type InputDependencyManifest,
@@ -43,6 +44,7 @@ import { ensureExclusiveAcl, publishImmutable } from '../../../profile/local-off
 import {
   loadTrustedDeviceKeys,
   pinTrustedDeviceKey,
+  signCanonicalObject,
   updateTrustedDeviceKeyStatus,
 } from '../../../profile/local-offline/crypto-keys.js';
 import { assertOutboundEgressSafe } from '../../../profile/local-offline/redaction.js';
@@ -94,7 +96,7 @@ import {
 import { harvestCursorPath, harvestIncremental, loadHarvestCursors, saveHarvestCursors, type HarvestTurn } from './harvest.js';
 import { createPreflightBackup, executeNativeWrite } from './native-resume.js';
 import { getHostWindow, listTranscriptLocators, lookupHostBinding } from '../projections.js';
-import { CORE_LIFECYCLE_OBSERVATIONS_PROJECTION, CORE_LIFECYCLE_PROJECTION } from '../../../core/core-types.js';
+import { CORE_DURABILITY_EVIDENCE_PROJECTION, CORE_LIFECYCLE_OBSERVATIONS_PROJECTION, CORE_LIFECYCLE_PROJECTION } from '../../../core/core-types.js';
 import { hostBindingControl, threadpassEngineOptions } from '../registry.js';
 import { HumanArbiter, isArbitrationCertificate } from './arbiters.js';
 import {
@@ -109,6 +111,16 @@ import {
 } from './trust.js';
 import { renderOperationAuthorization } from './operation-auth.js';
 import { captureWorkspaceManifest } from './workspace.js';
+import {
+  DISASTER_EVIDENCE_VERSION,
+  computeLocalTxnClosureDigest,
+  deriveDisasterRecoveryState,
+  materializeReplicaDirectoryPackage,
+  readPackageClosure,
+  scanDurabilityEvidenceArtifacts,
+  type DisasterRecoveryState,
+  type TxnClosureEntry,
+} from './disaster-recovery.js';
 
 export class DuplicateAdoptionError extends Error {
   constructor(message: string) {
@@ -1002,6 +1014,12 @@ export class ThreadPassService {
         }
         return count;
       };
+      const sourceClosure = computeLocalTxnClosureDigest(path.dirname(layout.txnsCommittedDir));
+      const disasterRecovery = this.deriveDisasterStatusWithArtifactIntegrity(
+        projectId,
+        threadId,
+        sourceClosure.entries,
+      );
       const offlineSync = {
         trust_domain_id: domain,
         committed_transaction_count: countFiles(layout.txnsCommittedDir, '.finalized.json'),
@@ -1028,6 +1046,7 @@ export class ThreadPassService {
         transcript_locators: transcriptLocators,
         transcript_index_path: layout.transcriptIndexJsonPath,
         offline_sync: offlineSync,
+        disaster_recovery: disasterRecovery,
       };
     } finally {
       store.close();
@@ -3614,7 +3633,6 @@ export class ThreadPassService {
     permissionBoundary?: string[];
     expectedArtifacts?: string[];
     requireDisasterRedundant?: boolean;
-    disasterVerified?: boolean;
     actAsMain?: boolean;
     hostSessionId?: string;
     budget?: HostBudgetSpec;
@@ -3626,7 +3644,7 @@ export class ThreadPassService {
     worker_anchor_id: string;
     txn_id: string;
     trust_tier: TrustTier;
-    durability_state: 'local_committed' | 'disaster_redundant';
+    durability_state: DisasterRecoveryState;
     release_gated: boolean;
     worker_prompt?: string;
     worker_prompt_parts?: PackedEnvelopeResult['parts'];
@@ -3883,6 +3901,13 @@ export class ThreadPassService {
       requirePlaceholderIfEmpty: false,
     });
 
+    // Release Gate is evidence-derived before this fork creates any new transaction;
+    // the gate has no caller self-certification path.
+    const disasterStatus = this.getDisasterStatus(params.projectId, params.threadId);
+    const durabilityState = disasterStatus.state;
+    const releaseGated =
+      Boolean(params.requireDisasterRedundant) && durabilityState !== 'disaster_redundant';
+
     const res = this.engine.executeTransaction(params.projectId, {
       space_id: params.threadId,
       expected_journal_head: threadRow.journal_head_id,
@@ -3905,11 +3930,6 @@ export class ThreadPassService {
         ...transcriptArtifacts.blobs,
       },
     });
-
-    const durabilityState: 'local_committed' | 'disaster_redundant' =
-      params.disasterVerified ? 'disaster_redundant' : 'local_committed';
-    const releaseGated =
-      Boolean(params.requireDisasterRedundant) && !params.disasterVerified;
 
     let workerPrompt: string | undefined;
     let workerPromptParts: PackedEnvelopeResult['parts'] | undefined;
@@ -4634,6 +4654,287 @@ export class ThreadPassService {
     assertSafeIdentifier('thread_id', threadId);
     if (!packageDir.trim() || hasUnsafeControlChars(packageDir)) throw new Error('sync import requires a safe package directory');
     return importSyncPackage(this.engine, projectId, threadId, packageDir, { trustedRootAuthorizationRefs });
+  }
+
+  private readCommittedDurabilityEvidence(projectId: string, threadId: string): DurabilityEvidence[] {
+    const store = this.engine.openExistingStore(projectId, threadId);
+    let lineageIds: string[];
+    try {
+      lineageIds = store.listLineages(threadId).map((row) => row.lineage_id);
+    } finally {
+      store.close();
+    }
+    const evidence: DurabilityEvidence[] = [];
+    for (const lineageId of lineageIds) {
+      for (const line of this.engine.readCommittedLineageLines(projectId, threadId, lineageId)) {
+        if (line.kind === 'control' && line.payload.type === 'core:durability_evidence') {
+          const candidate = (line.payload as Extract<CoreControlPayload, { type: 'core:durability_evidence' }>).evidence;
+          if (candidate.namespace_id === projectId && candidate.space_id === threadId) evidence.push(candidate);
+        }
+      }
+    }
+    return evidence;
+  }
+
+  private deriveDisasterStatusWithArtifactIntegrity(projectId: string, threadId: string, currentSourceClosureEntries: readonly TxnClosureEntry[]): {
+    state: DisasterRecoveryState;
+    evidence?: DurabilityEvidence;
+    invalid_reasons: string[];
+    gaps: string[];
+    evidence_count: number;
+  } {
+    const layout = this.engine.getLayout(projectId, threadId);
+    const verifiedEvidence = this.readCommittedDurabilityEvidence(projectId, threadId);
+    const rawScan = scanDurabilityEvidenceArtifacts(layout.rootDir);
+    const verifiedCounts = new Map<string, number>();
+    for (const evidence of verifiedEvidence) {
+      const key = canonicalJson(evidence);
+      verifiedCounts.set(key, (verifiedCounts.get(key) ?? 0) + 1);
+    }
+    const unverifiedArtifacts: string[] = [];
+    for (const evidence of rawScan.evidence.filter((candidate) => candidate.namespace_id === projectId && candidate.space_id === threadId)) {
+      const key = canonicalJson(evidence);
+      const count = verifiedCounts.get(key) ?? 0;
+      if (count > 0) verifiedCounts.set(key, count - 1);
+      else unverifiedArtifacts.push(evidence.evidence_id ?? '(malformed evidence id)');
+    }
+    if (rawScan.malformed_artifacts.length > 0 || unverifiedArtifacts.length > 0) {
+      return {
+        state: 'evidence_invalid',
+        invalid_reasons: [
+          ...rawScan.malformed_artifacts.map((artifact) => `malformed durability evidence artifact: ${artifact}`),
+          ...unverifiedArtifacts.map((id) => `durability evidence artifact failed committed closure verification: ${id}`),
+        ],
+        gaps: [],
+        evidence_count: rawScan.evidence.filter((candidate) => candidate.namespace_id === projectId && candidate.space_id === threadId).length,
+      };
+    }
+    const derived = deriveDisasterRecoveryState({
+      evidenceRecords: verifiedEvidence,
+      currentSourceClosureEntries,
+      evidenceCarrierTxnIds: rawScan.carrier_txn_ids,
+      homeDir: this.engine.homeDir,
+    });
+    return { ...derived, evidence_count: verifiedEvidence.length };
+  }
+
+  /** Derives durability state solely from committed, internally verifiable evidence. */
+  getDisasterStatus(projectId: string, threadId: string): {
+    state: DisasterRecoveryState;
+    evidence_id?: string;
+    invalid_reasons: string[];
+    gaps: string[];
+    evidence_count: number;
+    source_txn_closure_digest: string;
+  } {
+    assertSafeIdentifier('project_id', projectId);
+    assertSafeIdentifier('thread_id', threadId);
+    const layout = this.engine.getLayout(projectId, threadId);
+    const source = computeLocalTxnClosureDigest(path.dirname(layout.txnsCommittedDir));
+    const derived = this.deriveDisasterStatusWithArtifactIntegrity(projectId, threadId, source.entries);
+    return {
+      state: derived.state,
+      ...(derived.evidence ? { evidence_id: derived.evidence.evidence_id } : {}),
+      invalid_reasons: derived.invalid_reasons,
+      gaps: derived.gaps,
+      evidence_count: derived.evidence_count,
+      source_txn_closure_digest: source.digest,
+    };
+  }
+
+  /**
+   * Runs a recovery drill in a clean THREADPASS_HOME. Only already operator-pinned public trust
+   * metadata is copied into the drill; state.sqlite, private keys, and nonce DBs are never copied.
+   * The resulting signed evidence is committed as a control record unless commitEvidence is false.
+   */
+  verifyDisasterReplica(params: {
+    projectId: string;
+    threadId: string;
+    packageDir: string;
+    replicaIdentity: string;
+    replicaChannel: string;
+    commitEvidence?: boolean;
+  }): {
+    evidence: DurabilityEvidence;
+    evidence_id: string;
+    state: DisasterRecoveryState;
+    gaps: string[];
+    fsck_ok: boolean;
+    txn_id?: string;
+  } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    if (!params.packageDir.trim() || hasUnsafeControlChars(params.packageDir)) throw new Error('disaster verify requires a safe replica package directory');
+    if (!params.replicaIdentity.trim() || hasUnsafeControlChars(params.replicaIdentity)) throw new Error('replica identity must be non-empty and contain no control characters');
+    if (!params.replicaChannel.trim() || hasUnsafeControlChars(params.replicaChannel)) throw new Error('replica channel must be non-empty and contain no control characters');
+    if ([this.engine.machine.machine_fingerprint, this.engine.machine.hostname].includes(params.replicaIdentity)) throw new Error('replica identity must be an independent fault domain, not this machine');
+
+    let verificationPackageDir = params.packageDir;
+    let generatedPackageRoot: string | undefined;
+    if (!fs.existsSync(path.join(params.packageDir, 'sync-package.manifest.json'))) {
+      generatedPackageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'threadpass-replica-dir-'));
+      verificationPackageDir = path.join(generatedPackageRoot, 'package');
+      materializeReplicaDirectoryPackage({
+        sourceDir: params.packageDir,
+        outDir: verificationPackageDir,
+        namespaceId: params.projectId,
+        spaceId: params.threadId,
+        createdByDeviceId: this.engine.identity.device_id,
+        createdAt: this.engine.clock.wallIso(),
+        formatFingerprint: this.engine.getFormatFingerprint(),
+      });
+    }
+    const packageClosure = readPackageClosure(verificationPackageDir);
+    const drillHome = fs.mkdtempSync(path.join(os.tmpdir(), 'threadpass-disaster-drill-'));
+    let importReport: ReturnType<typeof importSyncPackage>;
+    let drillFsck: FsckReport;
+    try {
+      const sourceTrustedKeys = loadTrustedDeviceKeys(this.engine.homeDir);
+      const drillTrustedKeys = {
+        ...sourceTrustedKeys,
+        keys: sourceTrustedKeys.keys.filter((key) =>
+          key.namespace_id === params.projectId && (!key.space_id || key.space_id === params.threadId)
+        ),
+      };
+      fs.writeFileSync(path.join(drillHome, 'trusted-device-keys.json'), JSON.stringify(drillTrustedKeys, null, 2), { mode: 0o600 });
+      const drillTrustDomain = trustDomainId(params.projectId, params.threadId);
+      const sourceAdminRoots = loadTrustedAdminRoots(this.engine.homeDir);
+      const drillAdminRoots = {
+        ...sourceAdminRoots,
+        roots: sourceAdminRoots.roots.filter((root) => root.trust_domain_id === drillTrustDomain),
+      };
+      fs.writeFileSync(path.join(drillHome, 'trusted-device-admin-roots.json'), JSON.stringify(drillAdminRoots, null, 2), { mode: 0o600 });
+      const drillEngine = new LocalOfflineEngine({
+        homeDir: drillHome,
+        registry: this.engine.registry,
+      });
+      importReport = importSyncPackage(drillEngine, params.projectId, params.threadId, verificationPackageDir);
+      if (importReport.status === 'import_invalid' || importReport.status === 'package_partial') {
+        throw new Error(`disaster replica is not a complete valid package: ${importReport.status}; ${importReport.errors.join('; ')}`);
+      }
+      drillFsck = drillEngine.runFsck(params.projectId, params.threadId, { rebuildSqlite: true });
+
+      const gaps: string[] = [];
+      gaps.push(...importReport.missing_pieces.map((piece) => `missing package piece: ${piece}`));
+      gaps.push(...importReport.unexpected_pieces.map((piece) => `unexpected package piece: ${piece}`));
+      gaps.push(...importReport.corrupt_pieces.map((piece) => `corrupt package piece: ${piece}`));
+      gaps.push(...importReport.errors.map((error) => `import error: ${error}`));
+      gaps.push(...importReport.trust_evidence.filter((entry) => entry.status === 'quarantined').map((entry) => `quarantined trust evidence: ${entry.ref}${entry.reason ? ` (${entry.reason})` : ''}`));
+      for (const txn of drillFsck.txn_reports) {
+        if (txn.status !== 'verified') gaps.push(`replica transaction ${txn.txn_id} is ${txn.status}${txn.reason ? `: ${txn.reason}` : ''}`);
+        gaps.push(...txn.missing_local_only_blobs.map((ref) => `local-only blob unavailable in replica: ${ref}`));
+      }
+      const uniqueGaps = [...new Set(gaps)].sort();
+      const fsckOk = drillFsck.ok && importReport.fsck_ok && uniqueGaps.length === 0;
+      const verifiedAtIso = this.engine.clock.wallIso();
+      const nowMs = Date.parse(verifiedAtIso);
+      const unsigned = {
+        evidence_id: newId('durev', 8),
+        evidence_version: DISASTER_EVIDENCE_VERSION,
+        namespace_id: params.projectId,
+        space_id: params.threadId,
+        source_txn_closure_digest: packageClosure.digest,
+        replica_identity: params.replicaIdentity,
+        replica_channel: params.replicaChannel,
+        copied_object_manifest_sha256: packageClosure.copiedManifestSha256,
+        receiver_fsck_report_sha256: canonicalSha256(drillFsck),
+        verified_by_device_id: this.engine.identity.device_id,
+        verified_at: verifiedAtIso,
+        valid_until: new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        gaps: uniqueGaps,
+        profile_evidence: {
+          artifact_entries: packageClosure.artifactEntries,
+          source_txns: packageClosure.entries,
+          fsck_report: drillFsck,
+          fsck_ok: fsckOk,
+          import_report: importReport,
+          verifier_machine_fingerprint: this.engine.machine.machine_fingerprint,
+          drill_boundary: 'clean THREADPASS_HOME; no state.sqlite, private keys, or nonce DB copied; operator-pinned public trust metadata copied explicitly',
+        },
+      };
+      const evidence = signCanonicalObject(this.engine.identity, unsigned) as unknown as DurabilityEvidence;
+      const commitEvidence = params.commitEvidence !== false;
+      let txnId: string | undefined;
+      if (commitEvidence) {
+        txnId = this.commitDurabilityEvidence(params.projectId, params.threadId, evidence);
+      }
+      return {
+        evidence,
+        evidence_id: evidence.evidence_id,
+        state: fsckOk ? 'disaster_redundant' : 'replica_copied_unverified',
+        gaps: uniqueGaps,
+        fsck_ok: fsckOk,
+        ...(txnId ? { txn_id: txnId } : {}),
+      };
+    } finally {
+      fs.rmSync(drillHome, { recursive: true, force: true });
+      if (generatedPackageRoot) fs.rmSync(generatedPackageRoot, { recursive: true, force: true });
+    }
+  }
+
+  drillDisasterReplica(params: {
+    projectId: string;
+    threadId: string;
+    packageDir: string;
+    replicaIdentity: string;
+    replicaChannel: string;
+  }) {
+    return this.verifyDisasterReplica({ ...params, commitEvidence: false });
+  }
+
+  private commitDurabilityEvidence(projectId: string, threadId: string, evidence: DurabilityEvidence): string {
+    const store = this.engine.openExistingStore(projectId, threadId);
+    let streamRow: NonNullable<ReturnType<typeof store.getLineage>>;
+    let parentAnchor: LineageAnchor;
+    try {
+      const thread = store.getSpace(threadId);
+      if (!thread) throw new Error(`Thread ${threadId} not found in project ${projectId}`);
+      const row = store.getLineage(thread.coordinator_lineage_id);
+      if (!row || row.space_id !== threadId || !row.head_anchor_id) {
+        throw new Error(`Main stream for thread ${threadId} not found`);
+      }
+      streamRow = row;
+      const anchor = store.getAnchor(row.head_anchor_id);
+      if (!anchor) throw new Error(`Head anchor ${row.head_anchor_id} is missing`);
+      parentAnchor = anchor;
+    } finally {
+      store.close();
+    }
+    const nowIso = this.engine.clock.wallIso();
+    const anchorId = newId('anc', 8);
+    const anchor: LineageAnchor = {
+      anchor_id: anchorId,
+      space_id: threadId,
+      lineage_id: streamRow.lineage_id,
+      parents: [parentAnchor.anchor_id],
+      workspace_manifest: parentAnchor.workspace_manifest,
+      summary: parentAnchor.summary,
+      head_event_ids: [],
+      control_only_kind: 'core:durability_evidence',
+      created_at: nowIso,
+    };
+    const control: ThreadPassControlRecord = {
+      schema_version: SCHEMA_VERSION,
+      kind: 'control',
+      control_id: newId('ctrl', 8),
+      lineage_id: streamRow.lineage_id,
+      commit_txn_id: 'pending',
+      created_at: nowIso,
+      payload: { type: 'core:durability_evidence', evidence },
+    };
+    const res = this.engine.executeTransaction(projectId, {
+      space_id: threadId,
+      affected_lineages: [
+        {
+          lineage_id: streamRow.lineage_id,
+          expected_parent_head: streamRow.head_anchor_id,
+          anchor,
+          events: [],
+          controls: [control],
+        },
+      ],
+    });
+    return res.txn_id;
   }
 
   runFsck(
