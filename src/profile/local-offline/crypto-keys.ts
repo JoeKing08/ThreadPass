@@ -10,7 +10,7 @@ import {
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { canonicalJson, newId } from '../../core/canonical.js';
+import { canonicalJson, canonicalSha256, newId } from '../../core/canonical.js';
 import type { CommitIntentProof, DeviceKeyStatus, TrustedDeviceKey } from '../../core/types.js';
 import { ensureExclusiveAcl } from './acl-and-fs.js';
 
@@ -153,6 +153,51 @@ export function loadOrCreateDeviceIdentity(
   fs.writeFileSync(idFile, JSON.stringify(identity, null, 2), 'utf8');
   ensureExclusiveAcl(idFile, 'file');
   return identity;
+}
+
+
+export function canonicalObjectWithoutSignature<T extends { signature_b64?: string }>(obj: T): Omit<T, 'signature_b64'> {
+  const { signature_b64: _signature_b64, ...unsigned } = obj;
+  return unsigned as Omit<T, 'signature_b64'>;
+}
+
+export function canonicalObjectHash<T extends { signature_b64?: string }>(obj: T): string {
+  return canonicalSha256(canonicalObjectWithoutSignature(obj));
+}
+
+export function signCanonicalObject<T extends Record<string, unknown>>(
+  identity: LocalDeviceIdentity,
+  unsigned: T,
+): T & { signature_b64: string } {
+  const privKey = createPrivateKey({
+    key: Buffer.from(identity.private_key_pkcs8_b64, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const sig = cryptoSign(null, Buffer.from(canonicalJson(unsigned), 'utf8'), privKey);
+  return { ...unsigned, signature_b64: sig.toString('base64') };
+}
+
+export function verifyCanonicalObjectSignature<T extends { signature_b64?: string }>(
+  obj: T,
+  publicKeySpkiB64: string,
+): boolean {
+  if (!obj.signature_b64) return false;
+  try {
+    const pubKey = createPublicKey({
+      key: Buffer.from(publicKeySpkiB64, 'base64'),
+      format: 'der',
+      type: 'spki',
+    });
+    return cryptoVerify(
+      null,
+      Buffer.from(canonicalJson(canonicalObjectWithoutSignature(obj)), 'utf8'),
+      pubKey,
+      Buffer.from(obj.signature_b64, 'base64'),
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function commitIntentSigningPayload(

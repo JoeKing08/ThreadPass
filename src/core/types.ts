@@ -507,6 +507,7 @@ export interface TrustedDeviceKey {
   status: DeviceKeyStatus;
   pinned_at: string;
   pinned_txn_ids: string[];
+  trust_epoch?: number;
   note?: string;
 }
 

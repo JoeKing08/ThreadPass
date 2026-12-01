@@ -3,6 +3,7 @@ import path from 'node:path';
 import { canonicalJson, canonicalSha256, newId, sha256Hex } from '../../core/canonical.js';
 import { publishImmutable } from './acl-and-fs.js';
 import type { LocalOfflineEngine } from './txn-engine.js';
+import { admitTrustEvidence, trustDomainId, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from './trust-evidence.js';
 
 export interface SyncPackageManifest {
   schema_version: 'threadpass.syncpkg.1';
@@ -153,13 +154,15 @@ export function exportSyncPackage(
     const trustRoot = path.join(engine.homeDir, 'trust-evidence');
     const trustRefs: string[] = [];
     if (fs.existsSync(trustRoot)) {
+      const expectedDomain = trustDomainId(namespaceId, spaceId);
       for (const rel of listFiles(trustRoot).map((r) => path.posix.join('trust-evidence', r))) {
         if (!safeRelPath(rel)) continue;
         const src = path.join(engine.homeDir, ...rel.split('/'));
+        const obj = readJsonFile<{ transition_id?: string; authorization_id?: string; trust_domain_id?: string }>(src);
+        if (obj?.trust_domain_id !== expectedDomain) continue;
         const bytes = fs.readFileSync(src);
         copyFileAtomicBytes(src, path.join(stagingDir, ...rel.split('/')));
         entries.push({ path: rel, sha256: sha256Hex(bytes), byte_length: bytes.length, kind: 'trust_evidence' });
-        const obj = readJsonFile<{ transition_id?: string; authorization_id?: string }>(src);
         const ref = obj?.transition_id ?? obj?.authorization_id;
         if (ref) trustRefs.push(ref);
       }
@@ -295,12 +298,28 @@ export function importSyncPackage(
     return { ...baseReport, package_id: manifest.package_id, status: 'import_invalid' };
   }
 
-  // Trust evidence is preserved in the home-level evidence area only after schema/signature-independent structural screening.
+  // Admit trust evidence before preserving it locally; invalid evidence remains only in the package/quarantine report.
+  const evidenceObjects: Array<DeviceTrustTransition | DeviceTrustAdminAuthorization> = [];
   for (const entry of manifest.artifact_entries.filter((e) => e.kind === 'trust_evidence')) {
-    const obj = readJsonFile<{ transition_id?: string; authorization_id?: string; trust_domain_id?: string }>(path.join(packageDir, ...entry.path.split('/')));
-    const ref = obj?.transition_id ?? obj?.authorization_id;
-    if (!obj || !ref || !obj.trust_domain_id || !manifest.trust_evidence_refs.includes(ref)) {
+    const obj = readJsonFile<DeviceTrustTransition | DeviceTrustAdminAuthorization>(path.join(packageDir, ...entry.path.split('/')));
+    const ref = (obj as DeviceTrustTransition | undefined)?.transition_id ?? (obj as DeviceTrustAdminAuthorization | undefined)?.authorization_id;
+    if (!obj || !ref || !manifest.trust_evidence_refs.includes(ref)) {
       trustReport.push({ ref: entry.path, status: 'quarantined', reason: 'malformed or unreferenced trust evidence' });
+    } else {
+      evidenceObjects.push(obj);
+    }
+  }
+  const existingTxnIds = fs.existsSync(layout.txnsCommittedDir)
+    ? fs.readdirSync(layout.txnsCommittedDir).filter((f) => f.endsWith('.finalized.json')).map((f) => f.slice(0, -'.finalized.json'.length))
+    : [];
+  const admission = admitTrustEvidence(engine.homeDir, namespaceId, spaceId, evidenceObjects, [...new Set([...existingTxnIds, ...manifest.included_txn_ids])]);
+  const quarantineByRef = new Map(admission.quarantined.map((q) => [q.ref, q.reason]));
+  for (const entry of manifest.artifact_entries.filter((e) => e.kind === 'trust_evidence')) {
+    const obj = readJsonFile<DeviceTrustTransition | DeviceTrustAdminAuthorization>(path.join(packageDir, ...entry.path.split('/')));
+    const ref = (obj as DeviceTrustTransition | undefined)?.transition_id ?? (obj as DeviceTrustAdminAuthorization | undefined)?.authorization_id;
+    if (!obj || !ref) continue;
+    if (!admission.accepted.includes(ref)) {
+      if (!trustReport.some((r) => r.ref === entry.path)) trustReport.push({ ref, status: 'quarantined', reason: quarantineByRef.get(ref) ?? 'trust evidence not admitted' });
       continue;
     }
     const target = path.join(engine.homeDir, ...entry.path.split('/'));

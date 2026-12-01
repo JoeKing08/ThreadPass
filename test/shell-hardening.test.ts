@@ -760,3 +760,77 @@ test('offline sync export/import round-trips canonical closure and detects packa
     fs.rmSync(outParent, { recursive: true, force: true });
   }
 });
+
+test('offline sync propagates signed device trust evidence and pinned revoked history across devices', () => {
+  const homeA = makeTempHome('sync-trust-a');
+  const homeB = makeTempHome('sync-trust-b');
+  const homeC = makeTempHome('sync-trust-c');
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-sync-trust-out-'));
+  try {
+    const svcA = new ThreadPassService({ homeDir: homeA });
+    const init = svcA.initThread({ projectId: 'proj_trust', threadId: 'thr_trust', mainStreamId: 'strm_main' });
+    const svcB = new ThreadPassService({ homeDir: homeB });
+
+    // A operator-pins B inside the exact space trust domain; this emits signed trust-admin + transition evidence.
+    const pinDesc = svcA.describeDevicePinOperation({
+      projectId: 'proj_trust', deviceId: svcB.engine.identity.device_id, publicKeySpkiB64: svcB.engine.identity.public_key_spki_b64, threadId: 'thr_trust',
+    });
+    svcA.pinDeviceKey(
+      'proj_trust', svcB.engine.identity.device_id, svcB.engine.identity.public_key_spki_b64, 'thr_trust',
+      svcA.issueConfirmationProofForTrustedChannel(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+    );
+    const firstPackage = svcA.exportSyncPackage('proj_trust', 'thr_trust', path.join(transfer, 'a-to-b'));
+    assert.ok(firstPackage.trust_evidence_count >= 2);
+
+    // B receives A's package after an operator out-of-band pin of A, then writes a new artifact signed by B.
+    pinTrustedDeviceKey(homeB, {
+      device_id: svcA.engine.identity.device_id,
+      namespace_id: 'proj_trust',
+      space_id: 'thr_trust',
+      public_key_spki_b64: svcA.engine.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    const importB = svcB.importSyncPackage('proj_trust', 'thr_trust', firstPackage.package_dir);
+    assert.equal(importB.status, 'imported_verified');
+    assert.ok(importB.trust_evidence.some((e) => e.status === 'accepted'));
+    const bObservation = svcB.observeLifecycle({ projectId: 'proj_trust', threadId: 'thr_trust', streamId: init.main_stream_id, state: 'active', source: 'device-b' });
+    const secondPackage = svcB.exportSyncPackage('proj_trust', 'thr_trust', path.join(transfer, 'b-to-a'));
+
+    // A receives B's artifact, pins that exact historical txn, and revokes B with signed evidence.
+    const importBackA = svcA.importSyncPackage('proj_trust', 'thr_trust', secondPackage.package_dir);
+    assert.equal(importBackA.status, 'imported_verified');
+    const revokeDesc = svcA.describeDeviceRevokeOperation({
+      projectId: 'proj_trust', deviceId: svcB.engine.identity.device_id, status: 'revoked', pinnedTxnIds: [bObservation.txn_id],
+    });
+    svcA.revokeOrRetireDeviceKey(
+      'proj_trust', svcB.engine.identity.device_id, 'revoked', [bObservation.txn_id],
+      svcA.issueConfirmationProofForTrustedChannel(revokeDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+    );
+    const finalPackage = svcA.exportSyncPackage('proj_trust', 'thr_trust', path.join(transfer, 'a-to-c'));
+
+    // C only pins A out-of-band. B must become trusted solely through the signed, authorized evidence chain.
+    const svcC = new ThreadPassService({ homeDir: homeC });
+    pinTrustedDeviceKey(homeC, {
+      device_id: svcA.engine.identity.device_id,
+      namespace_id: 'proj_trust',
+      space_id: 'thr_trust',
+      public_key_spki_b64: svcA.engine.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    const importC = svcC.importSyncPackage('proj_trust', 'thr_trust', finalPackage.package_dir);
+    assert.equal(importC.status, 'imported_verified');
+    const trustedC = JSON.parse(fs.readFileSync(path.join(homeC, 'trusted-device-keys.json'), 'utf8')) as {
+      keys: Array<{ device_id: string; status: string; pinned_txn_ids: string[]; trust_epoch?: number }>;
+    };
+    const keyB = trustedC.keys.find((k) => k.device_id === svcB.engine.identity.device_id);
+    assert.equal(keyB?.status, 'revoked');
+    assert.ok(keyB?.pinned_txn_ids.includes(bObservation.txn_id));
+    assert.ok((keyB?.trust_epoch ?? 0) >= 2);
+    assert.ok(importC.trust_evidence.some((e) => e.status === 'accepted'));
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(homeC, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
+  }
+});

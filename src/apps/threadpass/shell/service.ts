@@ -54,6 +54,7 @@ import {
   type StagedBlobInput,
 } from '../../../profile/local-offline/txn-engine.js';
 import { exportSyncPackage, importSyncPackage } from '../../../profile/local-offline/sync-package.js';
+import { issueTrustTransition } from '../../../profile/local-offline/trust-evidence.js';
 import {
   DEFAULT_HOST_BUDGET,
   splitMarkdownIntoEnvelopeParts,
@@ -4667,6 +4668,18 @@ export class ThreadPassService {
       public_key_spki_b64: publicKeySpkiB64,
       status: 'active',
     });
+    if (threadId) {
+      issueTrustTransition({
+        homeDir: this.engine.homeDir,
+        identity: this.engine.identity,
+        namespaceId: projectId,
+        spaceId: threadId,
+        subjectDeviceId: deviceId,
+        subjectPublicKeySpkiB64: publicKeySpkiB64,
+        transition: 'pin',
+        toStatus: 'active',
+      });
+    }
     this.appendDeviceKeyAuditEvent(
       'device_pin',
       { namespace_id: projectId, space_id: threadId ?? null, device_id: deviceId, public_key_spki_b64: publicKeySpkiB64 },
@@ -4686,6 +4699,7 @@ export class ThreadPassService {
     const desc = this.describeDeviceRevokeOperation({ projectId, deviceId, status, pinnedTxnIds });
     const proof = this.requireOperationProof(undefined, projectId, '', operationProof, desc.authorization_text, 'device_revoke_or_retire');
     this.consumeStandaloneOperationProof(projectId, '', proof, 'device_revoke_or_retire');
+    const previous = loadTrustedDeviceKeys(this.engine.homeDir).keys.find((k) => k.device_id === deviceId && k.namespace_id === projectId);
     const out = updateTrustedDeviceKeyStatus(
       this.engine.homeDir,
       deviceId,
@@ -4693,6 +4707,20 @@ export class ThreadPassService {
       status,
       pinnedTxnIds,
     );
+    if (out.space_id) {
+      issueTrustTransition({
+        homeDir: this.engine.homeDir,
+        identity: this.engine.identity,
+        namespaceId: projectId,
+        spaceId: out.space_id,
+        subjectDeviceId: deviceId,
+        subjectPublicKeySpkiB64: out.public_key_spki_b64,
+        transition: status === 'retired' ? 'retire' : 'revoke',
+        fromStatus: previous?.status,
+        toStatus: status,
+        pinnedTxnIds: [...pinnedTxnIds],
+      });
+    }
     this.appendDeviceKeyAuditEvent(
       'device_revoke_or_retire',
       { namespace_id: projectId, device_id: deviceId, status, pinned_txn_ids: [...pinnedTxnIds].sort() },
