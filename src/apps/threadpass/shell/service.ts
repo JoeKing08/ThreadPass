@@ -32,6 +32,7 @@ import {
   type NotifyReceiptRecord,
   type ProvenanceChain,
   type ReconciliationRecord,
+  type RecoveryRecord,
   type LifecycleObservation,
   type LifecycleObservationValue,
   type LineageShardLine,
@@ -1130,6 +1131,167 @@ export class ThreadPassService {
 
   getAdoptExtractPrompt(sourceLabel?: string): string {
     return renderAdoptExtractPrompt(sourceLabel);
+  }
+
+  /**
+   * Creates a new recovery lineage for a stream that is suspected unavailable. The original
+   * lineage is never mutated or deleted: recovery is strictly additive, and if the original
+   * branch resurfaces both lineages coexist until an explicit reconcile.
+   */
+  recoverStream(params: {
+    projectId: string;
+    threadId: string;
+    streamId: string;
+    recoveryStreamId?: string;
+    sourceAnchorId?: string;
+    reason?: string;
+  }): {
+    recovery_id: string;
+    recovery_stream_id: string;
+    recovery_anchor_id: string;
+    source_anchor_id: string;
+    txn_id: string;
+    resurrection_notice: string;
+  } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    assertSafeIdentifier('stream_id', params.streamId);
+    const recoveryStreamId = assertSafeIdentifier(
+      'recovery_stream_id',
+      params.recoveryStreamId ?? newId('rec', 6),
+    );
+    if (recoveryStreamId === params.streamId) {
+      throw new Error('Recovery stream must be a new lineage, not the original stream');
+    }
+    if (params.reason !== undefined && hasUnsafeControlChars(params.reason)) {
+      throw new Error('Recovery reason must not contain control characters');
+    }
+
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    let threadRow: NonNullable<ReturnType<typeof store.getSpace>>;
+    let sourceAnchor: LineageAnchor;
+    let gaps: string[];
+    try {
+      const row = store.getSpace(params.threadId);
+      if (!row) throw new Error(`Thread ${params.threadId} not found`);
+      threadRow = row;
+      const streamRow = store.getLineage(params.streamId);
+      if (!streamRow) {
+        throw new Error(`Stream ${params.streamId} not found in thread ${params.threadId}`);
+      }
+      if (streamRow.health === 'quarantined' || streamRow.health === 'divergent_heads') {
+        throw new Error(
+          `Stream ${params.streamId} has health=${streamRow.health}; resolve conflicts before recovering`,
+        );
+      }
+      if (store.getLineage(recoveryStreamId)) {
+        throw new Error(`Recovery stream ${recoveryStreamId} already exists in thread ${params.threadId}`);
+      }
+      const resolvedAnchorId = params.sourceAnchorId ?? streamRow.head_anchor_id;
+      if (!resolvedAnchorId) {
+        throw new Error(`Stream ${params.streamId} has no published anchor to recover from`);
+      }
+      const anchor = store.getAnchor(resolvedAnchorId);
+      if (!anchor) throw new Error(`Source anchor ${resolvedAnchorId} not found`);
+      if (anchor.lineage_id !== params.streamId) {
+        throw new Error(
+          `Source anchor ${resolvedAnchorId} belongs to stream ${anchor.lineage_id}, not ${params.streamId}`,
+        );
+      }
+      sourceAnchor = anchor;
+
+      gaps = [];
+      if (streamRow.health && streamRow.health !== 'complete') {
+        gaps.push(`source_stream_health=${streamRow.health}`);
+      }
+      const observations = store
+        .projections(params.threadId)
+        .list<LifecycleObservation>(CORE_LIFECYCLE_OBSERVATIONS_PROJECTION)
+        .map((entry) => entry.value)
+        .filter((obs) => obs.target_lineage_id === params.streamId);
+      if (observations.length === 0) {
+        gaps.push('no_lifecycle_observations: recovering without any recorded unavailability evidence');
+      }
+    } finally {
+      store.close();
+    }
+
+    const nowIso = this.engine.clock.wallIso();
+    const recoveryId = newId('rcv', 8);
+    const recoveryAnchorId = newId('anc', 8);
+    const anchor: LineageAnchor = {
+      anchor_id: recoveryAnchorId,
+      space_id: params.threadId,
+      lineage_id: recoveryStreamId,
+      parents: [sourceAnchor.anchor_id],
+      workspace_manifest: sourceAnchor.workspace_manifest,
+      summary: `Recovery of ${params.streamId} @ ${sourceAnchor.anchor_id}${params.reason ? `: ${params.reason}` : ''}`,
+      head_event_ids: [],
+      control_only_kind: 'core:recovery_record',
+      created_at: nowIso,
+    };
+    const record: RecoveryRecord = {
+      recovery_id: recoveryId,
+      recovery_of_lineage_id: params.streamId,
+      recovery_of_anchor_id: sourceAnchor.anchor_id,
+      new_lineage_id: recoveryStreamId,
+      source_anchors: [sourceAnchor.anchor_id],
+      gaps,
+      created_at: nowIso,
+    };
+    const control: ThreadPassControlRecord = {
+      schema_version: SCHEMA_VERSION,
+      kind: 'control',
+      control_id: newId('ctrl', 8),
+      lineage_id: recoveryStreamId,
+      commit_txn_id: 'pending',
+      created_at: nowIso,
+      payload: { type: 'core:recovery_record', record },
+    };
+    const journalEv: JournalEventRecord = {
+      schema_version: SCHEMA_VERSION,
+      journal_event_id: newId('je', 8),
+      space_id: params.threadId,
+      coordinator_lineage_id: threadRow.coordinator_lineage_id,
+      event_type: 'core:recovery_recorded',
+      actor_lineage_id: threadRow.coordinator_lineage_id,
+      causal_predecessors: threadRow.journal_head_id ? [threadRow.journal_head_id] : [],
+      commit_txn_id: 'pending',
+      coordinator_epoch: threadRow.coordinator_epoch + 1,
+      created_at: nowIso,
+      data: {
+        recovery_id: recoveryId,
+        recovery_of_lineage_id: params.streamId,
+        recovery_of_anchor_id: sourceAnchor.anchor_id,
+        new_lineage_id: recoveryStreamId,
+        gaps,
+      },
+    };
+
+    const res = this.engine.executeTransaction(params.projectId, {
+      space_id: params.threadId,
+      expected_journal_head: threadRow.journal_head_id,
+      affected_lineages: [
+        {
+          lineage_id: recoveryStreamId,
+          expected_parent_head: null,
+          anchor,
+          events: [],
+          controls: [control],
+        },
+      ],
+      journal_events: [journalEv],
+    });
+
+    return {
+      recovery_id: recoveryId,
+      recovery_stream_id: recoveryStreamId,
+      recovery_anchor_id: recoveryAnchorId,
+      source_anchor_id: sourceAnchor.anchor_id,
+      txn_id: res.txn_id,
+      resurrection_notice:
+        'If the original branch resurfaces it is NOT overwritten; both lineages coexist and merging requires an explicit reconcile.',
+    };
   }
 
   getCheckpointPrompt(

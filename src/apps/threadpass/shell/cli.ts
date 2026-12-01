@@ -108,6 +108,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   'mailbox send': ['project', 'thread', 'from', 'to', 'authorize', ...INPUT_FLAGS],
   'lifecycle observe': ['project', 'thread', 'stream', 'state', 'source', 'evidence-json'],
   'lifecycle status': ['project', 'thread', 'stream'],
+  recover: ['project', 'thread', 'stream', 'recovery-stream', 'source-anchor', 'reason'],
   peek: ['project', 'thread', 'stream'],
   locate: ['project', 'thread', 'stream', 'roots', 'dry-run'],
   fsck: ['project', 'thread', 'rebuild'],
@@ -310,6 +311,7 @@ Usage:
   thp mailbox send --project <id> --thread <id> --from <stream> --to <stream> (--text <msg> | --file <path> | stdin) [--authorize]
   thp lifecycle observe --project <id> --thread <id> --stream <id> --state <active|suspected_unavailable|unavailable|recovered> [--source <source>] [--evidence-json <json>]
   thp lifecycle status --project <id> --thread <id> --stream <id>
+  thp recover --project <id> --thread <id> --stream <id> [--recovery-stream <id>] [--source-anchor <anchor_id>] [--reason <text>]
   thp peek --project <id> --thread <id> --stream <id>
   thp locate --project <id> --thread <id> [--stream <id>] [--roots <dir1>${path.delimiter}<dir2>...] [--dry-run]
   thp fsck --project <id> --thread <id> [--rebuild]
@@ -664,6 +666,19 @@ async function main(): Promise<void> {
       reqFlag(flags, 'thread'),
       reqFlag(flags, 'stream'),
     );
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'recover') {
+    const out = svc.recoverStream({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      streamId: reqFlag(flags, 'stream'),
+      recoveryStreamId: strFlag(flags, 'recovery-stream'),
+      sourceAnchorId: strFlag(flags, 'source-anchor'),
+      reason: strFlag(flags, 'reason'),
+    });
     console.log(JSON.stringify(out, null, 2));
     return;
   }

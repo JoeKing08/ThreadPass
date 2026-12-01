@@ -289,6 +289,82 @@ test('lifecycle observations are causal, queryable through CLI, and survive fsck
   }
 });
 
+test('recoverStream creates additive recovery lineage without mutating the original branch', () => {
+  const home = makeTempHome('recover-stream');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_rcv', threadId: 'thr_rcv', mainStreamId: 'strm_main' });
+
+    assert.throws(
+      () => svc.recoverStream({ projectId: 'proj_rcv', threadId: 'thr_rcv', streamId: 'strm_missing' }),
+      /not found/,
+    );
+
+    const recovered = svc.recoverStream({
+      projectId: 'proj_rcv',
+      threadId: 'thr_rcv',
+      streamId: init.main_stream_id,
+      recoveryStreamId: 'strm_rec',
+      reason: 'host lost',
+    });
+    assert.equal(recovered.recovery_stream_id, 'strm_rec');
+    assert.match(recovered.resurrection_notice, /explicit reconcile/);
+
+    const store = svc.engine.openExistingStore('proj_rcv', 'thr_rcv');
+    try {
+      const original = store.getLineage(init.main_stream_id);
+      assert.equal(original?.head_anchor_id, init.anchor_id, 'original head must not move');
+      const recLineage = store.getLineage('strm_rec');
+      assert.ok(recLineage?.head_anchor_id);
+      const anchor = store.getAnchor(recLineage!.head_anchor_id!);
+      assert.equal(anchor?.lineage_id, 'strm_rec');
+      assert.deepEqual(anchor?.parents, [init.anchor_id]);
+      assert.equal(anchor?.control_only_kind, 'core:recovery_record');
+      const lines = svc.engine.readCommittedLineageLines('proj_rcv', 'thr_rcv', 'strm_rec');
+      const record = lines.find((line) => {
+        if (line.kind !== 'control') return false;
+        return (line.payload as { type: string }).type === 'core:recovery_record';
+      });
+      assert.ok(record, 'recovery_record control must be committed');
+      const payload = (record as { payload: unknown }).payload as { type: 'core:recovery_record'; record: { recovery_of_lineage_id: string; recovery_of_anchor_id?: string; gaps: string[] } };
+      assert.equal(payload.record.recovery_of_lineage_id, init.main_stream_id);
+      assert.equal(payload.record.recovery_of_anchor_id, init.anchor_id);
+      assert.ok(payload.record.gaps.some((gap) => gap.startsWith('no_lifecycle_observations')));
+    } finally {
+      store.close();
+    }
+
+    assert.throws(
+      () => svc.recoverStream({ projectId: 'proj_rcv', threadId: 'thr_rcv', streamId: init.main_stream_id, recoveryStreamId: 'strm_rec' }),
+      /already exists/,
+    );
+
+    const layout = svc.engine.getLayout('proj_rcv', 'thr_rcv');
+    for (const suffix of ['', '-wal', '-shm']) {
+      const file = `${layout.dbPath}${suffix}`;
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    }
+    const fsck = svc.runFsck('proj_rcv', 'thr_rcv', { rebuildSqlite: true });
+    assert.equal(fsck.ok, true);
+    const rebuilt = svc.engine.openExistingStore('proj_rcv', 'thr_rcv');
+    try {
+      assert.ok(rebuilt.getLineage('strm_rec')?.head_anchor_id, 'recovery lineage must survive fsck rebuild');
+    } finally {
+      rebuilt.close();
+    }
+
+    const cliRecover = runCli(home, [
+      'recover', '--project', 'proj_rcv', '--thread', 'thr_rcv', '--stream', init.main_stream_id,
+      '--recovery-stream', 'strm_rec2', '--reason', 'second loss',
+    ]);
+    assert.equal(cliRecover.status, 0, cliRecover.stderr);
+    const cliOut = JSON.parse(cliRecover.stdout) as { recovery_stream_id: string; resurrection_notice: string };
+    assert.equal(cliOut.recovery_stream_id, 'strm_rec2');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('fixed InvocationRecord contract validates causal input refs and redacts invocation metadata', () => {
   const home = makeTempHome('invocation-contract');
   try {
