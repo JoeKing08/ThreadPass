@@ -256,7 +256,7 @@ export interface RecordTypeDefinition<P = any> {
 - 注册类型可通过 `requiredBlobRefs` 声明完整恢复所需 Blob；Profile/fsck 必须对 Event、Control 与 Journal 三个 domain 统一消费该钩子，只依赖注册钩子，不得硬编码应用载荷形状。
 - event 与 control 的 `project` 钩子都必须由事务引擎统一执行；应用不得要求 Profile 特判其记录形状。
 - 当 `policy.requires_certificate` 为真时，类型定义必须提供 `verifyCertificate` 并在提交锁内校验对应 `EpochClaim` 与 `ArbitrationCertificate`；证书至少绑定 `resource_id`、`epoch`、`outcome`、目标事实集合与确认凭证 nonce/content hash。
-- 来自远端设备的未知类型以 `control.payload.type = 'core:unknown'` 保真归档，永不投影、永不授信。
+- 外来已提交 artifact 中的未知 Event/Control/Journal 类型必须按原 domain、原 wire type 与原 payload 保真留存，永不投影、永不授信；不得自动改写为 `core:unknown` 而丢失原始 domain。`core:unknown` 仅是本地应用/适配器导入未知块时的显式包装类型，不是对远端已提交记录的自动类型擦除。本地新写入未注册类型仍必须在提交前拒绝，二者边界由 `docs/specs/offline-sync-and-trust-propagation.md` 第 8 章细化。
 
 ### 6.1.1 Journal 类型开放性
 
@@ -312,7 +312,52 @@ export interface CertifiedProjectionWrite {
 
 `ProjectionStore` 的实现可以继续提供通用 `put/delete` 给纯 `monotonic` 类型使用，但认证型写入必须通过能携带 epoch/certificate 元数据的受约束 API 或事务上下文完成；Profile 不得依赖应用自觉遵守注释。
 
-## 7. 抽象端口与三层验证要求
+## 7. 证明摊销与热路径检查点通用契约
+
+对微秒至毫秒级热路径，Profile 可以摊销逐条签名/持久化成本，但不得因此产生第二套语义。热路径、批量证明与跨信任域释放必须满足以下契约。
+
+### 7.1 术语与分层
+
+- **hot path**：单一信任域内的快速中间态执行路径；它可以低延迟推进，但状态尚未被持久化证书覆盖。
+- **checkpoint**：按 tick、epoch、batch 或资源边界产生的确定性切割点。
+- **batch proof artifact**：覆盖一个 checkpoint 区间内全部中间态的不可变证明对象，至少包含状态根哈希、区间边界、生产者身份、签名/证书与输入依赖闭包。
+- **covered state**：已被有效 batch proof artifact 覆盖并通过发布闭包验证的状态。
+- **uncovered intermediate state**：hot path 中尚未被 checkpoint 证明覆盖的中间态。
+
+### 7.2 批量证明 artifact 最低内容
+
+```ts
+export interface BatchProofArtifact {
+  schema_version: string;
+  proof_id: string;
+  namespace_id: string;
+  space_id: string;
+  resource_scope: string;
+  epoch: number;
+  range_start: string;
+  range_end: string;
+  state_root_sha256: string;
+  input_dependency_refs: string[];
+  producer_device_id: string;
+  certificate_ref?: string;
+  proof_blob_refs: string[];
+  created_at: string;
+}
+```
+
+- `state_root_sha256` 必须由规范化、可重放的区间状态计算；实现可使用 Merkle root、rolling hash 或其他确定性结构，但契约版本必须明确算法。
+- `proof_blob_refs` 覆盖恢复该区间所需的 proof blob/witness/snapshot；这些 blob 必须纳入 `requiredBlobRefs` 与 fsck 依赖闭包。
+- batch proof 的签名或仲裁证书必须绑定 `resource_scope`、`epoch`、`range_start/range_end` 与 `state_root_sha256`，不能只签一个无范围摘要。
+
+### 7.3 诚实可见性与释放栅栏
+
+1. uncovered intermediate state 只能在同一信任域内作为非终结热状态使用；跨进程、跨设备、跨信任域、持久化恢复或触发外部副作用前，必须被有效 checkpoint proof 覆盖。
+2. `Release Gate` 只放行 covered state；任何 “hot path 已看到” 不得冒充 committed/certified/provisional 持久事实。
+3. checkpoint proof 缺失、hash 不匹配、证书无效或 witness blob 缺失时，对应区间标为 `uncovered_unverified` 或 `broken_proof_closure`，不得激活。
+4. hot path 崩溃后只允许从最后一个 verified checkpoint 恢复；不得从易失中间态反向伪造已提交历史。
+5. 证明摊销只减少证明粒度，不降低因果、信任、脱敏、blob closure 或 projection conflict 要求。
+
+## 8. 抽象端口与三层验证要求
 
 Profile 实现 `src/core/ports.ts` 中的四个端口：
 
@@ -321,7 +366,9 @@ Profile 实现 `src/core/ports.ts` 中的四个端口：
 - `CoordinationPort`：提供 `listJournalEvents`。
 - `SyncTransportPort`：提供 `collectSyncableWhitelist`。
 
-### 7.1 Core DST
+`collectSyncableWhitelist` 只负责给出可导出的 canonical artifact 闭包；完整导出包 manifest、原子传输、接收端导入、trust evidence 准入与 unknown remote type 保真由 `docs/specs/offline-sync-and-trust-propagation.md` 定义。Core 不把传输过程本身当成信任升级机制。
+
+### 8.1 Core DST
 
 Core DST 使用可重放随机种子对事件进行乱序、重复、因果置换与丢失重放，最低 oracle：
 
@@ -332,7 +379,7 @@ Core DST 使用可重放随机种子对事件进行乱序、重复、因果置�
 5. 未知类型永不投影、永不授信；
 6. 重放不得依赖进程内插入顺序或文件系统枚举顺序。
 
-### 7.2 Profile Conformance
+### 8.2 Profile Conformance
 
 每个 Profile 必须通过同一套端口 conformance，最低覆盖：
 
@@ -341,9 +388,9 @@ Core DST 使用可重放随机种子对事件进行乱序、重复、因果置�
 3. Lease：时钟域/boot epoch 改变或连续性不确定时降级为 `unknown`；
 4. 格式指纹：布局、契约版本或存储指纹不匹配时拒绝静默打开；
 5. 证书复验：提交锁内重验资源 epoch、证书绑定与一次性证据；
-6. 同步白名单：只导出结构验证、因果闭包与 blob 闭包通过的 artifact。
+6. 同步白名单与导入：只导出结构验证、因果闭包与 blob 闭包通过的 artifact；接收端对缺片、异 hash、未知信任证据和未知远端类型 fail-closed/诚实降级，绝不自动授信。
 
-### 7.3 Fault Integration
+### 8.3 Fault Integration
 
 故障集成测试在真实进程与文件系统/对象介质上注入中断，最低覆盖：
 

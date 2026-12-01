@@ -58,6 +58,8 @@
 ## 5. 介质无关离线同步白名单
 
 `SyncTransportPort.collectSyncableWhitelist(spaceId)` 输出可安全跨设备复制（Git、网盘、移动硬盘、共享目录）的对象集合 `SyncPackageDescriptor`：
-- **允许同步（白名单）**：`txns/committed/*.manifest.json`、`txns/committed/*.finalized.json`、`history/committed/**`、`coordination/journal/committed/**`，以及 `blobs/objects/**` 中 `sync_policy === 'approved'` 的对象。
+- **允许同步（白名单）**：`transactions/committed/*.manifest.json`、`transactions/committed/*.finalized.json`、`history/committed/**`、`coordination/journal/committed/**`，以及 `blobs/objects/**` 中 `sync_policy === 'approved'` 的对象。
 - **禁止同步（排除）**：`state.sqlite`（含 `-wal`/`-shm`）、`staging/**`、`device-identity/**`、`confirmation-nonces.sqlite` 及所有 `sync_policy !== 'approved'` 的 Blob。
 - 对端拉取不可变分片后，必须执行 `fsck --rebuild` 独立校验签名、清单与依赖闭包并重建本地 `state.sqlite`。
+
+端到端 `SyncPackageManifest`、原子导出/导入、partial transfer、设备信任传播、pinned txn 证据与未知远端类型保真规则见 `docs/specs/offline-sync-and-trust-propagation.md`；本节只定义对象级白名单边界。

@@ -1,21 +1,111 @@
 # 宿主描述符、转录定位与适配器规范
 
 归属层级：`ThreadPass Application Shell`（`src/apps/threadpass/shell/locate.ts`、`src/apps/threadpass/shell/prompts.ts`、`src/apps/threadpass/projections.ts`、`src/apps/threadpass/shell/service.ts`）。
-适用范围：定义五维结构化宿主描述符与能力路由、四档会话转录定位符来源分级、`thp locate` 会话身份与位置分离协议、网页账号导出切片以及可选原生外挂的准入门禁。
+适用范围：定义版本化五维宿主描述符、能力路由与安全降级、四档会话转录定位符来源分级、`thp locate` 会话身份与位置分离协议、网页账号导出切片以及可选原生外挂的准入门禁。
 
 ## 1. 五维结构化宿主描述符与能力路由
 
-ThreadPass 以**通用粘贴 Prompt 往返路径**作为所有异构宿主（本地 CLI、桌面 IDE、云端沙盒、网页聊天）的一等默认基线，不把任何单一宿主私有协议当作核心前提。接入特定宿主增强能力时，适配器须显式暴露五维 `Host Descriptor`：
+ThreadPass 以**通用粘贴 Prompt 往返路径**作为所有异构宿主（本地 CLI、桌面 IDE、云端沙盒、网页聊天）的一等默认基线，不把任何单一宿主私有协议当作核心前提。接入特定宿主增强能力时，适配器须显式暴露版本化 `HostDescriptor`：
+
+```ts
+export interface HostDescriptor {
+  descriptor_version: 'threadpass.hostdesc.1';
+  descriptor_id: string;
+  identity: {
+    host_kind: 'cli' | 'desktop_ide' | 'web_chat' | 'cloud_sandbox' | 'other';
+    product: string;
+    product_version?: string;
+    version_fingerprint_sha256?: string;
+    runtime?: string;
+  };
+  source_capabilities: Array<{
+    kind: 'manual_paste' | 'transcript_file_scan' | 'account_export_slice' | 'passive_harvest';
+    confidence: 'exact' | 'estimated' | 'unverified';
+    constraints?: Record<string, string | number | boolean>;
+  }>;
+  target_capabilities: {
+    manual_prompt_paste: boolean;
+    attachment_upload: boolean;
+    max_chars_per_turn?: number;
+    max_attachment_bytes?: number;
+    native_write?: {
+      supported: boolean;
+      requires_host_version_fingerprint: boolean;
+      requires_lock_probe: boolean;
+      adapter_contract_version?: string;
+    };
+  };
+  budget_profile: {
+    effective_context_budget: number;
+    per_turn_input_limit: number;
+    budget_confidence: 'exact' | 'estimated' | 'heuristic';
+  };
+  isolation_lock_profile: {
+    machine_scope: 'local' | 'remote' | 'cloud' | 'unknown';
+    host_lock_kind: 'none' | 'file_lock' | 'sqlite_writer' | 'process_exclusive' | 'unknown';
+    safe_while_host_running: boolean;
+    filesystem_visibility: 'local' | 'shared_mount' | 'none' | 'unknown';
+  };
+  metadata: {
+    source: 'bundled_adapter' | 'operator_config' | 'host_self_report' | 'model_report';
+    observed_at: string;
+    adapter_version: string;
+    probe_max_age_ms?: number;
+  };
+}
+```
+
+### 1.1 五维语义
 
 | 维度 | 声明内容 |
 | --- | --- |
-| **`Identity`** | 宿主类别（CLI / 桌面端 / 网页端 / 云端沙盒）、产品标识与探测到的客户端版本 |
-| **`Source Capabilities`** | 支持的读取方式（通用粘贴、本地只读文件扫描、账号导出文件切片、只读旁路采集） |
-| **`Target Capabilities`** | 单次粘贴上限、附件上传能力与体积上限、是否通过原生写回（`native_write`）与运行态锁冲突检测门禁 |
+| **`Identity`** | 宿主类别、产品标识、版本与版本指纹 |
+| **`Source Capabilities`** | 支持的读取方式、可信度与约束 |
+| **`Target Capabilities`** | 粘贴/附件上限、是否声明 native write 及必要门禁 |
 | **`Budget Profile`** | `effective_context_budget`、`per_turn_input_limit` 与 `budget_confidence` |
-| **`Isolation & Lock Profile`** | 宿主是否持有本地文件/数据库排他锁、所在机器/云端隔离边界及本机文件系统可见性 |
+| **`Isolation & Lock Profile`** | 锁类型、运行态安全性、机器/云隔离边界与文件系统可见性 |
 
 当目标宿主不支持原生写回、客户端版本未通过门禁或检测到宿主进程正在持锁运行时，路由层自动安全回退至通用 Prompt 粘贴/附件路径。
+
+### 1.2 Descriptor 是声明，不是安全证明
+
+`HostDescriptor` 只是适配器或配置对能力的**声明**，永不单独构成安全授权。每次执行增强路径前必须动态复核：
+
+1. 当前宿主版本与 `version_fingerprint_sha256` 是否仍匹配；
+2. 宿主进程/数据库/文件锁状态是否仍满足 `isolation_lock_profile`；
+3. 路径、账号导出文件和 attachment 限制是否仍可安全访问；
+4. 最近一次探测是否过期；过期或无法判断一律按 `unknown`；
+5. 对 `native_write`，还必须执行 `host-extensions-and-native-resume.md` 的写前备份、锁冲突、版本门禁与事务验证。
+
+`metadata.source` 决定最高可用信任上限：
+
+| 来源 | 路由处理 |
+| --- | --- |
+| `bundled_adapter` | 可参与自动路由，但仍需动态探测 |
+| `operator_config` | 可参与自动路由；必须显示为操作者配置 |
+| `host_self_report` | 仅作提示，不得自动开启 native write 或锁外读取 |
+| `model_report` | 只作线索；必须降级为 unverified，不得自动打开路径或提升能力 |
+
+### 1.3 Schema 校验与 fail-closed 规则
+
+描述符解析与路由输入必须满足：
+
+- `descriptor_version` 精确匹配受支持版本；未知版本不得静默按旧版解释；
+- 字符串字段不得包含 NUL、其他 C0/C1 控制字符、Unicode 方向控制符或零宽注入字符；
+- 路径不得含 `..` 逃逸、绝对路径混淆、UNC/驱动器前缀混用或 symlink 逃逸；任何路径解析必须在允许根目录内做 realpath containment check；
+- capability 数组重复、未知枚举、负上限、NaN/Infinity、缺失必填字段、非正 `probe_max_age_ms`、超大或嵌套不可控的 `constraints`、或自矛盾声明（如 `native_write.supported=true` 但无版本/锁门禁）都视为 invalid；
+- invalid descriptor 不报错崩溃主流程，而是降级为 `manual_paste` 唯一可用能力并记录原因；
+- 宿主或模型伪造“我支持写回/我无锁/我已验证”不生效；只有本机适配器动态探测和操作者授权能提升路由级别。
+
+### 1.4 能力路由决策
+
+路由结果必须是显式结构：`manual_prompt`、`manual_attachment`、`passive_harvest`、`account_export_slice` 或 `native_write_candidate`。决策优先级：
+
+1. 安全门禁失败 → `manual_prompt`；
+2. 预算/附件能力不满足当前 envelope → 分片或降级到 manual attachment/prompt；
+3. 只读采集可用但写回不可用 → 可 `passive_harvest` 入、manual prompt 出；
+4. `native_write_candidate` 只有在 descriptor valid、版本指纹匹配、锁未占用、备份可写、回滚可用且操作者授权时才允许进入写回事务；
+5. 任一判断未知都按不可用处理，不得“乐观试用”。
 
 ## 2. 宿主会话转录定位符与四档来源分级
 

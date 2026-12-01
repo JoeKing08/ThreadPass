@@ -36,8 +36,8 @@
     ├── blobs/
     │   ├── staging/<txn_id>/                # 事务暂存 Blob
     │   └── objects/<aa>/<sha256>            # 内容寻址不可变 Blob
-    └── txns/
-        ├── staging/<txn_id>/                # 暂存 Manifest
+    └── transactions/
+        ├── staging/<txn_id>/                # 暂存 Manifest、Intent 与临时证书
         └── committed/
             ├── <txn_id>.manifest.json       # 不可变事务清单
             └── <txn_id>.finalized.json      # 不可变事务终结证书（提交点）
@@ -64,8 +64,8 @@
 1. **Step 1 — Reserve（预约租约与代次）**：在 `BEGIN IMMEDIATE` 内校验目标谱系无活跃冲突租约（对已死亡 `pid` 或过期 `preparing` 租约自动回收；对 `unknown` 租约且进程仍存活者拒抢），递增 `global_fencing_epoch`，登记 `txn_log(state='preparing')` 与 `lineage_leases`。
 2. **Step 2 — Prepare（脱敏、落盘暂存与清单计算）**：执行所有记录脱敏与 Blob 落盘至 `staging/<txn_id>/`，刷盘（`fsync`）后计算全部对象 SHA-256，生成 `TransactionManifest`（含 `manifest_hash`）。
 3. **Step 3 — Commit Intent（提交意图落账）**：在 `BEGIN IMMEDIATE` 内复验 `owner_token`、`fencing_epoch`、各谱系 `expected_parent_head` CAS、`expected_journal_head` CAS 及 `resource_epoch_claims` CAS；原子占位本机与设备级 `GlobalConfirmationNonceStore` 一次性确认凭证；签发 Ed25519 `CommitIntentProof`，将 `txn_log` 推进至 `committed_pending_publish`。此时活跃头指针仍未推进。
-4. **Step 4 — Publish（不可变发布与终结证书）**：以 `PublishImmutable`（同盘临时文件 + `fsync` + `no-replace` 硬链接 `fs.linkSync`）发布全部 Blob、历史分片、Journal 分片与 `<txn_id>.manifest.json`；计算 `PublicationClosureProof`，最后发布 `<txn_id>.finalized.json`。**`<txn_id>.finalized.json` 落盘即为事务的不可逆提交点。**
-5. **Step 5 — Finalize（投影激活与清理）**：在 `BEGIN IMMEDIATE` 内复验 `fencing_epoch`（防止休眠后苏醒的旧进程越权写入），更新 `spaces`、`lineages`、`anchors`、`journal_events_proj`、`mailbox_proj`、`resource_epochs`、`projections` 及 `txn_log(state='published')`，导出 `lineage.json` 与应用注册的派生索引，清理 `staging/<txn_id>/`。
+4. **Step 4 — Publish（不可变对象发布，但尚非最终提交）**：以 `PublishImmutable`（同盘临时文件 + `fsync` + `no-replace` 硬链接 `fs.linkSync`）发布全部 Blob、历史分片、Journal 分片与 `<txn_id>.manifest.json`。Step 4 只发布数据对象与清单，**不得发布 `<txn_id>.finalized.json`**；此时事务仍不是跨设备最终提交事实。
+5. **Step 5 — Finalize（证书即提交、投影激活与清理）**：先在 SQLite 写锁外核验全部已发布对象与 `.manifest.json` 的 SHA-256 闭包，计算 `PublicationClosureProof`，在 `transactions/staging/` 写入并 `fsync` 临时证书 `.<txn_id>.finalized.tmp`。随后进入 `BEGIN IMMEDIATE` 排他写锁，复验 `txn_log.state='committed_pending_publish'`、`owner_token`、`fencing_epoch` 与资源 epoch CAS；在锁内以 `PublishImmutable`/`fs.linkSync` 将临时证书发布为 `transactions/committed/<txn_id>.finalized.json`。**该链接持久化完成的一刻才是事务不可逆提交点**；在发布完成前，锁外临时证书不具备最终提交语义。随后在同一 SQLite 事务中原子更新 `spaces`、`lineages`、`anchors`、`journal_events_proj`、`mailbox_proj`、`resource_epochs`、`projections` 与 `txn_log(state='published')` 并 `COMMIT`；锁外再导出 `lineage.json` 与应用派生索引、清理 `staging/<txn_id>/`。
 
 ## 4. 崩溃前滚与 4 步 `fsck` 校验重建
 
@@ -78,7 +78,7 @@
 
 ### 4.2 4 步 `fsck`（`runFsck`）
 
-`runFsck(namespaceId, spaceId, { rebuildSqlite, requireTrustedSignature })` 按四步顺序独立验证 `txns/committed/` 中全部事务：
+`runFsck(namespaceId, spaceId, { rebuildSqlite, requireTrustedSignature })` 按四步顺序独立验证 `transactions/committed/` 中全部事务：
 
 1. **签名信任校验**：验证 `.finalized.json` 中的 `commit_intent_proof` 属于 `trusted-device-keys.json` 有效集合（`active`，或 `retired`/`revoked` 且该 `txn_id` 在 `pinned_txn_ids` 白名单内）；不通过标记为 `untrusted_unverified_txn`。
 2. **清单哈希绑定校验**：验证 `.finalized.json` 绑定的 `manifest_hash` 与 `.manifest.json` 内容规范哈希一致；不通过标记为 `incomplete_unverified_txn`。

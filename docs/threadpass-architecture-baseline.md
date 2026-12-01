@@ -22,6 +22,7 @@ ThreadPass 架构宪章分为三个规范性设计层级：
 - `docs/specs/redaction-acl-and-blob-store.md`
 - `docs/specs/session-lifecycle-and-disaster-recovery.md`
 - `docs/specs/reconciliation-scenario-matrix.md`（多源重协调场景、冲突与人工裁决边界）
+- `docs/specs/offline-sync-and-trust-propagation.md`（离线同步包、接收端验证与设备信任传播）
 - `docs/specs/alternative-profile-contracts.md`（可选 Shared-Log/Cloud-Object、Online-Consensus、Low-Latency Directory Profile）
 
 **ThreadPass 应用薄壳规范（AI 跨宿主协同参考应用）：**
@@ -85,7 +86,7 @@ ThreadPass 架构宪章分为三个规范性设计层级：
 **无偏向核心与有偏向配置档的显式边界（Profile Spectrum）：** 任何落地运行时都会基于物理约束做出取舍；默认离线优先实现不影响内核端口向其他部署形态演进。本架构严格区分**“同构事件型可插拔 Profile”**与**“跨领域方法论同源方向”**：
 
 - **同构事件型可插拔物理配置档（共享 `Pure Core` 的 `StoragePort`、`Sync/TransportPort`、`Coordination/ConsensusPort` 代码级端口）：**
-  - **`Local-Offline Profile`（当前默认首个落地配置档）：** 本地事务库 + 不可变事务分片 + 独立 `Transaction Manifest` / `Finalization Certificate` + 内容寻址 Blob + 介质无关离线同步 + `thp fsck` 多头对账（显式偏向零守护进程、极简运维与断网可用）。
+  - **`Local-Offline Profile`（当前默认首个落地配置档）：** 本地事务库 + 不可变事务分片 + 独立 `Transaction Manifest` / `Finalization Certificate` + 内容寻址 Blob + 介质无关离线同步 + `thp fsck` 多头对账（显式偏向零守护进程、极简运维与断网可用）。端到端同步包、接收端验证与设备信任传播见 `docs/specs/offline-sync-and-trust-propagation.md`。
   - **`Shared-Log / Cloud-Object Profile`（可选演进方向）：** 无状态计算 + 共享分布式日志或云端对象存储条件写（CAS）作为主持久化与定序后端，适合弹性云原生协同与跨端实时同步。
   - **`Online-Consensus Profile`（可选演进方向）：** 常驻多节点控制面 + 共识组 + 活跃租约自动选主，面向在线低延迟强定序与自动容错切换服务。
 - **低延迟紧耦合 Profile（共享同一 `Pure Core` 语义与记录格式，热路径证明摊销）：**

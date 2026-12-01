@@ -21,6 +21,7 @@
 | 第三层（子系统规范） | `docs/specs/heterogeneous-application-targets.md` | WaveVM / PASM 异构应用靶标、通用性验收矩阵与 Core 泄漏禁令 |
 | 第三层（子系统规范） | `docs/specs/reconciliation-scenario-matrix.md` | 多源重协调输入固定、采纳级别、冲突分类、人工门禁与标准场景矩阵 |
 | 第三层（子系统规范） | `docs/specs/host-extensions-and-native-resume.md` | 只读旁路采集、增量游标、空洞检测、Native Resume 写回门禁与回滚协议 |
+| 第三层（子系统规范） | `docs/specs/offline-sync-and-trust-propagation.md` | 端到端离线同步包、原子导出/导入、接收端 fsck、缺片状态与设备信任传播证据链 |
 | 第三层（子系统规范） | `docs/specs/alternative-profile-contracts.md` | Shared-Log/Cloud-Object、Online-Consensus 与 Low-Latency Directory Profile 的部署前提、事务映射、故障边界与迁移验收 |
 
 ## 2. 分阶段实施顺序与当前状态
@@ -55,12 +56,12 @@
   2. **第二与第三异构应用靶标实现验证**：按靶标规范在 `Pure Core` 零改动前提下实现 WaveVM 页/vCPU 所有权与故障切换模型及 PASM Authority Cell 与持久化模型，三应用通过同一套 Core DST 与 `Profile Conformance` 测试；现有 `test/heterogeneous-conformance.test.ts` 只是最小 fixture 契约，不等于靶标验收完成。
   3. **多源重协调模型实证**：把场景矩阵落成可执行的端到端/fixture 测试，覆盖普通分叉、部分采纳、部分共享祖先、野生收编、含语义冲突的多路归并。
   4. **生命周期/灾备产品化闭环**：`docs/specs/session-lifecycle-and-disaster-recovery.md` 第 7–9 节已固化观测、恢复、复活对账、`disaster_redundant` 证据模型与恢复演练契约；当前实现仍只有较粗的 `local_committed` / `disaster_redundant` 标位，尚需实现显式 lifecycle/recover 命令、独立副本证据对象与恢复演练验证。
-  5. **离线同步工作流闭环**：内核已有结构验证后的同步白名单，但仍缺用户可用的 export/import/接收端 fsck/缺片报告一站式 CLI 工作流与跨设备信任传播证据链；待离线同步规范合入后按该规范实现。
+  5. **离线同步工作流闭环**：`docs/specs/offline-sync-and-trust-propagation.md` 已固化端到端同步包、设备信任证据链、离线 revoke/use 因果判定、未知远端类型保真与接收端 fsck 契约；当前实现仍只有对象级白名单和粗粒度 trust store，尚需实现 `sync export/import`、partial transfer 报告、`trust_transition` 证据对象与 `observed_trust_epoch` 链接。
 
 ### 阶段 5：可选演进 Profile 与宿主外挂（规划中）
 
 - **演进 Profile**：`docs/specs/alternative-profile-contracts.md` 已固化 `Shared-Log / Cloud-Object Profile`（云端条件写共享日志）、`Online-Consensus Profile`（在线多节点强定序）、`Low-Latency Directory Profile`（热路径证明摊销）的通用契约、故障边界、迁移与三层验收要求；实现时必须保持这些物理偏向不回流污染 `Pure Core`。
-- **可选宿主外挂**：`docs/specs/host-extensions-and-native-resume.md` 已固化只读旁路采集外挂与 `Native Resume` 原生写回的版本/锁/预算/授权/备份/回滚门禁；实现时必须保持通用粘贴路径为一等默认路径，任何不确定状态 fail-closed 回退。
+- **可选宿主外挂**：`docs/specs/host-descriptors-and-adapters.md` 已固化版本化 `HostDescriptor`、声明非证明、动态探测与恶意描述符 fail-closed 路由；`docs/specs/host-extensions-and-native-resume.md` 已固化只读旁路采集外挂与 `Native Resume` 原生写回的版本/锁/预算/授权/备份/回滚门禁。实现时必须保持通用粘贴路径为一等默认路径，任何不确定状态 fail-closed 回退；描述符注册/探测路由器与外挂实现均待做。
 
 ## 3. 持续验证门禁（CI 与本地）
 
