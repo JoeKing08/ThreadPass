@@ -142,7 +142,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 #### 0.1.2.5 `Pure Core` 业务无关化要求与通用性验收标准
 
 - `Pure Core` 的类型与状态机不包含具体应用概念；各应用通过 0.1.3 的应用注册契约挂载命名空间化记录类型，Profile 中不保留按应用类型分支的逻辑。
-- **通用性验收标准：** 在 `Pure Core` 零改动的前提下，至少三种异构应用 / Profile 通过同一套 Core DST 与 `Profile Conformance` 测试（覆盖各一致性策略下的网络分区、仲裁者失联、旧 epoch 复活与重配置），即 ThreadPass（`Local-Offline` + `HumanArbiter`）、WaveVM 所有权与故障切换模型（`OwnerLease` / `Quorum` + 证明摊销）、PASM Authority Cell 与持久化模型。
+- **通用性验收标准：** 在 `Pure Core` 零改动的前提下，至少三种异构应用 / Profile 通过同一套 Core DST 与 `Profile Conformance` 测试（覆盖各一致性策略下的网络分区、仲裁者失联、旧 epoch 复活与重配置），即 ThreadPass（`Local-Offline` + `HumanArbiter`）、WaveVM 所有权与故障切换模型（`OwnerLease` / `Quorum` + 证明摊销）、PASM Authority Cell 与持久化模型。三类应用的最小靶标资源、记录类型、仲裁/证明摊销映射、场景矩阵与证据等级见 `docs/specs/heterogeneous-application-targets.md`。
 
 ### 0.1.3 Core 通用词汇、应用注册契约与通用投影
 
@@ -161,7 +161,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 
 跨谱系信箱、`Capability + Escrow` 授权链、Coordinator Journal、事务清单与终结证书、一致性策略表与 `ArbiterPort` 属于通用原语，留在 `Pure Core`。
 
-**应用注册契约（Record Type Registration）：** 每个应用以命名空间化的类型名（如 `threadpass.user_turn`、`threadpass.transcript_locator`、`wavevm.page_ownership`、`pasm.cell_authority`）向 `Pure Core` 注册其全部记录类型。每个类型必须声明以下六项：
+**应用注册契约（Record Type Registration）：** 每个应用以命名空间化的全限定类型名（如 `threadpass:human_message`、`threadpass:transcript_locator`、`wavevm:page_owner_certified`、`pasm:cell_primary_certified`）向 `Pure Core` 注册其全部记录类型。每个类型必须声明以下六项：
 1. **结构校验：** 负载的确定性校验函数。
 2. **一致性策略：** 按 0.1.2.1 第 3 条声明的 `OperationPolicy`。
 3. **脱敏器：** 入库前对负载执行的脱敏或规范化。
@@ -404,7 +404,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 
 派发、授权、回执、采纳/拒绝、放弃、恢复、收编及归并裁决等协调事实必须以脱敏后的不可变事件写入 `coordination/journal/committed/`；相关会话流可保存指向 `journal_event_id` 的引用或面向模型的交接摘要，但不得成为协调事实的唯一留存位置。`state.sqlite` 中的协调账本表仅作为并发仲裁与可重建索引。胶囊所引用的版本化协调快照须以内容寻址对象存入 `blobs/objects/`（配套不可变 `blob_manifest`），避免多层嵌套派发重复内联膨胀；导出或离线同步独立子会话灾备包时须连同其引用的已获批快照 Blob 一并打包。
 
-**Coordinator Journal 的持久性与灾备：** Journal 事件须与触发它的控制状态变更处于同一逻辑事务，避免出现“派发已发布但没有派发日志”或“日志宣称已派发但子流初始锚点不存在”。Journal 必须采用事务级不可变分片（`<seq>_<txn_id>.jsonl`）并支持独立于 Main 会话流的导出、完整性校验和重建。独立副本须位于不同故障域，并携带事件清单、哈希校验和必要 Blob；未验证副本不能算灾备副本。若部署策略要求关键派发在独立副本确认后才能投喂，该检查属于本地事务 `Finalize` 之后的**外部投喂门禁（Release Gate）**，通过 `dispatch_record` / Journal 投影上的 `durability_state`（`local_committed` / `disaster_redundant`）独立追踪：未获独立副本确认前阻止释放正式派发 Prompt，但不得把外部副本 I/O 塞进本地 SQLite 写锁或长期阻塞本地流写入屏障；若采用本地提交优先策略，则须明确标记 `local_committed`，不得对外声称已具备独立灾备。
+**Coordinator Journal 的持久性与灾备：** Journal 事件须与触发它的控制状态变更处于同一逻辑事务，避免出现“派发已发布但没有派发日志”或“日志宣称已派发但子流初始锚点不存在”。Journal 必须采用事务级不可变分片（`<seq>_<txn_id>.jsonl`）并支持独立于 Main 会话流的导出、完整性校验和重建。独立副本须位于不同故障域，并携带事件清单、哈希校验和必要 Blob；未验证副本不能算灾备副本。`disaster_redundant` 必须由独立故障域证据、接收端清单哈希与干净恢复 `fsck` 报告共同推导，不能由调用方自填；完整证据字段、状态判定与恢复演练见 `docs/specs/session-lifecycle-and-disaster-recovery.md` 第 8–9 节。若部署策略要求关键派发在独立副本确认后才能投喂，该检查属于本地事务 `Finalize` 之后的**外部投喂门禁（Release Gate）**，通过 `dispatch_record` / Journal 投影上的 `durability_state`（`local_committed` / `disaster_redundant`）独立追踪：未获独立副本确认前阻止释放正式派发 Prompt，但不得把外部副本 I/O 塞进本地 SQLite 写锁或长期阻塞本地流写入屏障；若采用本地提交优先策略，则须明确标记 `local_committed`，不得对外声称已具备独立灾备。
 
 **离线备份、介质无关同步白名单与独立事务完整证明（证书即提交 / Certificate-as-Commit）：** 离线备份与跨机冷迁移契约**不绑定特定传输介质**——Git 仓库仅是推荐载体之一，任何对象存储、rsync、文件同步工具或自包含归档包均遵循同一显式白名单与 `thp fsck` 重建协议，且均不充当多机实时事务锁。由于 `state.sqlite` 不同步到远端设备，`commit_txn_id` 与单纯可重算哈希的 JSON 清单均不足以单独证明权威提交曾在源设备发生；系统正式采用**证书即提交**语义——在 SQLite 之外独立持久化不可变 **`Transaction Manifest`**（`transactions/committed/<txn_id>.manifest.json`，记录 `txn_id`、全部受影响流与预期父头、预期 Journal 头、各会话/Journal 分片清单、全部 Blob 路径与 SHA-256 哈希、输入/依赖关系及 `manifest_hash`）与 **`Transaction Finalization Certificate`**（`transactions/committed/<txn_id>.finalized.json`），并正式定义其三项核心规则：
 
@@ -415,7 +415,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 - **允许同步（已终结事务包门禁）：** **仅已生成经校验的 `transactions/committed/<txn_id>.finalized.json` 与对应 `<txn_id>.manifest.json` 的完全 Finalize 事务包**才允许进入跨设备同步白名单——包括 `transactions/committed/<txn_id>.manifest.json`、`<txn_id>.finalized.json`、其清单引用的 `history/committed/` 与 `coordination/journal/committed/` 不可变分片，以及通过脱敏复核并在不可变 `blob_manifest` 中明确标记为 `sync_policy = approved` 的引用 `blobs/objects/` 对象（含跨空间收编物化快照包）。禁止将缺少 `.finalized.json` 证书的半发布事务分片纳入主动同步包；未引用对象不得仅因存在于对象目录而自动外发。
 - **禁止同步：** `state.sqlite` 及其 `-wal` / `-shm` 文件、`transactions/staging/`、`coordination/journal/staging/`、`history/staging/`、`blobs/staging/`、临时文件、运行锁、本机私钥材料与缓存；`lineage.json` 和 `bundles/` 属于本机可重建派生物，默认排除。标记为 `unscannable_binary`、`local_only` 或未完成脱敏/授权复核的 Blob 一律禁止外发。
 - **机器本地信息：** `project.json` 仅保存可跨设备共享的规范项目身份与已脱敏远端标识；本机绝对路径、凭证及 workspace 路径映射保存在 `device-local.json` 或等价设备私有元数据中，并明确加入同步排除规则。
-- **恢复与冲突：** 跨设备拉取合并后，须运行 `thp fsck` 按四步顺序独立验证：① 校验 `.finalized.json` 内的 `commit_intent_proof` 签名属于 `trusted_device_keys` 有效授权集合（未登记、已撤销或签名无效隔离为 **`untrusted_unverified_txn`**）；② 校验 `.finalized.json` 绑定的 `manifest_hash` 与 `.manifest.json` 一致；③ 校验 Manifest 内全部会话分片、Journal 分片与必需 `sync_policy = approved` Blob 齐全且 SHA-256 匹配（缺失或残缺一律隔离为 **`incomplete_unverified_txn`**）；④ **跨事务历史依赖闭包校验**：检查活跃头可达的全部 `anchor.parents[]`（直至创世锚点或显式固定收编检查点）、Coordinator Journal 因果前驱、有效派发胶囊及跨空间收编物化快照包是否全部来自已验证通过的事务且无断链（断链或指向已隔离事务的头一律隔离为 **`broken_dependency_closure`**，严禁激活流头）；若缺失对象在 `blob_manifest` 中已显式标为 `local_only` 或 `unscannable_binary`，不破坏硬因果闭包，允许恢复文本与协调历史，但投影须诚实标注 **`partial_blobs_local_only`** 且对依赖原始字节的操作显式阻断提示。最后据已验证通过的会话分片、Coordinator Journal、目标流中的 `notify_receipt` 控制记录与 `Lifecycle Observations` 重建本地 `state.sqlite` 投影、索引及派生视图。Mailbox 与协调事实均须存在于不可变记录中，SQLite 仅保存可重建的队列/游标/账本投影。若多设备离线期间各自追加了同一协调日志或推进同一 `stream_id`，`fsck` 须保留全部原始不可变分片并识别并发头（Divergent Heads）：对于满足 7.5.8 节定义的纯单调 Journal 事实集合，可在派生投影层按确定性单调规则无冲突并合（不可变日志层仍保留真实双前驱，不伪造先后）；对于同一 `stream_id` 的历史分叉、`main_designated` 冲突或非单调互斥协调裁决，须阻断并要求显式对账，严禁按墙钟时间、文件名 `<seq>`、单纯 epoch 大小或合并顺序静默覆盖历史；对于 `Lifecycle Observations` 中的离线矛盾状态观测，须按因果偏序投影为 `concurrent` / `unknown` 而非按墙钟覆盖。
+- **恢复与冲突：** 跨设备拉取合并后，须运行 `thp fsck` 按四步顺序独立验证：① 校验 `.finalized.json` 内的 `commit_intent_proof` 签名属于 `trusted_device_keys` 有效授权集合（未登记、已撤销或签名无效隔离为 **`untrusted_unverified_txn`**）；② 校验 `.finalized.json` 绑定的 `manifest_hash` 与 `.manifest.json` 一致；③ 校验 Manifest 内全部会话分片、Journal 分片与必需 `sync_policy = approved` Blob 齐全且 SHA-256 匹配（缺失或残缺一律隔离为 **`incomplete_unverified_txn`**）；④ **跨事务历史依赖闭包校验**：检查活跃头可达的全部 `anchor.parents[]`（直至创世锚点或显式固定收编检查点）、Coordinator Journal 因果前驱、有效派发胶囊及跨空间收编物化快照包是否全部来自已验证通过的事务且无断链（断链或指向已隔离事务的头一律隔离为 **`broken_dependency_closure`**，严禁激活流头）；若缺失对象在 `blob_manifest` 中已显式标为 `local_only` 或 `unscannable_binary`，不破坏硬因果闭包，允许恢复文本与协调历史，但投影须诚实标注 **`partial_blobs_local_only`** 且对依赖原始字节的操作显式阻断提示。最后据已验证通过的会话分片、Coordinator Journal、目标流中的 `notify_receipt` 控制记录与 `Lifecycle Observations` 重建本地 `state.sqlite` 投影、索引及派生视图。Mailbox 与协调事实均须存在于不可变记录中，SQLite 仅保存可重建的队列/游标/账本投影。若多设备离线期间各自追加了同一协调日志或推进同一 `stream_id`，`fsck` 须保留全部原始不可变分片并识别并发头（Divergent Heads）：对于满足 7.5.8 节定义的纯单调 Journal 事实集合，可在派生投影层按确定性单调规则无冲突并合（不可变日志层仍保留真实双前驱，不伪造先后）；对于同一 `stream_id` 的历史分叉、`coordinator_designated` / ThreadPass `main_designated` 冲突或非单调互斥协调裁决，须阻断并要求显式对账，严禁按墙钟时间、文件名 `<seq>`、单纯 epoch 大小或合并顺序静默覆盖历史；对于 `Lifecycle Observations` 中的离线矛盾状态观测，须按因果偏序投影为 `concurrent` / `unknown` 而非按墙钟覆盖。
 - **可选单写者接力棒防呆与外部 CAS 增强：** 为在无守护进程前提下减少多设备人为误写分叉，可在同步元数据与 Journal 中记录可选的建议性活跃写者提示（`active_writer_hint` / `baton_handoff`）：非当前持笔设备默认进入只读提示状态，引导用户先同步接棒或显式声明离线分叉（该提示仅作防呆护栏，本身不构成分布式强锁）。若进一步外挂支持原子条件写的远端同步适配器（如对象存储 `If-Match` / `If-None-Match` 条件写或远端 Git 引用 CAS），可在联网时对头指针推进或接棒执行原子 CAS；远端不可达时须按配置策略显式闭环拦截或诚实降级为 `local_committed`，绝不以可选外部适配器取代底层离线多头对账安全网。
 
 ## 4. 核心组件
@@ -504,7 +504,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
   - **Reconcile Pack 快照绑定与 Checkpoint 基线守卫：** `reconcile pack` 必须生成并不可变发布 `ReconcilePackManifest`（锁定 `envelope_id`、`coordinator_base_anchor_id` 与每个来源的 `stream_id / anchor_id / anchor_sha256`），`reconcile commit` 强制核对清单哈希且来源与主线零漂移，任何漂移或缺失均抛出 `ReconcileDriftError` 拒绝提交；已有活跃锚点的流在接收结构化 JSON Checkpoint（`ingest`）时**强制要求**校验 `base_anchor_id`，若缺失或目标流在模型分析期间已推进则以 `StaleCheckpointBaselineError` 拒绝直接追加过期上下文。多源归并遇到同一来源流混合不同 `trust_tier` 时必须标为 `mixed_origin`，严禁以单条真人消息抬高整条流的整体来源可信度。
   - **模型输出分片归并协议（Multipart Output Assembly）：** 当单次收编（`adopt`）、检查点回存（`ingest`）或大合并裁决（`reconcile commit`）因信息量大而接近模型单轮输出上限时，允许模型按**对象级多片有效 RFC-8259 JSON** 分多次输出（严禁将单个 JSON 字符串拦腰截断）：每片须**逐片**携带非空 `part_group_id`、`part_index`（上限 `MAX_MULTIPART_PARTS = 64`）、可选 `total_parts` 与显式布尔 `is_final`（固定 `total_parts` 下终片必须明确 `is_final: true`）；多个不带分片字段的互异 JSON 对象直接拒绝，严禁静默丢弃前序对象。齐备后按 `part_index` 顺序确定性去重归并字段，最终仍通过**单次原子事务**发布锚点与历史，不留半写入孤片；入站投喂 `splitIntoFenceAwareChunks` 同样确保每片内的 `<archived_reference_...>` 标签成对闭合。
   - **中断/限流兜底路径（`evidence_based`）：** 源宿主因额度耗尽、限流锁死或崩溃无法再生成交接块时，允许用户直接粘贴原始对话导出/网页全文，或由可选本地源适配器执行 `thp harvest` 零模型读取宿主客观日志，确定性构建涵盖原始用户请求、已执行工具序列、末尾报错与工作区状态清单的现场恢复包，并强制标注 **`[UNSUMMARIZED_EVIDENCE_HANDOFF]`**，标定连续性等级为 `Evidence Recovery`；
-  - **可选只读旁路采集外挂（非核心前提）：** 若用户按需挂载框架生命周期 Hook（如回合结束回调）或浏览器只读网络流捕获插件以实现无感增量入库，该外挂必须严守三条原则：**① 只旁听不插嘴**（绝不向活跃对话注入探测 Prompt 占用上下文）；**② 只读不抢锁**（绝不抢占原厂数据库或活跃日志写入锁）；**③ 事件驱动低频增量同步**（仅在回合完成或文件静默落盘后增量同步，避免高频盲轮询带来冗余负载与限流）。
+  - **可选只读旁路采集外挂（非核心前提）：** 若用户按需挂载框架生命周期 Hook（如回合结束回调）或浏览器只读网络流捕获插件以实现无感增量入库，该外挂必须严守三条原则：**① 只旁听不插嘴**（绝不向活跃对话注入探测 Prompt 占用上下文）；**② 只读不抢锁**（绝不抢占原厂数据库或活跃日志写入锁）；**③ 事件驱动低频增量同步**（仅在回合完成或文件静默落盘后增量同步，避免高频盲轮询带来冗余负载与限流）。旁路采集、增量游标、空洞检测、宿主版本/锁门禁、Native Resume 写回事务与失败回滚的完整外挂契约见 `docs/specs/host-extensions-and-native-resume.md`。
 
 ### 5.2 目标投喂路径铁律
 
@@ -653,7 +653,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 
 #### 7.3.2 重协调是一个显式、可审计的操作
 
-任何多来源重协调都必须生成不可变 `reconciliation_record`，至少能够追溯：
+任何多来源重协调都必须生成不可变 `reconciliation_record`，至少能够追溯（可执行输入固定、采纳级别、冲突分类与场景化验收 oracle 详见 `docs/specs/reconciliation-scenario-matrix.md`）：
 
 1. 输入来源的固定身份与锚点，以及各来源的完整性/可观测性状态；
 2. 实际被纳入、部分纳入、排除或仅作为证据引用的内容/变化及其来源；
@@ -684,7 +684,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 - **语义冲突：** 内容层面可能可以拼接，但决策、接口、架构意图或结论互相矛盾。
 - **未知/不可观测：** 缺少足够输入、隐藏上下文或来源数据，无法可靠判定是否兼容。
 
-系统可以自动完成经验证的确定性转换、重复内容折叠与非冲突数据组合；无法证明安全的部分必须显式保留并进入重协调任务，不能静默选边。技术事实冲突不得由底层存储工具替用户裁决。
+系统可以自动完成经验证的确定性转换、重复内容折叠与非冲突数据组合；无法证明安全的部分必须显式保留并进入重协调任务，不能静默选边。技术事实冲突不得由底层存储工具替用户裁决。语义冲突、唯一性/结构冲突、权限冲突与不可观测差异的自动化禁止项以 `docs/specs/reconciliation-scenario-matrix.md` 第 4–6 节为准。
 
 #### 7.3.5 候选理论模型、单调性三层边界与决策门禁
 
@@ -897,7 +897,7 @@ Coordinator Journal 是协作空间级的不可变协调事实日志，与 Main 
 具体阶段里程碑划分与验收排期由 `threadpass-refactor-roadmap.md` 统一管理。底层工程实现遵循**「`Pure Core` 与默认 `Local-Offline Profile` 内核优先 + DST 仿真与 `Profile Independence` 门禁 → ThreadPass 统一粘贴应用薄壳 MVP → 可选外挂与扩展 Profile」**的依赖顺序；基础契约与仿真门禁未通过前不得跨步堆砌上层特性：
 
 1. **【`Pure Core` 端口与默认 `Local-Offline Profile` 事务底座】** 定义 `Pure Core` 的 `StoragePort` / `Sync/TransportPort` / `Coordination/ConsensusPort` 抽象端口、接缝原语与状态契约（可见性与释放栅栏 / `Fencing Token` / 含 `clock_domain_id`、`boot_epoch` 与挂起降级语义的 `Lease` / `Advisory Hint` / 诚实状态契约）及通用脱敏策略回调钩子，并在默认 `Local-Offline Profile` 中落地 `StateStore`（`node:sqlite` WAL + CAS + 租约 + `fencing_epoch` + `txn_log`）与 `CodecProvider` 抽象、跨平台目录独占 ACL、跨缓冲区重叠滑动窗口流式脱敏管道与出站复核门禁、`PublishImmutable`（`tmp + fsync + fs.link`）原语、SQLite 写锁内复验链接的证书即提交 `.finalized.json`（含 `commit_intent_proof` 签名声明 `Signed Attestation` 与 `publication_closure_proof`）事务证明、Ed25519 `trusted_device_keys`（带外钉入、`project_id` 作用域、`active / retired / revoked`）管理、崩溃前滚及受引用/租约保护的 Blob 安全 GC。
-2. **【`Pure Core` 业务无关状态机与默认 Profile 持久化】** 落地 `Pure Core` 的 Lineage / Input Dependency / Provenance 严格分离关系模型、CALM/`I-Confluence` 分层协调状态机（区分 `main_designated` 创世不可变唯一性、`result_receipt_recorded` 与目标流唯一权威 `Lifecycle Observations` vs `Lifecycle Projection`）、Capability + `Escrow` 配额切分与不可逆撤销链、抽象派发恢复快照接口（由应用壳实例化为 `Dispatch Recovery Capsule`）、固定检查点外部来源 `adopt` 与防重入反查接口、抽象外部工作副本单一活跃绑定约束（由应用壳映射为 `host_session_id`）、多权威独立并存、不可恢复态恢复分支与迟到复活核对，以及默认 Profile 下的分片式不可变 Coordinator Journal（含局部 `coordinator_epoch`）、独立灾备包、Release Gate 与 `thp fsck` 四步验证及跨事务依赖闭包重建（含 `untrusted_unverified_txn` / `incomplete_unverified_txn` / `broken_dependency_closure` 隔离、`partial_blobs_local_only` 标注与冲突对账）。
+2. **【`Pure Core` 业务无关状态机与默认 Profile 持久化】** 落地 `Pure Core` 的 Lineage / Input Dependency / Provenance 严格分离关系模型、CALM/`I-Confluence` 分层协调状态机（区分 `coordinator_designated`（ThreadPass 实例化为 `main_designated`）创世不可变唯一性、`result_receipt_recorded` 与目标流唯一权威 `Lifecycle Observations` vs `Lifecycle Projection`）、Capability + `Escrow` 配额切分与不可逆撤销链、抽象派发恢复快照接口（由应用壳实例化为 `Dispatch Recovery Capsule`）、固定检查点外部来源 `adopt` 与防重入反查接口、抽象外部工作副本单一活跃绑定约束（由应用壳映射为 `host_session_id`）、多权威独立并存、不可恢复态恢复分支与迟到复活核对，以及默认 Profile 下的分片式不可变 Coordinator Journal（含局部 `coordinator_epoch`）、独立灾备包、Release Gate 与 `thp fsck` 四步验证及跨事务依赖闭包重建（含 `untrusted_unverified_txn` / `incomplete_unverified_txn` / `broken_dependency_closure` 隔离、`partial_blobs_local_only` 标注与冲突对账）。
 3. **【三层验证门禁】Core DST + 状态空间探索 / `Profile Conformance` / 真实故障集成：** 建立①可重放随机种子的 Core DST 与关键协议状态空间探索，②针对全部真实 `StoragePort` / `Sync/TransportPort` / `Coordination/ConsensusPort` 实现的 `Profile Conformance` 契约测试（验证不可变发布、Fencing 检查、时钟域/重启边界下的 Lease 与外部 `commit_intent_proof` 校验），以及③真实进程崩溃、缺片同步与全 Supported LTS（Node.js `22.18.0`、`22.x`、`24.x`、`26.x`）端到端故障集成测试；三层门禁全部达标前不得跨越至上层特性堆砌。
 4. **【内核】平行流只读借阅、三态异步信箱与介质无关离线同步：** 落地本机 `peek` 只读借阅、目标流唯一权威 `notify_receipt` 驱动的 `pending → offered → committed_receipt`（含高熵 `batch_id` 绑定防伪造）不可变异步信箱，以及基于已 Finalize `.manifest.json` + `.finalized.json` 白名单的介质无关离线备份同步（含 Git、可选建议性 `baton_handoff` 提示与可选外部原子 CAS 适配器）和 `blob_manifest.sync_policy` 门禁。
 5. **【应用薄壳 MVP】ThreadPass 统一粘贴 Prompt 往返闭环与 `thp web` 本机临时图形薄壳：** 落地带 `schema_version` 的 `event / invocation / control` 三层 IR 编解码、`input_scope` / `projection_fidelity` / `input_projection` 契约、来源证明链与哈希绑定的人类确认凭证、双层宿主有效预算与分片投喂协议、完整性下限与非指令隔离围栏（配合外部执行权限边界）、`Current Role Briefing` 认知角色简报与身份重框定、可选三态 `Workspace State Manifest`（`git_repo / plain_dir / none`），正式打通覆盖 `adopt / fork / reconcile / handoff / mailbox` 的统一粘贴闭环、直接粘贴原始对话触发的零模型 `Evidence Recovery` 兜底路径，以及仅含已批准 WebAuthn 服务端依赖、按需唤起/用完即退、并与 CLI 保持全量功能齐平的 `thp web` 本机临时浏览器交互层（`127.0.0.1` + 一次性 Token + 大文本框/一键剪贴板/附件拖拽/DAG 冲突对比/原文审阅签发/`grant`/`peek`/`gc`/`device` 运维面板）。
@@ -908,6 +908,6 @@ Coordinator Journal 是协作空间级的不可变协调事实日志，与 Main 
    1. 按 0.1.3 落地通用记录格式、类型注册表与格式指纹。
    2. 落地通用投影库与投影器接口，把 Profile 中按应用类型分支的逻辑（脱敏、nonce 提取、locator / binding / workspace / 信箱投影）迁入注册项。
    3. 把 ThreadPass 全部类型、服务与壳迁至 `src/apps/threadpass/`，Core 与 Profile 改用通用名；同时按 7.5.9 修正窗口迁移的跨空间反查、世代裁决、被取走谱系隔离、提交锁内 CAS 与先校验后提交。
-   4. 以 WaveVM 页所有权 / 故障切换模型和 PASM Authority Cell 模型作为第二、第三个应用，在 `Pure Core` 零改动前提下通过 0.1.2.5 的通用性验收门槛。
+   4. 以 WaveVM 页所有权 / 故障切换模型和 PASM Authority Cell 模型作为第二、第三个应用，在 `Pure Core` 零改动前提下通过 0.1.2.5 的通用性验收门槛；具体靶标契约按 `docs/specs/heterogeneous-application-targets.md` 执行。
 
 规范约束每个实现步骤；撰写规范、盘点历史脚本或搭建空接口骨架均不构成运行时阶段完成证据。

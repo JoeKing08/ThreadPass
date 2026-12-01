@@ -13,11 +13,11 @@
 
 | 载荷 `type` | 归属 | 语义与脱敏字段 |
 | --- | --- | --- |
-| `human_message` | `threadpass` | 用户消息（`text`、`attachments?`）；入库前对 `text` 脱敏 |
-| `assistant_part` | `threadpass` | 模型输出片段（`part_type: 'thinking' \| 'text' \| 'tool_call'`、`text?`、`opaque_signature?`、`call_id?`、`tool_name?`、`args_json?`、`redacted?`）；对 `text` 与 `args_json` 脱敏 |
-| `tool_result` | `threadpass` | 工具执行结果（`call_id`、`status`、`is_error`、`text?`、`blob_ref?`）；对 `text` 脱敏，超长或二进制转存 Blob |
-| `coordinator_inject` | `threadpass` | 交棒/派发简报（`handoff_mode`、`continuity_level`、`envelope_hash`、`summary_text`、`conflict_manifest_ref?`）；对 `summary_text` 脱敏 |
-| `cross_stream_message` | `core` | 跨谱系异步信箱消息（`message_id`、`from_lineage_id`、`from_anchor_id?`、`target_lineage_id`、`text?`、`blob_ref?`） |
+| `threadpass:human_message` | `threadpass` | 用户消息（`text`、`attachments?`）；入库前对 `text` 脱敏 |
+| `threadpass:assistant_part` | `threadpass` | 模型输出片段（`part_type: 'thinking' \| 'text' \| 'tool_call'`、`text?`、`opaque_signature?`、`call_id?`、`tool_name?`、`args_json?`、`redacted?`）；对 `text` 与 `args_json` 脱敏 |
+| `threadpass:tool_result` | `threadpass` | 工具执行结果（`call_id`、`status`、`is_error`、`text?`、`blob_ref?`）；对 `text` 脱敏，超长或二进制转存 Blob |
+| `threadpass:coordinator_inject` | `threadpass` | 交棒/派发简报（`handoff_mode`、`continuity_level`、`envelope_hash`、`summary_text`、`conflict_manifest_ref?`）；对 `summary_text` 脱敏 |
+| `core:cross_stream_message` | `core` | 跨谱系异步信箱消息（`message_id`、`from_lineage_id`、`from_anchor_id?`、`target_lineage_id`、`text?`、`blob_ref?`） |
 
 ### 1.2 调用记录（`InvocationRecord`）
 
@@ -29,14 +29,14 @@
 
 ### 1.3 控制记录（`ThreadPassControlRecord`）
 
-在 Core 内置控制类型（`anchor`、`blob_manifest`、`input_dependency_manifest`、`provenance_ref`、`adopted_source_manifest`、`dispatch_recovery_capsule`、`reconciliation_record`、`notify_receipt`、`session_lifecycle`、`recovery_record`、`baton_handoff`、`unknown`）之外，ThreadPass 经 `THREADPASS_RECORD_TYPES` 注册四类应用控制载荷（策略表见 `THREADPASS_CONTROL_POLICIES`）：
+在 Core 内置控制类型（`core:anchor`、`core:blob_manifest`、`core:input_dependency_manifest`、`core:provenance_ref`、`core:adopted_source_manifest`、`core:dispatch_recovery_capsule`、`core:reconciliation_record`、`core:notify_receipt`、`core:session_lifecycle`、`core:recovery_record`、`core:baton_handoff`、`core:unknown`）之外，ThreadPass 经 `THREADPASS_RECORD_TYPES` 注册四类应用控制载荷（策略表见 `THREADPASS_CONTROL_POLICIES`）。所有新写入记录在线格式上必须使用全限定 `namespace:type`：
 
 | 控制载荷 `type` | 一致性策略 | 职责 |
 | --- | --- | --- |
-| `workspace_manifest` | `monotonic` | 独立记录工作区状态快照并脱敏路径与远端凭据 |
-| `host_binding` | `certified`（`owner_lease`） | 登记 `host_session_id` 到规范谱系的初始绑定（`binding_epoch = 0`） |
-| `transcript_locator` | `monotonic` | 记录宿主原生转录文件路径、机器指纹、上传 Blob 或云端引用并投影至 `transcript-index.json` |
-| `host_window_migration` | `certified`（`human`，`requires_certificate: true`） | 经人工确认与仲裁证书推进活跃宿主窗口世代并隔离旧窗口 |
+| `threadpass:workspace_manifest` | `monotonic` | 独立记录工作区状态快照并脱敏路径与远端凭据 |
+| `threadpass:host_binding` | `certified`（`owner_lease`） | 登记 `host_session_id` 到规范谱系的初始绑定（`binding_epoch = 0`） |
+| `threadpass:transcript_locator` | `monotonic` | 记录宿主原生转录文件路径、机器指纹、上传 Blob 或云端引用并投影至 `transcript-index.json` |
+| `threadpass:host_window_migration` | `certified`（`human`，`requires_certificate: true`） | 经人工确认与仲裁证书推进活跃宿主窗口世代并隔离旧窗口 |
 
 ## 2. 确定性事件 ID 与跨空间去重
 
@@ -62,4 +62,4 @@
 
 ## 5. 未知块保真契约
 
-遇到当前应用未建模的外部宿主结构或扩展记录时，封装为 `{ type: 'unknown', original_type, raw_json, blob_ref? }`，默认 `trust_tier = 'untrusted_unknown'`：归档层完整留存不丢弃，但永不自动作为可信指令投喂给接手模型。
+遇到当前应用未建模的外部宿主结构或扩展记录时，封装为 `{ type: 'core:unknown', original_type, raw_json, blob_ref? }`，默认 `trust_tier = 'untrusted_unknown'`：归档层完整留存不丢弃，但永不自动作为可信指令投喂给接手模型。

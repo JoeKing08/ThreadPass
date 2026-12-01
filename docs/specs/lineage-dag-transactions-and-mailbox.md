@@ -29,13 +29,13 @@
     ├── lineage.json                         # 可由不可变分片重建的派生只读索引
     ├── history/
     │   ├── staging/<txn_id>/                # 事务暂存历史分片
-    │   └── committed/<seq>_<txn_id>/<lineage_id>.jsonl
+    │   └── committed/<lineage_id>/<seq>_<txn_id>.jsonl
     ├── coordination/journal/
     │   ├── staging/<txn_id>/                # 事务暂存 Journal 分片
     │   └── committed/<seq>_<txn_id>.jsonl
     ├── blobs/
     │   ├── staging/<txn_id>/                # 事务暂存 Blob
-    │   └── objects/<aa>/<bb>/<sha256>       # 内容寻址不可变 Blob
+    │   └── objects/<aa>/<sha256>            # 内容寻址不可变 Blob
     └── txns/
         ├── staging/<txn_id>/                # 暂存 Manifest
         └── committed/

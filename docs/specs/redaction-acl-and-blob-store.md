@@ -41,7 +41,7 @@
 
 ### 3.1 对象布局与清单
 
-- 所有大块文本、上传的脱敏转录副本、协调快照与差异补丁均以内容 SHA-256 寻址存入 `blobs/objects/<sha256[0:2]>/<sha256[2:4]>/<sha256>`。
+- 所有大块文本、上传的脱敏转录副本、协调快照与差异补丁均以内容 SHA-256 寻址存入 `blobs/objects/<sha256[0:2]>/<sha256>`。
 - 每个 Blob 伴随 `BlobManifestEntry`（`sha256`、`byte_length`、`redaction_status`、`isolation_level`、`sync_policy`、`media_type`），写入控制记录 `blob_manifest` 与 `state.sqlite` 的 `blobs_index`。
 
 ### 3.2 孤儿回收（`runGc`）

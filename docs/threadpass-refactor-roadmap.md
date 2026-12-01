@@ -18,6 +18,9 @@
 | 第三层（子系统规范） | `docs/specs/completeness-floor-and-host-budget.md` | 五要素完整性下限、保守 Token 计量、双层宿主预算与分片协议 |
 | 第三层（子系统规范） | `docs/specs/prompt-handoff-trust-and-harvest.md` | 信任来源分级、一次性 Ed25519 确认凭证、统一粘贴往返闭环与角色简报 |
 | 第三层（子系统规范） | `docs/specs/host-descriptors-and-adapters.md` | 五维宿主描述符、能力路由、`thp locate` 会话定位与可选外挂门禁 |
+| 第三层（子系统规范） | `docs/specs/heterogeneous-application-targets.md` | WaveVM / PASM 异构应用靶标、通用性验收矩阵与 Core 泄漏禁令 |
+| 第三层（子系统规范） | `docs/specs/reconciliation-scenario-matrix.md` | 多源重协调输入固定、采纳级别、冲突分类、人工门禁与标准场景矩阵 |
+| 第三层（子系统规范） | `docs/specs/host-extensions-and-native-resume.md` | 只读旁路采集、增量游标、空洞检测、Native Resume 写回门禁与回滚协议 |
 
 ## 2. 分阶段实施顺序与当前状态
 
@@ -43,15 +46,18 @@
 
 ### 阶段 4：通用投影冲突隔离与多应用通用性验收（进行中）
 
+- **已固化规范**：
+  1. `docs/specs/heterogeneous-application-targets.md` 已定义 WaveVM / PASM 的最小验收靶标、资源模型、注册记录、证明摊销映射与 Core/Profile 泄漏硬门禁。
+  2. `docs/specs/reconciliation-scenario-matrix.md` 已定义多源重协调场景矩阵、输入固定、四级采纳状态、冲突分类与人工确认边界。
 - **待落地项**：
   1. **通用投影同 epoch 冲突证书隔离**：当前应用投影器在同 epoch 写入时保留先到记录，需升级为按 `(resource_id, epoch)` 检测同 epoch 不同证书并显式隔离冲突。
-  2. **第二与第三异构应用靶标验证**：在 `Pure Core` 零改动前提下，落地 WaveVM 页/vCPU 所有权与故障切换模型（`OwnerLeaseArbiter` / `QuorumArbiter` + 证明摊销）及 PASM Authority Cell 与持久化模型，三应用通过同一套 Core DST 与 `Profile Conformance` 测试。
-  3. **多源重协调模型实证**：覆盖普通分叉、部分采纳、部分共享祖先、野生收编、含语义冲突的多路归并场景矩阵。
+  2. **第二与第三异构应用靶标实现验证**：按靶标规范在 `Pure Core` 零改动前提下实现 WaveVM 页/vCPU 所有权与故障切换模型及 PASM Authority Cell 与持久化模型，三应用通过同一套 Core DST 与 `Profile Conformance` 测试；现有 `test/heterogeneous-conformance.test.ts` 只是最小 fixture 契约，不等于靶标验收完成。
+  3. **多源重协调模型实证**：把场景矩阵落成可执行的端到端/fixture 测试，覆盖普通分叉、部分采纳、部分共享祖先、野生收编、含语义冲突的多路归并。
 
 ### 阶段 5：可选演进 Profile 与宿主外挂（规划中）
 
 - **演进 Profile**：`Shared-Log / Cloud-Object Profile`（云端条件写共享日志）、`Online-Consensus Profile`（在线多节点强定序）、`Low-Latency Directory Profile`（热路径证明摊销）。
-- **可选宿主外挂**：只读旁路采集外挂、通过宿主版本与运行态锁冲突门禁的原生写回（`Native Resume`）适配器。
+- **可选宿主外挂**：`docs/specs/host-extensions-and-native-resume.md` 已固化只读旁路采集外挂与 `Native Resume` 原生写回的版本/锁/预算/授权/备份/回滚门禁；实现时必须保持通用粘贴路径为一等默认路径，任何不确定状态 fail-closed 回退。
 
 ## 3. 持续验证门禁（CI 与本地）
 

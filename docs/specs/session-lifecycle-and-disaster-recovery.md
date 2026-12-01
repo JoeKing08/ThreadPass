@@ -78,3 +78,94 @@
 
 - 仅当已提交 Journal、历史分片、Manifest/终结证书与必需 `approved` Blob 已复制到独立故障域并通过校验时，状态方可标为 `disaster_redundant`；单机落盘诚实标为 `local_committed`。
 - 主数据库 `state.sqlite` 丢失或损坏时，执行 `thp fsck --rebuild` 从不可变归档重建全部投影与派生索引；若设备级 `confirmation-nonces.sqlite` 丢失，须对相关各 `space_id` 分别执行 `fsck --rebuild` 以回填全部已消费确认凭证。
+
+## 7. 生命周期观测、恢复与复活对账的产品化流程
+
+Core 的 `projectLifecycle` 只提供确定性状态判定；应用层必须把观测、恢复与复活对账拆成显式工作流，禁止把某次宿主掉线直接当成规范谱系死亡。
+
+### 7.1 生命周期观测记录
+
+每次宿主可达性变化由适配器或服务端产生一条不可变 `LifecycleObservation`：
+
+| 字段 | 要求 |
+| --- | --- |
+| `observation_id` | 高熵唯一 ID；同一输入重复导入时按确定性 fingerprint 幂等 |
+| `subject_lineage_id` | 被观察的规范谱系 |
+| `observer` | 观测来源（本机探测、远端导入、操作者声明、宿主心跳），携带 provenance |
+| `state` | `active` / `suspected_unavailable` / `unavailable` / `recovered` |
+| `evidence_refs` | 心跳缺失、进程退出、宿主错误、网络不可达等证据；无证据时标 `unverified` |
+| `causal_predecessors` | 观测者实际看到的先前观测/协调事实；不得用墙钟伪造先后 |
+
+观测集合是单调事实；当前状态是非单调投影。若极大前沿同时存在 `active` 与 `unavailable`，CLI/Web 必须显示 `concurrent`，不得只显示最新写入。
+
+### 7.2 失联判定与恢复分支创建
+
+应用层推荐流程：
+
+1. **观察（observe）**：`thp lifecycle observe <stream> --state suspected_unavailable --evidence <text|file>` 只追加观测，不改变谱系身份。
+2. **核对（triage）**：`thp lifecycle status <stream>` 展示极大前沿、证据、最近一次已提交锚点、宿主 locator 与是否仍有活跃窗口。
+3. **恢复（recover）**：用户显式执行 `thp recover <stream>` 时才基于最后已验证锚点或 dispatch capsule 创建 `recovery_lineage`。恢复事务必须同时写入：
+   - 新谱系初始锚点与 `recovery_record`；
+   - `recovery_of`、原谱系固定锚点、使用的 input dependencies；
+   - Journal `recovery_recorded`；
+   - 若继续使用原宿主窗口，按活跃宿主窗口迁移规则完成 epoch CAS。
+4. **后果提示**：恢复成功后，CLI/Web 必须提示“原分支若复活不会自动被覆盖，后续需要显式 reconcile”。
+
+`unavailable` 不是删除墓碑；即使所有当前证据都表明不可恢复，也只能表示当前恢复决策，不得篡改原谱系历史。
+
+### 7.3 原分支复活与迟到回执
+
+当原分支之后重新可读或产生新提交：
+
+- 若原分支状态与恢复分支无冲突：二者作为平行谱系保留，应用层显示来源关系与各自头锚点。
+- 若二者都声称同一活跃宿主窗口：按 `host_window_epoch` 与证书裁决；旧 epoch 输入 fail-closed。
+- 若二者产出需要合并：必须走第 5 章重协调场景矩阵，不得按“恢复分支更新/更新近/更接近 Main”自动胜出。
+- 迟到 `notify_receipt` 只在其目标批次确实存在于对应目标流时生效；过期回执不能反向证明原分支一直存活。
+
+## 8. `disaster_redundant` 证据模型
+
+`disaster_redundant` 不是调用方自填 checkbox，而是由副本证据推导出的状态。证据对象可以是控制记录或独立审计 artifact，但至少包含：
+
+| 字段 | 要求 |
+| --- | --- |
+| `evidence_id` | 唯一 ID |
+| `namespace_id/space_id` | 被验证空间 |
+| `source_txn_closure_digest` | 源端已验证事务清单集合、Manifest hash 与 Journal/anchor 闭包摘要 |
+| `replica_identity` | 副本所在独立故障域标识（机器指纹、存储桶/卷、介质或异地描述） |
+| `replica_channel` | `git` / `rsync` / `object_store` / `removable_media` / `manual_copy` 等 |
+| `copied_object_manifest_sha256` | 接收端实际落盘对象清单哈希 |
+| `receiver_fsck_report_sha256` | 接收端独立 `fsck` 报告哈希；必须标明签名信任、对象完整性与依赖闭包结果 |
+| `verified_by_device_id` | 执行验证的设备身份 |
+| `verified_at` / `valid_until` | 验证时间与需要重新验证的截止时间；仅作运维提示，不作因果裁决 |
+| `gaps[]` | 缺失 Blob、未同步事务、local_only 例外或信任未决项 |
+
+### 8.1 状态判定
+
+| 状态 | 判定 |
+| --- | --- |
+| `local_committed` | 只在本机通过提交/校验，无独立故障域证据 |
+| `replica_copied_unverified` | 已复制但接收端未完成独立 fsck，或清单/签名信任未闭合 |
+| `disaster_redundant` | 至少一个独立故障域副本具备完整有效证据，且无未说明 gaps |
+| `replica_stale` | 副本曾经有效，但源端已有新 finalized txn 未纳入副本证据 |
+| `evidence_invalid` | 证据哈希、设备签名、副本清单或 fsck 报告任一不匹配 |
+
+只有 `disaster_redundant` 可用于解除 Release Gate 的灾备要求；`replica_copied_unverified` 只能作为运维进度提示。
+
+### 8.2 恢复演练
+
+声明灾难恢复能力前必须至少执行一次演练：
+
+1. 在干净 `THREADPASS_HOME` 或干净设备导入副本；
+2. 不复制 `state.sqlite` / 私钥 / 本机 nonce DB；
+3. 钉入必要的源设备公钥后执行 `fsck --rebuild`；
+4. 验证锚点、Journal、投影、必需 Blob 与确认 nonce 回填结果；
+5. 将演练输出哈希写入 `receiver_fsck_report_sha256` 对应证据。
+
+只复制文件、看到目录存在、或源端自报“已上传”均不构成恢复证据。
+
+## 9. 灾难恢复操作边界
+
+- 恢复器不得从同步包自动信任新设备公钥；trusted device key 只能由本机 genesis 或带外显式 pin/生命周期操作产生。
+- 已 `revoked` 的设备钥只允许验证显式 pinned 的历史事务，且生命周期不得回退；跨设备迟到的 revocation 传播规则由设备信任规范定义。
+- 恢复期间发现的 `untrusted_unverified_txn`、`incomplete_unverified_txn`、`broken_dependency_closure` 与 duplicate identity 都必须隔离，不得为了“尽量恢复”而激活。
+- 恢复完成后，CLI/Web 必须输出诚实状态：`local_committed` / `replica_copied_unverified` / `disaster_redundant` / `replica_stale` / `evidence_invalid`，以及仍需人工处理的冲突和缺失项。
