@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { parseExternalConversationInput, TEMPLATE_PLACEHOLDER_TEXTS } from '../src/apps/threadpass/shell/ir.js';
 import { renderAdoptExtractPrompt, renderCheckpointPrompt } from '../src/apps/threadpass/shell/prompts.js';
+import { routeHostCapabilities, validateHostDescriptor, type HostDescriptor } from '../src/apps/threadpass/shell/host-descriptor.js';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 
@@ -362,4 +363,68 @@ test('fixed InvocationRecord contract validates causal input refs and redacts in
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('host descriptors validate fail-closed and route enhanced capabilities only after dynamic probes', () => {
+  const base: HostDescriptor = {
+    descriptor_version: 'threadpass.hostdesc.1',
+    descriptor_id: 'host_test',
+    identity: { host_kind: 'cli', product: 'test-host', version_fingerprint_sha256: 'a'.repeat(64) },
+    source_capabilities: [
+      { kind: 'manual_paste', confidence: 'exact' },
+      { kind: 'passive_harvest', confidence: 'estimated' },
+    ],
+    target_capabilities: {
+      manual_prompt_paste: true,
+      attachment_upload: true,
+      max_chars_per_turn: 1000,
+      native_write: { supported: true, requires_host_version_fingerprint: true, requires_lock_probe: true },
+    },
+    budget_profile: { effective_context_budget: 4000, per_turn_input_limit: 1000, budget_confidence: 'estimated' },
+    isolation_lock_profile: { machine_scope: 'local', host_lock_kind: 'file_lock', safe_while_host_running: false, filesystem_visibility: 'local' },
+    metadata: { source: 'bundled_adapter', observed_at: new Date().toISOString(), adapter_version: 'test.1', probe_max_age_ms: 1000 },
+  };
+  assert.equal(validateHostDescriptor(base).valid, true);
+
+  const goodProbe = {
+    version_fingerprint_matches: true,
+    lock_clear: true,
+    paths_contained: true,
+    probe_age_ms: 10,
+    backup_writable: true,
+    rollback_available: true,
+    operator_authorized: true,
+    envelope_chars: 100,
+  };
+  assert.deepEqual(routeHostCapabilities(base, goodProbe), {
+    source_route: 'passive_harvest',
+    target_route: 'native_write_candidate',
+    reasons: [],
+  });
+
+  const unknownLock = routeHostCapabilities(base, { ...goodProbe, lock_clear: undefined });
+  assert.equal(unknownLock.source_route, 'manual_paste');
+  assert.equal(unknownLock.target_route, 'manual_prompt');
+  assert.ok(unknownLock.reasons.some((r) => r.includes('lock state')));
+
+  const modelDeclared = routeHostCapabilities({
+    ...base,
+    metadata: { ...base.metadata, source: 'model_report' as const },
+  }, goodProbe);
+  assert.equal(modelDeclared.target_route, 'manual_prompt');
+  assert.ok(modelDeclared.reasons.some((r) => r.includes('model_report')));
+
+  const evil = JSON.parse(JSON.stringify(base)) as HostDescriptor;
+  evil.identity.product = 'bad‮host';
+  const invalid = routeHostCapabilities(evil, goodProbe);
+  assert.equal(invalid.target_route, 'manual_prompt');
+  assert.ok(invalid.reasons.some((r) => r.includes('control')));
+
+  const contradictory = JSON.parse(JSON.stringify(base)) as HostDescriptor;
+  contradictory.target_capabilities.native_write = {
+    supported: true,
+    requires_host_version_fingerprint: false,
+    requires_lock_probe: true,
+  };
+  assert.equal(validateHostDescriptor(contradictory).valid, false);
 });
