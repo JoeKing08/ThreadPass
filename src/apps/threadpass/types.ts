@@ -99,6 +99,20 @@ export interface HostTranscriptLocator {
   recorded_at: string;
 }
 
+export interface NativeWriteAuditRecord {
+  stream_id: string;
+  anchor_id: string;
+  target_path: string;
+  pre_write_sha256: string;
+  post_write_sha256?: string;
+  backup_path: string;
+  outcome: 'written' | 'aborted' | 'rolled_back' | 'native_write_unknown';
+  reason?: string;
+  host_version_fingerprint: string;
+  proof_nonce?: string;
+  written_at: string;
+}
+
 export interface HostWindowMigrationRecord {
   stream_id: string;
   host_session_id: string;
@@ -152,7 +166,8 @@ export type ThreadPassControlPayload =
   | { type: 'threadpass:workspace_manifest'; manifest: WorkspaceManifest }
   | { type: 'threadpass:host_binding'; host_session_id: string; stream_id: string }
   | { type: 'threadpass:transcript_locator'; locator: HostTranscriptLocator }
-  | { type: 'threadpass:host_window_migration'; migration: HostWindowMigrationRecord };
+  | { type: 'threadpass:host_window_migration'; migration: HostWindowMigrationRecord }
+  | { type: 'threadpass:native_write_audit'; audit: NativeWriteAuditRecord };
 
 export type ThreadPassEventRecord = EventRecord<ThreadPassEventPayload>;
 export type ThreadPassControlRecord = ControlRecord<ThreadPassControlPayload>;

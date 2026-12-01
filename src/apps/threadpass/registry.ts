@@ -23,6 +23,7 @@ export const THREADPASS_CONTROL_POLICIES = {
   'threadpass:host_binding': ownerCertified,
   'threadpass:transcript_locator': monotonic,
   'threadpass:host_window_migration': { ...humanCertified, requires_certificate: true },
+  'threadpass:native_write_audit': monotonic,
 } as const satisfies Record<string, OperationPolicy>;
 
 type ThpControlType = keyof typeof THREADPASS_CONTROL_POLICIES;
@@ -132,6 +133,18 @@ export const THREADPASS_RECORD_TYPES: readonly RecordTypeDefinition[] = [
         binding_epoch: 0,
         bound_at: ctx.recorded_at,
       }),
+  }),
+  control('threadpass:native_write_audit', {
+    validate: validateControl('threadpass:native_write_audit', { audit: 'object' }),
+    sanitize: (p, scrub) => ({
+      ...p,
+      audit: {
+        ...p.audit,
+        target_path: scrub(p.audit.target_path),
+        backup_path: scrub(p.audit.backup_path),
+        ...(p.audit.reason ? { reason: scrub(p.audit.reason) } : {}),
+      },
+    }),
   }),
   control('threadpass:host_window_migration', {
     validate: validateControl('threadpass:host_window_migration', { migration: 'object' }),

@@ -110,6 +110,8 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   'lifecycle status': ['project', 'thread', 'stream'],
   recover: ['project', 'thread', 'stream', 'recovery-stream', 'source-anchor', 'reason'],
   harvest: ['project', 'thread', 'stream', 'roots', 'max-events'],
+  'native-resume plan': ['project', 'thread', 'stream', 'anchor', 'target', 'write-file', 'host-version-fingerprint'],
+  'native-resume write': ['project', 'thread', 'stream', 'anchor', 'target', 'write-file', 'host-version-fingerprint', 'authorize'],
   peek: ['project', 'thread', 'stream'],
   locate: ['project', 'thread', 'stream', 'roots', 'dry-run'],
   fsck: ['project', 'thread', 'rebuild'],
@@ -314,6 +316,8 @@ Usage:
   thp lifecycle status --project <id> --thread <id> --stream <id>
   thp recover --project <id> --thread <id> --stream <id> [--recovery-stream <id>] [--source-anchor <anchor_id>] [--reason <text>]
   thp harvest --project <id> --thread <id> --stream <id> [--roots <dir1>${path.delimiter}<dir2>...] [--max-events <n>]
+  thp native-resume plan --project <id> --thread <id> --stream <id> --anchor <id> --target <path> --write-file <path> --host-version-fingerprint <fp>
+  thp native-resume write --project <id> --thread <id> --stream <id> --anchor <id> --target <path> --write-file <path> --host-version-fingerprint <fp> --authorize
   thp peek --project <id> --thread <id> --stream <id>
   thp locate --project <id> --thread <id> [--stream <id>] [--roots <dir1>${path.delimiter}<dir2>...] [--dry-run]
   thp fsck --project <id> --thread <id> [--rebuild]
@@ -694,6 +698,40 @@ async function main(): Promise<void> {
       roots: rootsRaw ? splitRootList(rootsRaw) : undefined,
       maxEvents: intFlag(flags, 'max-events', 1),
     });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'native-resume' && sub === 'plan') {
+    const out = svc.planNativeResume({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      streamId: reqFlag(flags, 'stream'),
+      anchorId: reqFlag(flags, 'anchor'),
+      targetPath: reqFlag(flags, 'target'),
+      writeText: fs.readFileSync(reqFlag(flags, 'write-file'), 'utf8'),
+      hostVersionFingerprint: reqFlag(flags, 'host-version-fingerprint'),
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'native-resume' && sub === 'write') {
+    const planInput = {
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      streamId: reqFlag(flags, 'stream'),
+      anchorId: reqFlag(flags, 'anchor'),
+      targetPath: reqFlag(flags, 'target'),
+      writeText: fs.readFileSync(reqFlag(flags, 'write-file'), 'utf8'),
+      hostVersionFingerprint: reqFlag(flags, 'host-version-fingerprint'),
+    };
+    const plan = svc.planNativeResume(planInput);
+    let proof;
+    if (flags.authorize === true) {
+      proof = await maybeIssueCliConfirmationProof(svc, { authorize: true }, plan.operation_text);
+    }
+    const out = svc.writeNativeResume({ ...planInput, confirmationProof: proof });
     console.log(JSON.stringify(out, null, 2));
     return;
   }

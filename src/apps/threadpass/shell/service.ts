@@ -90,6 +90,7 @@ import {
   type TranscriptMarkerMatch,
 } from './locate.js';
 import { harvestCursorPath, harvestIncremental, loadHarvestCursors, saveHarvestCursors, type HarvestTurn } from './harvest.js';
+import { createPreflightBackup, executeNativeWrite } from './native-resume.js';
 import { getHostWindow, listTranscriptLocators, lookupHostBinding } from '../projections.js';
 import { CORE_LIFECYCLE_OBSERVATIONS_PROJECTION, CORE_LIFECYCLE_PROJECTION } from '../../../core/core-types.js';
 import { hostBindingControl, threadpassEngineOptions } from '../registry.js';
@@ -1351,6 +1352,221 @@ export class ThreadPassService {
       anchor_id: anchor.anchor_id,
       txn_id: res.txn_id,
       audit_notes: auditNotes,
+    };
+  }
+
+  /**
+   * Native Resume plan: computes the exact write transformation for an append-style host
+   * transcript target and renders the normalized operation text the operator must authorize.
+   * Plan never writes to the host. Falls back to the manual paste path on any gate failure.
+   */
+  planNativeResume(params: {
+    projectId: string;
+    threadId: string;
+    streamId: string;
+    anchorId: string;
+    targetPath: string;
+    writeText: string;
+    hostVersionFingerprint: string;
+  }): {
+    operation_text: string;
+    content_sha256: string;
+    target_path: string;
+    pre_write_sha256: string;
+    write_bytes_sha256: string;
+    write_bytes: number;
+    host_version_fingerprint: string;
+    risks: string[];
+  } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    assertSafeIdentifier('stream_id', params.streamId);
+    if (!params.writeText.trim()) throw new Error('Native resume writeText must be non-empty');
+    if (hasUnsafeControlChars(params.targetPath) || hasUnsafeControlChars(params.hostVersionFingerprint)) {
+      throw new Error('Target path and host version fingerprint must not contain control characters');
+    }
+    assertOutboundEgressSafe(this.engine.redactor, params.writeText);
+    const targetPath = path.resolve(params.targetPath);
+    const preBytes = fs.readFileSync(targetPath);
+    const preSha = sha256Hex(preBytes);
+    const needsNewline = preBytes.length > 0 && !preBytes.subarray(-1).equals(Buffer.from('\n'));
+    const writeBytes = Buffer.concat([
+      preBytes,
+      Buffer.from(needsNewline ? '\n' : '', 'utf8'),
+      Buffer.from(params.writeText.replace(/\r\n/g, '\n'), 'utf8'),
+      Buffer.from(params.writeText.endsWith('\n') ? '' : '\n', 'utf8'),
+    ]);
+    const writeSha = sha256Hex(writeBytes);
+    const operationText = renderOperationAuthorization({
+      operation: 'native_resume_write',
+      project_id: params.projectId,
+      thread_id: params.threadId,
+      stream_id: params.streamId,
+      anchor_id: params.anchorId,
+      target_path: targetPath,
+      pre_write_sha256: preSha,
+      post_write_sha256: writeSha,
+      write_bytes: writeBytes.length,
+      host_version_fingerprint: params.hostVersionFingerprint,
+    });
+    return {
+      operation_text: operationText,
+      content_sha256: sha256Hex(normalizeConfirmationText(operationText)),
+      target_path: targetPath,
+      pre_write_sha256: preSha,
+      write_bytes_sha256: writeSha,
+      write_bytes: writeBytes.length,
+      host_version_fingerprint: params.hostVersionFingerprint,
+      risks: [
+        'append-style JSONL transcript targets only; host format invariants beyond newline framing are not verified',
+        'if the host holds a runtime write lock or upgrades version, the write aborts or must be re-planned',
+        'fallback: manual paste/attachment path remains available at all times',
+      ],
+    };
+  }
+
+  /**
+   * Native Resume write: executes the planned writeback transaction under all spec gates —
+   * operator proof bound to the exact operation text, pre-write concurrency check, preflight
+   * backup, atomic write, post-verify with rollback, and a committed audit control record.
+   */
+  writeNativeResume(params: {
+    projectId: string;
+    threadId: string;
+    streamId: string;
+    anchorId: string;
+    targetPath: string;
+    writeText: string;
+    hostVersionFingerprint: string;
+    confirmationProof?: ConfirmationProof;
+  }): {
+    outcome: 'written' | 'aborted' | 'rolled_back' | 'native_write_unknown';
+    reason?: string;
+    post_write_sha256?: string;
+    backup_path: string;
+    audit_control_id?: string;
+    txn_id?: string;
+  } {
+    const plan = this.planNativeResume(params);
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    let streamRow: NonNullable<ReturnType<typeof store.getLineage>>;
+    try {
+      const row = store.getLineage(params.streamId);
+      if (!row || row.space_id !== params.threadId || !row.head_anchor_id) {
+        throw new Error(`Stream ${params.streamId} not found in thread ${params.threadId}`);
+      }
+      streamRow = row;
+    } finally {
+      store.close();
+    }
+    const proof = this.requireOperationProof(
+      undefined,
+      params.projectId,
+      params.threadId,
+      params.confirmationProof,
+      plan.operation_text,
+      'native_resume_write',
+    );
+
+    const operationId = newId('nw', 8);
+    const backupDir = path.join(this.engine.homeDir, 'native-write-backups', params.projectId, params.threadId);
+    let backup: { backup_path: string; pre_write_sha256: string };
+    try {
+      backup = createPreflightBackup({ targetPath: plan.target_path, backupDir, operationId });
+    } catch (err) {
+      throw new Error(`Native resume aborted: preflight backup failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (backup.pre_write_sha256 !== plan.pre_write_sha256) {
+      return {
+        outcome: 'aborted',
+        reason: 'target changed between plan and write; re-run plan',
+        backup_path: backup.backup_path,
+      };
+    }
+
+    const preBytes = fs.readFileSync(plan.target_path);
+    const needsNewline = preBytes.length > 0 && !preBytes.subarray(-1).equals(Buffer.from('\n'));
+    const writeBytes = Buffer.concat([
+      preBytes,
+      Buffer.from(needsNewline ? '\n' : '', 'utf8'),
+      Buffer.from(params.writeText.replace(/\r\n/g, '\n'), 'utf8'),
+      Buffer.from(params.writeText.endsWith('\n') ? '' : '\n', 'utf8'),
+    ]);
+    const result = executeNativeWrite({
+      targetPath: plan.target_path,
+      backupPath: backup.backup_path,
+      expectedPreWriteSha256: plan.pre_write_sha256,
+      writeBytes,
+      expectedPostWriteSha256: plan.write_bytes_sha256,
+      verify: (after) => after.includes(params.writeText.replace(/\r\n/g, '\n').trim().split('\n')[0] ?? ''),
+    });
+
+    this.consumeStandaloneOperationProof(params.projectId, params.threadId, proof, 'native_resume_write');
+
+    const nowIso = this.engine.clock.wallIso();
+    const audit = {
+      stream_id: params.streamId,
+      anchor_id: params.anchorId,
+      target_path: this.engine.redactor.sanitizeText(plan.target_path).sanitized,
+      pre_write_sha256: plan.pre_write_sha256,
+      ...(result.status === 'written' ? { post_write_sha256: result.post_write_sha256 } : {}),
+      backup_path: this.engine.redactor.sanitizeText(result.status === 'aborted' ? backup.backup_path : result.backup_path).sanitized,
+      outcome: result.status,
+      ...('reason' in result && result.reason ? { reason: result.reason } : {}),
+      host_version_fingerprint: params.hostVersionFingerprint,
+      proof_nonce: proof.nonce,
+      written_at: nowIso,
+    };
+    const anchor0 = (() => {
+      const s2 = this.engine.openExistingStore(params.projectId, params.threadId);
+      try {
+        const a = s2.getAnchor(streamRow.head_anchor_id!);
+        if (!a) throw new Error('head anchor missing');
+        return a;
+      } finally {
+        s2.close();
+      }
+    })();
+    const auditAnchor: LineageAnchor = {
+      anchor_id: newId('anc', 8),
+      space_id: params.threadId,
+      lineage_id: params.streamId,
+      parents: [anchor0.anchor_id],
+      workspace_manifest: anchor0.workspace_manifest,
+      summary: anchor0.summary,
+      head_event_ids: [],
+      control_only_kind: 'threadpass:native_write_audit',
+      created_at: nowIso,
+    };
+    const control: ThreadPassControlRecord = {
+      schema_version: SCHEMA_VERSION,
+      kind: 'control',
+      control_id: newId('ctrl', 8),
+      lineage_id: params.streamId,
+      commit_txn_id: 'pending',
+      created_at: nowIso,
+      payload: { type: 'threadpass:native_write_audit', audit },
+    };
+    const res = this.engine.executeTransaction(params.projectId, {
+      space_id: params.threadId,
+      affected_lineages: [
+        {
+          lineage_id: params.streamId,
+          expected_parent_head: streamRow.head_anchor_id,
+          anchor: auditAnchor,
+          events: [],
+          controls: [control],
+        },
+      ],
+    });
+
+    return {
+      outcome: result.status,
+      ...('reason' in result && result.reason ? { reason: result.reason } : {}),
+      ...(result.status === 'written' ? { post_write_sha256: result.post_write_sha256 } : {}),
+      backup_path: backup.backup_path,
+      audit_control_id: control.control_id,
+      txn_id: res.txn_id,
     };
   }
 

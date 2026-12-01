@@ -576,3 +576,117 @@ test('passive harvest is read-only, incremental, idempotent, and survives cursor
     fs.rmSync(hostDir, { recursive: true, force: true });
   }
 });
+
+test('native resume writeback gates: proof binding, concurrency abort, rollback, and audit', async () => {
+  const home = makeTempHome('native-resume');
+  const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-native-host-'));
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_nr', threadId: 'thr_nr', mainStreamId: 'strm_main' });
+    const target = path.join(hostDir, 'session.jsonl');
+    fs.writeFileSync(target, '{"existing":true}\n');
+    const writeText = '{"role":"user","content":"resumed here"}\n';
+    const fp = 'hostfp-test-1';
+    const baseParams = {
+      projectId: 'proj_nr', threadId: 'thr_nr', streamId: init.main_stream_id,
+      anchorId: init.anchor_id, targetPath: target, writeText, hostVersionFingerprint: fp,
+    };
+
+    // No proof -> hard rejection, target untouched.
+    assert.throws(() => svc.writeNativeResume(baseParams), /ConfirmationProof/);
+    assert.equal(fs.readFileSync(target, 'utf8'), '{"existing":true}\n');
+
+    // Proof bound to different operation text -> rejected.
+    const plan = svc.planNativeResume(baseParams);
+    const wrongProof = svc.issueConfirmationProofForTrustedChannel(
+      plan.operation_text.replace('native_resume_write', 'native_resume_writeX'),
+      'authorize_instruction', 'local_cli',
+    );
+    assert.throws(
+      () => svc.writeNativeResume({ ...baseParams, confirmationProof: wrongProof }),
+      /not bound to the exact operation|invalid/,
+    );
+
+    // Valid proof -> written, target appended, audit control committed.
+    const proof = svc.issueConfirmationProofForTrustedChannel(plan.operation_text, 'authorize_instruction', 'local_cli');
+    const written = svc.writeNativeResume({ ...baseParams, confirmationProof: proof });
+    assert.equal(written.outcome, 'written', JSON.stringify(written));
+    assert.ok(fs.readFileSync(target, 'utf8').includes('resumed here'));
+    assert.ok(fs.existsSync(written.backup_path));
+    const auditLines = svc.engine.readCommittedLineageLines('proj_nr', 'thr_nr', init.main_stream_id);
+    const audit = auditLines.find((l) => l.kind === 'control' && (l.payload as { type: string }).type === 'threadpass:native_write_audit');
+    assert.ok(audit, 'native write audit control must be committed');
+
+    // Replay of the same proof nonce -> rejected.
+    assert.throws(
+      () => svc.writeNativeResume({ ...baseParams, confirmationProof: proof }),
+      /already consumed|replayed|invalid/,
+    );
+
+    // Concurrent modification after plan -> stale pre-write hash invalidates the proof binding
+    // fail-closed (the race-window abort inside executeNativeWrite is covered by the module test).
+    const plan2params = { ...baseParams };
+    const plan2 = svc.planNativeResume(plan2params);
+    fs.appendFileSync(target, '{"concurrent":true}\n');
+    const proof2 = svc.issueConfirmationProofForTrustedChannel(plan2.operation_text, 'authorize_instruction', 'local_cli');
+    assert.throws(
+      () => svc.writeNativeResume({ ...plan2params, confirmationProof: proof2 }),
+      /invalid|not bound/,
+    );
+    const finalContent = fs.readFileSync(target, 'utf8');
+    assert.equal(finalContent.split('\n').filter((l) => l.includes('resumed here')).length, 1, 'concurrent write must not duplicate or overwrite');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(hostDir, { recursive: true, force: true });
+  }
+});
+
+test('native write module: post-verify mismatch rolls back or reports unknown, never half-writes', async () => {
+  const { executeNativeWrite, createPreflightBackup } = await import('../src/apps/threadpass/shell/native-resume.js');
+  const { sha256Hex } = await import('../src/core/canonical.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-nativewrite-unit-'));
+  try {
+    const target = path.join(dir, 't.jsonl');
+    fs.writeFileSync(target, 'original\n');
+    const backup = createPreflightBackup({ targetPath: target, backupDir: path.join(dir, 'backups'), operationId: 'op1' });
+
+    // Post-verify hash deliberately wrong -> rollback restores original bytes.
+    const res = executeNativeWrite({
+      targetPath: target,
+      backupPath: backup.backup_path,
+      expectedPreWriteSha256: backup.pre_write_sha256,
+      writeBytes: Buffer.from('original\nappended\n'),
+      expectedPostWriteSha256: 'deadbeef'.repeat(8),
+      verify: () => true,
+    });
+    assert.equal(res.status, 'rolled_back');
+    assert.equal(fs.readFileSync(target, 'utf8'), 'original\n', 'rollback must restore exact original bytes');
+
+    // Correct hash -> written.
+    const good = Buffer.from('original\nappended\n');
+    const res2 = executeNativeWrite({
+      targetPath: target,
+      backupPath: backup.backup_path,
+      expectedPreWriteSha256: backup.pre_write_sha256,
+      writeBytes: good,
+      expectedPostWriteSha256: sha256Hex(good),
+      verify: () => true,
+    });
+    assert.equal(res2.status, 'written');
+    assert.equal(fs.readFileSync(target, 'utf8'), 'original\nappended\n');
+
+    // Stale pre-write hash -> aborted without touching target.
+    const res3 = executeNativeWrite({
+      targetPath: target,
+      backupPath: backup.backup_path,
+      expectedPreWriteSha256: backup.pre_write_sha256,
+      writeBytes: Buffer.from('evil\n'),
+      expectedPostWriteSha256: sha256Hex(Buffer.from('evil\n')),
+      verify: () => true,
+    });
+    assert.equal(res3.status, 'aborted');
+    assert.equal(fs.readFileSync(target, 'utf8'), 'original\nappended\n');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
