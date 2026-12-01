@@ -254,6 +254,24 @@ export interface LifecycleObservation {
   evidence?: Record<string, unknown>;
 }
 
+export interface DurabilityEvidence {
+  evidence_id: string;
+  evidence_version: string;
+  namespace_id: string;
+  space_id: string;
+  source_txn_closure_digest: string;
+  replica_identity: string;
+  replica_channel: string;
+  copied_object_manifest_sha256: string;
+  receiver_fsck_report_sha256: string;
+  verified_by_device_id: string;
+  verified_at: string;
+  valid_until: string;
+  gaps: string[];
+  profile_evidence?: Record<string, unknown>;
+  signature_b64: string;
+}
+
 export interface RecoveryRecord {
   recovery_id: string;
   recovery_of_lineage_id: string;
@@ -320,6 +338,7 @@ export type CoreControlPayload =
   | { type: 'core:notify_receipt'; receipt: NotifyReceiptRecord }
   | { type: 'core:session_lifecycle'; observation: LifecycleObservation }
   | { type: 'core:recovery_record'; record: RecoveryRecord }
+  | { type: 'core:durability_evidence'; evidence: DurabilityEvidence }
   | { type: 'core:baton_handoff'; baton: BatonHandoffRecord }
   | { type: 'core:unknown'; original_type: string; raw_json: string; blob_ref?: string };
 

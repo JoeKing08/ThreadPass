@@ -7,6 +7,7 @@ import type { ConfirmationProof, CoreControlPayload, CoreJournalEventType, Lifec
 
 export const CORE_LIFECYCLE_OBSERVATIONS_PROJECTION = 'core.lifecycle_observations';
 export const CORE_LIFECYCLE_PROJECTION = 'core.lifecycle';
+export const CORE_DURABILITY_EVIDENCE_PROJECTION = 'core.durability_evidence';
 
 const sanitizeJsonValue = (value: unknown, scrub: (s: string) => string): unknown => {
   if (typeof value === 'string') return scrub(value);
@@ -34,6 +35,7 @@ const CORE_CONTROL_TYPES: readonly CoreControlPayload['type'][] = [
   'core:notify_receipt',
   'core:session_lifecycle',
   'core:recovery_record',
+  'core:durability_evidence',
   'core:baton_handoff',
   'core:unknown',
 ];
@@ -75,6 +77,42 @@ export function coreRecordTypes(): RecordTypeDefinition[] {
                 (payload.manifest?.sources ?? [])
                   .map((src) => src.snapshot_blob_ref)
                   .filter((ref): ref is string => Boolean(ref)),
+            }
+          : {}),
+        ...(type === 'core:durability_evidence'
+          ? {
+              sanitize: (payload: { evidence: Record<string, unknown> }, scrub: (s: string) => string) => ({
+                ...payload,
+                evidence: sanitizeJsonValue(payload.evidence, scrub),
+              }),
+              validate: (payload: { evidence?: Record<string, unknown> }) => {
+                const e = payload.evidence;
+                const hex64 = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+                if (!e ||
+                  typeof e.evidence_id !== 'string' || !e.evidence_id.trim() ||
+                  typeof e.evidence_version !== 'string' || !e.evidence_version.trim() ||
+                  typeof e.namespace_id !== 'string' || !e.namespace_id.trim() ||
+                  typeof e.space_id !== 'string' || !e.space_id.trim() ||
+                  !hex64(e.source_txn_closure_digest) ||
+                  typeof e.replica_identity !== 'string' || !e.replica_identity.trim() ||
+                  typeof e.replica_channel !== 'string' || !e.replica_channel.trim() ||
+                  !hex64(e.copied_object_manifest_sha256) ||
+                  !hex64(e.receiver_fsck_report_sha256) ||
+                  typeof e.verified_by_device_id !== 'string' || !e.verified_by_device_id.trim() ||
+                  typeof e.verified_at !== 'string' || !e.verified_at.trim() || Number.isNaN(Date.parse(e.verified_at)) ||
+                  typeof e.valid_until !== 'string' || !e.valid_until.trim() || Number.isNaN(Date.parse(e.valid_until)) ||
+                  !Array.isArray(e.gaps) || e.gaps.some((g) => typeof g !== 'string') ||
+                  typeof e.signature_b64 !== 'string' || !e.signature_b64.trim() ||
+                  (e.profile_evidence !== undefined && (typeof e.profile_evidence !== 'object' || e.profile_evidence === null || Array.isArray(e.profile_evidence)))
+                ) {
+                  throw new Error('core:durability_evidence requires a structurally valid DurabilityEvidence');
+                }
+              },
+              project: (payload: { evidence: { evidence_id: string } }, ctx: {
+                store: { put(projection: string, key: string, value: unknown): void };
+              }) => {
+                ctx.store.put(CORE_DURABILITY_EVIDENCE_PROJECTION, payload.evidence.evidence_id, payload.evidence);
+              },
             }
           : {}),
         ...(type === 'core:session_lifecycle'

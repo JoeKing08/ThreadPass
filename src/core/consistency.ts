@@ -42,6 +42,7 @@ export const CONTROL_PAYLOAD_POLICIES: Readonly<Record<CoreControlPayload['type'
   'core:notify_receipt': monotonic,
   'core:session_lifecycle': monotonic,
   'core:recovery_record': monotonic,
+  'core:durability_evidence': monotonic,
   'core:baton_handoff': monotonic,
   'core:unknown': monotonic,
 };
