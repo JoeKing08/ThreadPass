@@ -12,6 +12,7 @@ import { startThreadPassWeb } from './web.js';
 import { bundledHostAdapters } from './host-adapters.js';
 import { validateHostDescriptor } from './host-descriptor.js';
 import { routeHostWithProbe } from './host-probe.js';
+import { evaluateExtensionRoute } from './host-extension.js';
 
 interface ParsedArgs {
   positional: string[];
@@ -110,7 +111,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   'lifecycle observe': ['project', 'thread', 'stream', 'state', 'source', 'evidence-json'],
   'lifecycle status': ['project', 'thread', 'stream'],
   recover: ['project', 'thread', 'stream', 'recovery-stream', 'source-anchor', 'reason'],
-  harvest: ['project', 'thread', 'stream', 'roots', 'max-events'],
+  harvest: ['project', 'thread', 'stream', 'roots', 'max-events', 'host'],
   'native-resume plan': ['project', 'thread', 'stream', 'anchor', 'target', 'write-file', 'host-version-fingerprint'],
   'native-resume write': ['project', 'thread', 'stream', 'anchor', 'target', 'write-file', 'host-version-fingerprint', 'authorize'],
   peek: ['project', 'thread', 'stream'],
@@ -324,7 +325,7 @@ Usage:
   thp lifecycle observe --project <id> --thread <id> --stream <id> --state <active|suspected_unavailable|unavailable|recovered> [--source <source>] [--evidence-json <json>]
   thp lifecycle status --project <id> --thread <id> --stream <id>
   thp recover --project <id> --thread <id> --stream <id> [--recovery-stream <id>] [--source-anchor <anchor_id>] [--reason <text>]
-  thp harvest --project <id> --thread <id> --stream <id> [--roots <dir1>${path.delimiter}<dir2>...] [--max-events <n>]
+  thp harvest --project <id> --thread <id> --stream <id> [--roots <dir1>${path.delimiter}<dir2>...] [--max-events <n>] [--host <product>]
   thp native-resume plan --project <id> --thread <id> --stream <id> --anchor <id> --target <path> --write-file <path> --host-version-fingerprint <fp>
   thp native-resume write --project <id> --thread <id> --stream <id> --anchor <id> --target <path> --write-file <path> --host-version-fingerprint <fp> --authorize
   thp peek --project <id> --thread <id> --stream <id>
@@ -704,6 +705,20 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'harvest') {
+    const hostProduct = strFlag(flags, 'host');
+    if (hostProduct) {
+      const adapter = bundledHostAdapters().find(
+        (a) => a.descriptor.identity.product === hostProduct || a.descriptor.descriptor_id === hostProduct,
+      );
+      if (!adapter) throw new Error(`No bundled host adapter matches --host ${hostProduct}`);
+      const route = evaluateExtensionRoute(adapter.descriptor, adapter.extension, {
+        transcript_roots: adapter.transcript_roots,
+        binary_name: adapter.binary_name,
+      });
+      if (!route.harvest_allowed) {
+        throw new Error(`harvest route for host ${hostProduct} is closed: ${route.reasons.join('; ')}`);
+      }
+    }
     const rootsRaw = strFlag(flags, 'roots');
     const out = svc.harvestTranscript({
       projectId: reqFlag(flags, 'project'),
