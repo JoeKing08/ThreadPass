@@ -92,7 +92,7 @@ export class HotPathSequencer {
     if (this.pending.length === 0) return null;
     const transitions = [...this.pending];
     const range = {
-      start_tick: this.checkpointedTick + 1 === transitions[0].tick ? transitions[0].tick : transitions[0].tick,
+      start_tick: transitions[0].tick,
       end_tick: transitions[transitions.length - 1].tick,
       transitions,
     };
