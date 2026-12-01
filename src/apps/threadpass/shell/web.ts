@@ -3,6 +3,10 @@ import type { AddressInfo } from 'node:net';
 import { canonicalJson, newHighEntropyToken, sha256Hex } from '../../../core/canonical.js';
 import { loadTrustedDeviceKeys } from '../../../profile/local-offline/crypto-keys.js';
 import { splitRootList } from './locate.js';
+import { bundledHostAdapters } from './host-adapters.js';
+import { routeHostWithProbe } from './host-probe.js';
+import { validateHostDescriptor } from './host-descriptor.js';
+import { evaluateExtensionRoute } from './host-extension.js';
 import type { ThreadPassService } from './service.js';
 import { renderOperationAuthorization } from './operation-auth.js';
 import { normalizeConfirmationText } from './trust.js';
@@ -195,6 +199,7 @@ function renderHtmlPage(
     <button class="tab" onclick="showTab('reconcile', this)">2. 多源合并 (Reconcile)</button>
     <button class="tab" onclick="showTab('handoff', this)">3. 备份、续聊与派发 (Checkpoint / Handoff / Fork / Mailbox)</button>
     <button class="tab" onclick="showTab('fsck', this)">4. 谱系、校验与运维 (Lineage / fsck / Grant / Peek / GC / Device)</button>
+    <button class="tab" onclick="showTab('lifecycle', this)">5. 生命周期与宿主运维 (Lifecycle / Recover / Harvest / Host / Native Resume)</button>
   </div>
 
   <section id="panel-adopt" class="card panel active">
@@ -527,6 +532,82 @@ function renderHtmlPage(
     <p style="color:#94a3b8;font-size:12px;margin:6px 0 0;">轮换流程：先注册新 Passkey，再吊销旧 Credential ID。吊销最后一把 Passkey 后，本 shell 会要求重新进行首次注册。</p>
 
     <pre id="fsckOut" style="margin-top:12px;"></pre>
+  </section>
+
+  <section id="panel-lifecycle" class="card panel">
+    <h3>A. 流生命周期观测 (Lifecycle Observe / Status)</h3>
+    <div class="grid">
+      <label>Stream ID <input id="lcStream" placeholder="strm_main" /></label>
+      <label>状态 <select id="lcState">
+        <option value="active">active (活跃)</option>
+        <option value="suspected_unavailable">suspected_unavailable (疑似失联)</option>
+        <option value="unavailable">unavailable (确认失联)</option>
+        <option value="recovered">recovered (已恢复)</option>
+      </select></label>
+      <label>来源 Source <input id="lcSource" placeholder="operator" /></label>
+      <label>证据 JSON（可选）<input id="lcEvidence" placeholder='{"note":"..."}' /></label>
+      <div style="align-self:flex-end;display:flex;gap:8px;">
+        <button onclick="runUiAction('lcOut', doLifecycleObserve)">记录观测</button>
+        <button onclick="runUiAction('lcOut', doLifecycleStatus)">查询状态</button>
+      </div>
+    </div>
+
+    <h3 style="margin-top:18px;">B. 恢复失联流 (Recover Stream)</h3>
+    <p style="color:#94a3b8;font-size:12px;margin:4px 0;">恢复只新增 recovery 谱系，永不改动原分支。</p>
+    <div class="grid">
+      <label>失联 Stream ID <input id="recStream" placeholder="strm_worker1" /></label>
+      <label>新恢复流 ID（可选，留空自动生成）<input id="recRecoveryStream" placeholder="rec_xxxxxx" /></label>
+      <label>源 Anchor ID（可选）<input id="recSourceAnchor" /></label>
+      <label>恢复原因 <input id="recReason" placeholder="host crashed" /></label>
+      <div style="align-self:flex-end;"><button onclick="runUiAction('lcOut', doRecoverStream)">创建恢复分支</button></div>
+    </div>
+
+    <h3 style="margin-top:18px;">C. 被动采集宿主转录 (Harvest Transcript)</h3>
+    <div class="grid">
+      <label>Stream ID <input id="hvStream" placeholder="strm_main" /></label>
+      <label>宿主产品（可选，路由门禁）<select id="hvHost">
+        <option value="">不指定</option>
+        <option value="claude-code">claude-code</option>
+        <option value="codex">codex</option>
+        <option value="gemini-cli">gemini-cli</option>
+        <option value="grok">grok</option>
+      </select></label>
+      <label>扫描根目录（可选，冒号/分号分隔）<input id="hvRoots" /></label>
+      <label>最大事件数 <input id="hvMaxEvents" type="number" value="1" min="1" /></label>
+      <div style="align-self:flex-end;"><button onclick="runUiAction('lcOut', doHarvest)">执行采集</button></div>
+    </div>
+
+    <h3 style="margin-top:18px;">D. 宿主描述符诊断 (Host List / Probe / Route)</h3>
+    <div class="grid">
+      <label>宿主产品（可选）<select id="hostProduct">
+        <option value="">全部</option>
+        <option value="claude-code">claude-code</option>
+        <option value="codex">codex</option>
+        <option value="gemini-cli">gemini-cli</option>
+        <option value="grok">grok</option>
+      </select></label>
+      <div style="align-self:flex-end;display:flex;gap:8px;">
+        <button onclick="runUiAction('lcOut', doHostList)">List</button>
+        <button onclick="runUiAction('lcOut', doHostProbe)">Probe</button>
+        <button onclick="runUiAction('lcOut', doHostRoute)">Route</button>
+      </div>
+    </div>
+
+    <h3 style="margin-top:18px;">E. 原生写回 (Native Resume Plan / Write)</h3>
+    <p style="color:#fbbf24;font-size:12px;margin:4px 0;">高风险操作：写回前自动备份，写后验证失败自动回滚。必须通过真人确认挑战。</p>
+    <div class="grid">
+      <label>Stream ID <input id="nrStream" placeholder="strm_main" /></label>
+      <label>Anchor ID <input id="nrAnchor" /></label>
+      <label>目标文件路径 <input id="nrTarget" placeholder="/path/to/transcript.jsonl" /></label>
+      <label>Host Version Fingerprint <input id="nrFingerprint" /></label>
+    </div>
+    <label style="display:block;margin-top:8px;">写入内容<textarea id="nrWriteText" rows="4" style="width:100%;"></textarea></label>
+    <div style="display:flex;gap:8px;margin-top:8px;">
+      <button onclick="runUiAction('lcOut', doNativeResumePlan)">生成计划</button>
+      <button class="danger" onclick="runUiAction('lcOut', doNativeResumeWrite)">执行写回（需真人确认）</button>
+    </div>
+
+    <pre id="lcOut" style="margin-top:12px;"></pre>
   </section>
 </main>
 <script>
@@ -1346,6 +1427,108 @@ async function doWebAuthnCredentialRevoke() {
   });
   document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
   showAlert('已吊销 Passkey credential ' + credentialId, 'ok');
+}
+
+async function doLifecycleObserve() {
+  const { projectId, threadId } = getIds();
+  const evidenceRaw = document.getElementById('lcEvidence').value.trim();
+  let evidence;
+  if (evidenceRaw) {
+    evidence = JSON.parse(evidenceRaw);
+  }
+  const res = await api('/api/lifecycle/observe', {
+    projectId, threadId,
+    streamId: document.getElementById('lcStream').value.trim(),
+    state: document.getElementById('lcState').value,
+    source: document.getElementById('lcSource').value.trim() || undefined,
+    evidence,
+  });
+  document.getElementById('lcOut').textContent = JSON.stringify(res, null, 2);
+  showAlert('已记录生命周期观测 ' + res.state, 'ok');
+}
+
+async function doLifecycleStatus() {
+  const { projectId, threadId } = getIds();
+  const res = await api('/api/lifecycle/status', {
+    projectId, threadId,
+    streamId: document.getElementById('lcStream').value.trim(),
+  });
+  document.getElementById('lcOut').textContent = JSON.stringify(res, null, 2);
+}
+
+async function doRecoverStream() {
+  const { projectId, threadId } = getIds();
+  const res = await api('/api/recover', {
+    projectId, threadId,
+    streamId: document.getElementById('recStream').value.trim(),
+    recoveryStreamId: document.getElementById('recRecoveryStream').value.trim() || undefined,
+    sourceAnchorId: document.getElementById('recSourceAnchor').value.trim() || undefined,
+    reason: document.getElementById('recReason').value.trim() || undefined,
+  });
+  document.getElementById('lcOut').textContent = JSON.stringify(res, null, 2);
+  showAlert('已创建恢复分支 ' + res.recovery_stream_id, 'ok');
+  await refreshStatus();
+}
+
+async function doHarvest() {
+  const { projectId, threadId } = getIds();
+  const res = await api('/api/harvest', {
+    projectId, threadId,
+    streamId: document.getElementById('hvStream').value.trim(),
+    host: document.getElementById('hvHost').value || undefined,
+    roots: document.getElementById('hvRoots').value.trim() || undefined,
+    maxEvents: Number(document.getElementById('hvMaxEvents').value) || 1,
+  });
+  document.getElementById('lcOut').textContent = JSON.stringify(res, null, 2);
+  showAlert('采集完成', 'ok');
+  await refreshStatus();
+}
+
+async function doHostList() {
+  const res = await api('/api/host/list', {});
+  document.getElementById('lcOut').textContent = JSON.stringify(res, null, 2);
+}
+
+async function doHostProbe() {
+  const product = document.getElementById('hostProduct').value || undefined;
+  const res = await api('/api/host/probe', { product });
+  document.getElementById('lcOut').textContent = JSON.stringify(res, null, 2);
+}
+
+async function doHostRoute() {
+  const product = document.getElementById('hostProduct').value || undefined;
+  const res = await api('/api/host/route', { product });
+  document.getElementById('lcOut').textContent = JSON.stringify(res, null, 2);
+}
+
+function nativeResumeParams() {
+  const { projectId, threadId } = getIds();
+  return {
+    projectId, threadId,
+    streamId: document.getElementById('nrStream').value.trim(),
+    anchorId: document.getElementById('nrAnchor').value.trim(),
+    targetPath: document.getElementById('nrTarget').value.trim(),
+    writeText: document.getElementById('nrWriteText').value,
+    hostVersionFingerprint: document.getElementById('nrFingerprint').value.trim(),
+  };
+}
+
+async function doNativeResumePlan() {
+  const res = await api('/api/native-resume/describe', nativeResumeParams());
+  document.getElementById('lcOut').textContent = JSON.stringify(res, null, 2);
+}
+
+async function doNativeResumeWrite() {
+  const params = nativeResumeParams();
+  const desc = await api('/api/native-resume/describe', params);
+  const operationChallenge = await prepareWebAuthChallenge(desc.operation_text);
+  const res = await api('/api/native-resume/write', {
+    ...params,
+    operationConfirmChallengeId: operationChallenge.confirmChallengeId,
+    operationConfirmContentSha256: operationChallenge.confirmContentSha256,
+  });
+  document.getElementById('lcOut').textContent = JSON.stringify(res, null, 2);
+  showAlert('写回结果: ' + res.outcome, res.outcome === 'written' ? 'ok' : 'err');
 }
 
 async function shutdownServer() {
@@ -2200,6 +2383,124 @@ export async function startThreadPassWeb(
           }
           const operationProof = consumeWebChallengeProof(svc, body, desc.authorization_text, 'operationConfirmChallengeId', 'operationConfirmContentSha256');
           sendJson(res, 200, svc.revokeOrRetireDeviceKey(revokeParams.projectId, revokeParams.deviceId, revokeParams.status, pinnedTxnIds, operationProof, revokeParams.threadId));
+          return;
+        }
+        if (reqUrl.pathname === '/api/lifecycle/observe') {
+          sendJson(res, 200, svc.observeLifecycle({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            streamId: reqBodyStr(body, 'streamId'),
+            state: reqBodyStr(body, 'state') as never,
+            source: trimStr(body.source),
+            ...(body.evidence && typeof body.evidence === 'object' && !Array.isArray(body.evidence)
+              ? { evidence: body.evidence as Record<string, unknown> }
+              : {}),
+          }));
+          return;
+        }
+        if (reqUrl.pathname === '/api/lifecycle/status') {
+          sendJson(res, 200, svc.getLifecycleStatus(reqBodyStr(body, 'projectId'), reqBodyStr(body, 'threadId'), reqBodyStr(body, 'streamId')));
+          return;
+        }
+        if (reqUrl.pathname === '/api/recover') {
+          sendJson(res, 200, svc.recoverStream({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            streamId: reqBodyStr(body, 'streamId'),
+            recoveryStreamId: trimStr(body.recoveryStreamId),
+            sourceAnchorId: trimStr(body.sourceAnchorId),
+            reason: trimStr(body.reason),
+          }));
+          return;
+        }
+        if (reqUrl.pathname === '/api/harvest') {
+          const hostProduct = trimStr(body.host);
+          if (hostProduct) {
+            const adapter = bundledHostAdapters().find(
+              (a) => a.descriptor.identity.product === hostProduct || a.descriptor.descriptor_id === hostProduct,
+            );
+            if (!adapter) throw new Error(`No bundled host adapter matches host ${hostProduct}`);
+            const route = evaluateExtensionRoute(adapter.descriptor, adapter.extension, {
+              transcript_roots: adapter.transcript_roots,
+              binary_name: adapter.binary_name,
+            });
+            if (!route.harvest_allowed) {
+              throw new Error(`harvest route for host ${hostProduct} is closed: ${route.reasons.join('; ')}`);
+            }
+          }
+          sendJson(res, 200, svc.harvestTranscript({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            streamId: reqBodyStr(body, 'streamId'),
+            roots: typeof body.roots === 'string' && body.roots.trim() ? splitRootList(body.roots.trim()) : undefined,
+            maxEvents: typeof body.maxEvents === 'number' && Number.isInteger(body.maxEvents) && body.maxEvents > 0 ? body.maxEvents : 1,
+          }));
+          return;
+        }
+        if (reqUrl.pathname === '/api/host/list') {
+          sendJson(res, 200, bundledHostAdapters().map((a) => ({
+            descriptor_id: a.descriptor.descriptor_id,
+            product: a.descriptor.identity.product,
+            binary: a.binary_name,
+            transcript_roots: a.transcript_roots,
+            validation: validateHostDescriptor(a.descriptor).valid ? 'valid' : 'invalid',
+          })));
+          return;
+        }
+        if (reqUrl.pathname === '/api/host/probe' || reqUrl.pathname === '/api/host/route') {
+          const adapters = bundledHostAdapters();
+          const product = trimStr(body.product);
+          const selected = product
+            ? adapters.filter((a) => a.descriptor.identity.product === product || a.descriptor.descriptor_id === product)
+            : adapters;
+          if (selected.length === 0) throw new Error(`No bundled host adapter matches product ${product}`);
+          const reports = selected.map((a) => {
+            const report = routeHostWithProbe(a.descriptor, {
+              transcript_roots: a.transcript_roots,
+              binary_name: a.binary_name,
+            });
+            return {
+              descriptor_id: a.descriptor.descriptor_id,
+              product: a.descriptor.identity.product,
+              binary_found: report.probe?.binary_found ?? false,
+              probe_details: report.probe?.details ?? [],
+              decision: report.decision,
+            };
+          });
+          sendJson(
+            res,
+            200,
+            reqUrl.pathname === '/api/host/probe' ? reports.map(({ decision: _d, ...rest }) => rest) : reports,
+          );
+          return;
+        }
+        if (reqUrl.pathname === '/api/native-resume/describe' || reqUrl.pathname === '/api/native-resume/write') {
+          const planInput = {
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            streamId: reqBodyStr(body, 'streamId'),
+            anchorId: reqBodyStr(body, 'anchorId'),
+            targetPath: reqBodyStr(body, 'targetPath'),
+            writeText: typeof body.writeText === 'string' ? body.writeText : '',
+            hostVersionFingerprint: reqBodyStr(body, 'hostVersionFingerprint'),
+          };
+          if (!planInput.writeText) throw new Error('writeText must be a non-empty string');
+          const plan = svc.planNativeResume(planInput);
+          if (reqUrl.pathname === '/api/native-resume/describe') {
+            sendJson(res, 200, plan);
+            return;
+          }
+          const operationProof = consumeWebChallengeProof(
+            svc,
+            body,
+            plan.operation_text,
+            'operationConfirmChallengeId',
+            'operationConfirmContentSha256',
+          );
+          if (!operationProof) {
+            throw new Error('native-resume write requires an operation confirmation challenge bound to the exact write plan');
+          }
+          sendJson(res, 200, svc.writeNativeResume({ ...planInput, confirmationProof: operationProof }));
           return;
         }
         if (reqUrl.pathname === '/api/shutdown') {
