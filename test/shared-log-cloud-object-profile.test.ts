@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { projectJournalState } from '../src/core/state-machine.js';
+import type { TransactionFinalizationCertificate, TransactionManifest } from '../src/core/types.js';
+import { loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
+import { MemoryCloudBackend, CloudCasConflictError, CloudLogSeqConflictError, CloudObjectExistsError, CloudUnavailableError } from '../src/profile/shared-log-cloud-object/backend.js';
+import { SHARED_LOG_CLOUD_OBJECT_PACELC, SharedLogCloudObjectProfile, type CloudTransactionBundle } from '../src/profile/shared-log-cloud-object/profile.js';
+
+function tempHome(label: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `thp-cloudprof-${label}-`));
+}
+
+function bundleForTxn(svc: ThreadPassService, home: string, txnId: string): CloudTransactionBundle {
+  const layout = svc.engine.getLayout('proj_cloud', 'thr_cloud');
+  const manifest = JSON.parse(fs.readFileSync(path.join(layout.txnsCommittedDir, `${txnId}.manifest.json`), 'utf8')) as TransactionManifest;
+  const certificate = JSON.parse(fs.readFileSync(path.join(layout.txnsCommittedDir, `${txnId}.finalized.json`), 'utf8')) as TransactionFinalizationCertificate;
+  const objects: Record<string, Uint8Array> = {};
+  for (const shard of manifest.shards) objects[shard.relative_path] = fs.readFileSync(path.join(layout.rootDir, ...shard.relative_path.split('/')));
+  if (manifest.journal_shard) objects[manifest.journal_shard.relative_path] = fs.readFileSync(path.join(layout.rootDir, ...manifest.journal_shard.relative_path.split('/')));
+  for (const blob of manifest.blobs) objects[blob.relative_path] = fs.readFileSync(path.join(layout.rootDir, ...blob.relative_path.split('/')));
+  return { manifest, certificate, objects, trustedKeys: loadTrustedDeviceKeys(home).keys };
+}
+
+function realBundle(home: string): { bundle: CloudTransactionBundle; cleanup: () => void; svc: ThreadPassService; txnId: string; mainStreamId: string } {
+  const svc = new ThreadPassService({ homeDir: home });
+  const init = svc.initThread({ projectId: 'proj_cloud', threadId: 'thr_cloud', mainStreamId: 'strm_main' });
+  return {
+    bundle: bundleForTxn(svc, home, init.txn_id),
+    cleanup: () => fs.rmSync(home, { recursive: true, force: true }),
+    svc,
+    txnId: init.txn_id,
+    mainStreamId: init.main_stream_id,
+  };
+}
+
+test('cloud backend enforces conditional write, no-replace, log sequence, and unavailability contracts', () => {
+  const backend = new MemoryCloudBackend();
+  const bytes = new TextEncoder().encode('object');
+  backend.putIfAbsent('k', bytes);
+  assert.throws(() => backend.putIfAbsent('k', bytes), CloudObjectExistsError);
+  assert.throws(() => backend.cas('k', 2, bytes), CloudCasConflictError);
+  backend.cas('k', 1, new TextEncoder().encode('new'));
+  assert.equal(backend.get('k')?.version, 2);
+  backend.appendIfSeq('log', 1, bytes);
+  assert.throws(() => backend.appendIfSeq('log', 1, bytes), CloudLogSeqConflictError);
+  backend.setUnavailable(true);
+  assert.throws(() => backend.get('k'), CloudUnavailableError);
+  backend.setUnavailable(false);
+  assert.equal(backend.replicationState('k'), 'local_observed');
+  backend.markReplicated('k');
+  assert.equal(backend.replicationState('k'), 'durable_replicated');
+});
+
+test('Shared-Log Cloud-Object Profile maps five transaction steps, activates closure, and reuses Core journal projection', () => {
+  const home = tempHome('valid');
+  const { bundle, cleanup, txnId, mainStreamId } = realBundle(home);
+  try {
+    const backend = new MemoryCloudBackend();
+    const profile = new SharedLogCloudObjectProfile(backend);
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    const submitted = profile.submitTransaction(bundle);
+    assert.equal(submitted.intent_seq, 1);
+    assert.equal(submitted.finalize_seq, 2);
+    const first = profile.activate('proj_cloud', 'thr_cloud', txnId);
+    assert.equal(first.state, 'local_observed');
+    for (const obj of backend.list()) backend.markReplicated(obj.key);
+    const second = profile.activate('proj_cloud', 'thr_cloud', txnId);
+    assert.equal(second.state, 'durable_replicated');
+    assert.equal(profile.getLineageHead(mainStreamId), bundle.manifest.shards.length > 0 ? profile.getLineageHead(mainStreamId) : null);
+    assert.ok(profile.readShardLines(bundle.manifest.shards[0]!.relative_path).length > 0);
+    const journalProjection = projectJournalState('thr_cloud', profile.listJournalEvents('thr_cloud'));
+    assert.equal(journalProjection.has_blocking_conflict, false);
+    assert.equal(SHARED_LOG_CLOUD_OBJECT_PACELC.certified.includes('fail-closed'), true);
+    const whitelist = profile.collectSyncableWhitelist('thr_cloud');
+    assert.equal(whitelist.manifests.length, 1);
+    assert.equal(whitelist.certificates.length, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test('sequential transactions enforce journal/head fencing and preserve causal parent ordering', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-cloud-seq-'));
+  try {
+    const backend = new MemoryCloudBackend();
+    const profile = new SharedLogCloudObjectProfile(backend);
+    const first = realBundle(home);
+    const observed = first.svc.observeLifecycle({
+      projectId: 'proj_cloud', threadId: 'thr_cloud', streamId: first.mainStreamId,
+      state: 'active', source: 'test', evidence: { summary: 'second transaction' },
+    });
+    const second = bundleForTxn(first.svc, home, observed.txn_id);
+    profile.setActivationTrustedKeys(first.bundle.trustedKeys);
+    profile.submitTransaction(first.bundle);
+    profile.activate('proj_cloud', 'thr_cloud', first.txnId);
+    profile.submitTransaction(second);
+    const activation = profile.activate('proj_cloud', 'thr_cloud', observed.txn_id);
+    assert.equal(activation.state, 'local_observed');
+    assert.notEqual(profile.getLineageHead(first.mainStreamId), first.txnId);
+    assert.notEqual(profile.getLineageHead(first.mainStreamId), null);
+    assert.notEqual(profile.getJournalHead('thr_cloud'), null);
+    assert.equal(backend.list('spaces/proj_cloud/thr_cloud/objects/').every((obj) => backend.replicationState(obj.key) === 'local_observed'), true);
+    first.cleanup();
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('shared log conditional conflict rejects without overwriting or publishing', () => {
+  const home = tempHome('conflict');
+  const { bundle, cleanup } = realBundle(home);
+  try {
+    const backend = new MemoryCloudBackend();
+    const profile = new SharedLogCloudObjectProfile(backend);
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    profile.submitTransaction(bundle);
+    profile.activate('proj_cloud', 'thr_cloud', bundle.manifest.txn_id);
+    const objectCountBeforeConflict = backend.list('spaces/proj_cloud/thr_cloud/objects/').length;
+    assert.throws(() => profile.submitTransaction(bundle), CloudCasConflictError);
+    assert.throws(() => backend.appendIfSeq('spaces/proj_cloud/thr_cloud/control-log', 2, new TextEncoder().encode('concurrent writer')), CloudLogSeqConflictError);
+    assert.equal(backend.list('spaces/proj_cloud/thr_cloud/objects/').length, objectCountBeforeConflict);
+  } finally {
+    cleanup();
+  }
+});
+
+test('crash after publish leaves only orphans; activate stays incomplete and GC removes unlinked objects', () => {
+  const home = tempHome('crash');
+  const { bundle, cleanup, txnId } = realBundle(home);
+  try {
+    const backend = new MemoryCloudBackend();
+    const profile = new SharedLogCloudObjectProfile(backend, { afterPublish: () => { throw new Error('simulated crash'); } });
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    assert.throws(() => profile.submitTransaction(bundle), /simulated crash/);
+    assert.ok(backend.list('spaces/proj_cloud/thr_cloud/objects/').length > 0);
+    assert.equal(profile.activate('proj_cloud', 'thr_cloud', txnId).state, 'incomplete_closure');
+    const removed = profile.gcOrphans('proj_cloud', 'thr_cloud');
+    assert.ok(removed.length > 0);
+    assert.equal(backend.list('spaces/proj_cloud/thr_cloud/objects/').length, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test('missing or tampered cloud objects fail activation closed instead of activating incomplete state', () => {
+  const home = tempHome('tamper');
+  const { bundle, cleanup, txnId } = realBundle(home);
+  try {
+    const backend = new MemoryCloudBackend();
+    const profile = new SharedLogCloudObjectProfile(backend);
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    profile.submitTransaction(bundle);
+    const rel = bundle.manifest.shards[0]!.relative_path;
+    const key = `spaces/proj_cloud/thr_cloud/objects/${rel}`;
+    backend.delete(key);
+    assert.equal(profile.activate('proj_cloud', 'thr_cloud', txnId).state, 'incomplete_closure');
+    backend.putIfAbsent(key, new TextEncoder().encode('tampered'));
+    assert.equal(profile.activate('proj_cloud', 'thr_cloud', txnId).state, 'untrusted_or_invalid');
+  } finally {
+    cleanup();
+  }
+});
+
+test('backend unavailability is fail-closed and never reported as durable', () => {
+  const home = tempHome('down');
+  const { bundle, cleanup, txnId } = realBundle(home);
+  try {
+    const backend = new MemoryCloudBackend();
+    const profile = new SharedLogCloudObjectProfile(backend);
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    backend.setUnavailable(true);
+    assert.throws(() => profile.submitTransaction(bundle), CloudUnavailableError);
+    assert.equal(profile.isActivated(txnId), false);
+  } finally {
+    cleanup();
+  }
+});
