@@ -28,11 +28,15 @@ export interface ConfirmationProof {
   nonce: string;
   content_sha256: string;
   purpose: 'accept_import' | 'authorize_instruction';
-  channel: 'local_cli' | 'thp_web';
+  /** Application-defined channel audited by the adapter; opaque to Core. */
+  channel: string;
   confirmed_at: string;
+  /** Optional hash of verified channel ceremony evidence, covered by signature/HMAC. */
+  ceremony_evidence_sha256?: string;
   signer_device_id?: string;
   public_key_spki_b64?: string;
   signature_b64?: string;
+  hmac_hex?: string;
 }
 ```
 
