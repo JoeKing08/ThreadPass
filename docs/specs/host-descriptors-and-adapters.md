@@ -19,7 +19,7 @@ export interface HostDescriptor {
     runtime?: string;
   };
   source_capabilities: Array<{
-    kind: 'manual_paste' | 'transcript_file_scan' | 'account_export_slice' | 'passive_harvest';
+    kind: 'manual_paste' | 'transcript_file_scan' | 'account_export_slice' | 'passive_harvest' | 'sqlite_readonly_copy' | 'framework_hook';
     confidence: 'exact' | 'estimated' | 'unverified';
     constraints?: Record<string, string | number | boolean>;
   }>;

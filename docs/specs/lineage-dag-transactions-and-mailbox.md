@@ -3,6 +3,8 @@
 归属层级：`Pure Core` 状态机与 `Local-Offline Profile` 事务底盘协同规范（`src/core/state-machine.ts`、`src/profile/local-offline/state-store.ts`、`src/profile/local-offline/txn-engine.ts`）。
 适用范围：定义三关系正交图、5 步事务提交协议、SQLite 控制库结构、崩溃恢复与 4 步 `fsck`、显式重协调记录及跨谱系三态异步信箱。
 
+类型记号约定：为可读性，本文正文常省略固定命名空间前缀（如把 `core:reconciliation_record` 简写为 `reconciliation_record`）；线格式与注册表中的真实类型名必须使用 `docs/specs/universal-distributed-kernel.md` 定义的全限定 `namespace:type`。
+
 ## 1. 三关系正交图
 
 系统将谱系演进、依赖追踪与来源证明拆分为三张正交图，避免把引用关系混同为历史父子关系：
@@ -80,7 +82,7 @@
 
 `runFsck(namespaceId, spaceId, { rebuildSqlite, requireTrustedSignature })` 按四步顺序独立验证 `transactions/committed/` 中全部事务：
 
-1. **签名信任校验**：验证 `.finalized.json` 中的 `commit_intent_proof` 属于 `trusted-device-keys.json` 有效集合（`active`，或 `retired`/`revoked` 且该 `txn_id` 在 `pinned_txn_ids` 白名单内）；不通过标记为 `untrusted_unverified_txn`。
+1. **签名信任校验**：验证 `.finalized.json` 中的 `commit_intent_proof` 属于 `trusted-device-keys.json` 有效集合，并按 `docs/specs/offline-sync-and-trust-propagation.md` 的前向生命周期、trust epoch/因果链接与 `pinned_txn_ids` 证据判定 retired/revoked key 的历史使用是否可接受；不得把 retire/revoke 简化成“除 pinned 外全部历史无效”，也不得在证据不足时激活。验证失败或信任因果不可判定分别标记为 `untrusted_unverified_txn` / `trust_concurrent_unknown` / `trust_stale_unknown`。
 2. **清单哈希绑定校验**：验证 `.finalized.json` 绑定的 `manifest_hash` 与 `.manifest.json` 内容规范哈希一致；不通过标记为 `incomplete_unverified_txn`。
 3. **对象完整性校验**：验证 Manifest 内全部历史分片、Journal 分片与 `sync_policy = 'approved'` Blob 存在且 SHA-256 匹配；缺失或损坏标记为 `incomplete_unverified_txn`。若仅缺失 `local_only` / `unscannable_binary` Blob，不阻断文本恢复，但对应谱系健康度降级为 `partial_blobs_local_only`。
 4. **跨事务依赖闭包校验**：检查活跃头可达的全部 `anchor.parents[]`、Journal 因果前驱、有效派发胶囊及收编快照是否均来自验证通过的事务；断链则标记为 `broken_dependency_closure` 且不激活流头。

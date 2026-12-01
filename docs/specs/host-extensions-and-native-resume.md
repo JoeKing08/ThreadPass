@@ -48,7 +48,7 @@ interface HostExtensionDescriptor {
 }
 ```
 
-描述符只声明能力，不证明安全。每次执行前仍须做动态探测、操作者确认和回退决策。描述符解析失败、版本不符或字段缺失时按 `unknown` 处理。
+描述符只声明能力，不证明安全。每次执行前仍须做动态探测、操作者确认和回退决策。描述符解析失败、版本不符或字段缺失时按 `unknown` 处理。`HostExtensionDescriptor` 是某个外挂实现的细化声明；若它与通用 `HostDescriptor` 的 source/target/lock/budget 声明不一致，路由必须取更保守结果，不得用外挂自述覆盖通用描述符的安全门禁。
 
 ## 3. 旁路采集（Passive Harvest）
 
@@ -84,7 +84,7 @@ interface HostExtensionDescriptor {
 
 Native Resume 只有全部满足才可执行：
 
-1. 宿主描述符明确声明 `native_resume_write` 且版本指纹匹配；
+1. `HostExtensionDescriptor.target_capabilities` 明确声明 `native_resume_write`，且对应的通用 `HostDescriptor.target_capabilities.native_write.supported=true`；二者版本指纹、adapter contract 与锁门禁一致并匹配当前宿主；
 2. 目标宿主未持有运行态写锁，或描述符声明 `safe_while_host_running = true` 且探针实际通过；
 3. 写前预算预检通过，目标宿主能容纳拟写入内容；
 4. 已生成规范会话锚点/交接内容，且写回文本通过出站脱敏门禁；

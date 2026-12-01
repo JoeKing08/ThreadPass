@@ -63,7 +63,7 @@ export interface SyncPackageManifest {
 约束：
 
 1. `path` 必须使用 POSIX `/`，不得含 `..`、绝对路径、驱动器盘符或控制字符。事务/blob/history/journal 条目必须是 canonical artifact path；`kind='trust_evidence'` 的条目必须位于包级保留前缀 `trust-evidence/`，不得写入空间 canonical artifact tree。
-2. `closure_sha256` 覆盖规范化后的全部 artifact entry（路径、哈希、长度、kind、txn 关联），用于发现缺片/多片/篡改。`trust_evidence_refs` 必须逐项等于包内 `kind='trust_evidence'` 证据对象的 `transition_id`（不是文件路径）；不得重复，不得引用未包含在 artifact entries 中的证据。
+2. `closure_sha256` 覆盖规范化后的全部 artifact entry（路径、哈希、长度、kind、txn 关联），用于发现缺片/多片/篡改。`trust_evidence_refs` 必须逐项等于包内 `kind='trust_evidence'` 证据对象的主键：`DeviceTrustTransition.transition_id` 或 `DeviceTrustAdminAuthorization.authorization_id`（不是文件路径）；不得重复，不得引用未包含在 artifact entries 中的证据。
 3. Manifest 是索引与完整性证据，不是信任授权。即使 manifest 本身哈希正确，接收端仍必须独立验签、验证证书、依赖闭包和 Blob policy。
 4. 若源端排除 local-only/unscannable blob，必须在 `excluded` 中说明；接收端据此诚实显示 `partial_blobs_local_only`，不得误报完整。
 
@@ -91,15 +91,18 @@ export interface SyncPackageManifest {
 
 ## 6. 设备信任传播模型
 
+`trust_domain_id` 是对授权适用范围的密码学绑定，不是随意显示名。v1 只支持精确 space 级域：`td_<sha256(canonicalJSON({schema_version:'threadpass.trust-domain.1', namespace_id, space_id}))>`。暂不支持通配、跨 namespace 继承或层级化“更小域”；若未来引入层级域，必须升级 schema 并显式定义包含关系。
+
 ### 6.1 信任证据记录
 
 跨设备传播的信任元数据必须表示为显式签名证据，而不是直接复制可变 `trusted-device-keys.json`。每条 transition 独立存为一个 canonical JSON 文件，包内路径固定为：
 
 ```text
-trust-evidence/<trust_domain_id>/<subject_device_id>/<trust_epoch>_<transition_id>.json
+trust-evidence/<trust_domain_id>/transitions/<subject_device_id>/<trust_epoch>_<transition_id>.json
+trust-evidence/<trust_domain_id>/admin-authorizations/<authorization_id>.json
 ```
 
-其中路径段必须经 URL-safe/文件系统安全编码，禁止 `/`、`\\`、控制字符与 `..`；同一路径不同字节按包完整性冲突处理。证据对象 schema：
+第一行是 transition 路径，第二行是 trust-admin authorization 路径；路径段必须经 URL-safe/文件系统安全编码，禁止 `/`、`\\`、控制字符与 `..`。同一路径不同字节按包完整性冲突处理。证据对象 schema：
 
 ```ts
 export interface DeviceTrustTransition {
@@ -116,23 +119,44 @@ export interface DeviceTrustTransition {
   pinned_txn_ids: string[];
   reason?: string;
   issuer_device_id: string;
-  /** Required for issuer-signed pin; references the verified trust_admin authorization fact. */
+  /** Required for issuer-signed pin/retire/revoke; canonical SHA-256 of the verified trust_admin authorization fact. */
   trust_admin_authorization_ref?: string;
   issued_at: string;
   signature_b64: string;
 }
 ```
 
+issuer 签署 transition 时引用的 trust-admin 授权事实必须是显式、可验证、可纳入同步包的对象：
+
+```ts
+export interface DeviceTrustAdminAuthorization {
+  schema_version: 'threadpass.trust-admin-auth.1';
+  authorization_id: string;
+  trust_domain_id: string;
+  grantee_device_id: string;
+  issuer_device_id: string;
+  /** Canonical SHA-256 of the parent authorization fact when delegated. */
+  parent_authorization_ref?: string;
+  allowed_operations: Array<'pin' | 'retire' | 'revoke' | 'delegate'>;
+  not_after?: string;
+  causal_predecessors: string[];
+  issued_at: string;
+  signature_b64: string;
+}
+```
+
+授权链规则：`trust_admin_authorization_ref` 与 `parent_authorization_ref` 都必须等于对应授权事实移除 `signature_b64` 后 canonical JSON 的 SHA-256，不能只匹配可碰撞或可伪造的 `authorization_id` 字符串；使用该授权的 transition 还必须满足 `transition.issuer_device_id === authorization.grantee_device_id`。根授权只能来自本机 genesis 或操作者带外确认，绝不能由同步包自举；若根授权对象本身由 root key 自签，接收端接受它的依据必须是操作者带外 pin 的授权事实哈希或 genesis 中明确记录的 trust-admin 授权事实哈希，而不是“签名者恰好也是受信 artifact signer”这一推论。子授权只有在父授权允许 `delegate` 时有效，且 `allowed_operations` 必须是父授权子集、v1 中 `trust_domain_id` 必须与父授权完全相同、`not_after` 不得晚于父授权。`not_after` 只是接收端本地准入规则，不参与离线因果排序；历史 transition 是否有效仍按签署时可验证的授权链与因果闭包判定。授权事实与 transition 一样以 `kind='trust_evidence'` 保真传输，签名覆盖移除 `signature_b64` 后的 canonical JSON。
+
 - 生命周期只允许 `active -> retired -> revoked` 前向迁移；任何回退、重置公钥或同设备替换 key material 都是无效证据。
-- `pin` 新设备可以由操作者带外完成，或由已受信设备在明确授权的信任域内签发；接收端必须把自动 pin 的适用域限制在同一 `trust_domain_id`，不得扩散到其他 namespace/space。这里“明确授权”必须是独立的 `trust_admin` 授权范围事实：初始授权只能来自 genesis/操作者带外根，后续委派只能沿已验证链单调收窄到更小 trust domain 或更短有效期；能把 artifact 签进空间不等于能管理 trust，绝不能从普通设备信任反推出 trust-admin 能力。
+- `pin` 新设备可以由操作者带外完成，或由已受信设备在明确授权的信任域内签发；接收端必须把自动 pin 的适用域限制在同一 `trust_domain_id`，不得扩散到其他 namespace/space。这里“明确授权”必须是独立的 `trust_admin` 授权范围事实：初始授权只能来自 genesis/操作者带外根；v1 委派必须保持完全相同的 `trust_domain_id`，只允许收窄 `allowed_operations` 或缩短 `not_after`。能把 artifact 签进空间不等于能管理 trust，绝不能从普通设备信任反推出 trust-admin 能力。
 - `retire` 表示不再接受该设备的新签名，但不抹除历史；`revoke` 表示密钥安全性或授权失效，同样不抹除已被 pinned 的历史 artifact。
 - `issued_at` 只作审计提示，不作离线因果排序。
 
 签名与准入规则：
 
 1. `signature_b64` 覆盖移除该字段后的 canonical JSON；接收端必须用 `issuer_device_id` 对应的已验证公钥验签。
-2. `pin` 只能由操作者带外确认，或由同一 `trust_domain_id` 内仍 `active` 且持有已验证 `trust_admin` 授权链的 issuer 签发；issuer 签名 pin 必须携带 `trust_admin_authorization_ref`，接收端必须验证该授权事实本身在因果闭包内、未过期且范围覆盖本次 transition。subject 自签名 pin 只能作为线索，不能自动激活。
-3. `retire` / `revoke` 是收紧性操作，可由 subject 自签名或受信 issuer 签发；但同一 subject 的同一 `trust_epoch` 出现不同 transition、不同公钥或不同 causal 集合时，必须标 `trust_transition_conflict` 并 fail-closed。
+2. `pin` 只能由操作者带外确认，或由同一 `trust_domain_id` 内仍 `active` 且持有已验证 `trust_admin` 授权链的 issuer 签发；issuer 签名 pin 必须携带 `trust_admin_authorization_ref`，接收端必须验证该授权事实本身在因果闭包内、本地准入未过期、允许 `pin` 且范围覆盖本次 transition。subject 自签名 pin 只能作为线索，不能自动激活。
+3. `retire` / `revoke` 是收紧性操作，可由 subject 自签名；若由其他 issuer 签发，同样必须携带覆盖 `retire`/`revoke` 的已验证 `trust_admin_authorization_ref`，普通 artifact signer 或空间写入能力不得隐含 trust-admin 能力。同一 subject 的同一 `trust_epoch` 出现不同 transition、不同公钥或不同 causal 集合时，必须标 `trust_transition_conflict` 并 fail-closed。
 4. `trust_epoch` 对每个 `trust_domain_id + subject_device_id` 单调递增；旧 epoch 不得覆盖新 epoch，未知 epoch 空缺不得自动补齐信任。
 5. 任何无法验签、issuer 不受信、trust domain 不匹配、生命周期回退或 key material 变化的 evidence 都只能进入 quarantine 报告，不得修改本地 trust store。
 

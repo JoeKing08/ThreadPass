@@ -1,7 +1,7 @@
 # 多源重协调场景矩阵与验收契约
 
 归属层级：`Pure Core` 关系语义边界 + ThreadPass 应用层重协调回执规范。
-适用范围：定义多来源 `reconcile` 的固定输入、可自动化边界、冲突分类、人工确认门禁、输出回执内容与标准场景矩阵。本文是 `docs/specs/lineage-dag-transactions-and-mailbox.md` 第 5 节的场景化补充；若两者冲突，以更严格、更保守者为准。
+适用范围：定义多来源 `reconcile` 的固定输入、可自动化边界、冲突分类、人工确认门禁、输出回执内容与标准场景矩阵。本文是 `docs/specs/lineage-dag-transactions-and-mailbox.md` 第 5 节的场景化补充；若两者冲突，以更严格、更保守者为准。正文中的 `reconciliation_record` / `reconciliation_committed` 是 `core:` 全限定类型的简写，线格式与实现必须使用全限定名。
 
 ## 1. 目标与硬边界
 

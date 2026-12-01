@@ -17,7 +17,7 @@
 | 依赖闭包 | anchor parent、Journal predecessor、input dependency、required blob 引用闭包 fail-closed |
 | Registry | `contract_version`、验证、脱敏、证据提取、证书校验、required blob、投影钩子不被 Profile 特判绕过 |
 | PACELC | `monotonic/certified/provisional/escrow` 与 `sync/async_bounded` 的生命周期映射显式声明 |
-| 诚实状态 | 在线服务不可达、 quorum 不足、租约连续性未知、副本未校验时不得呈现为 committed/durable |
+| 诚实状态 | 在线服务不可达、quorum 不足、租约连续性未知、副本未校验时不得呈现为 committed/durable |
 | 观测门禁 | Core DST、Profile Conformance、Fault Integration 三层测试全部通过，不能以 ThreadPass happy path 替代 |
 
 Profile 可以改变物理 availability/latency/durability 权衡，但不能改变三关系图、授权守恒、因果生命周期、信箱回执或信任分级的语义。
@@ -85,7 +85,8 @@ Profile 可以改变物理 availability/latency/durability 权衡，但不能改
 | `certified` | quorum 证书先行，证书覆盖 resource/epoch/content hash | 无法取得 quorum 则拒写 |
 | `provisional` | 可本地标记 pending，后续补证/冲突回执 | 只允许可补偿操作，不得外部副作用 |
 | `escrow` | 在线切分/补充额度 | 预切额度内可推进，耗尽即转 certified |
-| `async_bounded` | 先进入 provisional 视图并在持久化截止时间前补证 | 超时显式 expired + 补偿；不得静默转正 |
+
+`sync` / `async_bounded` 是与上表正交的 latency tier，不是第五种 consistency policy。声明 `async_bounded` 的类型还必须声明其分区期 policy；只有该 policy 允许 provisional/compensable 语义时才可先进入 provisional 视图并在持久化截止时间前补证。超时必须追加显式 `expired` 与补偿事实，不得静默转正；`requires_certificate: true` 或纯 `certified + sync` 类型不得因 latency tier 而在证书前激活。
 
 ### 4.3 leader、租约与 failover
 

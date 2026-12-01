@@ -346,7 +346,7 @@ export interface BatchProofArtifact {
 ```
 
 - `state_root_sha256` 必须由规范化、可重放的区间状态计算；实现可使用 Merkle root、rolling hash 或其他确定性结构，但契约版本必须明确算法。
-- `proof_blob_refs` 覆盖恢复该区间所需的 proof blob/witness/snapshot；这些 blob 必须纳入 `requiredBlobRefs` 与 fsck 依赖闭包。
+- `proof_blob_refs` 覆盖恢复该区间所需的 proof blob/witness/snapshot；这些 blob 必须纳入 `requiredBlobRefs` 与 fsck 依赖闭包。应用层 checkpoint 记录若使用单数 `proof_blob_ref` 字段，必须把它规范映射为单元素 `proof_blob_refs` 闭包，不得绕开同一恢复验证。
 - batch proof 的签名或仲裁证书必须绑定 `resource_scope`、`epoch`、`range_start/range_end` 与 `state_root_sha256`，不能只签一个无范围摘要。
 
 ### 7.3 诚实可见性与释放栅栏

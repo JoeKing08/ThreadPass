@@ -3,6 +3,8 @@
 归属层级：`Pure Core` 状态机与 `Local-Offline Profile` / ThreadPass 领域映射协同规范（`src/core/state-machine.ts`、`src/apps/threadpass/projections.ts`、`src/apps/threadpass/registry.ts`、`src/apps/threadpass/shell/service.ts`）。
 适用范围：定义协作空间协调权威（Main）指定、Coordinator Journal 状态机、Escrow 派发授权链与撤销、子流失联恢复与野生收编、活跃宿主窗口迁移及灾难恢复。
 
+类型记号约定：正文中的 `coordinator_designated`、`grant_issued`、`notify_receipt` 等简写分别对应线格式中的全限定 `core:` / `threadpass:` 类型；实现与跨文档接口必须以 Registry 的全限定名为准。
+
 ## 1. 逻辑主会话与协调权威指定
 
 - 在 Core 中，每个 `space_id` 拥有一条由 `coordinator_designated` Journal 事件锚定的 `coordinator_lineage_id`（ThreadPass 应用层称为 `main_stream_id` / 逻辑主会话 `thp` Main）。
