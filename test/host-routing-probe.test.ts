@@ -219,3 +219,65 @@ test('thp host list and route CLI smoke', () => {
   assert.equal(report[0].product, 'claude-code');
   assert.ok(['manual_paste', 'passive_harvest'].includes(report[0].decision.source_route));
 });
+
+test('host extension descriptors validate fail-closed and cross-check conservatively', async () => {
+  const { validateHostExtensionDescriptor, crossCheckExtensionConsistency, evaluateExtensionRoute } = await import('../src/apps/threadpass/shell/host-extension.js');
+  const home = tmp('home');
+  try {
+    const adapter = adapterFor('claude-code', home);
+    fs.mkdirSync(adapter.transcript_roots[0], { recursive: true });
+
+    // Bundled extension validates and is consistent with its host descriptor.
+    const extParsed = validateHostExtensionDescriptor(adapter.extension);
+    assert.equal(extParsed.valid, true, extParsed.valid ? '' : extParsed.reasons.join(','));
+    assert.deepEqual(crossCheckExtensionConsistency(adapter.descriptor, adapter.extension), []);
+
+    // Full route with passing probe opens harvest but never native write (extension declares 'none').
+    const report = evaluateExtensionRoute(adapter.descriptor, adapter.extension, {
+      transcript_roots: adapter.transcript_roots,
+      binary_name: adapter.binary_name,
+      allowed_bases: [home],
+      exec_version: () => 'claude 1.2.3',
+    });
+    assert.equal(report.harvest_allowed, true);
+    assert.equal(report.native_write_allowed, false);
+
+    // Inconsistent lock kind closes the harvest path even with a perfect probe.
+    const badExt = JSON.parse(JSON.stringify(adapter.extension));
+    badExt.lock_profile.kind = 'file_lock';
+    const inconsistent = evaluateExtensionRoute(adapter.descriptor, badExt, {
+      transcript_roots: adapter.transcript_roots,
+      binary_name: adapter.binary_name,
+      allowed_bases: [home],
+      exec_version: () => 'claude 1.2.3',
+    });
+    assert.equal(inconsistent.harvest_allowed, false);
+    assert.ok(inconsistent.consistency_reasons.some((r) => r.includes('lock kind mismatch')));
+
+    // An extension cannot widen native write beyond what the host descriptor declares.
+    const wideningExt = JSON.parse(JSON.stringify(adapter.extension));
+    wideningExt.target_capabilities = ['native_resume_write'];
+    const widening = evaluateExtensionRoute(adapter.descriptor, wideningExt, {
+      transcript_roots: adapter.transcript_roots,
+      binary_name: adapter.binary_name,
+      allowed_bases: [home],
+      exec_version: () => 'claude 1.2.3',
+    });
+    assert.equal(widening.native_write_allowed, false);
+    assert.ok(widening.consistency_reasons.some((r) => r.includes('does not support native write')));
+
+    // Malformed extension descriptors are rejected without crashing routing.
+    const malformed = validateHostExtensionDescriptor({ descriptor_version: 'threadpass.hostext.1' });
+    assert.equal(malformed.valid, false);
+    const malformedRoute = evaluateExtensionRoute(adapter.descriptor, { garbage: true }, {
+      transcript_roots: adapter.transcript_roots,
+      binary_name: adapter.binary_name,
+      allowed_bases: [home],
+      exec_version: () => 'claude 1.2.3',
+    });
+    assert.equal(malformedRoute.harvest_allowed, false);
+    assert.equal(malformedRoute.extension_valid, false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

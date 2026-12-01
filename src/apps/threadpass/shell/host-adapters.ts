@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import type { HostDescriptor } from './host-descriptor.js';
+import type { HostExtensionDescriptor } from './host-extension.js';
 
 /**
  * Bundled host adapters: shipped declarations of well-known AI CLI hosts. Per spec these are
@@ -71,8 +72,35 @@ function jsonlTranscriptHost(params: {
 
 export interface BundledHostInfo {
   descriptor: HostDescriptor;
+  extension: HostExtensionDescriptor;
   binary_name: string;
   transcript_roots: string[];
+}
+
+function jsonlTranscriptExtension(params: {
+  product: string;
+  binary: string;
+  transcript_roots: string[];
+}): HostExtensionDescriptor {
+  return {
+    descriptor_version: 'threadpass.hostext.1',
+    host_kind: 'cli',
+    host_product: params.product,
+    supported_versions: [{ fingerprint_rules: [] }],
+    source_capabilities: ['transcript_file_scan'],
+    target_capabilities: ['none'],
+    lock_profile: {
+      kind: 'none',
+      probe: 'append-only JSONL transcript files carry no host lock; reads never interfere',
+      safe_while_host_running: true,
+    },
+    isolation_profile: {
+      machine_scope: 'local',
+      requires_operator_confirmation: true,
+      may_contain_secrets: true,
+    },
+    adapter_version: 'threadpass.bundled.1',
+  };
 }
 
 /** Bundled adapters for known CLI hosts. Roots are absolute after home expansion. */
@@ -104,6 +132,7 @@ export function bundledHostAdapters(homeDir = os.homedir(), observedAt = new Dat
     },
   ];
   return specs.map((spec) => ({
+    extension: jsonlTranscriptExtension({ product: spec.product, binary: spec.binary, transcript_roots: spec.roots }),
     descriptor: jsonlTranscriptHost({
       descriptor_id: spec.id,
       product: spec.product,
