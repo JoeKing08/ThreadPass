@@ -13,6 +13,11 @@ import { bundledHostAdapters } from './host-adapters.js';
 import { validateHostDescriptor } from './host-descriptor.js';
 import { routeHostWithProbe } from './host-probe.js';
 import { evaluateExtensionRoute } from './host-extension.js';
+import { MemoryQuorumBackend } from '../../../profile/online-consensus/backend.js';
+import { OnlineConsensusProfile } from '../../../profile/online-consensus/profile.js';
+import { MemoryCloudBackend } from '../../../profile/shared-log-cloud-object/backend.js';
+import { SharedLogCloudObjectProfile } from '../../../profile/shared-log-cloud-object/profile.js';
+import { exportConsensusArtifacts, exportSharedLogArtifacts, importSyncPackageToConsensus, importSyncPackageToSharedLog, verifyRoundTripArtifacts } from '../../../profile/migration.js';
 
 interface ParsedArgs {
   positional: string[];
@@ -119,6 +124,12 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   fsck: ['project', 'thread', 'rebuild'],
   'sync export': ['project', 'thread', 'out'],
   'sync import': ['project', 'thread', 'package', 'trust-evidence'],
+  'profile list': [],
+  'profile status': ['project', 'thread'],
+  'profile set': ['project', 'thread', 'profile'],
+  'profile mirror': ['project', 'thread'],
+  'migrate consensus': ['project', 'thread', 'out'],
+  'migrate shared-log': ['project', 'thread', 'out'],
   'disaster verify': ['project', 'thread', 'package', 'replica-identity', 'replica-channel'],
   'disaster drill': ['project', 'thread', 'package', 'replica-identity', 'replica-channel'],
   'disaster status': ['project', 'thread'],
@@ -333,6 +344,9 @@ Usage:
   thp fsck --project <id> --thread <id> [--rebuild]
   thp sync export --project <id> --thread <id> --out <dir>
   thp sync import --project <id> --thread <id> --package <dir> [--trust-evidence <root_auth_hash>]
+  thp profile list | status --project <id> --thread <id> | set --project <id> --thread <id> --profile <local-offline|online-consensus|shared-log-cloud-object> | mirror --project <id> --thread <id>
+  thp migrate consensus --project <id> --thread <id> --out <dir>
+  thp migrate shared-log --project <id> --thread <id> --out <dir>
   thp disaster verify --project <id> --thread <id> --package <dir> --replica-identity <id> --replica-channel <channel>
   thp disaster drill --project <id> --thread <id> --package <dir> --replica-identity <id> --replica-channel <channel>
   thp disaster status --project <id> --thread <id>
@@ -341,6 +355,55 @@ Usage:
   thp host list | probe [--product <id>] | route [--product <id>]
   thp web [--project <id>] [--thread <id>] [--idle-ms <ms>]
 `);
+}
+
+function runMigrationDrill(
+  svc: ThreadPassService,
+  kind: 'consensus' | 'shared-log',
+  projectId: string,
+  threadId: string,
+  outDir: string,
+): Record<string, unknown> {
+  if (!outDir.trim()) throw new Error('migration drill requires a safe --out directory');
+  if (fs.existsSync(outDir) && fs.readdirSync(outDir).length > 0) {
+    throw new Error(`migration output directory already exists and is non-empty: ${outDir}`);
+  }
+  fs.mkdirSync(outDir, { recursive: true });
+  const packageDir = path.join(outDir, 'local-sync-package');
+  const roundtripDir = path.join(outDir, 'roundtrip-artifacts');
+  const exportReport = svc.exportSyncPackage(projectId, threadId, packageDir);
+  const keys = loadTrustedDeviceKeys(svc.engine.homeDir).keys;
+  let migration: { imported_txn_ids: string[]; activated_txn_ids: string[]; preserved_wire_records: number; unknown_wire_records: number };
+  let files: string[];
+  let backend: string;
+  if (kind === 'consensus') {
+    const quorum = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(quorum);
+    migration = importSyncPackageToConsensus(packageDir, profile, keys, ['core:', 'threadpass:']);
+    files = exportConsensusArtifacts(profile, projectId, threadId, roundtripDir);
+    backend = 'in-memory quorum simulation (non-production, process-local)';
+  } else {
+    const cloud = new MemoryCloudBackend();
+    const profile = new SharedLogCloudObjectProfile(cloud);
+    migration = importSyncPackageToSharedLog(packageDir, profile, keys, ['core:', 'threadpass:']);
+    files = exportSharedLogArtifacts(profile, projectId, threadId, roundtripDir);
+    backend = 'in-memory conditional object/shared-log simulation (non-production, process-local)';
+  }
+  const lossless = verifyRoundTripArtifacts(packageDir, roundtripDir);
+  const report = {
+    drill: `local-offline-to-${kind}-roundtrip`,
+    project_id: projectId,
+    thread_id: threadId,
+    backend,
+    authority_boundary: 'drill validates migration semantics using simulated backends; it does not create a production distributed deployment or migrate live authority',
+    export: exportReport,
+    migration,
+    roundtrip_file_count: files.length,
+    lossless_roundtrip: lossless,
+  };
+  fs.writeFileSync(path.join(outDir, 'migration-report.json'), `${JSON.stringify(report, null, 2)}
+`, { mode: 0o600 });
+  return report;
 }
 
 async function main(): Promise<void> {
@@ -771,6 +834,34 @@ async function main(): Promise<void> {
       reqFlag(flags, 'thread'),
       reqFlag(flags, 'stream'),
     );
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'profile' && sub === 'list') {
+    console.log(JSON.stringify(svc.listDeploymentProfiles(), null, 2));
+    return;
+  }
+
+  if (cmd === 'profile' && sub === 'status') {
+    console.log(JSON.stringify(svc.getDeploymentProfile(reqFlag(flags, 'project'), reqFlag(flags, 'thread')), null, 2));
+    return;
+  }
+
+  if (cmd === 'profile' && sub === 'set') {
+    const profile = reqFlag(flags, 'profile') as 'local-offline' | 'online-consensus' | 'shared-log-cloud-object';
+    const out = svc.setDeploymentProfile(reqFlag(flags, 'project'), reqFlag(flags, 'thread'), profile);
+    console.log(JSON.stringify({ ...out, honesty_notice: profile === 'local-offline' ? 'local persistent authority' : 'selected backend is an in-memory simulation mirror, not a production distributed backend' }, null, 2));
+    return;
+  }
+
+  if (cmd === 'profile' && sub === 'mirror') {
+    console.log(JSON.stringify(svc.mirrorDeploymentProfile(reqFlag(flags, 'project'), reqFlag(flags, 'thread')), null, 2));
+    return;
+  }
+
+  if (cmd === 'migrate' && (sub === 'consensus' || sub === 'shared-log')) {
+    const out = runMigrationDrill(svc, sub, reqFlag(flags, 'project'), reqFlag(flags, 'thread'), reqFlag(flags, 'out'));
     console.log(JSON.stringify(out, null, 2));
     return;
   }

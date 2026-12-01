@@ -56,6 +56,7 @@ import {
   type StagedBlobInput,
 } from '../../../profile/local-offline/txn-engine.js';
 import { exportSyncPackage, importSyncPackage } from '../../../profile/local-offline/sync-package.js';
+import { getSpaceProfile, listSpaceProfiles, mirrorSpaceThroughConfiguredProfile, setSpaceProfile, type DeploymentProfileKind } from '../../../profile/runtime-selection.js';
 import { issueTrustTransition, loadTrustedAdminRoots, readTrustEvidence, trustDomainId, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from '../../../profile/local-offline/trust-evidence.js';
 import {
   DEFAULT_HOST_BUDGET,
@@ -295,6 +296,21 @@ export class ThreadPassService {
 
   constructor(engineOptions?: ConstructorParameters<typeof LocalOfflineEngine>[0]) {
     this.engine = new LocalOfflineEngine(threadpassEngineOptions(engineOptions));
+    const executeLocal = this.engine.executeTransaction.bind(this.engine);
+    this.engine.executeTransaction = ((namespaceId, spec, faultHooks) => {
+      const result = executeLocal(namespaceId, spec, faultHooks);
+      let mirror: Record<string, unknown> | null = null;
+      try {
+        mirror = mirrorSpaceThroughConfiguredProfile(this.engine, namespaceId, spec.space_id);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(`deployment profile mirror failed after local commit; local immutable artifacts are retained and the mirror status is recorded as error: ${reason}`);
+      }
+      if (mirror) {
+        return { ...result, deployment_profile_mirror: mirror };
+      }
+      return result;
+    }) as typeof this.engine.executeTransaction;
   }
 
   private sanitizeTextList(items: readonly string[]): { items: string[]; redactedCount: number } {
@@ -4640,6 +4656,37 @@ export class ThreadPassService {
 
   peekStream(projectId: string, threadId: string, streamId: string): LineageShardLine[] {
     return this.engine.readCommittedLineageLines(projectId, threadId, streamId) as ThreadPassShardLine[];
+  }
+
+  setDeploymentProfile(projectId: string, threadId: string, profile: DeploymentProfileKind) {
+    assertSafeIdentifier('project_id', projectId);
+    assertSafeIdentifier('thread_id', threadId);
+    return setSpaceProfile(this.engine.homeDir, projectId, threadId, profile);
+  }
+
+  getDeploymentProfile(projectId: string, threadId: string) {
+    assertSafeIdentifier('project_id', projectId);
+    assertSafeIdentifier('thread_id', threadId);
+    const selected = getSpaceProfile(this.engine.homeDir, projectId, threadId);
+    return {
+      ...selected,
+      honesty_notice: selected.profile === 'local-offline'
+        ? 'local-offline is the default persistent local-file ACID profile'
+        : 'alternative profile backend is an in-memory simulation mirror, not a production distributed backend; Local-Offline remains persistent authority',
+    };
+  }
+
+  listDeploymentProfiles() {
+    return listSpaceProfiles(this.engine.homeDir);
+  }
+
+  mirrorDeploymentProfile(projectId: string, threadId: string) {
+    assertSafeIdentifier('project_id', projectId);
+    assertSafeIdentifier('thread_id', threadId);
+    return mirrorSpaceThroughConfiguredProfile(this.engine, projectId, threadId) ?? {
+      profile: 'local-offline',
+      runtime_mode: 'native persistent authority; no mirror required',
+    };
   }
 
   exportSyncPackage(projectId: string, threadId: string, outDir: string) {

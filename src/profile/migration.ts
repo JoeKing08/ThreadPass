@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { TrustedDeviceKey, LineageAnchor, LineageShardLine, TransactionFinalizationCertificate, TransactionManifest } from '../core/types.js';
 import type { SyncPackageManifest } from './local-offline/sync-package.js';
 import type { ConsensusTransactionBundle, OnlineConsensusProfile } from './online-consensus/profile.js';
+import { SharedLogCloudObjectProfile, type CloudTransactionBundle } from './shared-log-cloud-object/profile.js';
 
 export interface ProfileMigrationReport {
   imported_txn_ids: string[];
@@ -63,13 +64,11 @@ function causalOrder(bundles: ConsensusTransactionBundle[]): ConsensusTransactio
   return out;
 }
 
-/** Import a verified Local-Offline sync package into Online-Consensus without importing local SQLite/lease/pid state. */
-export function importSyncPackageToConsensus(
+function loadMigrationPackage(
   packageDir: string,
-  profile: OnlineConsensusProfile,
   trustedKeys: readonly TrustedDeviceKey[],
   knownTypePrefixes?: readonly string[],
-): Omit<ProfileMigrationReport, 'exported_files' | 'lossless_roundtrip'> {
+): { manifest: SyncPackageManifest; bundles: CloudTransactionBundle[]; wire: { total: number; unknown: number } } {
   const manifest = readJson<SyncPackageManifest>(path.join(packageDir, 'sync-package.manifest.json'));
   if (manifest.schema_version !== 'threadpass.syncpkg.1') throw new Error('unsupported sync package schema');
   const wire = countWireRecords(packageDir, manifest, knownTypePrefixes);
@@ -78,7 +77,7 @@ export function importSyncPackageToConsensus(
     if (entry.kind === 'trust_evidence') continue;
     artifacts[entry.path] = fs.readFileSync(packagePath(packageDir, entry.path));
   }
-  const bundles: ConsensusTransactionBundle[] = manifest.included_txn_ids.map((txnId) => {
+  const bundles: CloudTransactionBundle[] = manifest.included_txn_ids.map((txnId) => {
     const manifestRel = `transactions/committed/${txnId}.manifest.json`;
     const certRel = `transactions/committed/${txnId}.finalized.json`;
     if (!artifacts[manifestRel] || !artifacts[certRel]) throw new Error(`missing migration transaction closure ${txnId}`);
@@ -89,6 +88,17 @@ export function importSyncPackageToConsensus(
       trustedKeys,
     };
   });
+  return { manifest, bundles, wire };
+}
+
+/** Import a verified Local-Offline sync package into Online-Consensus without importing local SQLite/lease/pid state. */
+export function importSyncPackageToConsensus(
+  packageDir: string,
+  profile: OnlineConsensusProfile,
+  trustedKeys: readonly TrustedDeviceKey[],
+  knownTypePrefixes?: readonly string[],
+): Omit<ProfileMigrationReport, 'exported_files' | 'lossless_roundtrip'> {
+  const { manifest, bundles, wire } = loadMigrationPackage(packageDir, trustedKeys, knownTypePrefixes);
   profile.setActivationTrustedKeys(trustedKeys);
   const activated: string[] = [];
   for (const bundle of causalOrder(bundles)) {
@@ -98,6 +108,44 @@ export function importSyncPackageToConsensus(
     activated.push(bundle.manifest.txn_id);
   }
   return { imported_txn_ids: [...manifest.included_txn_ids], activated_txn_ids: activated, preserved_wire_records: wire.total, unknown_wire_records: wire.unknown };
+}
+
+/** Import a verified Local-Offline sync package into Shared-Log / Cloud-Object without importing local SQLite/lease/pid state. */
+export function importSyncPackageToSharedLog(
+  packageDir: string,
+  profile: SharedLogCloudObjectProfile,
+  trustedKeys: readonly TrustedDeviceKey[],
+  knownTypePrefixes?: readonly string[],
+): Omit<ProfileMigrationReport, 'exported_files' | 'lossless_roundtrip'> {
+  const { manifest, bundles, wire } = loadMigrationPackage(packageDir, trustedKeys, knownTypePrefixes);
+  profile.setActivationTrustedKeys(trustedKeys);
+  const activated: string[] = [];
+  for (const bundle of causalOrder(bundles)) {
+    profile.submitTransaction(bundle);
+    const result = profile.activate(manifest.namespace_id, manifest.space_id, bundle.manifest.txn_id);
+    if (result.state !== 'local_observed' && result.state !== 'durable_replicated') {
+      throw new Error(`migration activation failed for ${bundle.manifest.txn_id}: ${result.state}`);
+    }
+    activated.push(bundle.manifest.txn_id);
+  }
+  return { imported_txn_ids: [...manifest.included_txn_ids], activated_txn_ids: activated, preserved_wire_records: wire.total, unknown_wire_records: wire.unknown };
+}
+
+/** Export shared-log/cloud-object-resident canonical objects back to a filesystem artifact tree. */
+export function exportSharedLogArtifacts(profile: SharedLogCloudObjectProfile, namespaceId: string, spaceId: string, outDir: string): string[] {
+  const prefix = `spaces/${namespaceId}/${spaceId}/objects/`;
+  const rows = profile.backend.list(prefix);
+  fs.rmSync(outDir, { recursive: true, force: true });
+  const files: string[] = [];
+  for (const row of rows) {
+    const rel = row.key.slice(prefix.length);
+    if (!rel || rel.includes('..') || rel.startsWith('/')) throw new Error(`unsafe shared-log export path ${rel}`);
+    const target = path.join(outDir, ...rel.split('/'));
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, row.bytes);
+    files.push(rel);
+  }
+  return files.sort();
 }
 
 /** Export consensus-resident canonical objects back to a filesystem artifact tree for round-trip comparison. */
