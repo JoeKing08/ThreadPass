@@ -1,5 +1,7 @@
-import { sha256Hex } from '../../core/canonical.js';
+import { canonicalSha256, sha256Hex } from '../../core/canonical.js';
 import type { ProjectionContext, ProjectionStore } from '../../core/registry.js';
+import { CommitConflictError } from '../../core/errors.js';
+import type { ArbitrationCertificate } from '../../core/types.js';
 import type { HostTranscriptLocator, HostWindowMigrationRecord } from './types.js';
 
 export const HOST_BINDING_PROJECTION = 'threadpass.host_binding';
@@ -23,24 +25,55 @@ export interface HostWindowRow {
 }
 
 export function lookupHostBinding(store: ProjectionStore, hostSessionId: string): HostBindingRow | null {
-  return store.get<HostBindingRow>(HOST_BINDING_PROJECTION, hostSessionId) ?? null;
+  const row = store.get<HostBindingRow>(HOST_BINDING_PROJECTION, hostSessionId) ?? null;
+  const unresolvedConflict = store
+    .listCertifiedConflicts(HOST_BINDING_PROJECTION)
+    .some((c) => c.key === hostSessionId && (!row || c.epoch >= row.binding_epoch));
+  if (unresolvedConflict) {
+    throw new CommitConflictError(`host_binding projection for ${hostSessionId} is quarantined by an equal-epoch certificate conflict`);
+  }
+  return row;
 }
 
 export function getHostWindow(store: ProjectionStore, streamId: string): HostWindowRow | null {
-  return store.get<HostWindowRow>(HOST_WINDOW_PROJECTION, streamId) ?? null;
+  const row = store.get<HostWindowRow>(HOST_WINDOW_PROJECTION, streamId) ?? null;
+  const unresolvedConflict = store
+    .listCertifiedConflicts(HOST_WINDOW_PROJECTION)
+    .some((c) => c.key === streamId && (!row || c.epoch >= row.epoch));
+  if (unresolvedConflict) {
+    throw new CommitConflictError(`host_window projection for ${streamId} is quarantined by an equal-epoch certificate conflict`);
+  }
+  return row;
 }
 
-/** Highest binding epoch wins; at equal epochs the first binding stays (initial adopt/init bindings are epoch 0). */
-export function projectHostBinding(ctx: ProjectionContext, row: HostBindingRow): void {
-  const cur = lookupHostBinding(ctx.store, row.host_session_id);
-  if (cur && cur.binding_epoch >= row.binding_epoch) return;
-  ctx.store.put(HOST_BINDING_PROJECTION, row.host_session_id, row);
+/** Certified ownership projection: equal-epoch divergent writes quarantine instead of first-write winning. */
+export function projectHostBinding(
+  ctx: ProjectionContext,
+  row: HostBindingRow,
+  certificate?: ArbitrationCertificate,
+): void {
+  ctx.store.putCertified(HOST_BINDING_PROJECTION, row.host_session_id, row, {
+    resource_id: `host_binding:${row.host_session_id}`,
+    epoch: row.binding_epoch,
+    certificate_sha256: certificate
+      ? canonicalSha256(certificate)
+      : canonicalSha256({ bootstrap: 'threadpass.host_binding', row }),
+    outcome: certificate?.outcome ?? 'bootstrap_host_binding',
+  });
 }
 
-function projectHostWindow(ctx: ProjectionContext, streamId: string, row: HostWindowRow): void {
-  const cur = getHostWindow(ctx.store, streamId);
-  if (cur && cur.epoch >= row.epoch) return;
-  ctx.store.put(HOST_WINDOW_PROJECTION, streamId, row);
+function projectHostWindow(
+  ctx: ProjectionContext,
+  streamId: string,
+  row: HostWindowRow,
+  certificate: ArbitrationCertificate,
+): void {
+  ctx.store.putCertified(HOST_WINDOW_PROJECTION, streamId, row, {
+    resource_id: `host_window:${streamId}`,
+    epoch: row.epoch,
+    certificate_sha256: canonicalSha256(certificate),
+    outcome: certificate.outcome,
+  });
 }
 
 /** Every write is gated on its own epoch, so any replay order rebuilds the same ownership. */
@@ -49,14 +82,14 @@ export function projectHostWindowMigration(ctx: ProjectionContext, m: HostWindow
     epoch: m.host_window_epoch,
     host_session_id: m.host_session_id,
     migrated_at: m.migrated_at,
-  });
+  }, m.certificate);
   ctx.store.claimEpoch(`host_window:${m.stream_id}`, m.host_window_epoch);
   if (m.displaced_stream) {
     projectHostWindow(ctx, m.displaced_stream.stream_id, {
       epoch: m.displaced_stream.host_window_epoch,
       host_session_id: '',
       migrated_at: m.migrated_at,
-    });
+    }, m.certificate);
     ctx.store.claimEpoch(`host_window:${m.displaced_stream.stream_id}`, m.displaced_stream.host_window_epoch);
   }
   projectHostBinding(ctx, {
@@ -66,7 +99,7 @@ export function projectHostWindowMigration(ctx: ProjectionContext, m: HostWindow
     stream_id: m.stream_id,
     binding_epoch: m.binding_epoch,
     bound_at: m.migrated_at,
-  });
+  }, m.certificate);
   ctx.store.claimEpoch(`host_binding:${m.host_session_id}`, m.binding_epoch);
 }
 

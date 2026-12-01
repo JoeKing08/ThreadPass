@@ -223,7 +223,7 @@ test('host window projection is independent of replay order', async () => {
   try {
     const base = {
       confirmation_proof: {} as never,
-      certificate: {} as never,
+      certificate: { outcome: 'migrate_active_host_window' } as never,
       migrated_at: 't',
     };
     const toM = { ...base, stream_id: 'm', host_session_id: 'h', host_window_epoch: 1, binding_epoch: 1, displaced_stream: { stream_id: 'a', host_window_epoch: 1 } };
@@ -245,6 +245,44 @@ test('host window projection is independent of replay order', async () => {
     assert.deepEqual(results[0], results[1]);
     assert.equal(results[0].binding, 'a');
     assert.deepEqual(results[0].m, { epoch: 2, host_session_id: '', migrated_at: 't' });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('equal-epoch host binding conflicts quarantine fail-closed until a later certified epoch resolves them', async () => {
+  const { StateStore } = await import('../src/profile/local-offline/state-store.js');
+  const dir = tmp('conflict');
+  try {
+    const migration = (streamId: string, certificateId: string, bindingEpoch = 1) => ({
+      stream_id: streamId,
+      host_session_id: 'h-conflict',
+      host_window_epoch: bindingEpoch,
+      binding_epoch: bindingEpoch,
+      confirmation_proof: {} as never,
+      certificate: { certificate_id: certificateId, outcome: 'migrate_active_host_window' } as never,
+      migrated_at: 't',
+    });
+    for (const order of [['m', 'a'], ['a', 'm']] as const) {
+      const store = new StateStore(path.join(dir, `${order[0]}.sqlite`));
+      try {
+        for (const streamId of order) {
+          projectHostWindowMigration(
+            { namespace_id: 'p', space_id: 't', txn_id: `txn_${streamId}`, recorded_at: 't', store: store.projections('t', `txn_${streamId}`) },
+            migration(streamId, `cert_${streamId}`),
+          );
+        }
+        assert.throws(() => lookupHostBinding(store.projections(), 'h-conflict'), /quarantined/);
+        assert.equal(store.projections().listCertifiedConflicts('threadpass.host_binding').length, 1);
+        projectHostWindowMigration(
+          { namespace_id: 'p', space_id: 't', txn_id: 'txn_resolve', recorded_at: 't', store: store.projections('t', 'txn_resolve') },
+          migration('m', 'cert_resolve', 2),
+        );
+        assert.equal(lookupHostBinding(store.projections(), 'h-conflict')?.stream_id, 'm');
+      } finally {
+        store.close();
+      }
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

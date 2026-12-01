@@ -115,7 +115,7 @@ export function recordRegistryFormatFingerprint(registry: RecordTypeRegistry): s
     .sort((a, b) => `${a.domain}:${a.namespace}:${a.type}`.localeCompare(`${b.domain}:${b.namespace}:${b.type}`));
   return sha256Hex(
     canonicalJson({
-      format_semantics_version: 2,
+      format_semantics_version: 3,
       sqlite_schema: STATE_SCHEMA_DDL.replace(/\s+/g, ' ').trim(),
       record_types: recordTypes,
     }),
@@ -478,6 +478,24 @@ function assertCanonicalWireType(domain: 'journal' | 'control' | 'event', type: 
   }
 }
 
+function assertSpecCertificateContracts(registry: RecordTypeRegistry, spec: TransactionSpec): void {
+  const verifyOne = (domain: 'journal' | 'control' | 'event', type: string, payload: unknown): void => {
+    const def = registry.get(domain, type);
+    if (!def.policy.requires_certificate) return;
+    if (!def.verifyCertificate) {
+      throw new UndeclaredOperationPolicyError(
+        `${domain} ${type} requires a certificate but registers no verifier`,
+      );
+    }
+    def.verifyCertificate(payload, spec.resource_epoch_claims ?? []);
+  };
+  for (const je of spec.journal_events ?? []) verifyOne('journal', je.event_type, je.data);
+  for (const sInput of spec.affected_lineages) {
+    for (const ev of sInput.events) verifyOne('event', ev.payload.type, ev.payload);
+    for (const ctrl of sInput.controls ?? []) verifyOne('control', ctrl.payload.type, ctrl.payload);
+  }
+}
+
 function assertSpecOperationPolicies(registry: RecordTypeRegistry, spec: TransactionSpec): void {
   assertStagedTransactionContracts(spec);
   for (const je of spec.journal_events ?? []) {
@@ -491,17 +509,10 @@ function assertSpecOperationPolicies(registry: RecordTypeRegistry, spec: Transac
     }
     for (const ctrl of sInput.controls ?? []) {
       assertCanonicalWireType('control', ctrl.payload.type);
-      const def = registry.get('control', ctrl.payload.type);
-      def.validate?.(ctrl.payload);
-      if (!def.policy.requires_certificate) continue;
-      if (!def.verifyCertificate) {
-        throw new UndeclaredOperationPolicyError(
-          `control ${ctrl.payload.type} requires a certificate but registers no verifier`,
-        );
-      }
-      def.verifyCertificate(ctrl.payload, spec.resource_epoch_claims ?? []);
+      registry.get('control', ctrl.payload.type).validate?.(ctrl.payload);
     }
   }
+  assertSpecCertificateContracts(registry, spec);
 }
 
 function collectSpecConfirmationProofs(
@@ -533,6 +544,9 @@ function collectSpecConfirmationProofs(
   for (const sInput of spec.affected_lineages) {
     for (const ev of sInput.events) {
       register(ev.provenance.confirmation_proof);
+      for (const proof of registry.get('event', ev.payload.type).evidence?.(ev.payload) ?? []) {
+        register(proof);
+      }
     }
     for (const ctrl of sInput.controls ?? []) {
       for (const proof of registry.get('control', ctrl.payload.type).evidence?.(ctrl.payload) ?? []) {
@@ -1489,6 +1503,8 @@ export class LocalOfflineEngine {
         );
       }
 
+      assertSpecCertificateContracts(this.registry, ctx.spec);
+
       for (const c of ctx.spec.resource_epoch_claims ?? []) {
         const actual = store.currentResourceEpoch(c.resource_id);
         if (
@@ -1892,10 +1908,15 @@ export class LocalOfflineEngine {
       const lineageId = shard.lineage_id ?? '';
       for (const rec of lines) {
         if (rec.kind === 'event') {
-          if (rec.provenance.confirmation_proof?.nonce) {
-            store.consumeConfirmationNonce(rec.provenance.confirmation_proof, rec.created_at);
+          const eventDef = this.registry.find('event', rec.payload.type);
+          const eventProofs = [
+            ...(rec.provenance.confirmation_proof?.nonce ? [rec.provenance.confirmation_proof] : []),
+            ...(eventDef?.evidence?.(rec.payload) ?? []),
+          ];
+          for (const proof of eventProofs) {
+            store.consumeConfirmationNonce(proof, rec.created_at);
             shardConfirmationProofs.push({
-              proof: rec.provenance.confirmation_proof,
+              proof,
               consumedAt: rec.created_at,
             });
           }
@@ -1921,7 +1942,6 @@ export class LocalOfflineEngine {
                 rec.created_at,
               );
           }
-          const eventDef = this.registry.find('event', rec.payload.type);
           eventDef?.project?.(rec.payload, {
             namespace_id: manifest.namespace_id,
             space_id: manifest.space_id,

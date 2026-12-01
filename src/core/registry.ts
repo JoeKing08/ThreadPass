@@ -4,11 +4,44 @@ import type { ConfirmationProof, OperationPolicy } from './types.js';
 /** Where a record lives: Coordinator Journal, lineage control stream, or lineage event stream. */
 export type RecordDomain = 'journal' | 'control' | 'event';
 
+export interface CertifiedProjectionWriteMeta {
+  resource_id: string;
+  epoch: number;
+  certificate_sha256: string;
+  outcome: string;
+}
+
+export interface CertifiedProjectionWriteResult {
+  status: 'activated' | 'idempotent_replay' | 'lower_epoch' | 'quarantined_conflict';
+}
+
+export interface ProjectionConflictParticipant extends CertifiedProjectionWriteMeta {
+  txn_id: string;
+  value_canonical_sha256: string;
+}
+
+export interface ProjectionConflict {
+  space_id: string;
+  projection_name: string;
+  key: string;
+  resource_id: string;
+  epoch: number;
+  conflict_sha256: string;
+  participants: ProjectionConflictParticipant[];
+}
+
 /** Generic key/value projection over `(space_id, projection_name, key)` with deterministic JSON values. */
 export interface ProjectionStore {
   get<T>(projection: string, key: string): T | undefined;
   list<T>(projection: string): Array<{ key: string; value: T }>;
   put(projection: string, key: string, value: unknown): void;
+  putCertified(
+    projection: string,
+    key: string,
+    value: unknown,
+    meta: CertifiedProjectionWriteMeta,
+  ): CertifiedProjectionWriteResult;
+  listCertifiedConflicts(projection?: string): ProjectionConflict[];
   delete(projection: string, key: string): void;
   /** Records that `resourceId` reached `epoch` (idempotent; feeds the commit-lock epoch CAS). */
   claimEpoch(resourceId: string, epoch: number): void;

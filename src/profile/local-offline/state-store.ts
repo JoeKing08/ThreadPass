@@ -1,7 +1,13 @@
 import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
-import { canonicalJson, sha256Hex } from '../../core/canonical.js';
-import type { ProjectionStore } from '../../core/registry.js';
+import { canonicalJson, canonicalSha256, sha256Hex } from '../../core/canonical.js';
+import type {
+  CertifiedProjectionWriteMeta,
+  CertifiedProjectionWriteResult,
+  ProjectionConflict,
+  ProjectionConflictParticipant,
+  ProjectionStore,
+} from '../../core/registry.js';
 import type { ClockPort } from '../../core/ports.js';
 import type {
   ConfirmationProof,
@@ -218,6 +224,23 @@ export const STATE_SCHEMA_DDL = `
         value_json TEXT NOT NULL,
         txn_id TEXT NOT NULL,
         PRIMARY KEY (space_id, projection_name, proj_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS projection_certified_writes (
+        space_id TEXT NOT NULL,
+        projection_name TEXT NOT NULL,
+        proj_key TEXT NOT NULL,
+        resource_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        certificate_sha256 TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        value_canonical_sha256 TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        txn_id TEXT NOT NULL,
+        PRIMARY KEY (
+          space_id, projection_name, proj_key, resource_id, epoch,
+          certificate_sha256, outcome, value_canonical_sha256, txn_id
+        )
       );
 
       CREATE TABLE IF NOT EXISTS consumed_confirmation_nonces (
@@ -503,6 +526,186 @@ export class StateStore {
     };
   }
 
+  private refreshCertifiedProjection(
+    spaceId: string,
+    projection: string,
+    key: string,
+  ): { maxEpoch: number; conflicted: boolean } {
+    const rows = this.db
+      .prepare(
+        `SELECT resource_id, epoch, certificate_sha256, outcome, value_canonical_sha256, value_json, txn_id
+         FROM projection_certified_writes
+         WHERE space_id = ? AND projection_name = ? AND proj_key = ?
+         ORDER BY epoch DESC, resource_id, certificate_sha256, outcome, value_canonical_sha256, txn_id`,
+      )
+      .all(spaceId, projection, key) as Array<{
+      resource_id: string;
+      epoch: number;
+      certificate_sha256: string;
+      outcome: string;
+      value_canonical_sha256: string;
+      value_json: string;
+      txn_id: string;
+    }>;
+    if (rows.length === 0) {
+      this.db
+        .prepare('DELETE FROM projections WHERE space_id = ? AND projection_name = ? AND proj_key = ?')
+        .run(spaceId, projection, key);
+      return { maxEpoch: 0, conflicted: false };
+    }
+    const maxEpoch = rows[0].epoch;
+    const maxRows = rows.filter((r) => r.epoch === maxEpoch);
+    const semanticWrites = new Map<string, typeof maxRows>();
+    for (const row of maxRows) {
+      const semanticKey = canonicalJson([
+        row.resource_id,
+        row.certificate_sha256,
+        row.outcome,
+        row.value_canonical_sha256,
+      ]);
+      const bucket = semanticWrites.get(semanticKey) ?? [];
+      bucket.push(row);
+      semanticWrites.set(semanticKey, bucket);
+    }
+    if (semanticWrites.size > 1) {
+      this.db
+        .prepare('DELETE FROM projections WHERE space_id = ? AND projection_name = ? AND proj_key = ?')
+        .run(spaceId, projection, key);
+      return { maxEpoch, conflicted: true };
+    }
+    const winner = [...semanticWrites.values()][0][0];
+    this.db
+      .prepare(
+        `INSERT INTO projections(space_id, projection_name, proj_key, value_json, txn_id) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(space_id, projection_name, proj_key) DO UPDATE SET value_json = excluded.value_json, txn_id = excluded.txn_id`,
+      )
+      .run(spaceId, projection, key, winner.value_json, winner.txn_id);
+    return { maxEpoch, conflicted: false };
+  }
+
+  private putCertifiedProjection(
+    spaceId: string,
+    txnId: string,
+    projection: string,
+    key: string,
+    value: unknown,
+    meta: CertifiedProjectionWriteMeta,
+  ): CertifiedProjectionWriteResult {
+    if (!meta.resource_id || !meta.certificate_sha256 || !meta.outcome) {
+      throw new Error('certified projection writes require resource_id, certificate_sha256, and outcome');
+    }
+    if (!Number.isInteger(meta.epoch) || meta.epoch < 0) {
+      throw new Error(`certified projection epoch for ${meta.resource_id} must be a non-negative integer`);
+    }
+    const valueJson = canonicalJson(value);
+    const valueHash = canonicalSha256(value);
+    const inserted = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO projection_certified_writes(
+          space_id, projection_name, proj_key, resource_id, epoch,
+          certificate_sha256, outcome, value_canonical_sha256, value_json, txn_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        spaceId,
+        projection,
+        key,
+        meta.resource_id,
+        meta.epoch,
+        meta.certificate_sha256,
+        meta.outcome,
+        valueHash,
+        valueJson,
+        txnId,
+      );
+    const state = this.refreshCertifiedProjection(spaceId, projection, key);
+    if (Number(inserted.changes) === 0) return { status: 'idempotent_replay' };
+    if (state.conflicted && state.maxEpoch === meta.epoch) return { status: 'quarantined_conflict' };
+    if (state.maxEpoch > meta.epoch) return { status: 'lower_epoch' };
+    return { status: 'activated' };
+  }
+
+  private certifiedProjectionConflicts(spaceId?: string, projection?: string): ProjectionConflict[] {
+    const clauses: string[] = [];
+    const args: string[] = [];
+    if (spaceId !== undefined) {
+      clauses.push('space_id = ?');
+      args.push(spaceId);
+    }
+    if (projection !== undefined) {
+      clauses.push('projection_name = ?');
+      args.push(projection);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT space_id, projection_name, proj_key, resource_id, epoch, certificate_sha256, outcome,
+                value_canonical_sha256, txn_id
+         FROM projection_certified_writes
+         ${where}
+         ORDER BY space_id, projection_name, proj_key, resource_id, epoch,
+                  certificate_sha256, outcome, value_canonical_sha256, txn_id`,
+      )
+      .all(...args) as Array<{
+      space_id: string;
+      projection_name: string;
+      proj_key: string;
+      resource_id: string;
+      epoch: number;
+      certificate_sha256: string;
+      outcome: string;
+      value_canonical_sha256: string;
+      txn_id: string;
+    }>;
+    const groups = new Map<string, typeof rows>();
+    for (const row of rows) {
+      const groupKey = canonicalJson([
+        row.space_id,
+        row.projection_name,
+        row.proj_key,
+        row.epoch,
+      ]);
+      const bucket = groups.get(groupKey) ?? [];
+      bucket.push(row);
+      groups.set(groupKey, bucket);
+    }
+    const conflicts: ProjectionConflict[] = [];
+    for (const bucket of groups.values()) {
+      const semanticKeys = new Set(
+        bucket.map((row) =>
+          canonicalJson([row.certificate_sha256, row.outcome, row.value_canonical_sha256]),
+        ),
+      );
+      if (semanticKeys.size <= 1) continue;
+      const first = bucket[0];
+      const participants: ProjectionConflictParticipant[] = bucket.map((row) => ({
+        resource_id: row.resource_id,
+        epoch: row.epoch,
+        certificate_sha256: row.certificate_sha256,
+        outcome: row.outcome,
+        value_canonical_sha256: row.value_canonical_sha256,
+        txn_id: row.txn_id,
+      }));
+      conflicts.push({
+        space_id: first.space_id,
+        projection_name: first.projection_name,
+        key: first.proj_key,
+        resource_id: first.resource_id,
+        epoch: first.epoch,
+        conflict_sha256: canonicalSha256({
+          space_id: first.space_id,
+          projection_name: first.projection_name,
+          key: first.proj_key,
+          resource_id: first.resource_id,
+          epoch: first.epoch,
+          participants,
+        }),
+        participants,
+      });
+    }
+    return conflicts;
+  }
+
   /**
    * Generic projection view of one space. Without `spaceId` it is a read-only view over every space
    * in this store; writes need a space and the committing transaction id.
@@ -541,6 +744,11 @@ export class StateStore {
            ON CONFLICT(space_id, projection_name, proj_key) DO UPDATE SET value_json = excluded.value_json, txn_id = excluded.txn_id`,
         ).run(w.space, projection, key, canonicalJson(value), w.txn);
       },
+      putCertified: (projection, key, value, meta) => {
+        const w = writable();
+        return this.putCertifiedProjection(w.space, w.txn, projection, key, value, meta);
+      },
+      listCertifiedConflicts: (projection) => this.certifiedProjectionConflicts(spaceId, projection),
       delete: (projection, key) => {
         const w = writable();
         db.prepare('DELETE FROM projections WHERE space_id = ? AND projection_name = ? AND proj_key = ?').run(
