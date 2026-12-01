@@ -55,6 +55,7 @@
   2. **第二与第三异构应用靶标实现验证**：按靶标规范在 `Pure Core` 零改动前提下实现 WaveVM 页/vCPU 所有权与故障切换模型及 PASM Authority Cell 与持久化模型，三应用通过同一套 Core DST 与 `Profile Conformance` 测试；现有 `test/heterogeneous-conformance.test.ts` 只是最小 fixture 契约，不等于靶标验收完成。
   3. **多源重协调模型实证**：把场景矩阵落成可执行的端到端/fixture 测试，覆盖普通分叉、部分采纳、部分共享祖先、野生收编、含语义冲突的多路归并。
   4. **生命周期/灾备产品化闭环**：`docs/specs/session-lifecycle-and-disaster-recovery.md` 第 7–9 节已固化观测、恢复、复活对账、`disaster_redundant` 证据模型与恢复演练契约；当前实现仍只有较粗的 `local_committed` / `disaster_redundant` 标位，尚需实现显式 lifecycle/recover 命令、独立副本证据对象与恢复演练验证。
+  5. **离线同步工作流闭环**：内核已有结构验证后的同步白名单，但仍缺用户可用的 export/import/接收端 fsck/缺片报告一站式 CLI 工作流与跨设备信任传播证据链；待离线同步规范合入后按该规范实现。
 
 ### 阶段 5：可选演进 Profile 与宿主外挂（规划中）
 
