@@ -61,7 +61,7 @@ export interface SyncPackageManifest {
 约束：
 
 1. `path` 必须使用 POSIX `/`，不得含 `..`、绝对路径、驱动器盘符或控制字符。事务/blob/history/journal 条目必须是 canonical artifact path；`kind='trust_evidence'` 的条目必须位于包级保留前缀 `trust-evidence/`，不得写入空间 canonical artifact tree。
-2. `closure_sha256` 覆盖规范化后的全部 artifact entry（路径、哈希、长度、kind、txn 关联），用于发现缺片/多片/篡改。
+2. `closure_sha256` 覆盖规范化后的全部 artifact entry（路径、哈希、长度、kind、txn 关联），用于发现缺片/多片/篡改。`trust_evidence_refs` 必须逐项等于包内 `kind='trust_evidence'` 证据对象的 `transition_id`（不是文件路径）；不得重复，不得引用未包含在 artifact entries 中的证据。
 3. Manifest 是索引与完整性证据，不是信任授权。即使 manifest 本身哈希正确，接收端仍必须独立验签、验证证书、依赖闭包和 Blob policy。
 4. 若源端排除 local-only/unscannable blob，必须在 `excluded` 中说明；接收端据此诚实显示 `partial_blobs_local_only`，不得误报完整。
 
@@ -91,7 +91,13 @@ export interface SyncPackageManifest {
 
 ### 6.1 信任证据记录
 
-跨设备传播的信任元数据必须表示为显式签名证据，而不是直接复制可变 `trusted-device-keys.json`：
+跨设备传播的信任元数据必须表示为显式签名证据，而不是直接复制可变 `trusted-device-keys.json`。每条 transition 独立存为一个 canonical JSON 文件，包内路径固定为：
+
+```text
+trust-evidence/<trust_domain_id>/<subject_device_id>/<trust_epoch>_<transition_id>.json
+```
+
+其中路径段必须经 URL-safe/文件系统安全编码，禁止 `/`、`\\`、控制字符与 `..`；同一路径不同字节按包完整性冲突处理。证据对象 schema：
 
 ```ts
 export interface DeviceTrustTransition {

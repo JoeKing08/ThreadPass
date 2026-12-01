@@ -876,7 +876,7 @@ Coordinator Journal 是协作空间级的不可变协调事实日志，与 Main 
 - 每个操作类 / 资源类必须在 `Canonical Event Registry` 中声明一致性策略（`monotonic` / `certified` / `provisional` / `escrow`）与连通期延迟档；安全性不得依赖传输的顺序、路径或次数；非单调结果只能以 `ArbiterPort` 签发的 `Arbitration Certificate` 或 `Conflict Receipt` 落地；`Pure Core` 不得包含应用概念（见 0.1.2）。
 - 机器指纹与路径只是会话文件的位置观察，不构成会话身份；会话身份以 locate 标记派生的 `session_file_id` 或宿主 `host_session_id` 为准；规范流的活跃宿主窗口迁移须提升 `host_window_epoch` 并拒绝旧 epoch 写入（见 7.5.9）。
 - `Pure Core` 与 `Pluggable Profile` 只使用 0.1.3 的通用名，不得包含任何按应用类型分支的代码；一切记录类型须经应用注册（结构校验、一致性策略、脱敏器、证据提取、投影器）方可写入；投影器为确定性纯函数，`fsck` 重放结果不得依赖重放顺序，`certified` 投影按 epoch 与证书裁决，同 epoch 冲突证书须隔离而非静默忽略。
-- 所有持久化记录携带 `schema_version`，未知扩展经 `unknown` 保真留存且默认非授信。
+- 所有持久化记录携带 `schema_version`；本地导入的未知扩展可显式经 `core:unknown` 保真留存且默认非授信，远端已提交的未知类型按原 domain/type 保真但永不投影/授信。
 
 ## 9. 与外部参考设计的关系
 
