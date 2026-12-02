@@ -214,8 +214,9 @@ function renderHtmlPage(
   </div>
 
     <div class="card" style="padding:10px 12px;"><div class="snav-title">会话流导航</div><div id="streamNav"><span style="font-size:11px;color:var(--muted);">刷新状态后显示</span></div></div>
-  <div class="tabs">
-    <button class="tab active" onclick="showTab('adopt', this)">1. 收编外部 AI (Adopt)</button>
+  <details class="adv"><summary style="font-size:12px;">高级原子操作（调试用，两动词已覆盖日常流程）</summary>
+  <div class="tabs" style="margin-top:6px;">
+    <button class="tab" onclick="showTab('adopt', this)">1. 收编外部 AI (Adopt)</button>
     <button class="tab" onclick="showTab('reconcile', this)">2. 多源合并 (Reconcile)</button>
     <button class="tab" onclick="showTab('handoff', this)">3. 备份、续聊与派发 (Checkpoint / Handoff / Fork / Mailbox)</button>
     <button class="tab" onclick="showTab('fsck', this)">4. 谱系、校验与运维 (Lineage / fsck / Grant / Peek / GC / Device)</button>
@@ -223,6 +224,7 @@ function renderHtmlPage(
     <button class="tab" onclick="showTab('deploy', this)">6. 同步、灾备与部署 Profile (Sync / Disaster / Migration)</button>
   </div>
 
+  </details>
   </aside>
   <div class="maincol">
   <div id="uiAlert" class="alert" role="status"></div>
@@ -304,7 +306,7 @@ function renderHtmlPage(
     <div id="outParts"></div>
   </section>
 
-  <section id="panel-adopt" class="card panel active">
+  <section id="panel-adopt" class="card panel">
     <h3>收编外部 AI 会话（支持结构化 JSON 或直接粘贴原始对话兜底）</h3>
     <div class="row">
       <div style="flex:1;"><label>Source Label（如 ai_gpt / ai_claude / ai_1）</label><input id="adoptSource" type="text" value="external_ai_1" /></div>
@@ -930,8 +932,10 @@ async function api(path, body) {
 }
 
 function showTab(id, btn) {
+  const wasActive = btn.classList.contains('active');
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  if (wasActive) return;
   document.getElementById('panel-' + id).classList.add('active');
   btn.classList.add('active');
   if (id === 'reconcile' || id === 'handoff') refreshStatus().catch(() => {});
