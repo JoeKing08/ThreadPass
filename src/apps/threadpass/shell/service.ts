@@ -3354,6 +3354,7 @@ export class ThreadPassService {
       workspaceDir: params.workspaceDir,
       budget: params.budget,
       hostWindowEpochOverride: desc.next_epoch,
+      validationOnly: true,
     });
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
     let headAnchor: LineageAnchor;
@@ -3489,6 +3490,8 @@ export class ThreadPassService {
     writePartAttachments?: boolean;
     /** Planned epoch for validating a migration's handoff before it commits. */
     hostWindowEpochOverride?: number;
+    /** Validate/render without committing mailbox offers, emitted-artifact markers, or attachments. */
+    validationOnly?: boolean;
   }): PackedEnvelopeResult & {
     stream_id: string;
     anchor_id: string;
@@ -3619,19 +3622,21 @@ export class ThreadPassService {
           created_at: nowIso,
           payload: { type: 'core:notify_receipt', receipt: offeredReceipt },
         };
-        this.engine.executeTransaction(params.projectId, {
-          space_id: params.threadId,
-          affected_lineages: [
-            {
-              lineage_id: targetStreamId,
-              expected_parent_head: headAnchor.anchor_id,
-              anchor: nextAnchor,
-              events: [],
-              controls: [ctrl],
-            },
-          ],
-        });
-        headAnchor = nextAnchor;
+        if (!params.validationOnly) {
+          this.engine.executeTransaction(params.projectId, {
+            space_id: params.threadId,
+            affected_lineages: [
+              {
+                lineage_id: targetStreamId,
+                expected_parent_head: headAnchor.anchor_id,
+                anchor: nextAnchor,
+                events: [],
+                controls: [ctrl],
+              },
+            ],
+          });
+          headAnchor = nextAnchor;
+        }
         offeredBatch = {
           batch_id: batchId,
           messages: pendingMsgs.map((m) => {
@@ -3681,17 +3686,21 @@ export class ThreadPassService {
     });
 
     assertOutboundEgressSafe(this.engine.redactor, packed.full_markdown);
-    this.recordEmittedArtifacts([packed.full_markdown, ...packed.parts.map((p) => p.text)]);
+    if (!params.validationOnly) {
+      this.recordEmittedArtifacts([packed.full_markdown, ...packed.parts.map((p) => p.text)]);
+    }
 
-    const att = this.writeEnvelopeAttachments({
-      projectId: params.projectId,
-      threadId: params.threadId,
-      baseName: `${targetStreamId}.${headAnchor.anchor_id}`,
-      fullMarkdown: packed.full_markdown,
-      parts: packed.parts,
-      writeAttachment: params.writeAttachment,
-      writePartAttachments: params.writePartAttachments,
-    });
+    const att = params.validationOnly
+      ? {}
+      : this.writeEnvelopeAttachments({
+          projectId: params.projectId,
+          threadId: params.threadId,
+          baseName: `${targetStreamId}.${headAnchor.anchor_id}`,
+          fullMarkdown: packed.full_markdown,
+          parts: packed.parts,
+          writeAttachment: params.writeAttachment,
+          writePartAttachments: params.writePartAttachments,
+        });
 
     return {
       ...packed,

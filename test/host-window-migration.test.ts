@@ -142,6 +142,48 @@ function migrate(svc: ThreadPassService, threadId: string, hostSessionId: string
   });
 }
 
+test('failed migration prevalidation does not commit mailbox offers or advance the stream', () => {
+  const home = tmp('preview-no-write');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    svc.initThread({ projectId: 'p', threadId: 't', mainStreamId: 'm', hostSessionId: 'host-C' });
+    svc.adoptExternal({
+      projectId: 'p',
+      threadId: 't',
+      sourceLabel: 'sender',
+      rawText: checkpoint({ summary_text: 'sender stream' }),
+      streamId: 'strm_sender',
+    });
+    svc.sendMailboxMessage({
+      projectId: 'p',
+      threadId: 't',
+      fromStreamId: 'strm_sender',
+      targetStreamId: 'm',
+      text: 'pending mailbox evidence',
+    });
+    const beforeAnchor = svc.getCheckpointPrompt('p', 't', 'm').anchor_id;
+
+    assert.throws(
+      () => svc.migrateHostWindow({ projectId: 'p', threadId: 't', hostSessionId: 'host-new', targetHarvested: true }),
+      /not certified/,
+    );
+
+    assert.equal(
+      svc.getCheckpointPrompt('p', 't', 'm').anchor_id,
+      beforeAnchor,
+      'failed certified migration must not leave a mailbox-offer anchor behind',
+    );
+
+    const successful = migrate(svc, 't', 'host-new');
+    assert.ok(
+      successful.offered_batch_id,
+      'successful migration handoff must still commit and expose the pending mailbox offer',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('a host session bound in another thread cannot be migrated in', () => {
   const home = tmp('xthread');
   try {
