@@ -164,6 +164,43 @@ test('forkBatch does not overspend a shared nested dispatch grant', () => {
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+
+test('fork parameter validation is pre-commit for single and batch dispatch', () => {
+  const home = homeOf('invalid-params');
+  try {
+    const { svc } = initSvc(home);
+    const before = streamIds(svc);
+    assert.throws(
+      () => svc.forkDispatch({
+        projectId: 'p_out', threadId: 't_out', workerStreamId: 'bad_single', taskBrief: 'bad single',
+        permissionBoundary: 'read_only' as unknown as string[],
+      }),
+      /permissionBoundary must be an array of non-empty strings/,
+    );
+    assert.deepEqual(streamIds(svc), before, 'invalid single fork must be rejected before canonical commit');
+    assert.throws(
+      () => svc.forkDispatch({
+        projectId: 'p_out', threadId: 't_out', workerStreamId: 'bad_budget', taskBrief: `budget ${'x'.repeat(2000)}`,
+        budget: { effective_context_budget: 120000, per_turn_input_limit: 600, budget_confidence: 'heuristic', supports_attachments: true },
+      }),
+      /per_turn_input_limit .* too small/,
+    );
+    assert.deepEqual(streamIds(svc), before, 'prompt chunking failure must be pre-commit rather than leaving a ghost worker');
+
+    assert.throws(
+      () => svc.forkBatch({
+        projectId: 'p_out', threadId: 't_out',
+        briefs: [
+          { taskBrief: 'valid sibling', workerStreamId: 'valid_sibling' },
+          { taskBrief: 'invalid sibling', workerStreamId: 'bad_batch', expectedArtifacts: 'receipt' as unknown as string[] },
+        ],
+      }),
+      /expectedArtifacts must be an array of non-empty strings/,
+    );
+    assert.deepEqual(streamIds(svc), before, 'invalid batch brief must leave both workers uncommitted');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test('CLI exposes thp out and thp fork batch with shape validation', () => {
   const home = homeOf('cli');
   try {
@@ -255,6 +292,19 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
     const firstCapsule = capsuleFor(svc, (workers[0] as { worker_stream_id: string }).worker_stream_id);
     assert.deepEqual(firstCapsule.permission_boundary, ['read_only_audit_boundary']);
     assert.ok(String(workers[0].worker_prompt).includes('audit_receipt'));
+
+    const reused = await post('/api/out', {
+      projectId: 'p_out', threadId: 't_out',
+      briefs: [{ taskBrief: 'confirmed brief one', confirmChallengeId: prep.body.challenge_id, confirmContentSha256: prep.body.content_sha256 }],
+    });
+    assert.equal(reused.status, 400, 'a consumed per-brief challenge must not authorize a second dispatch');
+
+    const mismatchPrep = await post('/api/confirm/prepare', { contentText: 'declared brief text', purpose: 'authorize_instruction' });
+    const mismatched = await post('/api/out', {
+      projectId: 'p_out', threadId: 't_out',
+      briefs: [{ taskBrief: 'different brief text', confirmChallengeId: mismatchPrep.body.challenge_id, confirmContentSha256: mismatchPrep.body.content_sha256 }],
+    });
+    assert.equal(mismatched.status, 400, 'challenge content hash must bind the exact normalized brief text');
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });

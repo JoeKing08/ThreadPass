@@ -4236,8 +4236,19 @@ export class ThreadPassService {
   } {
     assertSafeIdentifier('project_id', params.projectId);
     assertSafeIdentifier('thread_id', params.threadId);
-    if (!params.taskBrief.trim()) {
+    if (typeof params.taskBrief !== 'string' || !params.taskBrief.trim()) {
       throw new Error('forkDispatch requires non-empty taskBrief');
+    }
+    const validateStringArray = (value: readonly string[] | undefined, name: string): void => {
+      if (value === undefined) return;
+      if (!Array.isArray(value) || value.some((x) => typeof x !== 'string' || !x.trim())) {
+        throw new Error(`forkDispatch ${name} must be an array of non-empty strings`);
+      }
+    };
+    validateStringArray(params.permissionBoundary, 'permissionBoundary');
+    validateStringArray(params.expectedArtifacts, 'expectedArtifacts');
+    if (params.actAsMain !== undefined && typeof params.actAsMain !== 'boolean') {
+      throw new Error('forkDispatch actAsMain must be a boolean');
     }
     const workerStreamId = assertSafeIdentifier(
       'worker_stream_id',
@@ -4503,30 +4514,6 @@ export class ThreadPassService {
       );
     }
 
-    const executeTxn = params.transactionExecutor ?? ((spec: TransactionSpec) => this.engine.executeTransaction(params.projectId, spec));
-    const res = executeTxn({
-      space_id: params.threadId,
-      expected_journal_head: threadRow.journal_head_id,
-      affected_lineages: [
-        {
-          lineage_id: workerStreamId,
-          expected_parent_head: null,
-          anchor: workerAnchor,
-          events: [childInjectEvent],
-          controls: [capsuleCtrl, ...transcriptArtifacts.controls],
-        },
-      ],
-      journal_events: [journalEv],
-      blobs: {
-        coordinator_snapshot: {
-          bytes: coordSnapshotText,
-          sync_policy: 'approved',
-          media_type: 'application/json',
-        },
-        ...transcriptArtifacts.blobs,
-      },
-    });
-
     let workerPrompt: string | undefined;
     let workerPromptParts: PackedEnvelopeResult['parts'] | undefined;
     let attachmentPath: string | undefined;
@@ -4618,27 +4605,24 @@ export class ThreadPassService {
         threadRow.coordinator_lineage_id,
         [workerStreamId, sourceAnchor.lineage_id],
       );
-      if (params.transactionExecutor) {
-        // In batch-capture mode the transaction is intentionally not committed yet. Render the
-        // exact pre-committed worker stage in the prompt DAG so capture mode preserves the same
-        // operator-visible handoff semantics as a normal committed fork; these synthetic rows are
-        // prompt-only and are never substituted for canonical transaction evidence.
-        forkDagInput.anchors.push(workerAnchor);
-        forkDagInput.linesByStream.set(workerStreamId, [
-          {
-            schema_version: SCHEMA_VERSION,
-            kind: 'control',
-            control_id: 'batch_capture_pending_anchor',
-            lineage_id: workerStreamId,
-            commit_txn_id: 'batch_capture_pending',
-            created_at: nowIso,
-            payload: { type: 'core:anchor', anchor: workerAnchor },
-          },
-          childInjectEvent,
-          capsuleCtrl,
-          ...transcriptArtifacts.controls,
-        ]);
-      }
+      // The transaction is intentionally not committed yet in both single-fork and batch-capture
+      // modes. Render the exact pre-committed worker stage in the prompt DAG; these synthetic rows
+      // are prompt-only and are never substituted for canonical transaction evidence.
+      forkDagInput.anchors.push(workerAnchor);
+      forkDagInput.linesByStream.set(workerStreamId, [
+        {
+          schema_version: SCHEMA_VERSION,
+          kind: 'control',
+          control_id: 'precapture_pending_anchor',
+          lineage_id: workerStreamId,
+          commit_txn_id: 'precapture_pending',
+          created_at: nowIso,
+          payload: { type: 'core:anchor', anchor: workerAnchor },
+        },
+        childInjectEvent,
+        capsuleCtrl,
+        ...transcriptArtifacts.controls,
+      ]);
       const forkDag = formatLineageDagSection({
         ...forkDagInput,
         locators: allWorkerLocators,
@@ -4654,12 +4638,41 @@ export class ThreadPassService {
       const forkLimit = params.budget?.per_turn_input_limit ?? DEFAULT_HOST_BUDGET.per_turn_input_limit;
       const forkChunked = splitMarkdownIntoEnvelopeParts(dispatchId, workerPrompt, forkLimit);
       workerPromptParts = forkChunked.parts;
+    }
+
+    // Render/chunk/egress-check the operator-visible worker prompt before canonical commit.
+    // Only after every fallible validation step succeeds do we commit the fork; attachment
+    // files are derived outputs and therefore remain post-commit best-effort artifacts.
+    const executeTxn = params.transactionExecutor ?? ((spec: TransactionSpec) => this.engine.executeTransaction(params.projectId, spec));
+    const res = executeTxn({
+      space_id: params.threadId,
+      expected_journal_head: threadRow.journal_head_id,
+      affected_lineages: [
+        {
+          lineage_id: workerStreamId,
+          expected_parent_head: null,
+          anchor: workerAnchor,
+          events: [childInjectEvent],
+          controls: [capsuleCtrl, ...transcriptArtifacts.controls],
+        },
+      ],
+      journal_events: [journalEv],
+      blobs: {
+        coordinator_snapshot: {
+          bytes: coordSnapshotText,
+          sync_policy: 'approved',
+          media_type: 'application/json',
+        },
+        ...transcriptArtifacts.blobs,
+      },
+    });
+    if (workerPrompt && workerPromptParts) {
       const att = this.writeEnvelopeAttachments({
         projectId: params.projectId,
         threadId: params.threadId,
         baseName: `${workerStreamId}.${workerAnchorId}.fork`,
         fullMarkdown: workerPrompt,
-        parts: forkChunked.parts,
+        parts: workerPromptParts,
         writeAttachment: params.transactionExecutor ? false : params.writeAttachment,
         writePartAttachments: params.transactionExecutor ? false : params.writePartAttachments,
       });
@@ -4716,7 +4729,15 @@ export class ThreadPassService {
     }
     const seen = new Set<string>();
     for (const item of params.briefs) {
-      if (!item.taskBrief?.trim()) throw new Error('fork batch task briefs must be non-empty');
+      if (typeof item.taskBrief !== 'string' || !item.taskBrief.trim()) throw new Error('fork batch task briefs must be non-empty strings');
+      for (const [name, value] of [
+        ['permissionBoundary', item.permissionBoundary],
+        ['expectedArtifacts', item.expectedArtifacts],
+      ] as const) {
+        if (value !== undefined && (!Array.isArray(value) || value.some((x) => typeof x !== 'string' || !x.trim()))) {
+          throw new Error(`fork batch ${name} must be an array of non-empty strings`);
+        }
+      }
       if (item.workerStreamId) {
         if (seen.has(item.workerStreamId)) throw new Error(`fork batch duplicate worker stream ${item.workerStreamId}`);
         seen.add(item.workerStreamId);
