@@ -26,8 +26,8 @@ export function canonicalDispatchBriefText(brief: {
     dispatch_brief_authorization: true,
     task_brief: brief.taskBrief,
     workspace_dir: brief.workspaceDir ?? '',
-    permission_boundary: [...(brief.permissionBoundary ?? [])].sort(),
-    expected_artifacts: [...(brief.expectedArtifacts ?? [])].sort(),
+    permission_boundary: brief.permissionBoundary === undefined ? null : [...brief.permissionBoundary].sort(),
+    expected_artifacts: brief.expectedArtifacts === undefined ? null : [...brief.expectedArtifacts].sort(),
     grant_id: brief.grantId ?? '',
   });
 }

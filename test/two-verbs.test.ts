@@ -95,6 +95,16 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
       /no meaning in dispatch/,
     );
 
+    // xaudit round 2: absent vs explicitly-empty boundary must NOT share an encoding
+    {
+      const absent = canonicalDispatchBriefText({ taskBrief: 't' });
+      const emptyArr = canonicalDispatchBriefText({ taskBrief: 't', permissionBoundary: [] });
+      assert.notEqual(absent, emptyArr, 'absent boundary (default-wide) must not share a proof with explicit empty boundary');
+      const sorted1 = canonicalDispatchBriefText({ taskBrief: 't', permissionBoundary: ['b', 'a'] });
+      const sorted2 = canonicalDispatchBriefText({ taskBrief: 't', permissionBoundary: ['a', 'b'] });
+      assert.equal(sorted1, sorted2, 'array order must be normalized');
+    }
+
     // Audit2 round 8: direct fork attachment export failure must honestly report the durable commit
     {
       const svc2home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-a8-'));

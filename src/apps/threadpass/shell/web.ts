@@ -1779,8 +1779,8 @@ function canonicalBriefAuthText(brief) {
     dispatch_brief_authorization: true,
     task_brief: brief.taskBrief,
     workspace_dir: brief.workspaceDir || '',
-    permission_boundary: (brief.permissionBoundary || []).slice().sort(),
-    expected_artifacts: (brief.expectedArtifacts || []).slice().sort(),
+    permission_boundary: brief.permissionBoundary === undefined ? null : brief.permissionBoundary.slice().sort(),
+    expected_artifacts: brief.expectedArtifacts === undefined ? null : brief.expectedArtifacts.slice().sort(),
     grant_id: brief.grantId || ''
   });
 }
