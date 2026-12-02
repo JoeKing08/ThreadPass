@@ -3,7 +3,7 @@ import { CONTROL_PAYLOAD_POLICIES, JOURNAL_EVENT_POLICIES } from './consistency.
 import { CommitConflictError } from './errors.js';
 import { projectLifecycle } from './state-machine.js';
 import type { RecordTypeDefinition } from './registry.js';
-import type { ConfirmationProof, CoreControlPayload, CoreJournalEventType, LifecycleObservation } from './types.js';
+import type { ArbitrationCertificate, ConfirmationProof, CoreControlPayload, CoreJournalEventType, LifecycleObservation } from './types.js';
 
 export const CORE_LIFECYCLE_OBSERVATIONS_PROJECTION = 'core.lifecycle_observations';
 export const CORE_LIFECYCLE_PROJECTION = 'core.lifecycle';
@@ -57,12 +57,55 @@ export function coreRecordTypes(): RecordTypeDefinition[] {
         domain: 'control',
         type,
         namespace: 'core',
-        contract_version: type === 'core:session_lifecycle' ? 'core.record.2' : 'core.record.1',
+        contract_version: type === 'core:session_lifecycle' || type === 'core:reconciliation_record' ? 'core.record.2' : 'core.record.1',
         policy: CONTROL_PAYLOAD_POLICIES[type],
         ...(type === 'core:reconciliation_record'
           ? {
               evidence: (payload: { record?: { confirmation_proof?: ConfirmationProof } }) =>
                 payload.record?.confirmation_proof ? [payload.record.confirmation_proof] : [],
+              verifyCertificate: (payload: {
+                record?: {
+                  output_lineage_id?: string;
+                  conflicts?: Array<{ topic?: string; human_confirmed?: boolean }>;
+                  confirmation_proof?: ConfirmationProof;
+                  arbitration_certificate?: ArbitrationCertificate;
+                };
+              }) => {
+                const record = payload.record;
+                if (!record) throw new CommitConflictError('core:reconciliation_record missing record');
+                const confirmedTopics = (record.conflicts ?? [])
+                  .filter((c) => c.human_confirmed === true)
+                  .map((c) => c.topic ?? '')
+                  .sort();
+                const cert = record.arbitration_certificate;
+                if (!cert) {
+                  if (confirmedTopics.length > 0) {
+                    throw new CommitConflictError(
+                      'core:reconciliation_record marks conflicts human_confirmed without an ArbitrationCertificate',
+                    );
+                  }
+                  return;
+                }
+                const proof = record.confirmation_proof;
+                const certifiedTopics = Array.isArray(cert.fact_ids) ? [...cert.fact_ids].sort() : [];
+                if (
+                  confirmedTopics.length === 0 ||
+                  cert.kind !== 'arbitration_certificate' ||
+                  !Array.isArray(cert.fact_ids) ||
+                  cert.arbiter_kind !== 'human' ||
+                  cert.resource_id !== `reconcile:${record.output_lineage_id}` ||
+                  cert.epoch !== 0 ||
+                  cert.outcome !== 'conflicts_confirmed' ||
+                  canonicalJson(certifiedTopics) !== canonicalJson(confirmedTopics) ||
+                  !proof ||
+                  cert.proof_nonce !== proof.nonce ||
+                  cert.content_sha256 !== proof.content_sha256
+                ) {
+                  throw new CommitConflictError(
+                    `core:reconciliation_record for ${record.output_lineage_id ?? 'unknown stream'} carries a mismatched ArbitrationCertificate`,
+                  );
+                }
+              },
             }
           : {}),
         ...(type === 'core:dispatch_recovery_capsule'

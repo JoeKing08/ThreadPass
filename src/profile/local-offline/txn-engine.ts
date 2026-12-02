@@ -589,6 +589,15 @@ function assertSpecCertificateContracts(registry: RecordTypeRegistry, spec: Tran
           `${domain} ${type} requires a certificate but registers no verifier`,
         );
       }
+      if (
+        payload &&
+        typeof payload === 'object' &&
+        ('certificate' in payload || 'arbitration_certificate' in payload)
+      ) {
+        throw new CommitConflictError(
+          `${domain} ${type} carries explicit certificate evidence but registers no verifier; refusing unaudited certificate data on the implicit owner-lease path`,
+        );
+      }
       return;
     }
     def.verifyCertificate(payload, spec.resource_epoch_claims ?? []);
