@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { ReconcilePackAttachmentPhaseError, ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 
 function homeOf(label: string): string {
@@ -172,6 +172,29 @@ test('forkBatch does not overspend a shared nested dispatch grant', () => {
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+
+
+test('packReconcile attachment failure honestly exposes the durable pack artifact', () => {
+  const home = homeOf('reconcile-pack-attachment');
+  try {
+    const { svc } = initSvc(home);
+    const a = svc.adoptExternal({ projectId: 'p_out', threadId: 't_out', sourceLabel: 'pa', rawText: 'assistant: PA' });
+    const b = svc.adoptExternal({ projectId: 'p_out', threadId: 't_out', sourceLabel: 'pb', rawText: 'assistant: PB' });
+    const layout = svc.engine.getLayout('p_out', 't_out');
+    fs.rmSync(layout.bundlesDir, { recursive: true, force: true });
+    fs.writeFileSync(layout.bundlesDir, 'not a directory', 'utf8');
+
+    let failure: unknown;
+    try {
+      svc.packReconcile({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [a.stream_id, b.stream_id], writeAttachment: true });
+    } catch (err) {
+      failure = err;
+    }
+    assert.ok(failure instanceof ReconcilePackAttachmentPhaseError);
+    assert.match((failure as Error).message, /pack manifest is durable/);
+    assert.ok(fs.existsSync((failure as ReconcilePackAttachmentPhaseError).packPath), 'published pack path in error must exist');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
 
 test('fork parameter validation is pre-commit for single and batch dispatch', () => {
   const home = homeOf('invalid-params');

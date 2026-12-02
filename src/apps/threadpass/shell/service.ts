@@ -156,6 +156,19 @@ export class BatchPackPhaseError extends Error {
   }
 }
 
+export class ReconcilePackAttachmentPhaseError extends Error {
+  constructor(
+    message: string,
+    public readonly envelopeId: string,
+    public readonly packManifestHash: string,
+    public readonly packPath: string,
+    public readonly cause?: unknown,
+  ) {
+    super(message);
+    this.name = 'ReconcilePackAttachmentPhaseError';
+  }
+}
+
 function hostWindowMigrationText(p: {
   projectId: string;
   threadId: string;
@@ -2956,15 +2969,26 @@ export class ThreadPassService {
     );
     ensureExclusiveAcl(finalPackPath, 'file');
 
-    const att = this.writeEnvelopeAttachments({
-      projectId: params.projectId,
-      threadId: params.threadId,
-      baseName: `reconcile.${packed.envelope_id}`,
-      fullMarkdown: packed.full_markdown,
-      parts: packed.parts,
-      writeAttachment: params.writeAttachment,
-      writePartAttachments: params.writePartAttachments,
-    });
+    let att: { attachment_path?: string; part_attachment_paths?: string[] };
+    try {
+      att = this.writeEnvelopeAttachments({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        baseName: `reconcile.${packed.envelope_id}`,
+        fullMarkdown: packed.full_markdown,
+        parts: packed.parts,
+        writeAttachment: params.writeAttachment,
+        writePartAttachments: params.writePartAttachments,
+      });
+    } catch (err) {
+      throw new ReconcilePackAttachmentPhaseError(
+        `reconcile pack ${packed.envelope_id} was published at ${finalPackPath}, but the optional attachment export phase failed: ${(err as Error).message}; the pack manifest is durable and must not be treated as unwritten`,
+        packed.envelope_id,
+        packManifest.pack_manifest_hash,
+        finalPackPath,
+        err,
+      );
+    }
 
     return {
       ...packed,
