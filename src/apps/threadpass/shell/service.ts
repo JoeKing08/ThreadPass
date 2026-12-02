@@ -1362,6 +1362,7 @@ export class ThreadPassService {
         filePath: match.file_path,
         sessionFileId: match.session_file_id,
         cursorOffset: cursor?.line_offset ?? 0,
+        ...(cursor?.boundary_sha256 ? { boundarySha256: cursor.boundary_sha256 } : {}),
         ...(params.maxEvents !== undefined ? { maxEvents: params.maxEvents } : {}),
       });
       gaps.push(...result.gaps);
@@ -1385,6 +1386,7 @@ export class ThreadPassService {
         line_offset: result.new_cursor_offset,
         last_seen_size: match.file_size,
         last_seen_sha256: match.file_sha256,
+        boundary_sha256: result.new_boundary_sha256,
         updated_at: this.engine.clock.wallIso(),
       };
     }

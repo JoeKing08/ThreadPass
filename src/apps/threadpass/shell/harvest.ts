@@ -21,12 +21,15 @@ export interface HarvestCursor {
   line_offset: number;
   last_seen_size: number;
   last_seen_sha256: string;
+  /** Hash of the exact transcript prefix already scanned through line_offset. */
+  boundary_sha256?: string;
   updated_at: string;
 }
 
 export interface HarvestFileResult {
   turns: HarvestTurn[];
   new_cursor_offset: number;
+  new_boundary_sha256: string;
   gaps: string[];
   rotation_detected: boolean;
   unparseable_lines: number;
@@ -98,10 +101,16 @@ export function harvestDedupeHash(sessionFileId: string, role: string, text: str
  * boundary diverges, harvest restarts from zero and reports a `harvest_gap`; dedupe hashes keep
  * the restart idempotent. Unparseable line runs are reported as gaps and never mark data complete.
  */
+function boundarySha256(lines: readonly string[], offset: number): string {
+  return sha256Hex(`thp-harvest-boundary|${offset}|${lines.slice(0, offset).join('\n')}`);
+}
+
 export function harvestIncremental(params: {
   filePath: string;
   sessionFileId: string;
   cursorOffset: number;
+  /** Expected hash of the exact prefix before cursorOffset, when a previous cursor exists. */
+  boundarySha256?: string;
   maxEvents?: number;
 }): HarvestFileResult {
   const raw = fs.readFileSync(params.filePath, 'utf8');
@@ -115,6 +124,14 @@ export function harvestIncremental(params: {
   if (params.cursorOffset > totalLines) {
     rotation = true;
     gaps.push(`harvest_gap: file shrank from cursor line ${params.cursorOffset} to ${totalLines} lines (rotation/rewrite suspected)`);
+    startLine = 0;
+  } else if (
+    params.cursorOffset > 0 &&
+    params.boundarySha256 &&
+    boundarySha256(lines, params.cursorOffset) !== params.boundarySha256
+  ) {
+    rotation = true;
+    gaps.push(`harvest_gap: transcript prefix changed before cursor line ${params.cursorOffset} (same-length/longer rotation or rewrite detected)`);
     startLine = 0;
   }
 
@@ -150,6 +167,7 @@ export function harvestIncremental(params: {
   return {
     turns,
     new_cursor_offset: i,
+    new_boundary_sha256: boundarySha256(lines, i),
     gaps,
     rotation_detected: rotation,
     unparseable_lines: unparseable,

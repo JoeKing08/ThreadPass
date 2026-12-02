@@ -566,6 +566,22 @@ test('passive harvest is read-only, incremental, idempotent, and survives cursor
     assert.equal(fourth.new_events, 0, 'cursor loss must not duplicate events');
     assert.ok(fourth.duplicates_skipped >= 3);
 
+    // Same-length/longer rewrite: the file did not shrink, but the already-scanned
+    // prefix changed. This must be treated as rotation too; otherwise content before
+    // the stale cursor is silently skipped forever.
+    const rewrittenLines = ['rewrite one', 'rewrite two', 'rewrite three', 'rewrite four'].map((text) =>
+      JSON.stringify({ type: 'user', message: { role: 'user', content: text } }),
+    );
+    fs.writeFileSync(hostFile, `${marker}\n${rewrittenLines.join('\n')}\n`);
+    const rewritten = svc.harvestTranscript({
+      projectId: 'proj_hv', threadId: 'thr_hv', streamId: init.main_stream_id, roots: [hostDir],
+    });
+    assert.ok(
+      rewritten.gaps.some((g) => g.includes('prefix changed before cursor')),
+      `rewrite must be an explicit rotation gap: ${JSON.stringify(rewritten)}`,
+    );
+    assert.equal(rewritten.new_events, 4, 'same-length/longer rewrite must rescan from the start');
+
     // Rotation: shrink the file below cursor; gap must be reported, dedupe still holds.
     fs.writeFileSync(hostFile, `${marker}\n`);
     const fifth = svc.harvestTranscript({
@@ -1275,6 +1291,22 @@ test('harvestIncremental cursor never skips unscanned lines when maxEvents trunc
       const drain = harvestIncremental({ filePath: file, sessionFileId: 'sf_test', cursorOffset: cursor, maxEvents: 1 });
       assert.equal(drain.turns.length, 0);
       assert.equal(drain.new_cursor_offset, total);
+
+      // A same/longer rewrite combined with maxEvents must restart at zero and still
+      // advance only scanned lines, never skipping the rewritten prefix.
+      const rewritten = lines.map((_, n) => JSON.stringify({ type: 'user', message: { role: 'user', content: `rewritten-${n + 1}` } }));
+      rewritten.push(JSON.stringify({ type: 'user', message: { role: 'user', content: 'rewritten-tail' } }));
+      fs.writeFileSync(file, rewritten.join('\n') + '\n');
+      const firstRewrite = harvestIncremental({
+        filePath: file,
+        sessionFileId: 'sf_test',
+        cursorOffset: cursor,
+        boundarySha256: drain.new_boundary_sha256,
+        maxEvents: 1,
+      });
+      assert.equal(firstRewrite.rotation_detected, true);
+      assert.equal(firstRewrite.turns[0]?.text, 'rewritten-1');
+      assert.equal(firstRewrite.new_cursor_offset, 1);
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
