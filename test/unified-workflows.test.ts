@@ -88,6 +88,26 @@ test('save auto-routes: new source adopts, explicit existing stream ingests, bas
     });
     assert.equal(sixth.route, 'adopt');
     assert.equal(sixth.stream_id, 'strm_newnamed');
+
+    // 6. round-4 regression: contradictory continuation evidence (host session bound to one
+    // stream, base anchor on another) must fail closed instead of silently picking one
+    assert.throws(
+      () => svc.saveUnified({
+        projectId: 'proj_sv', threadId: 'thr_sv',
+        hostSessionId: 'hs_test_1',
+        rawText: handoffJson('ai_2', 'contradictory checkpoint', { base_anchor_id: init.anchor_id }),
+      }),
+      /Contradictory continuation evidence/,
+    );
+    // agreeing evidence still routes fine (base anchor on the bound stream itself)
+    const headOfBound = (svc.getStatus('proj_sv', 'thr_sv').streams as Array<{ stream_id: string; head_anchor_id?: string }>).find((s) => s.stream_id === bound.stream_id)?.head_anchor_id;
+    const agree = svc.saveUnified({
+      projectId: 'proj_sv', threadId: 'thr_sv',
+      hostSessionId: 'hs_test_1',
+      rawText: handoffJson('ai_2', 'agreeing checkpoint', { base_anchor_id: headOfBound }),
+    });
+    assert.equal(agree.route, 'ingest');
+    assert.equal(agree.stream_id, bound.stream_id);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

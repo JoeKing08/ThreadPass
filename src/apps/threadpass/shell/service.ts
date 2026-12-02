@@ -1985,26 +1985,35 @@ export class ThreadPassService {
         }
       }
       if (!targetStreamId) {
+        // Resolve continuation evidence independently per channel, then require agreement.
+        // Silently preferring one channel over a contradictory other would land checkpoints
+        // in the wrong canonical stream (e.g. worker output contaminating main).
+        let baseTarget: string | undefined;
+        let hsTarget: string | undefined;
         const baseAnchor = normalizeOptionalMetaString(params.expectedBaseAnchorId) ?? pkg.base_anchor_id;
         if (baseAnchor) {
           const anchor = store.getAnchor(baseAnchor);
           if (anchor && anchor.space_id === params.threadId) {
             const lineRow = store.getLineage(anchor.lineage_id);
-            if (lineRow) {
-              targetStreamId = anchor.lineage_id;
-              routeReason = `base_anchor_id ${baseAnchor} resolves to stream ${anchor.lineage_id}`;
-            }
+            if (lineRow) baseTarget = anchor.lineage_id;
           }
         }
-      }
-      if (!targetStreamId) {
         const hsId = normalizeOptionalMetaString(params.hostSessionId) ?? pkg.host_session_id;
         if (hsId) {
           const hb = lookupHostBinding(store.projections(), hsId);
-          if (hb && hb.thread_id === params.threadId) {
-            targetStreamId = hb.stream_id;
-            routeReason = `host_session_id ${hsId} is already bound to stream ${hb.stream_id}`;
-          }
+          if (hb && hb.thread_id === params.threadId) hsTarget = hb.stream_id;
+        }
+        if (baseTarget && hsTarget && baseTarget !== hsTarget) {
+          throw new Error(
+            `Contradictory continuation evidence: base_anchor_id ${baseAnchor} resolves to stream ${baseTarget} but host_session_id ${hsId} is bound to stream ${hsTarget}; refusing to guess — re-save against exactly one stream`,
+          );
+        }
+        if (baseTarget) {
+          targetStreamId = baseTarget;
+          routeReason = `base_anchor_id ${baseAnchor} resolves to stream ${baseTarget}`;
+        } else if (hsTarget) {
+          targetStreamId = hsTarget;
+          routeReason = `host_session_id ${hsId} is already bound to stream ${hsTarget}`;
         }
       }
     } finally {
@@ -2166,19 +2175,27 @@ export class ThreadPassService {
       try {
         let targetStream: string | undefined;
         const baseAnchorId = parsedForValidation?.base_anchor_id;
+        let baseTarget: string | undefined;
         if (baseAnchorId) {
           const anchor = validStore.getAnchor(baseAnchorId);
           if (anchor && anchor.space_id === params.threadId && validStore.getLineage(anchor.lineage_id)) {
-            targetStream = anchor.lineage_id;
+            baseTarget = anchor.lineage_id;
           }
         }
         const hsId = parsedForValidation?.host_session_id;
-        if (!targetStream && hsId) {
+        let hsTarget: string | undefined;
+        if (hsId) {
           const hb = lookupHostBinding(validStore.projections(), hsId);
           if (hb && hb.thread_id === params.threadId) {
-            targetStream = hb.stream_id;
+            hsTarget = hb.stream_id;
           }
         }
+        if (baseTarget && hsTarget && baseTarget !== hsTarget) {
+          throw new Error(
+            `batch item ${item.source_label} carries contradictory continuation evidence: base_anchor_id resolves to stream ${baseTarget} but host_session_id is bound to stream ${hsTarget}`,
+          );
+        }
+        targetStream = baseTarget ?? hsTarget;
         if (targetStream) {
           if (continuationTargets.has(targetStream)) {
             throw new Error(
