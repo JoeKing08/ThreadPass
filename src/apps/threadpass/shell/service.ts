@@ -1993,6 +1993,9 @@ export class ThreadPassService {
 
     let targetStreamId: string | undefined;
     let routeReason = '';
+    let operatorBaseAnchor: string | undefined;
+    let baseAnchor: string | undefined;
+    let baseAnchorUnresolved = false;
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
     try {
       if (params.streamId) {
@@ -2009,13 +2012,23 @@ export class ThreadPassService {
         // in the wrong canonical stream (e.g. worker output contaminating main).
         let baseTarget: string | undefined;
         let hsTarget: string | undefined;
-        const baseAnchor = normalizeOptionalMetaString(params.expectedBaseAnchorId) ?? pkg.base_anchor_id;
+        operatorBaseAnchor = normalizeOptionalMetaString(params.expectedBaseAnchorId);
+        baseAnchor = operatorBaseAnchor ?? pkg.base_anchor_id;
         if (baseAnchor) {
           const anchor = store.getAnchor(baseAnchor);
           if (anchor && anchor.space_id === params.threadId) {
             const lineRow = store.getLineage(anchor.lineage_id);
             if (lineRow) baseTarget = anchor.lineage_id;
           }
+          if (!baseTarget) baseAnchorUnresolved = true;
+        }
+        if (operatorBaseAnchor && baseAnchorUnresolved) {
+          // Operator-supplied continuation evidence must never silently degrade: the operator
+          // explicitly targeted a base anchor, and silently adopting as a fresh stream would
+          // drop the continuation intent (and bypass every freshness guard) without a trace.
+          throw new Error(
+            `base_anchor_id ${operatorBaseAnchor} does not resolve to any stream in thread ${params.threadId}; refusing to silently adopt as a disconnected stream — re-check the anchor or save without --base-anchor`,
+          );
         }
         // Only operator-supplied hostSessionId is trusted for routing. Model-reported
         // host_session_id inside payload JSON is unverified metadata (adoptExternal already
@@ -2075,11 +2088,14 @@ export class ThreadPassService {
       transactionExecutor: params.transactionExecutor,
       ...transcriptInputSpread(params),
     });
+    const payloadBaseUnresolved = !operatorBaseAnchor && baseAnchorUnresolved;
     return {
       route: 'adopt',
-      route_reason: params.streamId
-        ? 'explicit stream id does not exist yet; creating new external stream'
-        : 'no existing stream binding detected; creating new external stream',
+      route_reason: payloadBaseUnresolved
+        ? `payload base_anchor_id ${baseAnchor} does not resolve in this thread; adopted as disconnected stream (continuation intent recorded as unverified metadata only)`
+        : params.streamId
+          ? 'explicit stream id does not exist yet; creating new external stream'
+          : 'no existing stream binding detected; creating new external stream',
       stream_id: out.stream_id,
       result: out as unknown as Record<string, unknown>,
     };

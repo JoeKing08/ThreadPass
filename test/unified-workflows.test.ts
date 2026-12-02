@@ -465,3 +465,46 @@ test('handoff pack CLI: plain pack without migrate id, and web save/batch-pack A
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('save routing: operator base anchor that does not resolve fails closed; payload-only phantom base adopts with loud route_reason', () => {
+  const home = makeTempHome('save-unresolved-base');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    svc.initThread({ projectId: 'proj_ub', threadId: 'thr_ub', mainStreamId: 'strm_main' });
+
+    // Operator-supplied unresolvable base anchor must never silently degrade to adopt.
+    assert.throws(
+      () =>
+        svc.saveUnified({
+          projectId: 'proj_ub',
+          threadId: 'thr_ub',
+          rawText: 'operator continuation attempt',
+          expectedBaseAnchorId: 'anc_does_not_exist',
+        }),
+      /does not resolve to any stream.*refusing to silently adopt/,
+      'operator base anchor failing resolution must fail closed',
+    );
+
+    // Payload-only phantom base still adopts (content preservation) but the route reason
+    // must honestly surface that the continuation intent did not resolve.
+    const payloadWithPhantomBase = JSON.stringify({
+      summary_text: 'checkpoint with phantom base',
+      base_anchor_id: 'anc_phantom',
+      recent_turns: ['turn'],
+    });
+    const adopted = svc.saveUnified({
+      projectId: 'proj_ub',
+      threadId: 'thr_ub',
+      rawText: payloadWithPhantomBase,
+      sourceLabel: 'phantom_ai',
+    });
+    assert.equal(adopted.route, 'adopt');
+    assert.match(
+      adopted.route_reason,
+      /does not resolve in this thread; adopted as disconnected stream/,
+      'payload phantom base fallback must surface loudly in route_reason',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
