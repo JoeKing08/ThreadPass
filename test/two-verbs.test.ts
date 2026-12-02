@@ -91,6 +91,26 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
       () => svc.outUnified({ projectId: 'p_out', threadId: 't_out', briefs: [{ taskBrief: 'x' }], goal: 'g' }),
       /no meaning in dispatch/,
     );
+
+    // Audit2 round 8: direct fork attachment export failure must honestly report the durable commit
+    {
+      const svc2home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-a8-'));
+      const svc2 = new ThreadPassService({ homeDir: svc2home });
+      svc2.initThread({ projectId: 'p', threadId: 't', mainStreamId: 'strm_main' });
+      const layout = svc2.engine.getLayout('p', 't');
+      fs.rmSync(layout.bundlesDir, { recursive: true, force: true });
+      fs.writeFileSync(layout.bundlesDir, 'sabotage');
+      assert.throws(
+        () => svc2.forkDispatch({ projectId: 'p', threadId: 't', taskBrief: 'x', writeAttachment: true }),
+        (err: any) => {
+          assert.equal(err.name, 'ForkAttachmentPhaseError');
+          assert.match(String(err), /commit succeeded/);
+          assert.ok(err.workerStreamId, 'error must carry worker stream id');
+          return true;
+        },
+      );
+      fs.rmSync(svc2home, { recursive: true, force: true });
+    }
     const briefProof = svc.issueConfirmationProofForTrustedChannel('task one', 'authorize_instruction', 'local_cli');
     assert.throws(
       () => svc.outUnified({

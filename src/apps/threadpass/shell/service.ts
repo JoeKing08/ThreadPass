@@ -169,6 +169,19 @@ export class ReconcilePackAttachmentPhaseError extends Error {
   }
 }
 
+export class ForkAttachmentPhaseError extends Error {
+  constructor(
+    message: string,
+    public readonly workerStreamId: string,
+    public readonly workerAnchorId: string,
+    public readonly txnId: string,
+    public readonly cause?: unknown,
+  ) {
+    super(message);
+    this.name = 'ForkAttachmentPhaseError';
+  }
+}
+
 function hostWindowMigrationText(p: {
   projectId: string;
   threadId: string;
@@ -4691,17 +4704,28 @@ export class ThreadPassService {
       },
     });
     if (workerPrompt && workerPromptParts) {
-      const att = this.writeEnvelopeAttachments({
-        projectId: params.projectId,
-        threadId: params.threadId,
-        baseName: `${workerStreamId}.${workerAnchorId}.fork`,
-        fullMarkdown: workerPrompt,
-        parts: workerPromptParts,
-        writeAttachment: params.transactionExecutor ? false : params.writeAttachment,
-        writePartAttachments: params.transactionExecutor ? false : params.writePartAttachments,
-      });
-      attachmentPath = att.attachment_path;
-      partAttachmentPaths = att.part_attachment_paths;
+      try {
+        const att = this.writeEnvelopeAttachments({
+          projectId: params.projectId,
+          threadId: params.threadId,
+          baseName: `${workerStreamId}.${workerAnchorId}.fork`,
+          fullMarkdown: workerPrompt,
+          parts: workerPromptParts,
+          writeAttachment: params.transactionExecutor ? false : params.writeAttachment,
+          writePartAttachments: params.transactionExecutor ? false : params.writePartAttachments,
+        });
+        attachmentPath = att.attachment_path;
+        partAttachmentPaths = att.part_attachment_paths;
+      } catch (err) {
+        if (err instanceof ForkAttachmentPhaseError) throw err;
+        throw new ForkAttachmentPhaseError(
+          `fork commit succeeded as ${res.txn_id} (worker stream ${workerStreamId}, anchor ${workerAnchorId}) but the derived attachment export failed: ${String(err)}. The worker stream is durable and activatable — do not treat the fork as unwritten or retry it as new; re-run the attachment export only.`,
+          workerStreamId,
+          workerAnchorId,
+          res.txn_id,
+          err,
+        );
+      }
     }
 
     return {
