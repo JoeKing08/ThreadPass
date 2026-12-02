@@ -160,6 +160,23 @@ test('reconcile batch-pack: batch adoption plus one-shot pack; validation failur
     const after = svc.getStatus('proj_bp', 'thr_bp');
     assert.equal((after.streams as unknown[]).length, beforeStreamCount, 'failed validation must produce zero writes');
 
+    // pre-existing deterministic adoption collision is validation-phase zero-write,
+    // not a partial batch that commits earlier items and then fails.
+    const duplicateRaw = handoffJson('existing_src', 'already canonical source');
+    svc.adoptExternal({ projectId: 'proj_bp', threadId: 'thr_bp', sourceLabel: 'existing_src', rawText: duplicateRaw });
+    const beforeCollision = (svc.getStatus('proj_bp', 'thr_bp').streams as unknown[]).length;
+    assert.throws(
+      () => svc.reconcileBatchPack({
+        projectId: 'proj_bp', threadId: 'thr_bp',
+        items: [
+          { source_label: 'fresh_src', raw_text: handoffJson('fresh_src', 'would otherwise be partially committed') },
+          { source_label: 'existing_src', raw_text: duplicateRaw },
+        ],
+      }),
+      /already-adopted stream/,
+    );
+    assert.equal((svc.getStatus('proj_bp', 'thr_bp').streams as unknown[]).length, beforeCollision);
+
     // duplicate label in batch rejected in validation phase
     assert.throws(
       () => svc.reconcileBatchPack({

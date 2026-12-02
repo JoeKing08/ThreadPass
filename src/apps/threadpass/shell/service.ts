@@ -270,6 +270,10 @@ export interface TranscriptInputOptions {
   transcriptNote?: string;
 }
 
+function defaultAdoptStreamId(label: string, rawText: string): string {
+  return `adopt_${label.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 20)}_${sha256Hex(rawText).slice(0, 8)}`;
+}
+
 function transcriptInputSpread(params: TranscriptInputOptions): TranscriptInputOptions {
   return {
     transcriptFilePath: params.transcriptFilePath,
@@ -2132,15 +2136,29 @@ export class ThreadPassService {
         throw new Error(`batch item ${item.source_label} has empty content`);
       }
       const trimmed = item.raw_text.trim();
+      let parsedForValidation: ReturnType<typeof parseExternalConversationInput> | undefined;
       if (trimmed.startsWith('{')) {
         let parseError: string | undefined;
         try {
-          parseExternalConversationInput(item.raw_text, item.source_label);
+          parsedForValidation = parseExternalConversationInput(item.raw_text, item.source_label);
         } catch (err) {
           parseError = (err as Error).message;
         }
         if (parseError) {
           throw new Error(`batch item ${item.source_label} failed validation: ${parseError}`);
+        }
+      }
+      // Validate deterministic re-adoption collisions only when no explicit continuation
+      // evidence (base anchor / host session) will route the input into an existing stream.
+      if (!parsedForValidation?.base_anchor_id && !parsedForValidation?.host_session_id) {
+        const wouldBeStream = defaultAdoptStreamId(item.source_label, item.raw_text);
+        const collisionStore = this.engine.openExistingStore(params.projectId, params.threadId);
+        try {
+          if (collisionStore.getLineage(wouldBeStream)) {
+            throw new Error(`batch item ${item.source_label} targets already-adopted stream ${wouldBeStream}; use save/ingest explicitly instead of batch re-adoption`);
+          }
+        } finally {
+          collisionStore.close();
         }
       }
     }
@@ -2204,8 +2222,7 @@ export class ThreadPassService {
     }
     const streamId = assertSafeIdentifier(
       'stream_id',
-      params.streamId ??
-        `adopt_${label.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 20)}_${sha256Hex(params.rawText).slice(0, 8)}`,
+      params.streamId ?? defaultAdoptStreamId(label, params.rawText),
     );
 
     const sanitizedRawRes = this.engine.redactor.sanitizeText(pkg.raw_text);
