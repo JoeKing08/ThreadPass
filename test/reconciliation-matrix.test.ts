@@ -229,6 +229,15 @@ test('matrix: model self-claimed human_confirmed is never elevated without human
   }
 });
 
+test('matrix: conflict confirmation topic encoding is unambiguous under separator injection', () => {
+  const receipt = makeReceipt({ conflicts: [] });
+  const composite = reconcileAuthorizationContent(receipt, ['TopicA|TopicB'], undefined);
+  const pair = reconcileAuthorizationContent(receipt, ['TopicA', 'TopicB'], undefined);
+  assert.notEqual(composite, pair, 'one composite topic containing | must not encode like two independent topics');
+  assert.ok(composite.includes('["TopicA|TopicB"]'));
+  assert.ok(pair.includes('["TopicA","TopicB"]'));
+});
+
 test('matrix: conflict confirmation is bound per-topic, not a blanket approval', () => {
   const home = makeTempHome('topic-bind');
   try {

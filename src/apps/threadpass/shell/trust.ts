@@ -107,7 +107,7 @@ export function reconcileAuthorizationContent(
     // No confirmation is being granted: the plain receipt fully captures the authorization.
     return receiptRawText;
   }
-  const selection = topics.length > 0 ? `topics:${topics.join('|')}` : 'all';
+  const selection = topics.length > 0 ? `topics:${JSON.stringify(topics)}` : 'all';
   return `${receiptRawText}\n\n[threadpass-conflict-confirmations]\n${selection}`;
 }
 
