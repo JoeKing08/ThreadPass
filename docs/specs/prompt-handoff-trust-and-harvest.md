@@ -84,6 +84,16 @@ export interface ConfirmationProof {
 2. **多源重协调**：`reconcile pack` 发布不可变来源快照 `ReconcilePackManifest`；`reconcile commit --pack <env_id>` 强制核对主线与各输入源自打包后未发生漂移（漂移则抛出 `ReconcileDriftError`）。
 3. **跨宿主交棒与阶段备份**：`handoff pack` 打包当前主线或子流；`prompt checkpoint` + `ingest` 强制核对 `base_anchor_id`（及活跃窗口 `host_window_epoch`），防止基于过期基线覆盖最新状态。
 4. **原子派发与信箱**：`fork` 原子派生受控子流与恢复胶囊；`mailbox` 投递与确认跨流消息。
+5. **高频操作合并入口**：在保留全部原子命令的前提下，壳层应提供聚合入口以降低多 AI 日常协作的心智负担——`save` 按证据自动分流收编（新来源）或续写（已存在流的 checkpoint/宿主绑定命中）；`reconcile batch-pack` 一次批量收编多来源并直接产出合并信封；`handoff` 在填写新宿主窗口时合并为"迁移+交棒"单动作。所有聚合入口不得放宽任何原子操作的安全守卫。
+6. **批量写入的两阶段守恒**：凡批量提交入口必须先全量校验所有输入（语法、证据一致性、路由结局预演、重复证据去重），任一失败在首次写入前中止；批量入口不得产生"前几条已落库、后几条失败"的半成品状态。模型自报的 `host_session_id` 是未验证元数据，永远不得参与路由决策；多通道 continuation 证据相互矛盾时必须 fail-closed 而非静默偏袒其一。
+
+## 4.1 面向 AI 的压缩谱系 DAG 视图
+
+`reconcile pack`、`handoff pack` 与 `fork` 信封应向接手 AI 渲染按阶段压缩的谱系 DAG（`lineage_dag_locators` 段），而非仅有扁平定位符清单：
+1. **阶段合并规则**：同一流上连续、无分叉无合并且宿主窗口未切换的相邻锚点合并为一个阶段块（`anc_first..anc_last`）；分叉点、合并点、宿主窗口迁移处必须切块，保证拓扑与会话文件边界清晰。锚点所属窗口身份优先采信 certified 的 host binding/migration 控制事务，定位符证据仅用于未绑定窗口的补全。
+2. **每块必带信息**：`stage_id`（流+锚点范围）、父块拓扑、角色标签、可达性标签（含机器名/指纹/云端 provider）、**证据位置**（verified 本地路径或上传 Blob 路径内联印出；模型未验证路径永不打印、仅保留警告）、`session_file_id`、流级 `locate_marker` 与一句话摘要。所有字段继续走内联转义防 Markdown 注入。
+3. **预算折叠是优先级选择而非滚动窗口**：内联块数有上限，超出部分按"当前目标流 > main 路径 > 含云端/上传线索 > 时间"排名保留，被折块折叠为一行并附精确指针；存储层（`lineage.json`/`transcript-index.json`/分片）永远完整，任何久远节点均可由 AI 按指针自行追查，裁剪只决定"什么零成本内联"，从不决定"什么可查"。
+4. **与扁平定位符清单的关系**：扁平清单继续保留——它是 superseded 位置追踪、同会话多路径记录与导出来源细节的唯一信封载体，与 DAG 视图互补而非重复。
 
 ## 5. `thp web` 本机临时交互台安全与功能齐平契约
 
@@ -95,4 +105,4 @@ export interface ConfirmationProof {
    - WebAuthn 注册与验证使用 `attestationType: none`：它证明“已注册 credential 的持有者完成了 user verification”，**不**声称证明具体 authenticator 硬件型号或平台身份。
    - 首次注册是明确的本机 TOFU（trust-on-first-use）边界；已有 credential 后追加新 Passkey 必须先用既有 Passkey 完成一次绑定 `webauthn_credential_register` 操作的确认挑战；轮换流程是先注册新 credential，再通过本机 shell 的 credential lifecycle 面板用确认挑战吊销旧 credential。丢失所有 Passkey 时，运维恢复路径是删除/重建 `<homeDir>/webauthn-credentials.json` 并重新执行首次注册。
    - credential store 的所有注册/断言 counter 更新与吊销都必须经过 `<homeDir>/webauthn-credentials.json.lock` 跨进程互斥锁和原子 rename 写入；不得直接半增量改写 JSON 文件。过期 registration/confirmation challenge 必须定期修剪且只能一次性消费。
-5. **全量功能齐平**：与 `thp` CLI 保持参数级齐平，完整覆盖 `init` / `status` / `adopt` / `reconcile` / `handoff` / `ingest` / `fork` / `mailbox` / `grant` / `peek` / `gc` / `device` / `fsck` 及双向 `.md` 完整/分片导入导出。
+5. **全量功能齐平**：与 `thp` CLI 保持参数级齐平，完整覆盖 `init` / `status` / `adopt` / `save` / `reconcile`（含 `batch-pack`）/ `handoff` / `ingest` / `fork` / `mailbox` / `grant` / `lifecycle` / `recover` / `harvest` / `host` / `native-resume` / `disaster` / `migrate` / `profile` / `sync` / `peek` / `gc` / `device` / `fsck` 及双向 `.md` 完整/分片导入导出；内联脚本中所有 DOM 引用必须可静态解析到已定义元素。
