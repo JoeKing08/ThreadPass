@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-twoverb-${label}-`));
@@ -144,4 +145,64 @@ test('CLI exposes thp out and thp fork batch with shape validation', () => {
     assert.notEqual(ambiguous.status, 0);
     assert.match(ambiguous.stderr + ambiguous.stdout, /Ambiguous 出 shape/);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirmation proof', async () => {
+  const home = homeOf('web-out');
+  const { svc } = initSvc(home);
+  const a = svc.adoptExternal({ projectId: 'p_out', threadId: 't_out', sourceLabel: 'wa', rawText: 'assistant: WA' });
+  const b = svc.adoptExternal({ projectId: 'p_out', threadId: 't_out', sourceLabel: 'wb', rawText: 'assistant: WB' });
+  const web = await startThreadPassWeb({ service: svc, initialProjectId: 'p_out', initialThreadId: 't_out', confirmationMode: 'legacy_test' });
+  try {
+    const hdrs = {
+      'Content-Type': 'application/json',
+      'X-ThreadPass-Token': web.token,
+      Origin: `http://127.0.0.1:${web.port}`,
+    };
+    const post = async (endpoint: string, payload: Record<string, unknown>) => {
+      const r = await fetch(`http://127.0.0.1:${web.port}${endpoint}`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify(payload),
+      });
+      return { status: r.status, body: (await r.json()) as Record<string, unknown> };
+    };
+
+    const html = await (await fetch(`http://127.0.0.1:${web.port}/?token=${web.token}`)).text();
+    assert.ok(html.includes('id="outConfirmBriefs"'));
+    assert.ok(html.includes('id="saveBaseAnchor"'));
+    assert.ok(html.includes('id="saveForeignCanonical"'));
+    assert.ok(html.includes('function renderOutWorkers('));
+
+    const handoff = await post('/api/out', { projectId: 'p_out', threadId: 't_out' });
+    assert.equal(handoff.status, 200);
+    assert.equal(handoff.body.shape, 'handoff');
+
+    const merge = await post('/api/out', { projectId: 'p_out', threadId: 't_out', sourceStreamIds: [a.stream_id, b.stream_id], goal: 'web merge' });
+    assert.equal(merge.status, 200);
+    assert.equal(merge.body.shape, 'merge');
+    assert.ok(merge.body.envelope_id);
+
+    const prep = await post('/api/confirm/prepare', { contentText: 'confirmed brief one', purpose: 'authorize_instruction' });
+    assert.equal(prep.status, 200);
+
+    const dispatch = await post('/api/out', {
+      projectId: 'p_out',
+      threadId: 't_out',
+      briefs: [
+        { taskBrief: 'confirmed brief one', confirmChallengeId: prep.body.challenge_id, confirmContentSha256: prep.body.content_sha256 },
+        { taskBrief: 'unconfirmed brief two' },
+      ],
+    });
+    assert.equal(dispatch.status, 200);
+    assert.equal(dispatch.body.shape, 'dispatch');
+    const workers = dispatch.body.workers as Array<{ trust_tier?: string; worker_prompt?: string }>;
+    assert.equal(workers.length, 2);
+    assert.equal(workers[0].trust_tier, 'human_authority');
+    assert.equal(workers[1].trust_tier, 'untrusted_peer');
+    assert.ok(workers[0].worker_prompt && workers[1].worker_prompt);
+  } finally {
+    await web.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

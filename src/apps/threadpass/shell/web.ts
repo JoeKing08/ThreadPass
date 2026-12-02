@@ -204,11 +204,15 @@ function renderHtmlPage(
       <div style="flex:1; min-width:150px;"><label>Source Label（新来源名，可选）</label><input id="saveSource" type="text" placeholder="ai_1" /></div>
       <div style="flex:1; min-width:150px;"><label>Host Session ID（可选）</label><input id="saveHostSess" type="text" /></div>
       <div style="flex:2; min-width:200px;"><label>文件（可选，.md/.json/.txt，多选自动合并）</label><input id="saveFiles" type="file" multiple /></div>
+      <div style="flex:1; min-width:150px;"><label>Base Anchor ID（可选，续写基线锚点）</label><input id="saveBaseAnchor" type="text" placeholder="anc_..." /></div>
     </div>
     <label style="display:block;margin-top:8px;">或直接粘贴文本<textarea id="saveText" rows="3" style="width:100%;" placeholder="粘贴 AI 回复 / checkpoint JSON / 原始对话"></textarea></label>
     <div class="row" style="margin-top:8px;">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="saveConfirm" type="checkbox" /> 我已审阅原文并签发哈希绑定授权凭证
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+        <input id="saveForeignCanonical" type="checkbox" /> 显式允许跨 thread 规范流命中（foreign-canonical）
       </label>
       <button onclick="runUiAction('saveOut', doSave)">统一存入 (Save)</button>
     </div>
@@ -241,6 +245,9 @@ function renderHtmlPage(
       <div style="flex:1; min-width:200px;"><label>合并目标（可选）</label><input id="outGoal" type="text" /></div>
     </div>
     <label style="display:block;margin-top:8px;">任务书（可选，每份用单独一行 <code>---</code> 分隔；填了即走分裂 fan-out）<textarea id="outBriefs" rows="4" style="width:100%;" placeholder="任务书一：审查模块 X 的安全性\n---\n任务书二：重写模块 Y 的测试"></textarea></label>
+    <label style="display:flex;align-items:center;gap:6px;margin:6px 0 0;color:var(--fg);">
+      <input id="outConfirmBriefs" type="checkbox" /> 逐份审阅并签发任务书授权凭证（human_authority）
+    </label>
     <details class="adv" style="margin-top:8px;">
       <summary>高级参数（预算 / 附件 / 迁移与分裂选项）</summary>
       <div class="row" style="margin-top:8px;">
@@ -1585,13 +1592,61 @@ async function doWebAuthnCredentialRevoke() {
   showAlert('已吊销 Passkey credential ' + credentialId, 'ok');
 }
 
+function renderOutWorkers(containerId, workers) {
+  const container = document.getElementById(containerId);
+  container.textContent = '';
+  for (const w of workers) {
+    const div = document.createElement('div');
+    div.style.cssText = 'border:1px solid var(--border);border-radius:6px;padding:8px;margin-top:8px;';
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;';
+    const label = document.createElement('strong');
+    label.textContent = (w.worker_stream_id || 'worker') + ' [' + (w.trust_tier || 'untrusted_peer') + ']';
+    head.appendChild(label);
+    if (w.worker_prompt) {
+      const btn = document.createElement('button');
+      btn.className = 'sec';
+      btn.textContent = '复制任务 Prompt';
+      btn.onclick = function() { navigator.clipboard.writeText(w.worker_prompt); btn.textContent = '已复制'; };
+      head.appendChild(btn);
+      const dl = document.createElement('button');
+      dl.className = 'sec';
+      dl.textContent = '下载 .md';
+      dl.onclick = function() {
+        const blob = new Blob([w.worker_prompt], { type: 'text/markdown' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = (w.worker_stream_id || 'worker') + '.md';
+        a.click();
+        URL.revokeObjectURL(a.href);
+      };
+      head.appendChild(dl);
+    }
+    div.appendChild(head);
+    const meta = document.createElement('div');
+    meta.style.cssText = 'font-size:12px;color:var(--muted);margin-top:4px;';
+    meta.textContent = 'anchor: ' + (w.worker_anchor_id || '-') + (w.dispatch_id ? ' · dispatch: ' + w.dispatch_id : '');
+    div.appendChild(meta);
+    container.appendChild(div);
+  }
+}
+
 async function doOut() {
   const { projectId, threadId } = getIds();
   const streamId = valOrUndef('outStream');
   const hostSessionId = valOrUndef('outHostSess');
   const sources = (valOrUndef('outSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
   const briefsRaw = document.getElementById('outBriefs').value;
-  const briefs = briefsRaw.split(/^---\\s*$/m).map(function(t){return t.trim();}).filter(Boolean).map(function(t){return { taskBrief: t };});
+  const confirmBriefs = Boolean(document.getElementById('outConfirmBriefs').checked);
+  const briefs = [];
+  for (const t of briefsRaw.split(/^---\\s*$/m).map(function(x){return x.trim();}).filter(Boolean)) {
+    const brief = { taskBrief: t };
+    if (confirmBriefs) {
+      const auth = await prepareWebAuthChallenge(t);
+      Object.assign(brief, auth);
+    }
+    briefs.push(brief);
+  }
   const goal = valOrUndef('outGoal');
   const body = { projectId: projectId, threadId: threadId };
   if (streamId) body.streamId = streamId;
@@ -1620,7 +1675,7 @@ async function doOut() {
     renderParts('outParts', payload.parts, baseName);
   }
   if (payload.workers) {
-    document.getElementById('outParts').textContent = '';
+    renderOutWorkers('outParts', payload.workers);
   }
   document.getElementById('outOut').textContent = JSON.stringify(payload, null, 2).slice(0, 6000);
   const shapeNames = { handoff: '续聊交棒', merge: '合并信封', dispatch: '分裂 fan-out' };
@@ -1645,6 +1700,8 @@ async function doSave() {
     streamId: valOrUndef('saveStream'),
     sourceLabel: valOrUndef('saveSource'),
     hostSessionId: valOrUndef('saveHostSess'),
+    expectedBaseAnchorId: valOrUndef('saveBaseAnchor'),
+    allowForeignCanonical: Boolean(document.getElementById('saveForeignCanonical').checked) || undefined,
     ...authFields,
   });
   document.getElementById('saveOut').textContent = JSON.stringify(res, null, 2);
@@ -2857,9 +2914,14 @@ export async function startThreadPassWeb(
             ? body.briefs.map((b) => {
                 if (!b || typeof b !== 'object') throw new Error('briefs must be objects');
                 const rec = b as Record<string, unknown>;
+                const taskBrief = typeof rec.taskBrief === 'string' ? rec.taskBrief : '';
+                const briefProof = rec.confirmChallengeId !== undefined
+                  ? consumeWebChallengeProof(svc, rec, taskBrief)
+                  : undefined;
                 return {
-                  taskBrief: typeof rec.taskBrief === 'string' ? rec.taskBrief : '',
+                  taskBrief,
                   ...(typeof rec.workspaceDir === 'string' && rec.workspaceDir.trim() ? { workspaceDir: rec.workspaceDir.trim() } : {}),
+                  ...(briefProof ? { confirmationProof: briefProof } : {}),
                 };
               })
             : undefined;

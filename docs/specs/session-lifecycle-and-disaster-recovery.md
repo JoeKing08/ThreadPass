@@ -153,7 +153,7 @@ Core 的 `projectLifecycle` 只提供确定性状态判定；应用层必须把�
 
 只有 `disaster_redundant` 可用于解除 Release Gate 的灾备要求；`replica_copied_unverified` 只能作为运维进度提示。
 
-Release Gate 的语义是 fail-closed 的写入闸：操作者要求灾备冗余而当前状态未达 `disaster_redundant` 时，派生（fork/dispatch）操作必须在任何事务提交之前被拒绝，规范谱系中不得留下该次派生的任何记录。不允许"先提交再扣住产物"的 neutered 形态——它既污染谱系（产生永远无法激活的幽灵流），又让证据进一步过期，使闸口更难解除。
+Release Gate 的语义是 fail-closed 的写入闸：操作者要求灾备冗余而当前状态未达 `disaster_redundant` 时，派生（fork/dispatch）操作必须在任何事务提交之前被拒绝，规范谱系中不得留下该次派生的任何记录。不采用“先提交再扣住产物”的做法，避免在谱系中留下无法激活的幽灵流或导致灾备证据进一步过期。
 
 ### 8.2 恢复演练
 

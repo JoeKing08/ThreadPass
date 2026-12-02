@@ -148,7 +148,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 
 #### 0.1.2.5 `Pure Core` 业务无关化要求与通用性验收标准
 
-- `Pure Core` 的类型与状态机不包含具体应用概念；各应用通过 0.1.3 的应用注册契约挂载命名空间化记录类型，Profile 中不保留按应用类型分支的逻辑。
+- `Pure Core` 与 `Profile` 的类型、状态机和字面量不包含具体应用概念（应用信任分级、确认用途、收编来源分类及恢复胶囊业务字段均归属应用层，经 `application_payload` 与不透明字符串传递，并由 `npm run check:architecture` 持续门禁）；各应用通过 0.1.3 的应用注册契约挂载命名空间化记录类型，声明 `policy: 'certified'` 即自动触发提交期证书校验。
 - **通用性验收标准：** 在 `Pure Core` 零改动的前提下，至少三种异构应用 / Profile 通过同一套 Core DST 与 `Profile Conformance` 测试（覆盖各一致性策略下的网络分区、仲裁者失联、旧 epoch 复活与重配置），即 ThreadPass（`Local-Offline` + `HumanArbiter`）、WaveVM 所有权与故障切换模型（`OwnerLease` / `Quorum` + 证明摊销）、PASM Authority Cell 与持久化模型。三类应用的最小靶标资源、记录类型、仲裁/证明摊销映射、场景矩阵与证据等级见 `docs/specs/heterogeneous-application-targets.md`。
 
 ### 0.1.3 Core 通用词汇、应用注册契约与通用投影
@@ -198,7 +198,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 2. **Profile Conformance（端口一致性契约测试）：** 针对每个真实 Profile（如 `Local-Offline`、`Shared-Log`、`Online-Consensus`）的可执行契约测试集，直接验证其 `StoragePort` / `Sync/TransportPort` / `Coordination/ConsensusPort` 实现确实兑现 `Pure Core` 所依赖的原子性、Fencing Token 检查、Lease 语义与 `Transaction Finalization Certificate` 校验契约。
 3. **Profile Integration & Fault Injection（真实端到端故障测试）：** 在真实进程中断、半写落盘、文件缺片拷贝与跨机同步下验证端到端崩溃前滚与隔离恢复行为。
 
-默认 `Local-Offline Profile` 运行时基线统一为**最小化第三方运行时依赖的纯 Node.js 单包 CLI/库**；除 Web 端真人确认明确批准的服务端验证库 `@simplewebauthn/server` 外不得新增 runtime dependency，且该例外只允许出现在 ThreadPass 应用壳，不进入 `src/core/` 或 `src/profile/`（CLI 主命令统一为 `thp`，配套按需唤起、用完即退的临时本机 Web 交互入口 `thp web`，基于内置 `node:http` 与内嵌静态单页实现、不作为后台常驻守护进程，并与 CLI 保持**参数级全量功能齐平**，完整覆盖 `init` / `status` / `adopt` / `save` / `reconcile`（含 `batch-pack`）/ `handoff` / `ingest` / `fork` / `mailbox` / `grant` / `lifecycle` / `recover` / `harvest` / `host` / `native-resume` / `profile` / `sync` / `disaster` / `migrate` / `peek` / `gc` / `device` / `fsck` 以及双向 `.md` 完整/分片导入导出；包名与本机存储命名空间保持 `threadpass` / `~/.threadpass/`）：
+默认 `Local-Offline Profile` 运行时基线统一为**最小化第三方运行时依赖的纯 Node.js 单包 CLI/库**；除 Web 端真人确认明确批准的服务端验证库 `@simplewebauthn/server` 外不得新增 runtime dependency，且该例外只允许出现在 ThreadPass 应用壳，不进入 `src/core/` 或 `src/profile/`（CLI 主命令统一为 `thp`，配套按需唤起、用完即退的临时本机 Web 交互入口 `thp web`，基于内置 `node:http` 与内嵌静态单页实现、不作为后台常驻守护进程，并与 CLI 保持**参数级全量功能齐平**，完整覆盖顶层两动词入口（`save` / `out`）及全部底层命令（`init` / `status` / `adopt` / `reconcile`〔含 `batch-pack`〕/ `handoff` / `ingest` / `fork`〔含 `batch`〕/ `mailbox` / `grant` / `lifecycle` / `recover` / `harvest` / `host` / `native-resume` / `profile` / `sync` / `disaster` / `migrate` / `peek` / `gc` / `device` / `fsck`） 以及双向 `.md` 完整/分片导入导出；包名与本机存储命名空间保持 `threadpass` / `~/.threadpass/`）：
 - **支持与验证矩阵：** 最低支持版本为 **`Node.js 22.18.0`**；受支持 LTS 主线覆盖 **`22.x`、`24.x`、`26.x`**（优先围绕当前 **`Node.js 26 Active LTS`** 验证）；CI 须同时覆盖最低支持版本（`22.18.0`）与全部受支持 LTS 主线（`22.x`、`24.x`、`26.x`）的最新版本。源码使用 TypeScript 编写，发布前必须通过完整静态类型检查（`tsc --noEmit`）并交付标准编译产物。
 - **实验/演进 API 隔离：** 内置事务存储（`node:sqlite`）与内置压缩编解码（`node:zlib` 含 Zstandard 流原语）在部分受支持 Node 版本中仍存在实验或演进差异，二者必须封装在独立的基础设施抽象接口（`StateStore` / `CodecProvider`）之后，并配套跨上述全部受支持 LTS 版本的兼容性回归测试。持久化数据库表结构与历史归档格式严格独立于运行时内部实现细节，保证跨 Node 大版本长期可读。
 - **默认配置档架构禁区与可选外部工具：** 在当前默认 `Local-Offline Profile` 中，不得引入外部解释器形成双运行时栈，不得引入常驻后台守护进程、实时网络消息代理、外部数据库服务或自建模型推理运行时（该限制属于默认离线配置档边界，而非对 `Pure Core` 理论或其他可选 `Online-Consensus` / `Shared-Log` Profile 的封闭）。**Git 仅为可选外部增强工具，而非核心运行时前提**：在未安装 Git 或无代码仓库的场景（普通目录或纯对话）下，核心会话管理、事务归档、协调日志、脱敏与分片投喂须可完整运行。
