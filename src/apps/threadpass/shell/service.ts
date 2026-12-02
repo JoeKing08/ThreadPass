@@ -1370,11 +1370,33 @@ export class ThreadPassService {
       }
     }
 
+    // Files sharing one session_file_id are byte-identical-prefix replicas of the same logical
+    // transcript (copies, backups, cloud-synced duplicates). Harvesting each independently would
+    // fight over the shared cursor: a shorter replica looks like a "shrank" rotation every scan,
+    // producing false harvest_gap alarms forever. Harvest only the most complete replica and
+    // treat the rest as redundant copies.
+    const harvestable: typeof scan.matches = [];
+    const bySession = new Map<string, typeof scan.matches>();
     for (const match of scan.matches) {
       if (match.conversations) {
         auditNotes.push(`skipped ${match.file_path}: multi-conversation account export harvest not supported; use upload/adopt path`);
         continue;
       }
+      const group = bySession.get(match.session_file_id);
+      if (group) group.push(match);
+      else bySession.set(match.session_file_id, [match]);
+    }
+    for (const group of bySession.values()) {
+      group.sort((a, b) => (b.file_size - a.file_size) || String(b.file_mtime).localeCompare(String(a.file_mtime)));
+      const canonical = group[0];
+      harvestable.push(canonical);
+      for (const replica of group.slice(1)) {
+        auditNotes.push(
+          `skipped replica ${replica.file_path}: same session_file_id as ${canonical.file_path} (byte-identical transcript prefix); harvesting the most complete copy only`,
+        );
+      }
+    }
+    for (const match of harvestable) {
       const cursor = cursors[match.session_file_id];
       const result = harvestIncremental({
         filePath: match.file_path,

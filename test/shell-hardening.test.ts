@@ -1313,6 +1313,40 @@ test('harvestIncremental cursor never skips unscanned lines when maxEvents trunc
   }
 });
 
+test('harvest treats byte-identical transcript copies as replicas, no false rotation gaps', async () => {
+  const home = makeTempHome('harvest-replica');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_rp', threadId: 'thr_rp', mainStreamId: 'strm_main' });
+    const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-replica-host-'));
+    try {
+      // derive marker the same way locate does
+      const { transcriptLocateMarker } = await import('../src/apps/threadpass/shell/locate.js');
+      const marker = transcriptLocateMarker('proj_rp', 'thr_rp', init.main_stream_id);
+      const live = path.join(hostDir, 'live.jsonl');
+      const backupDir = path.join(hostDir, 'backup');
+      fs.mkdirSync(backupDir);
+      const backup = path.join(backupDir, 'copy.jsonl');
+      const turn = (t: string) => JSON.stringify({ type: 'user', message: { role: 'user', content: t } });
+      // backup is a frozen shorter copy of the live file (same marker prefix)
+      fs.writeFileSync(live, [marker, turn('one'), turn('two'), turn('three')].join('\n') + '\n');
+      fs.writeFileSync(backup, [marker, turn('one'), turn('two')].join('\n') + '\n');
+      const first = svc.harvestTranscript({ projectId: 'proj_rp', threadId: 'thr_rp', streamId: init.main_stream_id, roots: [hostDir] });
+      assert.equal(first.new_events, 3, 'all live turns harvested exactly once across replicas');
+      assert.ok(!first.gaps.some((g) => g.includes('shrank') || g.includes('rotation')), `replica copies must not raise rotation gaps: ${JSON.stringify(first.gaps)}`);
+      assert.ok(first.audit_notes.some((n) => n.includes('replica')), 'replica skipping must be visible in audit notes');
+      // second scan: stable — no rotation flapping, no duplicates
+      const second = svc.harvestTranscript({ projectId: 'proj_rp', threadId: 'thr_rp', streamId: init.main_stream_id, roots: [hostDir] });
+      assert.equal(second.new_events, 0);
+      assert.ok(!second.gaps.some((g) => g.includes('shrank')), `no rotation flapping on rescan: ${JSON.stringify(second.gaps)}`);
+    } finally {
+      fs.rmSync(hostDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('harvestIncremental cursor never advances past an unparseable host record', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-harvest-unparseable-'));
   try {
