@@ -20,7 +20,6 @@ import {
   type ArbitrationCertificate,
   type AdoptedSourceManifest,
   type ConfirmationProof,
-  type ConfirmationPurpose,
   type ControlRecord,
   type CoreControlPayload,
   type DispatchRecoveryCapsule,
@@ -37,8 +36,8 @@ import {
   type LifecycleObservation,
   type LifecycleObservationValue,
   type LineageShardLine,
-  type TrustTier,
 } from '../../../core/types.js';
+import { readCapsulePayload, writeCapsulePayload, type ConfirmationPurpose, type ThreadPassCapsulePayload, type TrustTier } from './core-vocabulary.js';
 import type { HostTranscriptLocator, HostTranscriptSourceOrigin, HostWindowMigrationRecord, ReconcilePackManifest, ReconcilePackSourceSnapshot, ThreadPassAnchor, ThreadPassControlRecord, ThreadPassEventRecord, ThreadPassShardLine, WorkspaceManifest } from '../types.js';
 import { ensureExclusiveAcl, publishImmutable } from '../../../profile/local-offline/acl-and-fs.js';
 import {
@@ -4278,6 +4277,13 @@ export class ThreadPassService {
     const sanitizedBrief = this.engine.redactor.sanitizeText(params.taskBrief).sanitized;
     const nextCoordEpoch = threadRow.coordinator_epoch + 1;
 
+    const capsulePayload: ThreadPassCapsulePayload = {
+      task_brief: sanitizedBrief,
+      source_trust_tier: forkTrustTier,
+      target_workspace_id: ws.workspace_id,
+      expected_artifacts: params.expectedArtifacts ?? ['summary_and_patch_receipt'],
+      continuity_level: 'Prompt Reconstruction',
+    };
     const capsule: DispatchRecoveryCapsule = {
       capsule_id: newId('cap', 8),
       origin_coordinator_lineage_id: threadRow.coordinator_lineage_id,
@@ -4286,14 +4292,10 @@ export class ThreadPassService {
       dispatch_id: dispatchId,
       coordinator_epoch: nextCoordEpoch,
       coordinator_snapshot_ref: snapshotSha,
-      task_brief: sanitizedBrief,
-      source_trust_tier: forkTrustTier,
       initial_context_refs: [sourceAnchor.anchor_id],
-      target_workspace_id: ws.workspace_id,
       permission_boundary: params.permissionBoundary ?? ['read_workspace', 'propose_patch'],
-      expected_artifacts: params.expectedArtifacts ?? ['summary_and_patch_receipt'],
-      continuity_level: 'Prompt Reconstruction',
       completeness: 'complete',
+      application_payload: writeCapsulePayload(capsulePayload),
     };
 
     const childEventId = deterministicEventId(workerStreamId, `dispatch|${dispatchId}`);
@@ -4366,7 +4368,7 @@ export class ThreadPassService {
         task_brief: sanitizedBrief,
         capsule_id: capsule.capsule_id,
         coordinator_snapshot_ref: snapshotSha,
-        expected_artifacts: capsule.expected_artifacts,
+        expected_artifacts: readCapsulePayload(capsule).expected_artifacts,
         ...(operationProof ? { operation_confirmation_proof: operationProof } : {}),
       },
     };
@@ -4510,7 +4512,7 @@ export class ThreadPassService {
       const locatorBlock = locatorText
         ? `\n\n## Session Transcript Locators (Machine-Scoped Paths & Reachability)\n${locatorText}`
         : '';
-      workerPrompt = `${roleHeader}\n\n## Scoped Parent Context\n\n${scopedCtx}${locatorBlock}\n\n## Scope & Working Boundaries\n- ${capsule.permission_boundary.join('\n- ')}\n\n## Expected Artifacts\n- ${capsule.expected_artifacts.join('\n- ')}\n\n## Return Format Reminder\n${returnReminder}`;
+      workerPrompt = `${roleHeader}\n\n## Scoped Parent Context\n\n${scopedCtx}${locatorBlock}\n\n## Scope & Working Boundaries\n- ${capsule.permission_boundary.join('\n- ')}\n\n## Expected Artifacts\n- ${readCapsulePayload(capsule).expected_artifacts.join('\n- ')}\n\n## Return Format Reminder\n${returnReminder}`;
       assertOutboundEgressSafe(this.engine.redactor, workerPrompt);
       const forkLimit = params.budget?.per_turn_input_limit ?? DEFAULT_HOST_BUDGET.per_turn_input_limit;
       const forkChunked = splitMarkdownIntoEnvelopeParts(dispatchId, workerPrompt, forkLimit);

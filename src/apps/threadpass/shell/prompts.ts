@@ -5,8 +5,8 @@ import type {
   ReconciliationConflict,
   ReconciliationRecord,
   LineageShardLine,
-  TrustTier,
 } from '../../../core/types.js';
+import type { TrustTier } from './core-vocabulary.js';
 import type { ContinuityLevel, HostTranscriptLocator, ThreadPassAnchor, ThreadPassEventRecord, ThreadPassShardLine, WorkspaceManifest } from '../types.js';
 import {
   DEFAULT_HOST_BUDGET,

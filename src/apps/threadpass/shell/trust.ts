@@ -9,11 +9,10 @@ import {
 import { canonicalJson, newHighEntropyToken, sha256Hex } from '../../../core/canonical.js';
 import type {
   ConfirmationProof,
-  ConfirmationPurpose,
   ProvenanceChain,
-  TrustTier,
   TrustedDeviceKey,
 } from '../../../core/types.js';
+import type { TrustTier, ConfirmationPurpose } from './core-vocabulary.js';
 import type { LocalDeviceIdentity } from '../../../profile/local-offline/crypto-keys.js';
 
 export const TRUST_ADAPTER_VERSION = 'threadpass-shell/0.1.0';

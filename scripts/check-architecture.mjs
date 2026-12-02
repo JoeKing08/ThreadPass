@@ -35,6 +35,18 @@ for (const file of walk(coreDir)) {
   if (/(?:node:(?:fs|sqlite|http))/.test(text)) {
     fail(`${path.relative(root, file)} imports forbidden Node infrastructure`);
   }
+  // Semantic purity: Pure Core must not reference application-layer vocabulary,
+  // even as inert string literals. These belong to the application shell.
+  for (const term of [
+    'human_authority', 'unverified_import', 'untrusted_peer', 'untrusted_observation',
+    'untrusted_unknown', 'accept_import', 'authorize_instruction',
+    'unmanaged_external', 'foreign_canonical', 'task_brief', 'expected_artifacts',
+    'target_workspace_id', 'continuity_level',
+  ]) {
+    if (text.includes(term)) {
+      fail(`${path.relative(root, file)} references application vocabulary '${term}' (Pure Core must stay business-agnostic)`);
+    }
+  }
   for (const spec of importSpecifiers(text)) {
     if (!spec.startsWith('.')) {
       if (spec.includes('/apps/') || spec.includes('/profile/')) fail(`${file} imports upper layer ${spec}`);
@@ -49,6 +61,16 @@ for (const file of walk(coreDir)) {
 
 for (const file of walk(profileDir)) {
   const text = fs.readFileSync(file, 'utf8');
+  for (const term of [
+    'human_authority', 'unverified_import', 'untrusted_peer', 'untrusted_observation',
+    'untrusted_unknown', 'accept_import', 'authorize_instruction',
+    'unmanaged_external', 'foreign_canonical', 'task_brief', 'expected_artifacts',
+    'target_workspace_id', 'continuity_level',
+  ]) {
+    if (text.includes(term)) {
+      fail(`${path.relative(root, file)} references application vocabulary '${term}' (deployment profiles must stay business-agnostic)`);
+    }
+  }
   for (const spec of importSpecifiers(text)) {
     if (spec.includes('/apps/') || spec.includes('apps/threadpass')) {
       fail(`${path.relative(root, file)} imports application layer ${spec}`);

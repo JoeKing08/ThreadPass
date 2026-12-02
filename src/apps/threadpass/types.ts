@@ -169,7 +169,14 @@ export type ThreadPassControlPayload =
   | { type: 'threadpass:host_window_migration'; migration: HostWindowMigrationRecord }
   | { type: 'threadpass:native_write_audit'; audit: NativeWriteAuditRecord };
 
-export type ThreadPassEventRecord = EventRecord<ThreadPassEventPayload>;
+/**
+ * ThreadPass narrows the core record's opaque `trust_tier` string back to its own
+ * application vocabulary. The wire format is unchanged (a string either way);
+ * this is purely the application-layer interpretation boundary.
+ */
+export type ThreadPassEventRecord = Omit<EventRecord<ThreadPassEventPayload>, 'trust_tier'> & {
+  trust_tier: import('./shell/core-vocabulary.js').TrustTier;
+};
 export type ThreadPassControlRecord = ControlRecord<ThreadPassControlPayload>;
 export type ThreadPassShardLine = ThreadPassEventRecord | InvocationRecord | ThreadPassControlRecord;
 export type ThreadPassAnchor = LineageAnchor<WorkspaceManifest>;

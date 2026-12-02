@@ -4,8 +4,8 @@ import {
   type EventRecord,
   type InvocationRecord,
   type ProvenanceChain,
-  type TrustTier,
 } from '../../../core/types.js';
+import type { TrustTier } from './core-vocabulary.js';
 import type { ContinuityLevel, HandoffMode, HostTranscriptSourceOrigin, ThreadPassEventRecord } from '../types.js';
 import { hasUnsafeControlChars } from './locate.js';
 

@@ -2870,7 +2870,7 @@ test('GPT P1 & P2-A fixes: fork/mailbox untrusted_peer default vs explicit Confi
       (l) => l.kind === 'control' && l.payload.type === 'core:dispatch_recovery_capsule',
     );
     assert.ok(wrkCapCtrl && wrkCapCtrl.kind === 'control' && wrkCapCtrl.payload.type === 'core:dispatch_recovery_capsule');
-    assert.equal((wrkCapCtrl.payload as Extract<CoreControlPayload, { type: "core:dispatch_recovery_capsule" }>).capsule.source_trust_tier, 'untrusted_peer');
+    assert.equal(((wrkCapCtrl.payload as Extract<CoreControlPayload, { type: "core:dispatch_recovery_capsule" }>).capsule.application_payload as { source_trust_tier?: string } | undefined)?.source_trust_tier, 'untrusted_peer');
 
     const wrkHandoffUnconfirmed = svc.packHandoff({
       projectId: 'proj_gpt',

@@ -1,21 +1,13 @@
 export const SCHEMA_VERSION = '1.0.0' as const;
 
-export type TrustTier =
-  | 'human_authority'
-  | 'unverified_import'
-  | 'untrusted_peer'
-  | 'untrusted_observation'
-  | 'untrusted_unknown';
-
 /** Application-defined provenance method; Core only carries it as an opaque identity. */
 export type VerificationMethod = string;
-
-export type ConfirmationPurpose = 'accept_import' | 'authorize_instruction';
 
 export interface ConfirmationProof {
   nonce: string;
   content_sha256: string;
-  purpose: ConfirmationPurpose;
+  /** Application-defined confirmation purpose; opaque to Core. */
+  purpose: string;
   /** Application-defined confirmation channel (for example a CLI or web shell); opaque to Core. */
   channel: string;
   confirmed_at: string;
@@ -67,7 +59,8 @@ export interface EventRecord<P extends OpenPayload = EventPayload> {
   lineage_id: string;
   seq: number;
   commit_txn_id: string;
-  trust_tier: TrustTier;
+  /** Application-defined trust classification; Core carries it opaquely and never interprets it. */
+  trust_tier: string;
   provenance: ProvenanceChain;
   created_at: string;
   payload: P;
@@ -151,7 +144,8 @@ export interface ProvenanceRef {
 }
 
 export interface AdoptedSourceItem {
-  source_kind: 'unmanaged_external' | 'foreign_canonical';
+  /** Application-defined adoption classification; opaque to Core. */
+  source_kind: string;
   source_namespace_id: string;
   source_space_id: string;
   source_lineage_id: string;
@@ -160,7 +154,8 @@ export interface AdoptedSourceItem {
   snapshot_blob_ref: string;
   manifest_sha256: string;
   completeness: 'complete' | 'partial' | 'unknown';
-  trust_tier: TrustTier;
+  /** Application-defined trust classification; opaque to Core. */
+  trust_tier: string;
 }
 
 export interface AdoptedSourceManifest {
@@ -176,14 +171,15 @@ export interface DispatchRecoveryCapsule {
   dispatch_id: string;
   coordinator_epoch: number;
   coordinator_snapshot_ref: string;
-  task_brief: string;
-  source_trust_tier: TrustTier;
   initial_context_refs: string[];
-  target_workspace_id: string;
   permission_boundary: string[];
-  expected_artifacts: string[];
-  continuity_level: string;
   completeness: 'complete' | 'partial';
+  /**
+   * Application-defined continuity payload (task briefs, workspace targets,
+   * expected artifacts, continuity semantics). Core carries it opaquely and
+   * never interprets it; the application layer defines its own typed view.
+   */
+  application_payload?: Record<string, unknown>;
 }
 
 export interface ReconciliationConflict {
@@ -379,19 +375,6 @@ export interface CoordinatorDesignationData {
   coordinator_lineage_id: string;
 }
 
-export interface DispatchCommittedData {
-  dispatch_id: string;
-  origin_lineage_id: string;
-  source_anchor_id: string;
-  target_lineage_id: string;
-  target_workspace_id: string;
-  grant_id?: string;
-  work_item_id?: string;
-  task_brief: string;
-  capsule_id: string;
-  coordinator_snapshot_ref: string;
-  expected_artifacts: string[];
-}
 
 export interface GrantIssuedData {
   grant_id: string;
