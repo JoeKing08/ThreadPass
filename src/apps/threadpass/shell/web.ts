@@ -230,6 +230,25 @@ function renderHtmlPage(
     <pre id="saveOut" style="margin-top:8px;"></pre>
   </section>
 
+  <section class="card" style="margin-bottom:12px;">
+    <h3 style="margin-top:0;">统一送出 (Out)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 按形状自动路由：什么都不填→续聊交棒 / 勾选来源→合并信封 / 填写任务书→分裂 fan-out</span></h3>
+    <div class="row">
+      <div style="flex:1; min-width:150px;"><label>源流 Stream ID（续聊用，缺省主流）</label><input id="outStream" type="text" list="streamIdsList" /></div>
+      <div style="flex:1; min-width:150px;"><label>新宿主窗口 ID（可选，填了则迁移+交棒）</label><input id="outHostSess" type="text" /></div>
+      <div style="flex:2; min-width:200px;"><label>合并来源流（可选，逗号分隔，≥2 个即走合并）</label><input id="outSources" type="text" placeholder="strm_a, strm_b" /></div>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <div style="flex:1; min-width:200px;"><label>合并目标（可选）</label><input id="outGoal" type="text" /></div>
+    </div>
+    <label style="display:block;margin-top:8px;">任务书（可选，每份用单独一行 <code>---</code> 分隔；填了即走分裂 fan-out）<textarea id="outBriefs" rows="4" style="width:100%;" placeholder="任务书一：审查模块 X 的安全性\n---\n任务书二：重写模块 Y 的测试"></textarea></label>
+    <div class="row" style="margin-top:8px;">
+      <button onclick="runUiAction('outOut', doOut)">统一送出 (Out)</button>
+      <span style="font-size:12px;color:var(--muted);align-self:center;">形状歧义（同时填来源和任务书）会被拒绝并要求澄清</span>
+    </div>
+    <pre id="outOut" style="margin-top:8px;"></pre>
+    <div id="outParts"></div>
+  </section>
+
   <div class="tabs">
     <button class="tab active" onclick="showTab('adopt', this)">1. 收编外部 AI (Adopt)</button>
     <button class="tab" onclick="showTab('reconcile', this)">2. 多源合并 (Reconcile)</button>
@@ -1553,6 +1572,43 @@ async function doWebAuthnCredentialRevoke() {
   showAlert('已吊销 Passkey credential ' + credentialId, 'ok');
 }
 
+async function doOut() {
+  const { projectId, threadId } = getIds();
+  const streamId = valOrUndef('outStream');
+  const hostSessionId = valOrUndef('outHostSess');
+  const sources = (valOrUndef('outSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
+  const briefsRaw = document.getElementById('outBriefs').value;
+  const briefs = briefsRaw.split(/^---\\s*$/m).map(function(t){return t.trim();}).filter(Boolean).map(function(t){return { taskBrief: t };});
+  const goal = valOrUndef('outGoal');
+  const body = { projectId: projectId, threadId: threadId };
+  if (streamId) body.streamId = streamId;
+  if (goal) body.goal = goal;
+  if (sources.length) body.sourceStreamIds = sources;
+  if (briefs.length) body.briefs = briefs;
+  if (hostSessionId && !sources.length && !briefs.length) {
+    const desc = await api('/api/handoff/migrate/describe', { projectId: projectId, threadId: threadId, streamId: streamId, hostSessionId: hostSessionId });
+    const authFields = await prepareWebAuthChallenge(desc.confirmation_text);
+    body.migrateToHostSessionId = hostSessionId;
+    Object.assign(body, authFields);
+  } else if (hostSessionId) {
+    body.migrateToHostSessionId = hostSessionId;
+  }
+  const res = await api('/api/out', body);
+  const shape = res.shape || 'unknown';
+  const payload = res.result || res;
+  if (payload.parts) {
+    const baseName = (payload.stream_id || 'out') + '.' + (payload.anchor_id || payload.envelope_id || 'head');
+    renderParts('outParts', payload.parts, baseName);
+  }
+  if (payload.workers) {
+    document.getElementById('outParts').textContent = '';
+  }
+  document.getElementById('outOut').textContent = JSON.stringify(payload, null, 2).slice(0, 6000);
+  const shapeNames = { handoff: '续聊交棒', merge: '合并信封', dispatch: '分裂 fan-out' };
+  showAlert('已按形状路由：' + (shapeNames[shape] || shape), 'ok');
+  await refreshStatus();
+}
+
 async function doSave() {
   const { projectId, threadId } = getIds();
   const files = Array.from(document.getElementById('saveFiles').files || []);
@@ -2772,6 +2828,46 @@ export async function startThreadPassWeb(
           }
           const operationProof = consumeWebChallengeProof(svc, body, desc.authorization_text, 'operationConfirmChallengeId', 'operationConfirmContentSha256');
           sendJson(res, 200, svc.revokeOrRetireDeviceKey(revokeParams.projectId, revokeParams.deviceId, revokeParams.status, pinnedTxnIds, operationProof, revokeParams.threadId));
+          return;
+        }
+        if (reqUrl.pathname === '/api/out') {
+          const sources = Array.isArray(body.sourceStreamIds)
+            ? body.sourceStreamIds.map((x) => String(x).trim()).filter(Boolean)
+            : undefined;
+          const briefs = Array.isArray(body.briefs)
+            ? body.briefs.map((b) => {
+                if (!b || typeof b !== 'object') throw new Error('briefs must be objects');
+                const rec = b as Record<string, unknown>;
+                return {
+                  taskBrief: typeof rec.taskBrief === 'string' ? rec.taskBrief : '',
+                  ...(typeof rec.workspaceDir === 'string' && rec.workspaceDir.trim() ? { workspaceDir: rec.workspaceDir.trim() } : {}),
+                };
+              })
+            : undefined;
+          const migrateTarget = trimStr(body.migrateToHostSessionId);
+          let confirmationProof: ReturnType<typeof consumeWebChallengeProof>;
+          if (migrateTarget && !(sources && sources.length) && !(briefs && briefs.length)) {
+            const desc = svc.describeHostWindowMigration({
+              projectId: reqBodyStr(body, 'projectId'),
+              threadId: reqBodyStr(body, 'threadId'),
+              streamId: trimStr(body.streamId),
+              hostSessionId: migrateTarget,
+            });
+            confirmationProof = consumeWebChallengeProof(svc, body, desc.confirmation_text);
+          }
+          sendJson(res, 200, svc.outUnified({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            streamId: trimStr(body.streamId),
+            ...(migrateTarget ? { migrateToHostSessionId: migrateTarget } : {}),
+            ...(sources && sources.length ? { sourceStreamIds: sources } : {}),
+            ...(trimStr(body.goal) ? { goal: trimStr(body.goal) } : {}),
+            ...(briefs && briefs.length ? { briefs } : {}),
+            ...(confirmationProof ? { confirmationProof } : {}),
+            budget: parseWebBudget(body),
+            attachment: Boolean(body.writeAttachment),
+            attachmentParts: Boolean(body.writePartAttachments),
+          }));
           return;
         }
         if (reqUrl.pathname === '/api/save') {
