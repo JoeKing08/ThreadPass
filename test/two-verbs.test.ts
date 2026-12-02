@@ -1,0 +1,147 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+
+function homeOf(label: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `thp-twoverb-${label}-`));
+}
+function initSvc(home: string) {
+  const svc = new ThreadPassService({ homeDir: home });
+  const init = svc.initThread({ projectId: 'p_out', threadId: 't_out', mainStreamId: 'main' });
+  return { svc, init };
+}
+function streamIds(svc: ThreadPassService): string[] {
+  const store = svc.engine.openExistingStore('p_out', 't_out');
+  try { return store.listLineages('t_out').map((r) => r.lineage_id).sort(); } finally { store.close(); }
+}
+
+test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes', () => {
+  const home = homeOf('routes');
+  try {
+    const { svc } = initSvc(home);
+    const handoff = svc.outUnified({ projectId: 'p_out', threadId: 't_out' });
+    assert.equal(handoff.shape, 'handoff');
+    assert.ok(String(handoff.full_markdown).includes('Session Handoff Overview'));
+
+    const a = svc.adoptExternal({ projectId: 'p_out', threadId: 't_out', sourceLabel: 'a', rawText: 'assistant: A' });
+    const b = svc.adoptExternal({ projectId: 'p_out', threadId: 't_out', sourceLabel: 'b', rawText: 'assistant: B' });
+    const merge = svc.outUnified({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [a.stream_id, b.stream_id], goal: 'merge them' });
+    assert.equal(merge.shape, 'merge');
+    assert.ok(String(merge.full_markdown).length > 0);
+
+    const migrationDesc = svc.describeHostWindowMigration({ projectId: 'p_out', threadId: 't_out', hostSessionId: 'hs_next' });
+    const migrationProof = svc.issueConfirmationProofForTrustedChannel(migrationDesc.confirmation_text, 'authorize_instruction', 'local_cli');
+    const migrated = svc.outUnified({ projectId: 'p_out', threadId: 't_out', migrateToHostSessionId: 'hs_next', confirmationProof: migrationProof });
+    assert.equal(migrated.shape, 'handoff');
+    assert.ok(migrated.migration_txn_id);
+
+    const dispatch = svc.outUnified({ projectId: 'p_out', threadId: 't_out', briefs: [{ taskBrief: 'task one' }, { taskBrief: 'task two' }] });
+    assert.equal(dispatch.shape, 'dispatch');
+    assert.equal((dispatch.workers as unknown[]).length, 2);
+
+    assert.throws(() => svc.outUnified({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [a.stream_id, b.stream_id], briefs: [{ taskBrief: 'x' }] }), /Ambiguous 出 shape/);
+    assert.throws(() => svc.outUnified({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [a.stream_id] }), /at least two source streams/);
+    assert.throws(() => svc.outUnified({ projectId: 'p_out', threadId: 't_out', briefs: [{ taskBrief: 'x' }], migrateToHostSessionId: 'hs_x' }), /Ambiguous 出 shape/);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('forkBatch shares one causal parent and commit failure leaves zero canonical streams', () => {
+  const home = homeOf('atomic');
+  try {
+    const { svc, init } = initSvc(home);
+    const out = svc.forkBatch({
+      projectId: 'p_out', threadId: 't_out',
+      briefs: [
+        { taskBrief: 'first worker', workerStreamId: 'worker_one' },
+        { taskBrief: 'second worker', workerStreamId: 'worker_two' },
+      ],
+    });
+    assert.equal(out.workers.length, 2);
+    const store = svc.engine.openExistingStore('p_out', 't_out');
+    try {
+      for (const sid of ['worker_one', 'worker_two']) {
+        const row = store.getLineage(sid)!;
+        const anchor = store.getAnchor(row.head_anchor_id!)!;
+        assert.deepEqual(anchor.parents, [init.anchor_id]);
+      }
+      const journal = store.listJournalEvents('t_out').filter((je) => je.event_type === 'core:dispatch_committed');
+      assert.deepEqual(journal.map((je) => je.coordinator_epoch), [2, 3], 'batch journal epochs must be linearized');
+      for (const [idx, sid] of ['worker_one', 'worker_two'].entries()) {
+        const lines = svc.engine.readCommittedLineageLines('p_out', 't_out', sid);
+        const capsuleLine = lines.find((l) => l.kind === 'control' && l.payload.type === 'core:dispatch_recovery_capsule') as { payload: { capsule: { coordinator_epoch: number } } } | undefined;
+        assert.equal(capsuleLine?.payload.capsule.coordinator_epoch, idx + 2, 'capsule epoch must match its linearized dispatch journal epoch');
+      }
+    } finally { store.close(); }
+
+    const before = streamIds(svc);
+    assert.throws(() => svc.forkBatch({
+      projectId: 'p_out', threadId: 't_out',
+      briefs: [{ taskBrief: 'atomic one' }, { taskBrief: 'atomic two' }],
+      faultHooks: { afterPublishBeforeFinalize: () => { throw new Error('injected commit failure'); } },
+    }), /injected commit failure/);
+    assert.deepEqual(streamIds(svc), before, 'engine-level batch failure must commit no worker stream');
+
+    assert.throws(() => svc.forkBatch({
+      projectId: 'p_out', threadId: 't_out',
+      briefs: [{ taskBrief: 'gated one' }, { taskBrief: 'gated two' }],
+      requireDisasterRedundant: true,
+    }), /Release Gate closed for fork batch/);
+    assert.deepEqual(streamIds(svc), before, 'closed Release Gate must reject the whole batch before writes');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+
+test('forkBatch does not overspend a shared nested dispatch grant', () => {
+  const home = homeOf('grant-quota');
+  try {
+    const { svc } = initSvc(home);
+    const parent = svc.forkDispatch({ projectId: 'p_out', threadId: 't_out', workerStreamId: 'parent_worker', taskBrief: 'parent worker' });
+    const grantParams = { projectId: 'p_out', threadId: 't_out', granteeStreamId: parent.worker_stream_id, maxTotalSpawns: 1 };
+    const desc = svc.describeGrantIssueOperation(grantParams);
+    svc.issueDispatchGrant({
+      ...grantParams,
+      operationProof: svc.issueConfirmationProofForTrustedChannel(desc.authorization_text, 'authorize_instruction', 'local_cli'),
+    });
+    const before = streamIds(svc);
+    assert.throws(() => svc.forkBatch({
+      projectId: 'p_out', threadId: 't_out', originStreamId: parent.worker_stream_id,
+      briefs: [
+        { taskBrief: 'child one', workerStreamId: 'child_one' },
+        { taskBrief: 'child two', workerStreamId: 'child_two' },
+      ],
+    }), /exceeds dispatch grant .* escrow quota/);
+    assert.deepEqual(streamIds(svc), before, 'overshared grant capture must not commit either child');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('CLI exposes thp out and thp fork batch with shape validation', () => {
+  const home = homeOf('cli');
+  try {
+    initSvc(home);
+    const cli = path.resolve('dist/src/apps/threadpass/shell/cli.js');
+    const run = (args: string[]) => {
+      try {
+        return { status: 0, stdout: execFileSync(process.execPath, [cli, ...args], { env: { ...process.env, THREADPASS_HOME: home }, encoding: 'utf8' }), stderr: '' };
+      } catch (err) {
+        const e = err as { status?: number; stdout?: string; stderr?: string };
+        return { status: e.status ?? 1, stdout: e.stdout ?? '', stderr: e.stderr ?? '' };
+      }
+    };
+    const handoff = run(['out', '--project', 'p_out', '--thread', 't_out']);
+    assert.equal(handoff.status, 0, handoff.stderr);
+    assert.equal(JSON.parse(handoff.stdout).shape, 'handoff');
+
+    const batch = run(['fork', 'batch', '--project', 'p_out', '--thread', 't_out', '--brief', 'cli one', '--brief', 'cli two']);
+    assert.equal(batch.status, 0, batch.stderr);
+    const batchJson = JSON.parse(batch.stdout) as { workers: unknown[] };
+    assert.equal(batchJson.workers.length, 2);
+
+    const ambiguous = run(['out', '--project', 'p_out', '--thread', 't_out', '--source', 'main', '--brief', 'x']);
+    assert.notEqual(ambiguous.status, 0);
+    assert.match(ambiguous.stderr + ambiguous.stdout, /Ambiguous 出 shape/);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});

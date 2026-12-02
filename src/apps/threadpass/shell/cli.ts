@@ -20,6 +20,7 @@ interface ParsedArgs {
   flags: Record<string, string | boolean>;
   files: string[];
   items: string[];
+  multi: Record<string, string[]>;
 }
 
 const BOOLEAN_FLAGS = new Set([
@@ -59,6 +60,8 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   adopt: ['project', 'thread', 'source', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
   save: ['project', 'thread', 'source', 'stream', 'from-host', 'roots', 'host', 'max-events', 'host-session-id', 'base-anchor', 'ack-batch', 'ack-msgs', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
   'reconcile batch-pack': ['project', 'thread', 'item', 'goal', ...PACK_FLAGS],
+  out: ['project', 'thread', 'stream', 'migrate-to-host-session-id', 'target-harvested', 'source', 'goal', 'brief', 'brief-file', 'authorize', 'require-disaster-redundant', ...PACK_FLAGS],
+  'fork batch': ['project', 'thread', 'origin', 'source-anchor', 'brief', 'brief-file', 'authorize', 'require-disaster-redundant', ...PACK_FLAGS],
   'reconcile pack': ['project', 'thread', 'sources', 'goal', ...PACK_FLAGS],
   'reconcile commit': [
     'project',
@@ -151,6 +154,10 @@ function parseCliArgs(argv: string[]): ParsedArgs {
   const flags: Record<string, string | boolean> = {};
   const files: string[] = [];
   const items: string[] = [];
+  const multi: Record<string, string[]> = {};
+  const remember = (key: string, val: string) => {
+    if (['source', 'brief', 'brief-file'].includes(key)) (multi[key] ??= []).push(val);
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg.startsWith('--')) {
@@ -167,6 +174,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
         flags[key] = val;
         if (key === 'file') files.push(val);
         if (key === 'item') items.push(val);
+        remember(key, val);
       } else if (BOOLEAN_FLAGS.has(key)) {
         flags[key] = true;
       } else {
@@ -181,13 +189,14 @@ function parseCliArgs(argv: string[]): ParsedArgs {
         flags[key] = next;
         if (key === 'file') files.push(next);
         if (key === 'item') items.push(next);
+        remember(key, next);
         i += 1;
       }
     } else {
       positional.push(arg);
     }
   }
-  return { positional, flags, files, items };
+  return { positional, flags, files, items, multi };
 }
 
 function assertFlagsAllowed(commandKey: string, flags: Record<string, string | boolean>): void {
@@ -332,6 +341,8 @@ Usage:
   thp handoff pack --project <id> --thread <id> [--stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp handoff migrate --project <id> --thread <id> --host-session-id <id> --authorize [--stream <id>] [--target-harvested] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--host-window-epoch <n>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
+  thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>...]
+  thp fork batch --project <id> --thread <id> --brief <text> [--brief <text>...]
   thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate] [--authorize]
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>] [--authorize]
@@ -654,6 +665,75 @@ async function main(): Promise<void> {
       ackMessageIds: ackMsgs ? ackMsgs.split(',').filter(Boolean) : undefined,
       workspaceDir: strFlag(flags, 'workspace'),
       ...tOpts,
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'fork' && sub === 'batch') {
+    const briefs = [
+      ...(parsed.multi.brief ?? []),
+      ...(parsed.multi['brief-file'] ?? []).map((f) => fs.readFileSync(f, 'utf8')),
+    ];
+    if (briefs.length === 0) throw new Error('thp fork batch requires at least one --brief or --brief-file');
+    const items = [];
+    for (const taskBrief of briefs) {
+      const proof = await maybeIssueCliConfirmationProof(svc, flags, taskBrief);
+      items.push({ taskBrief, confirmationProof: proof });
+    }
+    const out = svc.forkBatch({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      originStreamId: strFlag(flags, 'origin'),
+      sourceAnchorId: strFlag(flags, 'source-anchor'),
+      briefs: items,
+      requireDisasterRedundant: flags['require-disaster-redundant'] === true,
+      budget: readBudgetOption(flags),
+      writeAttachment: flags.attachment === true,
+      writePartAttachments: flags['attachment-parts'] === true,
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'out') {
+    const sourceStreamIds = parsed.multi.source?.length ? parsed.multi.source : undefined;
+    const briefTexts = [
+      ...(parsed.multi.brief ?? []),
+      ...(parsed.multi['brief-file'] ?? []).map((f) => fs.readFileSync(f, 'utf8')),
+    ];
+    if (sourceStreamIds && briefTexts.length > 0) {
+      throw new Error('Ambiguous 出 shape: --source and --brief were both supplied. For merge use only repeated --source; for fan-out use only --brief/--brief-file; for continuation use neither.');
+    }
+    let proof;
+    if (!sourceStreamIds && briefTexts.length === 0 && strFlag(flags, 'migrate-to-host-session-id')) {
+      const desc = svc.describeHostWindowMigration({
+        projectId: reqFlag(flags, 'project'),
+        threadId: reqFlag(flags, 'thread'),
+        streamId: strFlag(flags, 'stream'),
+        hostSessionId: reqFlag(flags, 'migrate-to-host-session-id'),
+      });
+      proof = await maybeIssueCliConfirmationProof(svc, flags, desc.confirmation_text);
+    }
+    const briefs = [];
+    for (const taskBrief of briefTexts) {
+      briefs.push({ taskBrief, confirmationProof: await maybeIssueCliConfirmationProof(svc, flags, taskBrief) });
+    }
+    const out = svc.outUnified({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      streamId: strFlag(flags, 'stream'),
+      migrateToHostSessionId: strFlag(flags, 'migrate-to-host-session-id'),
+      sourceStreamIds,
+      goal: strFlag(flags, 'goal'),
+      briefs: briefs.length > 0 ? briefs : undefined,
+      confirmationProof: proof,
+      targetHarvested: flags['target-harvested'] === true,
+      requireDisasterRedundant: flags['require-disaster-redundant'] === true,
+      workspaceDir: strFlag(flags, 'workspace'),
+      budget: readBudgetOption(flags),
+      attachment: flags.attachment === true,
+      attachmentParts: flags['attachment-parts'] === true,
     });
     console.log(JSON.stringify(out, null, 2));
     return;

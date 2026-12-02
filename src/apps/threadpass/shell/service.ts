@@ -54,6 +54,7 @@ import {
   type FsckReport,
   type StagedBlobInput,
   type TransactionSpec,
+  type TxnFaultHooks,
 } from '../../../profile/local-offline/txn-engine.js';
 import { exportSyncPackage, importSyncPackage } from '../../../profile/local-offline/sync-package.js';
 import { getSpaceProfile, listSpaceProfiles, mirrorSpaceThroughConfiguredProfile, setSpaceProfile, type DeploymentProfileKind } from '../../../profile/runtime-selection.js';
@@ -4191,6 +4192,8 @@ export class ThreadPassService {
     originStreamId?: string;
     sourceAnchorId?: string;
     workerStreamId?: string;
+    /** Optional explicit dispatch grant selection for nested forks. */
+    grantId?: string;
     taskBrief: string;
     confirmationProof?: ConfirmationProof;
     operationProof?: ConfirmationProof;
@@ -4203,6 +4206,10 @@ export class ThreadPassService {
     budget?: HostBudgetSpec;
     writeAttachment?: boolean;
     writePartAttachments?: boolean;
+    /** Internal batching hook: capture/defer the final atomic transaction instead of committing it immediately. */
+    transactionExecutor?: TransactionExecutor;
+    /** Internal forkBatch linearization offset for journal/capsule coordinator epochs. */
+    coordinatorEpochOffset?: number;
   } & TranscriptInputOptions): {
     dispatch_id: string;
     worker_stream_id: string;
@@ -4216,6 +4223,7 @@ export class ThreadPassService {
     attachment_path?: string;
     part_attachment_paths?: string[];
     warnings?: string[];
+    dispatch_grant_id?: string;
   } {
     assertSafeIdentifier('project_id', params.projectId);
     assertSafeIdentifier('thread_id', params.threadId);
@@ -4226,6 +4234,7 @@ export class ThreadPassService {
       'worker_stream_id',
       params.workerStreamId ?? newId('wrk', 6),
     );
+    if (params.grantId !== undefined) assertSafeIdentifier('grant_id', params.grantId);
     const ws = captureWorkspaceManifest(params.workspaceDir);
     const exactBriefSha = sha256Hex(normalizeConfirmationText(params.taskBrief));
     const rawForkProvenance: ProvenanceChain = {
@@ -4292,6 +4301,7 @@ export class ThreadPassService {
         const validGrant = [...jProj.grants.values()].find(
           (g) =>
             !g.revoked &&
+            (!params.grantId || g.grant.grant_id === params.grantId) &&
             g.grant.grantee_lineage_id === originSid &&
             g.grant.allowed_actions.includes('fork') &&
             g.remaining_spawns >= 1 &&
@@ -4310,7 +4320,7 @@ export class ThreadPassService {
       const snapshotObj = {
         thread_id: params.threadId,
         main_stream_id: threadRow.coordinator_lineage_id,
-        coordinator_epoch: threadRow.coordinator_epoch + 1,
+        coordinator_epoch: threadRow.coordinator_epoch + 1 + (params.coordinatorEpochOffset ?? 0),
         streams: store.listLineages(params.threadId).map((s) => ({
           stream_id: s.lineage_id,
           head_anchor_id: s.head_anchor_id,
@@ -4340,7 +4350,7 @@ export class ThreadPassService {
           originStreamId: originSid,
           sourceAnchorId: sourceAnchor.anchor_id,
           workerStreamId,
-          coordinatorEpoch: threadRow.coordinator_epoch + 1,
+          coordinatorEpoch: threadRow.coordinator_epoch + 1 + (params.coordinatorEpochOffset ?? 0),
           workspaceId: ws.workspace_id,
           taskBrief: params.taskBrief,
         });
@@ -4362,7 +4372,7 @@ export class ThreadPassService {
     const workerAnchorId = newId('anc', 8);
     const snapshotSha = sha256Hex(Buffer.from(coordSnapshotText, 'utf8'));
     const sanitizedBrief = this.engine.redactor.sanitizeText(params.taskBrief).sanitized;
-    const nextCoordEpoch = threadRow.coordinator_epoch + 1;
+    const nextCoordEpoch = threadRow.coordinator_epoch + 1 + (params.coordinatorEpochOffset ?? 0);
 
     const capsulePayload: ThreadPassCapsulePayload = {
       task_brief: sanitizedBrief,
@@ -4484,7 +4494,8 @@ export class ThreadPassService {
       );
     }
 
-    const res = this.engine.executeTransaction(params.projectId, {
+    const executeTxn = params.transactionExecutor ?? ((spec: TransactionSpec) => this.engine.executeTransaction(params.projectId, spec));
+    const res = executeTxn({
       space_id: params.threadId,
       expected_journal_head: threadRow.journal_head_id,
       affected_lineages: [
@@ -4592,13 +4603,35 @@ export class ThreadPassService {
               context: transcriptContext,
             })
           : '';
+      const forkDagInput = this.getLineageDagInput(
+        params.projectId,
+        params.threadId,
+        threadRow.coordinator_lineage_id,
+        [workerStreamId, sourceAnchor.lineage_id],
+      );
+      if (params.transactionExecutor) {
+        // In batch-capture mode the transaction is intentionally not committed yet. Render the
+        // exact pre-committed worker stage in the prompt DAG so capture mode preserves the same
+        // operator-visible handoff semantics as a normal committed fork; these synthetic rows are
+        // prompt-only and are never substituted for canonical transaction evidence.
+        forkDagInput.anchors.push(workerAnchor);
+        forkDagInput.linesByStream.set(workerStreamId, [
+          {
+            schema_version: SCHEMA_VERSION,
+            kind: 'control',
+            control_id: 'batch_capture_pending_anchor',
+            lineage_id: workerStreamId,
+            commit_txn_id: 'batch_capture_pending',
+            created_at: nowIso,
+            payload: { type: 'core:anchor', anchor: workerAnchor },
+          },
+          childInjectEvent,
+          capsuleCtrl,
+          ...transcriptArtifacts.controls,
+        ]);
+      }
       const forkDag = formatLineageDagSection({
-        ...this.getLineageDagInput(
-          params.projectId,
-          params.threadId,
-          threadRow.coordinator_lineage_id,
-          [workerStreamId, sourceAnchor.lineage_id],
-        ),
+        ...forkDagInput,
         locators: allWorkerLocators,
         context: transcriptContext,
       });
@@ -4618,8 +4651,8 @@ export class ThreadPassService {
         baseName: `${workerStreamId}.${workerAnchorId}.fork`,
         fullMarkdown: workerPrompt,
         parts: forkChunked.parts,
-        writeAttachment: params.writeAttachment,
-        writePartAttachments: params.writePartAttachments,
+        writeAttachment: params.transactionExecutor ? false : params.writeAttachment,
+        writePartAttachments: params.transactionExecutor ? false : params.writePartAttachments,
       });
       attachmentPath = att.attachment_path;
       partAttachmentPaths = att.part_attachment_paths;
@@ -4638,7 +4671,248 @@ export class ThreadPassService {
       ...(attachmentPath ? { attachment_path: attachmentPath } : {}),
       ...(partAttachmentPaths ? { part_attachment_paths: partAttachmentPaths } : {}),
       ...(forkWarning ? { warnings: [forkWarning] } : {}),
+      ...(matchedGrantId ? { dispatch_grant_id: matchedGrantId } : {}),
     };
+  }
+
+  /** Atomic fan-out: capture every fork spec, then commit all worker streams in one engine transaction. */
+  forkBatch(params: {
+    projectId: string;
+    threadId: string;
+    originStreamId?: string;
+    sourceAnchorId?: string;
+    briefs: Array<{
+      taskBrief: string;
+      workerStreamId?: string;
+      workspaceDir?: string;
+      permissionBoundary?: string[];
+      expectedArtifacts?: string[];
+      actAsMain?: boolean;
+      grantId?: string;
+      confirmationProof?: ConfirmationProof;
+      operationProof?: ConfirmationProof;
+    } & TranscriptInputOptions>;
+    requireDisasterRedundant?: boolean;
+    budget?: HostBudgetSpec;
+    writeAttachment?: boolean;
+    writePartAttachments?: boolean;
+    faultHooks?: TxnFaultHooks;
+  }): {
+    txn_id: string;
+    durability_state: DisasterRecoveryState;
+    workers: Array<ReturnType<ThreadPassService['forkDispatch']>>;
+  } {
+    if (!Array.isArray(params.briefs) || params.briefs.length === 0) {
+      throw new Error('fork batch requires at least one task brief');
+    }
+    const seen = new Set<string>();
+    for (const item of params.briefs) {
+      if (!item.taskBrief?.trim()) throw new Error('fork batch task briefs must be non-empty');
+      if (item.workerStreamId) {
+        if (seen.has(item.workerStreamId)) throw new Error(`fork batch duplicate worker stream ${item.workerStreamId}`);
+        seen.add(item.workerStreamId);
+      }
+    }
+    const durabilityState = this.getDisasterStatus(params.projectId, params.threadId).state;
+    if (params.requireDisasterRedundant && durabilityState !== 'disaster_redundant') {
+      throw new Error(
+        `Release Gate closed for fork batch: durability state is ${durabilityState}, not disaster_redundant — verify a disaster replica first; the entire batch was rejected before any write`,
+      );
+    }
+
+    const capturedSpecs: TransactionSpec[] = [];
+    const capturedWorkers: Array<ReturnType<ThreadPassService['forkDispatch']>> = [];
+    for (const item of params.briefs) {
+      let captured: TransactionSpec | undefined;
+      const captureExecutor: TransactionExecutor = (spec) => {
+        captured = spec;
+        return { txn_id: 'batch_capture_pending', manifest: {}, certificate: {} } as unknown as TransactionExecutionResult;
+      };
+      const worker = this.forkDispatch({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        ...(params.originStreamId ? { originStreamId: params.originStreamId } : {}),
+        ...(params.sourceAnchorId ? { sourceAnchorId: params.sourceAnchorId } : {}),
+        ...item,
+        requireDisasterRedundant: false,
+        ...(params.budget ? { budget: params.budget } : {}),
+        writeAttachment: false,
+        writePartAttachments: false,
+        transactionExecutor: captureExecutor,
+        coordinatorEpochOffset: capturedSpecs.length,
+      });
+      if (!captured) throw new Error(`fork batch brief ${JSON.stringify(item.taskBrief.slice(0, 80))} did not produce a transaction spec`);
+      capturedSpecs.push(captured);
+      capturedWorkers.push(worker);
+    }
+
+    const grantUseCounts = new Map<string, number>();
+    for (const worker of capturedWorkers) {
+      if (worker.dispatch_grant_id) {
+        grantUseCounts.set(worker.dispatch_grant_id, (grantUseCounts.get(worker.dispatch_grant_id) ?? 0) + 1);
+      }
+    }
+    if (grantUseCounts.size > 0) {
+      const store = this.engine.openExistingStore(params.projectId, params.threadId);
+      try {
+        const projected = projectJournalState(params.threadId, store.listJournalEvents(params.threadId));
+        for (const [grantId, count] of grantUseCounts) {
+          const grant = projected.grants.get(grantId);
+          if (!grant || grant.remaining_spawns < count) {
+            throw new Error(
+              `fork batch exceeds dispatch grant ${grantId} escrow quota: ${count} briefs share the grant but only ${grant?.remaining_spawns ?? 0} spawn(s) remain; split the batch or issue additional grants`,
+            );
+          }
+        }
+      } finally {
+        store.close();
+      }
+    }
+
+    const batchTxn = this.engine.executeTransactionBatch(params.projectId, capturedSpecs, params.faultHooks);
+    let workers: Array<ReturnType<ThreadPassService['forkDispatch']>>;
+    try {
+      workers = capturedWorkers.map((worker) => {
+        const att = this.writeEnvelopeAttachments({
+          projectId: params.projectId,
+          threadId: params.threadId,
+          baseName: `${worker.worker_stream_id}.${worker.worker_anchor_id}.fork`,
+          fullMarkdown: worker.worker_prompt ?? '',
+          parts: worker.worker_prompt_parts ?? [],
+          writeAttachment: params.writeAttachment,
+          writePartAttachments: params.writePartAttachments,
+        });
+        return {
+          ...worker,
+          txn_id: batchTxn.txn_id,
+          durability_state: durabilityState,
+          release_gated: false,
+          ...(att.attachment_path ? { attachment_path: att.attachment_path } : {}),
+          ...(att.part_attachment_paths ? { part_attachment_paths: att.part_attachment_paths } : {}),
+        };
+      });
+    } catch (err) {
+      throw new Error(
+        `fork batch commit succeeded as ${batchTxn.txn_id} (${capturedWorkers.length} workers), but the post-commit attachment phase failed: ${(err as Error).message}; worker prompts are canonical and the batch must not be retried as uncommitted`,
+      );
+    }
+    return { txn_id: batchTxn.txn_id, durability_state: durabilityState, workers };
+  }
+
+  /** Two-verb 出 router: handoff, merge envelope, or atomic fan-out, with ambiguous shapes fail-closed. */
+  outUnified(params: {
+    projectId: string;
+    threadId: string;
+    streamId?: string;
+    migrateToHostSessionId?: string;
+    sourceStreamIds?: string[];
+    goal?: string;
+    briefs?: Array<{
+      taskBrief: string;
+      workspaceDir?: string;
+      actAsMain?: boolean;
+      grantId?: string;
+      permissionBoundary?: string[];
+      expectedArtifacts?: string[];
+      confirmationProof?: ConfirmationProof;
+      operationProof?: ConfirmationProof;
+    } & TranscriptInputOptions>;
+    confirmationProof?: ConfirmationProof;
+    /** Reconcile-commit concerns: accepted here only to fail closed rather than silently ignoring them in a pack-only 出 shape. */
+    confirmedConflictTopics?: string[];
+    confirmAllConflicts?: boolean;
+    targetHarvested?: boolean;
+    requireDisasterRedundant?: boolean;
+    workspaceDir?: string;
+    budget?: HostBudgetSpec;
+    attachment?: boolean;
+    attachmentParts?: boolean;
+  }): Record<string, unknown> {
+    const sourcesProvided = params.sourceStreamIds !== undefined;
+    const briefsProvided = params.briefs !== undefined;
+    const hasSources = Array.isArray(params.sourceStreamIds) && params.sourceStreamIds.length > 0;
+    const hasBriefs = Array.isArray(params.briefs) && params.briefs.length > 0;
+    const hasHandoffShape = !sourcesProvided && !briefsProvided;
+    if ((sourcesProvided && !hasSources) || (briefsProvided && !hasBriefs)) {
+      throw new Error('Ambiguous 出 shape: empty source/brief arrays do not identify merge, dispatch, or continuation. Omit the field for continuation handoff, provide at least two sources for merge, or at least one brief for dispatch.');
+    }
+    if (params.confirmedConflictTopics !== undefined || params.confirmAllConflicts !== undefined) {
+      throw new Error('Conflict confirmation fields belong to reconcile commit after the merged receipt returns; outUnified only produces the merge envelope and will not silently pretend they were applied.');
+    }
+    if (hasSources && hasBriefs) {
+      throw new Error('Ambiguous 出 shape: source streams and task briefs were both supplied. Choose either merge (sources only) or dispatch fan-out (briefs only); remove one input set.');
+    }
+    if (params.migrateToHostSessionId && (hasSources || hasBriefs)) {
+      throw new Error('Ambiguous 出 shape: migrateToHostSessionId is only valid for continuation handoff. Remove migration for merge/dispatch, or remove sources/briefs for migration handoff.');
+    }
+    if (hasSources && params.streamId) {
+      throw new Error('Ambiguous 出 shape: streamId selects the continuation/dispatch origin and is not part of merge shape. Remove streamId or remove sourceStreamIds.');
+    }
+    if (!hasSources && !hasBriefs && params.migrateToHostSessionId === undefined && params.streamId !== undefined && params.goal !== undefined) {
+      // A goal is harmless context for handoff, so this is still the handoff shape.
+    }
+    if (hasSources) {
+      if (params.confirmationProof !== undefined) {
+        throw new Error('Merge 出 shape only packs the reconcile envelope; confirmationProof has no underlying security ceremony here and would be silently ignored. Use it on migration handoff or on the later reconcile commit path as applicable.');
+      }
+      if ((params.sourceStreamIds ?? []).length < 2) {
+        throw new Error('Ambiguous 出 shape: merge requires at least two source streams; remove --source for continuation handoff or provide task briefs for dispatch fan-out.');
+      }
+      return {
+        shape: 'merge',
+        ...this.packReconcile({
+          projectId: params.projectId,
+          threadId: params.threadId,
+          sourceStreamIds: params.sourceStreamIds,
+          mainGoal: params.goal,
+          workspaceDir: params.workspaceDir,
+          budget: params.budget,
+          writeAttachment: params.attachment,
+          writePartAttachments: params.attachmentParts,
+        }),
+      };
+    }
+    if (hasBriefs) {
+      const batch = this.forkBatch({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        originStreamId: params.streamId,
+        briefs: params.briefs!.map((item) => ({
+          ...(params.confirmationProof !== undefined ? { confirmationProof: params.confirmationProof } : {}),
+          ...item,
+        })),
+        requireDisasterRedundant: params.requireDisasterRedundant,
+        budget: params.budget,
+        writeAttachment: params.attachment,
+        writePartAttachments: params.attachmentParts,
+      });
+      return { shape: 'dispatch', ...batch };
+    }
+    if (!hasHandoffShape) {
+      throw new Error('Ambiguous 出 shape: provide no sources/briefs for continuation handoff, at least two sources for merge, or one/more briefs for dispatch fan-out.');
+    }
+    const common = {
+      projectId: params.projectId,
+      threadId: params.threadId,
+      streamId: params.streamId,
+      goalOverride: params.goal,
+      workspaceDir: params.workspaceDir,
+      budget: params.budget,
+      writeAttachment: params.attachment,
+      writePartAttachments: params.attachmentParts,
+    };
+    if (params.migrateToHostSessionId) {
+      return {
+        shape: 'handoff',
+        ...this.migrateHostWindow({
+          ...common,
+          hostSessionId: params.migrateToHostSessionId,
+          confirmationProof: params.confirmationProof,
+          targetHarvested: params.targetHarvested,
+        }),
+      };
+    }
+    return { shape: 'handoff', ...this.packHandoff(common) };
   }
 
   /**
