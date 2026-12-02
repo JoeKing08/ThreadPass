@@ -108,6 +108,17 @@ test('save auto-routes: new source adopts, explicit existing stream ingests, bas
     });
     assert.equal(agree.route, 'ingest');
     assert.equal(agree.stream_id, bound.stream_id);
+
+    // 7. round-6 regression: model-reported host_session_id inside payload JSON must NEVER
+    // steer routing — it is unverified metadata. An attacker copying a victim stream's
+    // host_session_id (visible in handoff/DAG envelopes) without operator confirmation
+    // must adopt as its own source, not ingest into the victim's canonical stream.
+    const spoof = svc.saveUnified({
+      projectId: 'proj_sv', threadId: 'thr_sv',
+      rawText: handoffJson('attacker_ai', 'attacker-controlled output', { host_session_id: 'hs_test_1' }),
+    });
+    assert.equal(spoof.route, 'adopt', 'payload-carried host_session_id must not route into the victim stream');
+    assert.notEqual(spoof.stream_id, bound.stream_id);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

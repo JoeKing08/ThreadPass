@@ -1998,7 +1998,12 @@ export class ThreadPassService {
             if (lineRow) baseTarget = anchor.lineage_id;
           }
         }
-        const hsId = normalizeOptionalMetaString(params.hostSessionId) ?? pkg.host_session_id;
+        // Only operator-supplied hostSessionId is trusted for routing. Model-reported
+        // host_session_id inside payload JSON is unverified metadata (adoptExternal already
+        // treats it as such for binding); anchor ids and host session ids leak through
+        // handoff/DAG envelopes, so trusting the payload field here would let any AI route
+        // attacker-controlled checkpoints into another stream's canonical history.
+        const hsId = normalizeOptionalMetaString(params.hostSessionId);
         if (hsId) {
           const hb = lookupHostBinding(store.projections(), hsId);
           if (hb && hb.thread_id === params.threadId) hsTarget = hb.stream_id;
@@ -2182,20 +2187,10 @@ export class ThreadPassService {
             baseTarget = anchor.lineage_id;
           }
         }
-        const hsId = parsedForValidation?.host_session_id;
-        let hsTarget: string | undefined;
-        if (hsId) {
-          const hb = lookupHostBinding(validStore.projections(), hsId);
-          if (hb && hb.thread_id === params.threadId) {
-            hsTarget = hb.stream_id;
-          }
-        }
-        if (baseTarget && hsTarget && baseTarget !== hsTarget) {
-          throw new Error(
-            `batch item ${item.source_label} carries contradictory continuation evidence: base_anchor_id resolves to stream ${baseTarget} but host_session_id is bound to stream ${hsTarget}`,
-          );
-        }
-        targetStream = baseTarget ?? hsTarget;
+        // Batch items carry no operator parameters, so host-session routing can never
+        // legitimately apply here; model-reported host_session_id is unverified metadata
+        // and must not influence routing validation any more than it influences routing.
+        targetStream = baseTarget;
         if (targetStream) {
           if (continuationTargets.has(targetStream)) {
             throw new Error(
