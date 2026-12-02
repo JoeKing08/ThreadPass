@@ -56,7 +56,7 @@ export interface OperationPolicy {
 
 - **分区期维度（`P → C/A`）**：
   - `monotonic`：满足 CALM / `I-Confluence` 的单调事实，分区期可无协调写入，恢复后按集合并合自动汇合。
-  - `certified`（偏 C）：必须附带对应资源当前 epoch 的 `ArbitrationCertificate`；分区期无法联络仲裁者时按 `fail-closed` 拒写。
+  - `certified`（偏 C）：必须附带对应资源当前 epoch 的 `ArbitrationCertificate`；分区期无法联络仲裁者时按 `fail-closed` 拒写。声明 `policy: 'certified'` 即自动强制提交期证书校验，`requires_certificate` 不是独立可选项而是对该语义的重申；任何声明 `certified` 却未在提交时验证证书的实现均属契约违规。事务引擎必须以 `policy === 'certified'` 作为调用证书验证器的充分条件。
   - `provisional`（偏 A）：允许离线写入并诚实标注待定态，恢复后补发证书或生成 `ConflictReceipt`；仅适用于不产生不可补偿外部副作用的操作。
   - `escrow`：在预切有界额度内离线推进，超出额度自动转为 `certified`。
 - **正常连通期维度（`E → L/C`）**：
@@ -401,3 +401,11 @@ Core DST 使用可重放随机种子对事件进行乱序、重复、因果置�
 5. `fsck --rebuild` 在重复 identity、冲突投影和 quarantine 存在时不静默覆盖。
 
 任何新 Profile 或新应用接入须依次通过三层验证：Core DST、Profile Conformance、Fault Integration。三层都不能用“应用层 happy path 已通过”替代。
+
+### Pure Core 语义纯度（应然）
+
+Pure Core 的类型、状态机与词汇对全部应用通用，不得包含任何具体应用的业务语义：
+
+- 信任分级、确认目的、收编来源分类等概念的**通用原语**（如"经验证的签名证据""未验证导入"）可以留在 Core，但具体应用为这些原语命名的业务词汇（如 `foreign_canonical`、`unmanaged_external` 这类收编语义分类）必须定义在应用层。
+- 恢复胶囊在 Core 只是"跨边界连续性载荷"的通用容器；任务简报、目标工作区、预期产物等业务字段属于应用层对该容器的填充模式，不得作为 Core 固定字段。
+- 架构守门检查（check-architecture）除了依赖方向，还应把"Core 引用应用层词汇"视为违规方向持续收敛；存量残留应随重构清零而非固化。
