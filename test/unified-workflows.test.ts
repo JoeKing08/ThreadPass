@@ -1,0 +1,273 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
+
+const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
+
+function makeTempHome(label: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `thp-unified-${label}-`));
+}
+
+function runCli(home: string, args: string[], input?: string) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    env: { ...process.env, THREADPASS_HOME: home },
+    encoding: 'utf8',
+    input: input ?? '',
+  });
+}
+
+function handoffJson(sourceLabel: string, summary: string, extra: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    threadpass_handoff: true,
+    handoff_mode: 'model_authored',
+    source_label: sourceLabel,
+    summary_text: summary,
+    recent_turns: [{ role: 'user', text: 'hello from ' + sourceLabel }],
+    ...extra,
+  });
+}
+
+test('save auto-routes: new source adopts, explicit existing stream ingests, base_anchor resolves lineage', () => {
+  const home = makeTempHome('save-routing');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_sv', threadId: 'thr_sv', mainStreamId: 'strm_main' });
+
+    // 1. New source with no stream binding -> adopt
+    const first = svc.saveUnified({
+      projectId: 'proj_sv', threadId: 'thr_sv',
+      rawText: handoffJson('ai_1', 'first source'),
+    });
+    assert.equal(first.route, 'adopt');
+    const adoptStream = first.stream_id;
+
+    // 2. Explicit existing stream -> ingest (structured checkpoint must carry current base anchor per anti-staleness guard)
+    const firstAnchor = (first.result as { anchor_id: string }).anchor_id;
+    const second = svc.saveUnified({
+      projectId: 'proj_sv', threadId: 'thr_sv',
+      streamId: adoptStream,
+      rawText: handoffJson('ai_1', 'update to same source', { base_anchor_id: firstAnchor }),
+    });
+    assert.equal(second.route, 'ingest');
+    assert.equal(second.stream_id, adoptStream);
+
+    // 3. base_anchor_id in payload resolves the anchor's lineage -> ingest into that stream
+    const third = svc.saveUnified({
+      projectId: 'proj_sv', threadId: 'thr_sv',
+      rawText: handoffJson('ai_1', 'checkpoint continuation', { base_anchor_id: init.anchor_id }),
+    });
+    assert.equal(third.route, 'ingest');
+    assert.equal(third.stream_id, 'strm_main');
+
+    // 4. operator host_session_id already bound in thread routes to the bound stream
+    const bound = svc.saveUnified({
+      projectId: 'proj_sv', threadId: 'thr_sv',
+      rawText: handoffJson('ai_2', 'bindable source'),
+      hostSessionId: 'hs_test_1',
+    });
+    assert.equal(bound.route, 'adopt');
+    const boundAnchor = (bound.result as { anchor_id: string }).anchor_id;
+    const followUp = svc.saveUnified({
+      projectId: 'proj_sv', threadId: 'thr_sv',
+      rawText: handoffJson('ai_2', 'update via host session', { base_anchor_id: boundAnchor }),
+      hostSessionId: 'hs_test_1',
+    });
+    assert.equal(followUp.route, 'ingest');
+    assert.equal(followUp.stream_id, bound.stream_id);
+
+    // 5. explicit stream that does NOT exist -> adopt creating it
+    const sixth = svc.saveUnified({
+      projectId: 'proj_sv', threadId: 'thr_sv',
+      streamId: 'strm_newnamed',
+      rawText: handoffJson('ai_3', 'named new stream'),
+    });
+    assert.equal(sixth.route, 'adopt');
+    assert.equal(sixth.stream_id, 'strm_newnamed');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('save --from-host runs locate once then harvests incrementally via CLI', () => {
+  const home = makeTempHome('save-fromhost');
+  try {
+    const init = runCli(home, ['init', '--project', 'proj_fh', '--thread', 'thr_fh', '--main', 'strm_main']);
+    assert.equal(init.status, 0, init.stderr);
+
+    // plant a transcript file carrying the stream's locate marker
+    const tDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-fh-roots-'));
+    const markerProbe = runCli(home, ['locate', '--project', 'proj_fh', '--thread', 'thr_fh', '--stream', 'strm_main', '--roots', tDir, '--dry-run']);
+    assert.equal(markerProbe.status, 0, markerProbe.stderr);
+    const probeJson = JSON.parse(markerProbe.stdout) as { locate_marker: string };
+    fs.writeFileSync(path.join(tDir, 'host.jsonl'), [
+      JSON.stringify({ role: 'user', text: 'marker bootstrap ' + probeJson.locate_marker }),
+      JSON.stringify({ role: 'assistant', text: 'first harvest line' }),
+    ].join('\n'));
+
+    const first = runCli(home, ['save', '--project', 'proj_fh', '--thread', 'thr_fh', '--stream', 'strm_main', '--from-host', '--roots', tDir, '--max-events', '10']);
+    assert.equal(first.status, 0, first.stderr);
+    const firstJson = JSON.parse(first.stdout) as { locate_run: boolean; harvest_result: { new_events: number } };
+    assert.equal(firstJson.locate_run, true, 'first run must auto-locate when no verified locator exists');
+
+    // append a line; second run skips locate and harvests incrementally
+    fs.appendFileSync(path.join(tDir, 'host.jsonl'), '\n' + JSON.stringify({ role: 'assistant', text: 'second harvest line' }));
+    const second = runCli(home, ['save', '--project', 'proj_fh', '--thread', 'thr_fh', '--stream', 'strm_main', '--from-host', '--roots', tDir, '--max-events', '10']);
+    assert.equal(second.status, 0, second.stderr);
+    const secondJson = JSON.parse(second.stdout) as { locate_run: boolean; harvest_result: { new_events: number } };
+    assert.equal(secondJson.locate_run, false, 'second run must skip locate once a verified locator exists');
+    fs.rmSync(tDir, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('reconcile batch-pack: batch adoption plus one-shot pack; validation failure produces zero writes', () => {
+  const home = makeTempHome('batch-pack');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    svc.initThread({ projectId: 'proj_bp', threadId: 'thr_bp', mainStreamId: 'strm_main' });
+
+    // happy path: 7 sources adopted and packed in one shot
+    const items = Array.from({ length: 7 }, (_, i) => ({
+      source_label: 'ai_' + (i + 1),
+      raw_text: handoffJson('ai_' + (i + 1), 'source ' + (i + 1) + ' conclusions'),
+    }));
+    const out = svc.reconcileBatchPack({ projectId: 'proj_bp', threadId: 'thr_bp', items });
+    assert.equal(out.items.length, 7);
+    for (const item of out.items) assert.equal(item.route, 'adopt');
+    const pack = out.pack as { pack_manifest: { sources?: unknown[] }; full_markdown: string };
+    assert.equal(pack.pack_manifest.sources?.length, 7);
+    assert.ok(pack.full_markdown.length > 0);
+
+    // validation failure: one empty item -> zero writes for the whole batch
+    const before = svc.getStatus('proj_bp', 'thr_bp');
+    const beforeStreamCount = (before.streams as unknown[]).length;
+    assert.throws(
+      () => svc.reconcileBatchPack({
+        projectId: 'proj_bp', threadId: 'thr_bp',
+        items: [
+          { source_label: 'good_src', raw_text: handoffJson('good_src', 'valid') },
+          { source_label: 'bad_src', raw_text: '   ' },
+        ],
+      }),
+      /empty content/,
+    );
+    const after = svc.getStatus('proj_bp', 'thr_bp');
+    assert.equal((after.streams as unknown[]).length, beforeStreamCount, 'failed validation must produce zero writes');
+
+    // duplicate label in batch rejected in validation phase
+    assert.throws(
+      () => svc.reconcileBatchPack({
+        projectId: 'proj_bp', threadId: 'thr_bp',
+        items: [
+          { source_label: 'dup', raw_text: handoffJson('dup', 'a') },
+          { source_label: 'dup', raw_text: handoffJson('dup', 'b') },
+        ],
+      }),
+      /duplicate source_label/,
+    );
+
+    // CLI end-to-end with --item repeatable flags
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-bp-files-'));
+    fs.writeFileSync(path.join(dir, 'claude.md'), handoffJson('x1', 'claude reply'));
+    fs.writeFileSync(path.join(dir, 'grok.md'), handoffJson('x2', 'grok reply'));
+    const cli = runCli(home, [
+      'reconcile', 'batch-pack', '--project', 'proj_bp', '--thread', 'thr_bp',
+      '--item', `cli_a=${path.join(dir, 'claude.md')}`,
+      '--item', `cli_b=${path.join(dir, 'grok.md')}`,
+    ]);
+    assert.equal(cli.status, 0, cli.stderr);
+    const cliOut = JSON.parse(cli.stdout) as { items: Array<{ source_label: string }> };
+    assert.deepEqual(cliOut.items.map((i) => i.source_label).sort(), ['cli_a', 'cli_b']);
+    fs.rmSync(dir, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('handoff pack CLI: plain pack without migrate id, and web save/batch-pack API alignment', async () => {
+  const home = makeTempHome('handoff-unified');
+  try {
+    const init = runCli(home, ['init', '--project', 'proj_hu', '--thread', 'thr_hu']);
+    assert.equal(init.status, 0, init.stderr);
+
+    // plain pack path (no migrate id) works without --authorize
+    const pack = runCli(home, ['handoff', 'pack', '--project', 'proj_hu', '--thread', 'thr_hu']);
+    assert.equal(pack.status, 0, pack.stderr);
+    const packJson = JSON.parse(pack.stdout) as { full_markdown?: string; envelope?: unknown };
+    assert.ok(packJson.full_markdown || packJson.envelope, 'plain pack must produce envelope');
+
+    // migrate path without --authorize must be rejected (certified operation)
+    const migNoAuth = runCli(home, ['handoff', 'pack', '--project', 'proj_hu', '--thread', 'thr_hu', '--migrate-to-host-session-id', 'hs_new_window']);
+    assert.notEqual(migNoAuth.status, 0);
+    assert.match(migNoAuth.stderr, /authorize/);
+
+    // Web API alignment: /api/save adopt then ingest routing, /api/reconcile/batch-pack
+    const svc = new ThreadPassService({ homeDir: home });
+    const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
+    try {
+      const hdrs = { 'Content-Type': 'application/json', 'X-ThreadPass-Token': web.token };
+      const post = async (endpoint: string, body: Record<string, unknown>) => {
+        const res = await fetch(`http://127.0.0.1:${web.port}${endpoint}`, {
+          method: 'POST', headers: hdrs, body: JSON.stringify(body),
+        });
+        return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+      };
+
+      const adopted = await post('/api/save', {
+        projectId: 'proj_hu', threadId: 'thr_hu',
+        rawText: handoffJson('web_ai', 'web save first'),
+        sourceLabel: 'web_ai',
+      });
+      assert.equal(adopted.status, 200, JSON.stringify(adopted.json));
+      assert.equal(adopted.json.route, 'adopt');
+
+      const adoptedAnchor = (adopted.json.result as { anchor_id: string }).anchor_id;
+      const updated = await post('/api/save', {
+        projectId: 'proj_hu', threadId: 'thr_hu',
+        rawText: handoffJson('web_ai', 'web save update', { base_anchor_id: adoptedAnchor }),
+        streamId: adopted.json.stream_id as string,
+      });
+      assert.equal(updated.status, 200);
+      assert.equal(updated.json.route, 'ingest');
+
+      const batch = await post('/api/reconcile/batch-pack', {
+        projectId: 'proj_hu', threadId: 'thr_hu',
+        items: [
+          { source_label: 'wb1', raw_text: handoffJson('wb1', 'web batch one') },
+          { source_label: 'wb2', raw_text: handoffJson('wb2', 'web batch two') },
+        ],
+      });
+      assert.equal(batch.status, 200, JSON.stringify(batch.json));
+      const batchItems = batch.json.items as Array<{ route: string }>;
+      assert.equal(batchItems.length, 2);
+      assert.ok((batch.json.pack as Record<string, unknown>).full_markdown);
+
+      // validation failure through API: zero writes, 400 status
+      const badBatch = await post('/api/reconcile/batch-pack', {
+        projectId: 'proj_hu', threadId: 'thr_hu',
+        items: [
+          { source_label: 'wb3', raw_text: handoffJson('wb3', 'ok') },
+          { source_label: 'wb4', raw_text: '' },
+        ],
+      });
+      assert.equal(badBatch.status, 400);
+
+      // HTML exposes the unified entry points
+      const html = await (await fetch(`http://127.0.0.1:${web.port}/?token=${web.token}`)).text();
+      for (const id of ['saveStream', 'saveSource', 'saveFiles', 'saveText', 'saveHostStream', 'bpFiles', 'bpGoal', 'bpLabelRows']) {
+        assert.ok(html.includes(`id="${id}"`), `Missing Web UI element id="${id}"`);
+      }
+      assert.ok(html.includes('unifiedHandoff'), 'handoff panel must use the unified action');
+    } finally {
+      await web.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

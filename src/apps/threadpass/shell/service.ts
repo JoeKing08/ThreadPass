@@ -269,6 +269,19 @@ export interface TranscriptInputOptions {
   transcriptNote?: string;
 }
 
+function transcriptInputSpread(params: TranscriptInputOptions): TranscriptInputOptions {
+  return {
+    transcriptFilePath: params.transcriptFilePath,
+    machineHostname: params.machineHostname,
+    machineFingerprint: params.machineFingerprint,
+    cloudProvider: params.cloudProvider,
+    remoteUri: params.remoteUri,
+    uploadedTranscriptText: params.uploadedTranscriptText,
+    uploadedTranscriptFilename: params.uploadedTranscriptFilename,
+    transcriptNote: params.transcriptNote,
+  };
+}
+
 /**
  * True when `headId` equals `baseId`, or reaches it only through anchors that merely append
  * transcript locators (e.g. `thp locate` run while a checkpoint/reconcile prompt was in flight).
@@ -1893,6 +1906,233 @@ export class ThreadPassService {
    * enforcing 3-layer pre-ingestion anti-re-adoption lookup, streaming redaction,
    * strict TrustTier derivation, and atomic immutable transaction publication.
    */
+  /** Unified save entry: routes text input to ingest (existing stream) or adopt (new stream) per the spec's auto-routing rules. */
+  saveUnified(params: {
+    projectId: string;
+    threadId: string;
+    rawText: string;
+    sourceLabel?: string;
+    streamId?: string;
+    hostSessionId?: string;
+    hostWindowEpoch?: number;
+    expectedBaseAnchorId?: string;
+    confirmationProof?: ConfirmationProof;
+    allowForeignCanonical?: boolean;
+    ackBatchId?: string;
+    ackMessageIds?: string[];
+    workspaceDir?: string;
+  } & TranscriptInputOptions): {
+    route: 'adopt' | 'ingest';
+    route_reason: string;
+    stream_id: string;
+    result: Record<string, unknown>;
+  } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    if (!params.rawText.trim()) throw new Error('save requires non-empty input');
+    const pkg = parseExternalConversationInput(params.rawText, params.sourceLabel ?? 'external_ai');
+
+    let targetStreamId: string | undefined;
+    let routeReason = '';
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    try {
+      if (params.streamId) {
+        assertSafeIdentifier('stream_id', params.streamId);
+        const row = store.getLineage(params.streamId);
+        if (row) {
+          targetStreamId = params.streamId;
+          routeReason = 'explicit stream id exists in thread';
+        }
+      }
+      if (!targetStreamId) {
+        const baseAnchor = normalizeOptionalMetaString(params.expectedBaseAnchorId) ?? pkg.base_anchor_id;
+        if (baseAnchor) {
+          const anchor = store.getAnchor(baseAnchor);
+          if (anchor && anchor.space_id === params.threadId) {
+            const lineRow = store.getLineage(anchor.lineage_id);
+            if (lineRow) {
+              targetStreamId = anchor.lineage_id;
+              routeReason = `base_anchor_id ${baseAnchor} resolves to stream ${anchor.lineage_id}`;
+            }
+          }
+        }
+      }
+      if (!targetStreamId) {
+        const hsId = normalizeOptionalMetaString(params.hostSessionId) ?? pkg.host_session_id;
+        if (hsId) {
+          const hb = lookupHostBinding(store.projections(), hsId);
+          if (hb && hb.thread_id === params.threadId) {
+            targetStreamId = hb.stream_id;
+            routeReason = `host_session_id ${hsId} is already bound to stream ${hb.stream_id}`;
+          }
+        }
+      }
+    } finally {
+      store.close();
+    }
+
+    if (targetStreamId) {
+      const out = this.ingestReply({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        streamId: targetStreamId,
+        rawText: params.rawText,
+        expectedBaseAnchorId: params.expectedBaseAnchorId,
+        confirmationProof: params.confirmationProof,
+        ackBatchId: params.ackBatchId,
+        ackMessageIds: params.ackMessageIds,
+        workspaceDir: params.workspaceDir,
+        hostSessionId: params.hostSessionId,
+        hostWindowEpoch: params.hostWindowEpoch,
+        ...transcriptInputSpread(params),
+      });
+      return { route: 'ingest', route_reason: routeReason, stream_id: targetStreamId, result: out as unknown as Record<string, unknown> };
+    }
+    const out = this.adoptExternal({
+      projectId: params.projectId,
+      threadId: params.threadId,
+      rawText: params.rawText,
+      sourceLabel: params.sourceLabel ?? 'external_ai',
+      streamId: params.streamId,
+      hostSessionId: params.hostSessionId,
+      confirmationProof: params.confirmationProof,
+      allowForeignCanonical: params.allowForeignCanonical,
+      workspaceDir: params.workspaceDir,
+      ...transcriptInputSpread(params),
+    });
+    return {
+      route: 'adopt',
+      route_reason: params.streamId
+        ? 'explicit stream id does not exist yet; creating new external stream'
+        : 'no existing stream binding detected; creating new external stream',
+      stream_id: out.stream_id,
+      result: out as unknown as Record<string, unknown>,
+    };
+  }
+
+  /** Unified save --from-host entry: ensures an operator-verified local locator exists (running locate once if not), then harvests incrementally. */
+  saveFromHost(params: {
+    projectId: string;
+    threadId: string;
+    streamId: string;
+    roots?: readonly string[];
+    maxEvents?: number;
+  }): {
+    stream_id: string;
+    locate_run: boolean;
+    locate_result?: Record<string, unknown>;
+    harvest_result: Record<string, unknown>;
+  } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    assertSafeIdentifier('stream_id', params.streamId);
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    let hasVerifiedLocator = false;
+    try {
+      hasVerifiedLocator = listTranscriptLocators(store.projections(params.threadId)).some(
+        (loc) =>
+          loc.stream_id === params.streamId &&
+          loc.host_kind === 'local_file' &&
+          loc.locator_origin === 'operator_verified',
+      );
+    } finally {
+      store.close();
+    }
+    let locateResult: Record<string, unknown> | undefined;
+    if (!hasVerifiedLocator) {
+      locateResult = this.locateTranscript({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        streamId: params.streamId,
+        roots: params.roots,
+      }) as unknown as Record<string, unknown>;
+    }
+    const harvestResult = this.harvestTranscript({
+      projectId: params.projectId,
+      threadId: params.threadId,
+      streamId: params.streamId,
+      roots: params.roots,
+      maxEvents: params.maxEvents,
+    }) as unknown as Record<string, unknown>;
+    return {
+      stream_id: params.streamId,
+      locate_run: locateResult !== undefined,
+      locate_result: locateResult,
+      harvest_result: harvestResult,
+    };
+  }
+
+  /** Batch adopt/save multiple sources then pack a reconcile envelope in one shot. Two-phase: validate ALL inputs first; any parse/validation failure aborts before a single commit. */
+  reconcileBatchPack(params: {
+    projectId: string;
+    threadId: string;
+    items: Array<{ source_label: string; raw_text: string }>;
+    mainGoal?: string;
+    workspaceDir?: string;
+    budget?: HostBudgetSpec;
+    writeAttachment?: boolean;
+    writePartAttachments?: boolean;
+  }): {
+    items: Array<{ source_label: string; route: string; stream_id: string }>;
+    pack: Record<string, unknown>;
+  } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    if (!Array.isArray(params.items) || params.items.length === 0) {
+      throw new Error('reconcile batch-pack requires at least one item');
+    }
+    // Phase 1: validate every input before any commit. Parse failures here produce zero writes.
+    const seenLabels = new Set<string>();
+    for (const item of params.items) {
+      if (!item || typeof item.source_label !== 'string' || !item.source_label.trim()) {
+        throw new Error('every batch item requires a non-empty source_label');
+      }
+      assertSafeIdentifier('source_label', item.source_label);
+      if (seenLabels.has(item.source_label)) {
+        throw new Error(`duplicate source_label ${item.source_label} in batch`);
+      }
+      seenLabels.add(item.source_label);
+      if (typeof item.raw_text !== 'string' || !item.raw_text.trim()) {
+        throw new Error(`batch item ${item.source_label} has empty content`);
+      }
+      const trimmed = item.raw_text.trim();
+      if (trimmed.startsWith('{')) {
+        let parseError: string | undefined;
+        try {
+          parseExternalConversationInput(item.raw_text, item.source_label);
+        } catch (err) {
+          parseError = (err as Error).message;
+        }
+        if (parseError) {
+          throw new Error(`batch item ${item.source_label} failed validation: ${parseError}`);
+        }
+      }
+    }
+    // Phase 2: commit each item through the unified save routing.
+    const committed: Array<{ source_label: string; route: string; stream_id: string }> = [];
+    for (const item of params.items) {
+      const saved = this.saveUnified({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        rawText: item.raw_text,
+        sourceLabel: item.source_label,
+      });
+      committed.push({ source_label: item.source_label, route: saved.route, stream_id: saved.stream_id });
+    }
+    // Phase 3: pack reconcile envelope over exactly the streams committed in this batch.
+    const pack = this.packReconcile({
+      projectId: params.projectId,
+      threadId: params.threadId,
+      sourceStreamIds: committed.map((c) => c.stream_id),
+      mainGoal: params.mainGoal,
+      workspaceDir: params.workspaceDir,
+      budget: params.budget,
+      writeAttachment: params.writeAttachment,
+      writePartAttachments: params.writePartAttachments,
+    }) as unknown as Record<string, unknown>;
+    return { items: committed, pack };
+  }
+
   adoptExternal(params: {
     projectId: string;
     threadId: string;

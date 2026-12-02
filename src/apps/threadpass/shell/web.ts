@@ -197,6 +197,39 @@ function renderHtmlPage(
     </details>
   </div>
 
+  <section class="card" style="margin-bottom:12px;">
+    <h3 style="margin-top:0;">统一存入 / 更新 (Save)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 自动分流：新来源收编 (adopt) / 已有流更新 (ingest) / 宿主拉取 (locate+harvest)</span></h3>
+    <div class="row">
+      <div style="flex:1; min-width:150px;"><label>Stream ID（可选，指定已有流则走更新）</label><input id="saveStream" type="text" list="streamIdsList" /></div>
+      <div style="flex:1; min-width:150px;"><label>Source Label（新来源名，可选）</label><input id="saveSource" type="text" placeholder="ai_1" /></div>
+      <div style="flex:1; min-width:150px;"><label>Host Session ID（可选）</label><input id="saveHostSess" type="text" /></div>
+      <div style="flex:2; min-width:200px;"><label>文件（可选，.md/.json/.txt，多选自动合并）</label><input id="saveFiles" type="file" multiple /></div>
+    </div>
+    <label style="display:block;margin-top:8px;">或直接粘贴文本<textarea id="saveText" rows="3" style="width:100%;" placeholder="粘贴 AI 回复 / checkpoint JSON / 原始对话"></textarea></label>
+    <div class="row" style="margin-top:8px;">
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+        <input id="saveConfirm" type="checkbox" /> 我已审阅原文并签发哈希绑定授权凭证
+      </label>
+      <button onclick="runUiAction('saveOut', doSave)">统一存入 (Save)</button>
+    </div>
+    <details class="adv" style="margin-top:8px;">
+      <summary>从本机宿主日志拉取（locate + harvest）</summary>
+      <div class="row" style="margin-top:8px;">
+        <div style="flex:1; min-width:140px;"><label>Stream ID</label><input id="saveHostStream" type="text" list="streamIdsList" /></div>
+        <div style="flex:1; min-width:140px;"><label>宿主产品（可选路由门禁）</label><select id="saveHostProduct">
+          <option value="">不指定</option>
+          <option value="claude-code">claude-code</option>
+          <option value="codex">codex</option>
+          <option value="gemini-cli">gemini-cli</option>
+          <option value="grok">grok</option>
+        </select></div>
+        <div style="flex:2; min-width:180px;"><label>扫描根目录（可选）</label><input id="saveHostRoots" type="text" /></div>
+        <div style="align-self:flex-end;"><button onclick="runUiAction('saveOut', doSaveFromHost)">拉取入库</button></div>
+      </div>
+    </details>
+    <pre id="saveOut" style="margin-top:8px;"></pre>
+  </section>
+
   <div class="tabs">
     <button class="tab active" onclick="showTab('adopt', this)">1. 收编外部 AI (Adopt)</button>
     <button class="tab" onclick="showTab('reconcile', this)">2. 多源合并 (Reconcile)</button>
@@ -252,6 +285,19 @@ function renderHtmlPage(
   </section>
 
   <section id="panel-reconcile" class="card panel">
+    <h3>批量收编并一键出合并包 (Batch Pack)</h3>
+    <p style="color:#94a3b8;font-size:12px;margin:4px 0;">一次拖入多份 AI 回复 / .md 文件，自动按文件名推 source_label（可改），先全量校验再提交，任一来源解析失败零写入。</p>
+    <div class="row">
+      <div style="flex:2; min-width:220px;"><label>批量文件（多选）</label><input id="bpFiles" type="file" multiple onchange="bpSyncLabels()" /></div>
+      <div style="flex:2; min-width:200px;"><label>本轮合并目标（可选）</label><input id="bpGoal" type="text" /></div>
+    </div>
+    <div id="bpLabelRows" style="margin-top:8px;"></div>
+    <div class="row" style="margin-top:8px;gap:12px;">
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);"><input id="bpWriteAtt" type="checkbox" /> 落盘完整 .md</label>
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);"><input id="bpWriteParts" type="checkbox" /> 落盘分片 .md</label>
+      <button onclick="runUiAction('rcOut', doBatchPack)">校验并一键收编+合并打包</button>
+    </div>
+    <hr style="border-color:#334155;margin:16px 0;" />
     <h3>显式多源合并（选择要纳入 Main 的会话流）</h3>
     <div id="streamsChecklist" class="streams-grid"></div>
     <div class="row">
@@ -369,7 +415,7 @@ function renderHtmlPage(
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="hoWriteParts" type="checkbox" /> 落盘分片 .md
       </label>
-      <button onclick="runUiAction('hoOut', packHandoff)">打包续聊 Handoff</button>
+      <button onclick="runUiAction('hoOut', unifiedHandoff)">续聊交棒（留空窗口 ID=打包，填写=迁移）</button>
       <button class="sec" onclick="downloadBundleFull('handoff')">导出完整 .md</button>
       <button class="sec" onclick="downloadBundleParts('handoff')">导出全部分片 .md</button>
     </div>
@@ -378,7 +424,7 @@ function renderHtmlPage(
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="hoTargetHarvested" type="checkbox" /> 目标窗口原绑定流已先 checkpoint 收割
       </label>
-      <button onclick="runUiAction('hoOut', migrateHostWindow)">迁移活跃窗口 (Migrate)</button>
+
     </div>
     <div id="hoParts"></div>
 
@@ -1496,6 +1542,104 @@ async function doWebAuthnCredentialRevoke() {
   showAlert('已吊销 Passkey credential ' + credentialId, 'ok');
 }
 
+async function doSave() {
+  const { projectId, threadId } = getIds();
+  const files = Array.from(document.getElementById('saveFiles').files || []);
+  let rawText = document.getElementById('saveText').value;
+  if (files.length > 0) {
+    const parts = [];
+    for (const f of files) parts.push(await f.text());
+    rawText = parts.join('\\n\\n');
+  }
+  if (!rawText.trim()) throw new Error('请选择文件或粘贴文本');
+  const confirmSave = document.getElementById('saveConfirm').checked;
+  const authFields = confirmSave ? await prepareWebAuthChallenge(rawText) : {};
+  const res = await api('/api/save', {
+    projectId, threadId, rawText,
+    streamId: valOrUndef('saveStream'),
+    sourceLabel: valOrUndef('saveSource'),
+    hostSessionId: valOrUndef('saveHostSess'),
+    ...authFields,
+  });
+  document.getElementById('saveOut').textContent = JSON.stringify(res, null, 2);
+  showAlert('已存入（' + res.route + ' → ' + res.stream_id + '）：' + res.route_reason, 'ok');
+  await refreshStatus();
+}
+
+async function doSaveFromHost() {
+  const { projectId, threadId } = getIds();
+  const streamId = valOrUndef('saveHostStream');
+  if (!streamId) throw new Error('从宿主拉取需要指定 Stream ID');
+  const res = await api('/api/save', {
+    projectId, threadId,
+    fromHost: true,
+    streamId,
+    host: document.getElementById('saveHostProduct').value || undefined,
+    roots: valOrUndef('saveHostRoots'),
+  });
+  document.getElementById('saveOut').textContent = JSON.stringify(res, null, 2);
+  showAlert(res.locate_run ? '已自动 locate 并 harvest 入库' : '已有验证定位符，直接 harvest 增量入库', 'ok');
+  await refreshStatus();
+}
+
+let bpFileCache = [];
+function bpSyncLabels() {
+  bpFileCache = Array.from(document.getElementById('bpFiles').files || []);
+  const rows = document.getElementById('bpLabelRows');
+  rows.textContent = '';
+  bpFileCache.forEach((f, i) => {
+    const div = document.createElement('div');
+    div.className = 'row';
+    div.style.marginTop = '4px';
+    const label = document.createElement('label');
+    label.textContent = '来源 ' + (i + 1) + ' (' + f.name + ') 的 source_label';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.id = 'bpLabel' + i;
+    input.value = f.name.replace(/\\.(md|json|txt)$/i, '').replace(/[^a-z0-9_]/gi, '_').slice(0, 40) || ('ai_' + (i + 1));
+    div.appendChild(label);
+    div.appendChild(input);
+    rows.appendChild(div);
+  });
+}
+
+async function doBatchPack() {
+  const { projectId, threadId } = getIds();
+  if (bpFileCache.length === 0) throw new Error('请先选择批量文件');
+  const items = [];
+  for (let i = 0; i < bpFileCache.length; i++) {
+    items.push({
+      source_label: document.getElementById('bpLabel' + i).value.trim(),
+      raw_text: await bpFileCache[i].text(),
+    });
+  }
+  const res = await api('/api/reconcile/batch-pack', {
+    projectId, threadId, items,
+    mainGoal: valOrUndef('bpGoal'),
+    writeAttachment: Boolean(document.getElementById('bpWriteAtt').checked),
+    writePartAttachments: Boolean(document.getElementById('bpWriteParts').checked),
+  });
+  const baseName = 'batchpack.' + (res.pack.pack_manifest?.pack_id || 'pack');
+  latestBundles.reconcile = { baseName, fullMarkdown: res.pack.full_markdown, parts: res.pack.parts || [] };
+  renderParts('rcParts', res.pack.parts || [], baseName);
+  document.getElementById('rcOut').textContent = JSON.stringify({
+    items: res.items,
+    pack_id: res.pack.pack_manifest?.pack_id,
+    parts: (res.pack.parts || []).length,
+  }, null, 2);
+  showAlert('批量收编 ' + res.items.length + ' 个来源并生成合并信封', 'ok');
+  await refreshStatus();
+}
+
+async function unifiedHandoff() {
+  const hostSessionId = valOrUndef('hoMigrateHost');
+  if (hostSessionId) {
+    await migrateHostWindow();
+  } else {
+    await packHandoff();
+  }
+}
+
 async function doLifecycleObserve() {
   const { projectId, threadId } = getIds();
   const evidenceRaw = document.getElementById('lcEvidence').value.trim();
@@ -2609,6 +2753,67 @@ export async function startThreadPassWeb(
           }
           const operationProof = consumeWebChallengeProof(svc, body, desc.authorization_text, 'operationConfirmChallengeId', 'operationConfirmContentSha256');
           sendJson(res, 200, svc.revokeOrRetireDeviceKey(revokeParams.projectId, revokeParams.deviceId, revokeParams.status, pinnedTxnIds, operationProof, revokeParams.threadId));
+          return;
+        }
+        if (reqUrl.pathname === '/api/save') {
+          if (body.fromHost === true) {
+            const hostProduct = trimStr(body.host);
+            if (hostProduct) {
+              const adapter = bundledHostAdapters().find(
+                (a) => a.descriptor.identity.product === hostProduct || a.descriptor.descriptor_id === hostProduct,
+              );
+              if (!adapter) throw new Error(`No bundled host adapter matches host ${hostProduct}`);
+              const route = evaluateExtensionRoute(adapter.descriptor, adapter.extension, {
+                transcript_roots: adapter.transcript_roots,
+                binary_name: adapter.binary_name,
+              });
+              if (!route.harvest_allowed) {
+                throw new Error(`harvest route for host ${hostProduct} is closed: ${route.reasons.join('; ')}`);
+              }
+            }
+            sendJson(res, 200, svc.saveFromHost({
+              projectId: reqBodyStr(body, 'projectId'),
+              threadId: reqBodyStr(body, 'threadId'),
+              streamId: reqBodyStr(body, 'streamId'),
+              roots: typeof body.roots === 'string' && body.roots.trim() ? splitRootList(body.roots.trim()) : undefined,
+              maxEvents: typeof body.maxEvents === 'number' && Number.isInteger(body.maxEvents) && body.maxEvents > 0 ? body.maxEvents : 1,
+            }));
+            return;
+          }
+          const rawText = String(body.rawText ?? '');
+          const proof = consumeWebChallengeProof(svc, body, rawText);
+          sendJson(res, 200, svc.saveUnified({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            rawText,
+            sourceLabel: trimStr(body.sourceLabel),
+            streamId: trimStr(body.streamId),
+            expectedBaseAnchorId: trimStr(body.expectedBaseAnchorId),
+            confirmationProof: proof,
+            workspaceDir: trimStr(body.workspaceDir),
+            ...readWebTranscriptOptions(body),
+          }));
+          return;
+        }
+        if (reqUrl.pathname === '/api/reconcile/batch-pack') {
+          const itemsRaw = Array.isArray(body.items) ? body.items : [];
+          const items = itemsRaw.map((item) => {
+            if (!item || typeof item !== 'object') throw new Error('batch items must be objects');
+            const rec = item as Record<string, unknown>;
+            return {
+              source_label: typeof rec.source_label === 'string' ? rec.source_label.trim() : '',
+              raw_text: typeof rec.raw_text === 'string' ? rec.raw_text : '',
+            };
+          });
+          sendJson(res, 200, svc.reconcileBatchPack({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            items,
+            mainGoal: trimStr(body.mainGoal),
+            workspaceDir: trimStr(body.workspaceDir),
+            writeAttachment: Boolean(body.writeAttachment),
+            writePartAttachments: Boolean(body.writePartAttachments),
+          }));
           return;
         }
         if (reqUrl.pathname === '/api/lifecycle/observe') {

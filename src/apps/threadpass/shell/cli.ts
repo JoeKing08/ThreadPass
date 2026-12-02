@@ -19,12 +19,14 @@ interface ParsedArgs {
   positional: string[];
   flags: Record<string, string | boolean>;
   files: string[];
+  items: string[];
 }
 
 const BOOLEAN_FLAGS = new Set([
   'help',
   'authorize',
   'foreign-canonical',
+  'from-host',
   'attachment',
   'attachment-parts',
   'require-disaster-redundant',
@@ -55,6 +57,8 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   'prompt adopt-extract': ['source'],
   'prompt checkpoint': ['project', 'thread', 'stream'],
   adopt: ['project', 'thread', 'source', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
+  save: ['project', 'thread', 'source', 'stream', 'from-host', 'roots', 'host', 'max-events', 'host-session-id', 'base-anchor', 'ack-batch', 'ack-msgs', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
+  'reconcile batch-pack': ['project', 'thread', 'item', 'goal', ...PACK_FLAGS],
   'reconcile pack': ['project', 'thread', 'sources', 'goal', ...PACK_FLAGS],
   'reconcile commit': [
     'project',
@@ -69,7 +73,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
     ...INPUT_FLAGS,
     ...TRANSCRIPT_FLAGS,
   ],
-  'handoff pack': ['project', 'thread', 'stream', 'goal', ...PACK_FLAGS],
+  'handoff pack': ['project', 'thread', 'stream', 'goal', 'migrate-to-host-session-id', 'target-harvested', 'authorize', ...PACK_FLAGS],
   'handoff migrate': [
     'project',
     'thread',
@@ -146,6 +150,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
   const files: string[] = [];
+  const items: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg.startsWith('--')) {
@@ -161,6 +166,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
         const val = arg.slice(eq + 1);
         flags[key] = val;
         if (key === 'file') files.push(val);
+        if (key === 'item') items.push(val);
       } else if (BOOLEAN_FLAGS.has(key)) {
         flags[key] = true;
       } else {
@@ -174,13 +180,14 @@ function parseCliArgs(argv: string[]): ParsedArgs {
         }
         flags[key] = next;
         if (key === 'file') files.push(next);
+        if (key === 'item') items.push(next);
         i += 1;
       }
     } else {
       positional.push(arg);
     }
   }
-  return { positional, flags, files };
+  return { positional, flags, files, items };
 }
 
 function assertFlagsAllowed(commandKey: string, flags: Record<string, string | boolean>): void {
@@ -473,11 +480,115 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'handoff' && sub === 'pack') {
+    const migrateToHostSessionId = strFlag(flags, 'migrate-to-host-session-id');
+    if (migrateToHostSessionId) {
+      const desc = svc.describeHostWindowMigration({
+        projectId: reqFlag(flags, 'project'),
+        threadId: reqFlag(flags, 'thread'),
+        streamId: strFlag(flags, 'stream'),
+        hostSessionId: migrateToHostSessionId,
+      });
+      const proof = await maybeIssueCliConfirmationProof(svc, flags, desc.confirmation_text);
+      if (!proof) {
+        throw new Error('handoff pack --migrate-to-host-session-id is a certified operation and requires --authorize (interactive human review)');
+      }
+      const migrated = svc.migrateHostWindow({
+        projectId: reqFlag(flags, 'project'),
+        threadId: reqFlag(flags, 'thread'),
+        streamId: desc.stream_id,
+        hostSessionId: desc.host_session_id,
+        confirmationProof: proof,
+        targetHarvested: flags['target-harvested'] === true,
+        goalOverride: strFlag(flags, 'goal'),
+        workspaceDir: strFlag(flags, 'workspace'),
+        budget: readBudgetOption(flags),
+        writeAttachment: flags.attachment === true,
+        writePartAttachments: flags['attachment-parts'] === true,
+      });
+      console.log(JSON.stringify(migrated, null, 2));
+      return;
+    }
     const out = svc.packHandoff({
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),
       streamId: strFlag(flags, 'stream'),
       goalOverride: strFlag(flags, 'goal'),
+      workspaceDir: strFlag(flags, 'workspace'),
+      budget: readBudgetOption(flags),
+      writeAttachment: flags.attachment === true,
+      writePartAttachments: flags['attachment-parts'] === true,
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'save') {
+    const tOpts = readTranscriptOptions(flags);
+    if (flags['from-host'] === true) {
+      const hostProduct = strFlag(flags, 'host');
+      if (hostProduct) {
+        const adapter = bundledHostAdapters().find(
+          (a) => a.descriptor.identity.product === hostProduct || a.descriptor.descriptor_id === hostProduct,
+        );
+        if (!adapter) throw new Error(`No bundled host adapter matches --host ${hostProduct}`);
+        const route = evaluateExtensionRoute(adapter.descriptor, adapter.extension, {
+          transcript_roots: adapter.transcript_roots,
+          binary_name: adapter.binary_name,
+        });
+        if (!route.harvest_allowed) {
+          throw new Error(`harvest route for host ${hostProduct} is closed: ${route.reasons.join('; ')}`);
+        }
+      }
+      const rootsRaw = strFlag(flags, 'roots');
+      const out = svc.saveFromHost({
+        projectId: reqFlag(flags, 'project'),
+        threadId: reqFlag(flags, 'thread'),
+        streamId: reqFlag(flags, 'stream'),
+        roots: rootsRaw ? splitRootList(rootsRaw) : undefined,
+        maxEvents: intFlag(flags, 'max-events', 1),
+      });
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+    const rawText = readInputText(parsed);
+    const proof = await maybeIssueCliConfirmationProof(svc, flags, rawText);
+    const out = svc.saveUnified({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      rawText,
+      sourceLabel: strFlag(flags, 'source'),
+      streamId: strFlag(flags, 'stream'),
+      hostSessionId: strFlag(flags, 'host-session-id'),
+      expectedBaseAnchorId: strFlag(flags, 'base-anchor'),
+      confirmationProof: proof,
+      allowForeignCanonical: flags['foreign-canonical'] === true,
+      workspaceDir: strFlag(flags, 'workspace'),
+      ...tOpts,
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'reconcile' && sub === 'batch-pack') {
+    const itemsRaw = parsed.items;
+    if (itemsRaw.length === 0) throw new Error('reconcile batch-pack requires at least one repeatable --item <label>=<file>');
+    const items = itemsRaw.map((entry) => {
+      const eq = String(entry).indexOf('=');
+      if (eq <= 0) throw new Error(`--item must be <label>=<file_or_dir>, got ${entry}`);
+      const label = String(entry).slice(0, eq).trim();
+      const filePath = String(entry).slice(eq + 1).trim();
+      if (!fs.existsSync(filePath)) throw new Error(`batch item ${label}: file not found ${filePath}`);
+      const stat = fs.statSync(filePath);
+      const rawText = stat.isDirectory()
+        ? fs.readdirSync(filePath).sort().filter((f) => f.endsWith('.md') || f.endsWith('.json') || f.endsWith('.txt')).map((f) => fs.readFileSync(path.join(filePath, f), 'utf8')).join('\n\n')
+        : fs.readFileSync(filePath, 'utf8');
+      return { source_label: label, raw_text: rawText };
+    });
+    const out = svc.reconcileBatchPack({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      items,
+      mainGoal: strFlag(flags, 'goal'),
       workspaceDir: strFlag(flags, 'workspace'),
       budget: readBudgetOption(flags),
       writeAttachment: flags.attachment === true,
