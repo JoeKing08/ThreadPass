@@ -60,14 +60,14 @@ function extractText(content: unknown): string | undefined {
   return undefined;
 }
 
-/**
- * Extracts (role, text) from one host transcript line. Supports Claude/Codex-style JSONL
- * (`{type, message:{role, content}}`, `{role, content|text}`) and plain-text fallback lines.
- * Returns null for lines that carry no conversational content (heartbeats, metadata).
- */
-export function parseTranscriptLine(line: string, lineNo: number): Omit<HarvestTurn, 'dedupe_sha256'> | null {
+type ParsedTranscriptLine =
+  | { status: 'content'; turn: Omit<HarvestTurn, 'dedupe_sha256'> }
+  | { status: 'ignorable' }
+  | { status: 'unparseable' };
+
+function parseTranscriptLineDetailed(line: string, lineNo: number): ParsedTranscriptLine {
   const trimmed = line.trim();
-  if (!trimmed) return null;
+  if (!trimmed) return { status: 'ignorable' };
   let role: HarvestTurn['role'] = 'unknown';
   let text: string | undefined;
   try {
@@ -80,15 +80,25 @@ export function parseTranscriptLine(line: string, lineNo: number): Omit<HarvestT
       extractText(obj.content) ??
       extractText(obj.text);
     if (!text && typeof obj.type === 'string' && ['summary', 'meta', 'system', 'heartbeat'].includes(obj.type)) {
-      return null;
+      return { status: 'ignorable' };
     }
   } catch {
     // Non-JSON host line (plain-text transcripts): treat the whole line as content.
     text = trimmed;
     role = 'unknown';
   }
-  if (!text || !text.trim()) return null;
-  return { role, text, line_no: lineNo };
+  if (!text || !text.trim()) return { status: 'unparseable' };
+  return { status: 'content', turn: { role, text, line_no: lineNo } };
+}
+
+/**
+ * Extracts (role, text) from one host transcript line. Supports Claude/Codex-style JSONL
+ * (`{type, message:{role, content}}`, `{role, content|text}`) and plain-text fallback lines.
+ * Returns null for lines that carry no conversational content (heartbeats, metadata).
+ */
+export function parseTranscriptLine(line: string, lineNo: number): Omit<HarvestTurn, 'dedupe_sha256'> | null {
+  const parsed = parseTranscriptLineDetailed(line, lineNo);
+  return parsed.status === 'content' ? parsed.turn : null;
 }
 
 export function harvestDedupeHash(sessionFileId: string, role: string, text: string): string {
@@ -137,32 +147,25 @@ export function harvestIncremental(params: {
 
   const turns: HarvestTurn[] = [];
   let unparseable = 0;
-  let unparsedRun: number[] = [];
-  const flushGap = () => {
-    if (unparsedRun.length >= 3) {
-      gaps.push(`harvest_gap: ${unparsedRun.length} unparseable lines at lines ${unparsedRun[0]}-${unparsedRun[unparsedRun.length - 1]}`);
-    }
-    unparsedRun = [];
-  };
 
   const limit = params.maxEvents ?? Number.POSITIVE_INFINITY;
   let i = startLine;
   for (; i < totalLines && turns.length < limit; i++) {
-    const parsed = parseTranscriptLine(lines[i], i + 1);
-    if (!parsed) {
-      if (lines[i].trim()) {
-        unparseable += 1;
-        unparsedRun.push(i + 1);
-      }
-      continue;
+    const parsed = parseTranscriptLineDetailed(lines[i], i + 1);
+    if (parsed.status === 'ignorable') continue;
+    if (parsed.status === 'unparseable') {
+      // A cursor is only an optimization, never authority over unscanned content.  If a
+      // non-empty host record cannot be interpreted, stop before it and report the gap on
+      // every subsequent scan instead of permanently skipping potentially conversational data.
+      unparseable += 1;
+      gaps.push(`harvest_gap: unparseable transcript record at line ${i + 1}; cursor stopped before it`);
+      break;
     }
-    flushGap();
     turns.push({
-      ...parsed,
-      dedupe_sha256: harvestDedupeHash(params.sessionFileId, parsed.role, parsed.text),
+      ...parsed.turn,
+      dedupe_sha256: harvestDedupeHash(params.sessionFileId, parsed.turn.role, parsed.turn.text),
     });
   }
-  flushGap();
 
   return {
     turns,

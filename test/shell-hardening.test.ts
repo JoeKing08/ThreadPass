@@ -1312,3 +1312,36 @@ test('harvestIncremental cursor never skips unscanned lines when maxEvents trunc
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('harvestIncremental cursor never advances past an unparseable host record', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-harvest-unparseable-'));
+  try {
+    const file = path.join(dir, 'session.jsonl');
+    const valid = (text: string) => JSON.stringify({ type: 'user', message: { role: 'user', content: text } });
+    fs.writeFileSync(file, [
+      valid('before-gap'),
+      JSON.stringify({ type: 'heartbeat', ts: 1 }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'exec', input: { cmd: 'important side effect' } }] } }),
+      valid('after-gap'),
+    ].join('\n') + '\n');
+    const { harvestIncremental } = await import('../src/apps/threadpass/shell/harvest.js');
+
+    const first = harvestIncremental({ filePath: file, sessionFileId: 'sf_gap', cursorOffset: 0 });
+    assert.deepEqual(first.turns.map((t) => t.text), ['before-gap']);
+    assert.equal(first.new_cursor_offset, 2, 'cursor must stop before the unrecognized JSON record, after ignorable heartbeat metadata');
+    assert.ok(first.gaps.some((g) => g.includes('unparseable transcript record at line 3')));
+    assert.equal(first.unparseable_lines, 1);
+
+    const second = harvestIncremental({
+      filePath: file,
+      sessionFileId: 'sf_gap',
+      cursorOffset: first.new_cursor_offset,
+      boundarySha256: first.new_boundary_sha256,
+    });
+    assert.equal(second.turns.length, 0, 'records behind the unparsed gap must not be silently skipped');
+    assert.equal(second.new_cursor_offset, first.new_cursor_offset, 'the unparsed record remains unscanned and visible on later scans');
+    assert.ok(second.gaps.some((g) => g.includes('unparseable transcript record at line 3')));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
