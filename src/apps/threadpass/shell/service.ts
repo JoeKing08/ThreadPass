@@ -182,6 +182,18 @@ export class ForkAttachmentPhaseError extends Error {
   }
 }
 
+export class ForkBatchAttachmentPhaseError extends Error {
+  constructor(
+    message: string,
+    public readonly txnId: string,
+    public readonly committedWorkers: ReadonlyArray<{ workerStreamId: string; workerAnchorId: string }>,
+    public readonly cause?: unknown,
+  ) {
+    super(message);
+    this.name = 'ForkBatchAttachmentPhaseError';
+  }
+}
+
 function hostWindowMigrationText(p: {
   projectId: string;
   threadId: string;
@@ -4870,8 +4882,11 @@ export class ThreadPassService {
         };
       });
     } catch (err) {
-      throw new Error(
+      throw new ForkBatchAttachmentPhaseError(
         `fork batch commit succeeded as ${batchTxn.txn_id} (${capturedWorkers.length} workers), but the post-commit attachment phase failed: ${(err as Error).message}; worker prompts are canonical and the batch must not be retried as uncommitted`,
+        batchTxn.txn_id,
+        capturedWorkers.map((worker) => ({ workerStreamId: worker.worker_stream_id, workerAnchorId: worker.worker_anchor_id })),
+        err,
       );
     }
     return { txn_id: batchTxn.txn_id, durability_state: durabilityState, workers };

@@ -111,6 +111,28 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
       );
       fs.rmSync(svc2home, { recursive: true, force: true });
     }
+
+    // Audit2 round 9: batch fork attachment export failure must expose the durable batch transaction.
+    {
+      const svc3home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-a9-'));
+      const svc3 = new ThreadPassService({ homeDir: svc3home });
+      svc3.initThread({ projectId: 'p', threadId: 't', mainStreamId: 'strm_main' });
+      const layout = svc3.engine.getLayout('p', 't');
+      fs.rmSync(layout.bundlesDir, { recursive: true, force: true });
+      fs.writeFileSync(layout.bundlesDir, 'sabotage');
+      assert.throws(
+        () => svc3.forkBatch({ projectId: 'p', threadId: 't', briefs: [{ taskBrief: 'x' }, { taskBrief: 'y' }], writeAttachment: true }),
+        (err: any) => {
+          assert.equal(err.name, 'ForkBatchAttachmentPhaseError');
+          assert.match(String(err), /commit succeeded/);
+          assert.equal(err.committedWorkers.length, 2);
+          assert.ok(err.txnId);
+          return true;
+        },
+      );
+      fs.rmSync(svc3home, { recursive: true, force: true });
+    }
+
     const briefProof = svc.issueConfirmationProofForTrustedChannel('task one', 'authorize_instruction', 'local_cli');
     assert.throws(
       () => svc.outUnified({
