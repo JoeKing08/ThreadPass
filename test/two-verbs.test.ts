@@ -47,6 +47,14 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
     assert.throws(() => svc.outUnified({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [a.stream_id, b.stream_id], briefs: [{ taskBrief: 'x' }] }), /Ambiguous 出 shape/);
     assert.throws(() => svc.outUnified({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [a.stream_id] }), /at least two source streams/);
     assert.throws(() => svc.outUnified({ projectId: 'p_out', threadId: 't_out', briefs: [{ taskBrief: 'x' }], migrateToHostSessionId: 'hs_x' }), /Ambiguous 出 shape/);
+    assert.throws(
+      () => svc.outUnified({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [a.stream_id, a.stream_id] }),
+      /duplicate source stream .* cannot count as two independent sources/,
+    );
+    assert.throws(
+      () => svc.packReconcile({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [b.stream_id, b.stream_id] }),
+      /duplicate source stream .* cannot count as two independent sources/,
+    );
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 

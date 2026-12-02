@@ -2837,6 +2837,15 @@ export class ThreadPassService {
       if (selectedIds.length === 0) {
         throw new Error('No source streams available to reconcile');
       }
+      const seenSelected = new Set<string>();
+      for (const sid of selectedIds) {
+        if (seenSelected.has(sid)) {
+          throw new Error(
+            `duplicate source stream ${sid} in reconcile pack; the same evidence cannot count as two independent sources`,
+          );
+        }
+        seenSelected.add(sid);
+      }
 
       sources = [];
       for (const sid of selectedIds) {
