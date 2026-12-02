@@ -2900,15 +2900,33 @@ export async function startThreadPassWeb(
         }
         if (reqUrl.pathname === '/api/fork') {
           const taskBrief = reqBodyStr(body, 'taskBrief');
+          const strictOptionalString = (name: string): string | undefined => {
+            const value = body[name];
+            if (value === undefined) return undefined;
+            if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} must be a non-empty string`);
+            return value.trim();
+          };
+          const strictStringArray = (name: string): string[] | undefined => {
+            const value = body[name];
+            if (value === undefined) return undefined;
+            if (!Array.isArray(value) || value.some((x) => typeof x !== 'string' || !x.trim())) {
+              throw new Error(`${name} must be an array of non-empty strings`);
+            }
+            return value.map((x) => String(x).trim());
+          };
+          const workspaceDir = strictOptionalString('workspaceDir');
+          const grantId = strictOptionalString('grantId');
+          const permissionBoundary = strictStringArray('permissionBoundary');
+          const expectedArtifacts = strictStringArray('expectedArtifacts');
           const proof = consumeWebChallengeProof(
             svc,
             body,
             canonicalDispatchBriefText({
               taskBrief,
-              workspaceDir: trimStr(body.workspaceDir),
-              permissionBoundary: Array.isArray(body.permissionBoundary) ? body.permissionBoundary.map((x) => String(x)) : undefined,
-              expectedArtifacts: Array.isArray(body.expectedArtifacts) ? body.expectedArtifacts.map((x) => String(x)) : undefined,
-              grantId: trimStr(body.grantId),
+              workspaceDir,
+              permissionBoundary,
+              expectedArtifacts,
+              grantId,
             }),
           );
           const actAsMain = Boolean(body.actAsMain);
@@ -2943,8 +2961,11 @@ export async function startThreadPassWeb(
               originStreamId: trimStr(body.originStreamId),
               sourceAnchorId: trimStr(body.sourceAnchorId),
               workerStreamId: trimStr(body.workerStreamId),
-              workspaceDir: trimStr(body.workspaceDir),
+              workspaceDir,
               taskBrief,
+              permissionBoundary,
+              expectedArtifacts,
+              grantId,
               confirmationProof: proof,
               operationProof,
               budget: parseWebBudget(body),

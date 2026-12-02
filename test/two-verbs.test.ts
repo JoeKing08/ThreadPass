@@ -396,6 +396,23 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
     const browserScript = html.split('<script>')[1]?.split('</script>')[0];
     assert.ok(browserScript.includes('function briefsFromRowValues'));
     new vm.Script(browserScript, { filename: 'threadpass-web-script.js' });
+    const canonicalStart = browserScript.indexOf('function sortCanonicalValue');
+    const canonicalEnd = browserScript.indexOf('function addBriefRow');
+    const browserCtx: Record<string, unknown> = {};
+    vm.createContext(browserCtx);
+    vm.runInContext(browserScript.slice(canonicalStart, canonicalEnd), browserCtx);
+    const unicodeSample = {
+      taskBrief: 'Unicode 中文 🚀\nline\u0001',
+      workspaceDir: '/tmp/w 汉',
+      permissionBoundary: ['z', 'é', 'a'],
+      expectedArtifacts: ['收据', 'receipt'],
+      grantId: 'grant✓',
+    };
+    assert.equal(
+      vm.runInContext(`canonicalBriefAuthText(${JSON.stringify(unicodeSample)})`, browserCtx),
+      canonicalDispatchBriefText(unicodeSample),
+      'browser canonical brief encoding must be byte-identical to node canonicalJson',
+    );
 
     const handoff = await post('/api/out', { projectId: 'p_out', threadId: 't_out' });
     assert.equal(handoff.status, 200);
@@ -438,6 +455,44 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
     const firstCapsule = capsuleFor(svc, (workers[0] as { worker_stream_id: string }).worker_stream_id);
     assert.deepEqual(firstCapsule.permission_boundary, ['read_only_audit_boundary']);
     assert.ok(String(workers[0].worker_prompt).includes('audit_receipt'));
+
+    const atomicFork = await post('/api/fork', {
+      projectId: 'p_out', threadId: 't_out',
+      taskBrief: 'atomic configured fork',
+      workerStreamId: 'atomic_cfg_fork',
+      workspaceDir: home,
+      permissionBoundary: ['atomic_boundary'],
+      expectedArtifacts: ['atomic_receipt'],
+    });
+    assert.equal(atomicFork.status, 200, JSON.stringify(atomicFork.body));
+    const atomicCapsule = capsuleFor(svc, 'atomic_cfg_fork');
+    assert.deepEqual(atomicCapsule.permission_boundary, ['atomic_boundary']);
+    assert.notEqual(atomicCapsule.target_workspace_id, 'ws_none');
+    assert.ok(String((atomicFork.body as { worker_prompt?: string }).worker_prompt).includes('atomic_receipt'));
+
+    const grantParent = svc.forkDispatch({ projectId: 'p_out', threadId: 't_out', workerStreamId: 'web_grant_parent', taskBrief: 'web grant parent' });
+    const grantParams = { projectId: 'p_out', threadId: 't_out', granteeStreamId: grantParent.worker_stream_id, maxTotalSpawns: 1 };
+    const grantDesc = svc.describeGrantIssueOperation(grantParams);
+    const grant = svc.issueDispatchGrant({
+      ...grantParams,
+      operationProof: svc.issueConfirmationProofForTrustedChannel(grantDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+    });
+    const grantedFork = await post('/api/fork', {
+      projectId: 'p_out', threadId: 't_out',
+      originStreamId: grantParent.worker_stream_id,
+      workerStreamId: 'web_grant_child',
+      taskBrief: 'web child using grant',
+      grantId: grant.grant_id,
+    });
+    assert.equal(grantedFork.status, 200, JSON.stringify(grantedFork.body));
+    assert.equal((grantedFork.body as { dispatch_grant_id?: string }).dispatch_grant_id, grant.grant_id);
+
+    const badAtomicFork = await post('/api/fork', {
+      projectId: 'p_out', threadId: 't_out',
+      taskBrief: 'bad atomic fork',
+      permissionBoundary: ['valid', 42],
+    });
+    assert.equal(badAtomicFork.status, 400, 'non-string permissionBoundary entries must be rejected instead of stringified');
 
     const reused = await post('/api/out', {
       projectId: 'p_out', threadId: 't_out',
