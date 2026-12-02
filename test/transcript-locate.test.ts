@@ -73,9 +73,8 @@ test('thp locate records the marked transcript and survives a machine/path chang
       assert.equal(res.recorded, true);
       assert.match(res.matches[0].session_file_id, /^sfid_[0-9a-f]{32}$/);
       const md = svc.packHandoff({ projectId: 'proj_loc', threadId: 'thr_loc' }).full_markdown;
-      const line = md.split('\n').find((l) => l.includes(`"${fileA}"`));
+      const line = md.split('\n').find((l) => l.includes(`"${fileA}"`) && l.includes('[LOCAL_GREPPABLE on'));
       assert.ok(line);
-      assert.match(line, /\[LOCAL_GREPPABLE on /);
       assert.ok(line.includes(`session_file=${res.matches[0].session_file_id}`));
       return res;
     });
@@ -96,11 +95,9 @@ test('thp locate records the marked transcript and survives a machine/path chang
 
       const md = svc.packHandoff({ projectId: 'proj_loc', threadId: 'thr_loc' }).full_markdown;
       const lines = md.split('\n');
-      const newLine = lines.find((l) => l.includes(`"${fileB}"`));
-      const oldLine = lines.find((l) => l.includes(`"${fileA}"`));
+      const newLine = lines.find((l) => l.includes(`"${fileB}"`) && l.includes('[LOCAL_GREPPABLE on'));
+      const oldLine = lines.find((l) => l.includes(`"${fileA}"`) && l.includes('[SUPERSEDED_LOCATION on'));
       assert.ok(newLine && oldLine);
-      assert.match(newLine, /\[LOCAL_GREPPABLE on /);
-      assert.match(oldLine, /\[SUPERSEDED_LOCATION on /);
       assert.match(md, /1 SUPERSEDED_LOCATION entry/);
     });
   } finally {

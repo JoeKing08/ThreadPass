@@ -504,19 +504,25 @@ function dagLocatorTag(loc: HostTranscriptLocator | undefined, context: Transcri
   if (!loc) return 'NO_TRANSCRIPT_FILE / UNKNOWN_NULL';
   const existsFn = context.checkFileExists ?? (() => true);
   const resolveRel = context.resolveThreadPath ?? ((rel: string) => `${context.threadRootDir.replace(/[\\/]$/, '')}/${rel}`);
+  const hostTag = `${loc.machine_hostname ?? context.currentHostname} (${loc.machine_fingerprint ?? loc.machine_device_id ?? 'local'})`;
   if (loc.host_kind === 'local_file' && loc.file_path) {
     if (isModelUnverifiedLocatorOrigin(loc.locator_origin)) {
-      if (loc.locator_origin === 'system_prompt_provided') return 'SYSTEM_PROMPT_PATH_UNVERIFIED';
-      if (loc.locator_origin === 'model_probed') return 'MODEL_PROBED_PATH_UNVERIFIED';
-      return 'MODEL_REPORTED_PATH_UNVERIFIED';
+      const reportedHost = loc.machine_hostname ?? 'unknown_host';
+      if (loc.locator_origin === 'system_prompt_provided') return `SYSTEM_PROMPT_PATH_UNVERIFIED (host=${reportedHost})`;
+      if (loc.locator_origin === 'model_probed') return `MODEL_PROBED_PATH_UNVERIFIED (host=${reportedHost})`;
+      return `MODEL_REPORTED_PATH_UNVERIFIED (host=${reportedHost})`;
     }
-    if (!transcriptLocatorOnCurrentDevice(loc, context)) return 'OTHER_MACHINE';
-    return existsFn(loc.file_path) ? 'LOCAL_GREPPABLE' : 'LOCAL_FILE_MISSING';
+    if (!transcriptLocatorOnCurrentDevice(loc, context)) return `OTHER_MACHINE: ${hostTag}`;
+    return `${existsFn(loc.file_path) ? 'LOCAL_GREPPABLE' : 'LOCAL_FILE_MISSING'} on ${hostTag}`;
   }
   if (loc.host_kind === 'web_uploaded_blob' && loc.uploaded_blob_rel) {
-    return existsFn(resolveRel(loc.uploaded_blob_rel)) ? 'UPLOADED_TRANSCRIPT_BLOB' : 'UPLOADED_BLOB_MISSING';
+    return `${existsFn(resolveRel(loc.uploaded_blob_rel)) ? 'UPLOADED_TRANSCRIPT_BLOB' : 'UPLOADED_BLOB_MISSING'} on ${context.currentHostname}`;
   }
-  if (loc.host_kind === 'cloud_remote') return 'CLOUD_ONLY / NO_LOCAL_FILE';
+  if (loc.host_kind === 'cloud_remote') {
+    const provider = loc.cloud_provider ? ` | provider=${loc.cloud_provider}` : '';
+    const sess = loc.host_session_id ? ` | session_id=${loc.host_session_id}` : '';
+    return `CLOUD_ONLY / NO_LOCAL_FILE${provider}${sess}`;
+  }
   return loc.locator_origin === 'unknown_null' ? 'NO_TRANSCRIPT_FILE / UNKNOWN_NULL' : 'NO_TRANSCRIPT_FILE / PLACEHOLDER';
 }
 
@@ -685,13 +691,26 @@ export function formatLineageDagSection(input: LineageDagViewInput): string {
       : `${stage.first.anchor_id}..${stage.last.anchor_id}`;
     const loc = stage.locator;
     const tag = dagLocatorTag(loc, input.context);
-    const unsafe = loc && loc.host_kind === 'local_file' && isModelUnverifiedLocatorOrigin(loc.locator_origin)
+    const unverifiedLocal = Boolean(loc && loc.host_kind === 'local_file' && isModelUnverifiedLocatorOrigin(loc.locator_origin));
+    const unsafe = unverifiedLocal
       ? ' | warning=path not operator-verified; do not open/grep without explicit user confirmation'
       : '';
+    // Print the actual evidence location inline so a receiving AI never has to cross-reference
+    // a second table: verified local path, resolved uploaded blob path, or cloud provider.
+    // Model-unverified paths are deliberately withheld (warning only), matching the legacy section.
+    let location = '';
+    if (loc && !unverifiedLocal) {
+      if (loc.host_kind === 'local_file' && loc.file_path) {
+        location = ` path="${inl(loc.file_path)}"`;
+      } else if (loc.host_kind === 'web_uploaded_blob' && loc.uploaded_blob_rel) {
+        const resolveRel = input.context.resolveThreadPath ?? ((rel: string) => `${input.context.threadRootDir.replace(/[\\/]$/, '')}/${rel}`);
+        location = ` path="${inl(resolveRel(loc.uploaded_blob_rel))}"`;
+      }
+    }
     const summary = (stage.last.summary ?? stage.first.summary ?? '(none)').replace(/\s+/g, ' ').slice(0, 180);
     const sessionFile = loc?.session_file_id ?? '(unresolved)';
     linesOut.push(
-      `- stage_id=\`${inl(stage.streamId)}:${inl(range)}\` role=\`${stage.role}\` parents=\`${inl(parents.join(',') || '(none)')}\` reach=\`${inl(tag)}\` session_file_id=\`${inl(sessionFile)}\` locate_marker=\`${inl(loc?.locate_marker ?? transcriptLocateMarker(input.projectId, input.threadId, stage.streamId))}\` summary="${inl(summary)}"${unsafe}`,
+      `- stage_id=\`${inl(stage.streamId)}:${inl(range)}\` role=\`${stage.role}\` parents=\`${inl(parents.join(',') || '(none)')}\` reach=\`${inl(tag)}\`${location} session_file_id=\`${inl(sessionFile)}\` locate_marker=\`${inl(loc?.locate_marker ?? transcriptLocateMarker(input.projectId, input.threadId, stage.streamId))}\` summary="${inl(summary)}"${unsafe}`,
     );
   }
   if (omitted > 0) {
@@ -778,6 +797,10 @@ export function packReconcileEnvelope(params: {
     }
   }
 
+  // The flat locator table is kept alongside the DAG view on purpose: the DAG compresses
+  // one current location per stage block, while this table carries the full multi-location
+  // record (superseded paths, per-session detail, export provenance) that cross-machine
+  // continuity depends on. Redundancy is bounded by the inline-entry cap and the budgeter.
   if (params.transcriptLocators && params.transcriptLocators.length > 0 && params.transcriptContext) {
     const locBody = formatTranscriptLocatorsSection({
       locators: params.transcriptLocators,
@@ -1199,6 +1222,10 @@ export function packHandoffEnvelope(params: {
     }
   }
 
+  // The flat locator table is kept alongside the DAG view on purpose: the DAG compresses
+  // one current location per stage block, while this table carries the full multi-location
+  // record (superseded paths, per-session detail, export provenance) that cross-machine
+  // continuity depends on. Redundancy is bounded by the inline-entry cap and the budgeter.
   if (params.transcriptLocators && params.transcriptLocators.length > 0 && params.transcriptContext) {
     const locBody = formatTranscriptLocatorsSection({
       locators: params.transcriptLocators,

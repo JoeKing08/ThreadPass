@@ -32,6 +32,34 @@ function handoffJson(sourceLabel: string, summary: string, extra: Record<string,
   });
 }
 
+test('web HTML: every getElementById reference in inline scripts resolves to a defined element id', async () => {
+  const home = makeTempHome('dom-ids');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    svc.initThread({ projectId: 'proj_dom', threadId: 'thr_dom', mainStreamId: 'strm_main' });
+    const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
+    try {
+      const html = await (await fetch(`http://127.0.0.1:${web.port}/?token=${web.token}`)).text();
+      const definedIds = new Set([...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
+      const referenced = new Set(
+        [...html.matchAll(/getElementById\('([^']+)'\)/g)].map((m) => m[1]),
+      );
+      // dynamic ids (bpLabel<i>) are built at runtime; skip prefix-generated ones
+      const dynamic = (id: string) => /^bpLabel/.test(id);
+      const missing = [...referenced].filter((id) => !definedIds.has(id) && !dynamic(id));
+      assert.deepEqual(missing, [], 'getElementById references with no matching element id');
+      // runUiAction output targets must also exist
+      const actionTargets = new Set([...html.matchAll(/runUiAction\('([^']+)'/g)].map((m) => m[1]));
+      const missingTargets = [...actionTargets].filter((id) => !definedIds.has(id));
+      assert.deepEqual(missingTargets, [], 'runUiAction output targets with no matching element id');
+    } finally {
+      await web.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('save auto-routes: new source adopts, explicit existing stream ingests, base_anchor resolves lineage', () => {
   const home = makeTempHome('save-routing');
   try {

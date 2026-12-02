@@ -295,7 +295,7 @@ function renderHtmlPage(
     <div class="row" style="margin-top:8px;gap:12px;">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);"><input id="bpWriteAtt" type="checkbox" /> 落盘完整 .md</label>
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);"><input id="bpWriteParts" type="checkbox" /> 落盘分片 .md</label>
-      <button onclick="runUiAction('rcOut', doBatchPack)">校验并一键收编+合并打包</button>
+      <button onclick="runUiAction('recOut', doBatchPack)">校验并一键收编+合并打包</button>
     </div>
     <hr style="border-color:#334155;margin:16px 0;" />
     <h3>显式多源合并（选择要纳入 Main 的会话流）</h3>
@@ -1619,12 +1619,13 @@ async function doBatchPack() {
     writeAttachment: Boolean(document.getElementById('bpWriteAtt').checked),
     writePartAttachments: Boolean(document.getElementById('bpWriteParts').checked),
   });
-  const baseName = 'batchpack.' + (res.pack.pack_manifest?.pack_id || 'pack');
+  const baseName = 'batchpack.' + (res.pack.envelope_id || 'pack');
   latestBundles.reconcile = { baseName, fullMarkdown: res.pack.full_markdown, parts: res.pack.parts || [] };
-  renderParts('rcParts', res.pack.parts || [], baseName);
-  document.getElementById('rcOut').textContent = JSON.stringify({
+  renderParts('recParts', res.pack.parts || [], baseName);
+  document.getElementById('recPackId').value = res.pack.envelope_id || '';
+  document.getElementById('recOut').textContent = JSON.stringify({
     items: res.items,
-    pack_id: res.pack.pack_manifest?.pack_id,
+    envelope_id: res.pack.envelope_id,
     parts: (res.pack.parts || []).length,
   }, null, 2);
   showAlert('批量收编 ' + res.items.length + ' 个来源并生成合并信封', 'ok');
