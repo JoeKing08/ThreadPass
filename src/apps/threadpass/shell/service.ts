@@ -54,6 +54,7 @@ import {
   LocalOfflineEngine,
   type FsckReport,
   type StagedBlobInput,
+  type TransactionSpec,
 } from '../../../profile/local-offline/txn-engine.js';
 import { exportSyncPackage, importSyncPackage } from '../../../profile/local-offline/sync-package.js';
 import { getSpaceProfile, listSpaceProfiles, mirrorSpaceThroughConfiguredProfile, setSpaceProfile, type DeploymentProfileKind } from '../../../profile/runtime-selection.js';
@@ -125,6 +126,9 @@ import {
   type TxnClosureEntry,
 } from './disaster-recovery.js';
 
+type TransactionExecutionResult = ReturnType<LocalOfflineEngine['executeTransaction']>;
+type TransactionExecutor = (spec: TransactionSpec) => TransactionExecutionResult;
+
 export class DuplicateAdoptionError extends Error {
   constructor(message: string) {
     super(message);
@@ -136,6 +140,19 @@ export class StaleHostWindowError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'StaleHostWindowError';
+  }
+}
+
+export class BatchPackPhaseError extends Error {
+  constructor(
+    public readonly stage: 'pack',
+    message: string,
+    public readonly commitTxnId: string,
+    public readonly committedItems: ReadonlyArray<{ source_label: string; route: string; stream_id: string }>,
+    public readonly cause?: unknown,
+  ) {
+    super(message);
+    this.name = 'BatchPackPhaseError';
   }
 }
 
@@ -1962,6 +1979,8 @@ export class ThreadPassService {
     ackBatchId?: string;
     ackMessageIds?: string[];
     workspaceDir?: string;
+    /** Internal batching hook: capture/defer the final atomic transaction instead of committing it immediately. */
+    transactionExecutor?: TransactionExecutor;
   } & TranscriptInputOptions): {
     route: 'adopt' | 'ingest';
     route_reason: string;
@@ -2039,6 +2058,7 @@ export class ThreadPassService {
         workspaceDir: params.workspaceDir,
         hostSessionId: params.hostSessionId,
         hostWindowEpoch: params.hostWindowEpoch,
+        transactionExecutor: params.transactionExecutor,
         ...transcriptInputSpread(params),
       });
       return { route: 'ingest', route_reason: routeReason, stream_id: targetStreamId, result: out as unknown as Record<string, unknown> };
@@ -2053,6 +2073,7 @@ export class ThreadPassService {
       confirmationProof: params.confirmationProof,
       allowForeignCanonical: params.allowForeignCanonical,
       workspaceDir: params.workspaceDir,
+      transactionExecutor: params.transactionExecutor,
       ...transcriptInputSpread(params),
     });
     return {
@@ -2129,6 +2150,7 @@ export class ThreadPassService {
     writePartAttachments?: boolean;
   }): {
     items: Array<{ source_label: string; route: string; stream_id: string }>;
+    commit_txn_id: string;
     pack: Record<string, unknown>;
   } {
     assertSafeIdentifier('project_id', params.projectId);
@@ -2240,29 +2262,64 @@ export class ThreadPassService {
         validStore.close();
       }
     }
-    // Phase 2: commit each item through the unified save routing.
+    // Phase 2: prepare every routed save while capturing — not committing — its transaction.
+    // The items are independent by phase-1 construction (new adoption streams are distinct and
+    // continuation targets are unique), so their specs can be linearized into one engine-level
+    // atomic transaction. Any preparation failure therefore still happens before canonical writes.
     const committed: Array<{ source_label: string; route: string; stream_id: string }> = [];
+    const capturedSpecs: TransactionSpec[] = [];
     for (const item of params.items) {
+      let captured: TransactionSpec | undefined;
+      const captureExecutor: TransactionExecutor = (spec) => {
+        captured = spec;
+        return {
+          txn_id: 'batch_capture_pending',
+          manifest: {},
+          certificate: {},
+        } as unknown as TransactionExecutionResult;
+      };
       const saved = this.saveUnified({
         projectId: params.projectId,
         threadId: params.threadId,
         rawText: item.raw_text,
         sourceLabel: item.source_label,
+        transactionExecutor: captureExecutor,
       });
+      if (!captured) {
+        throw new Error(`batch item ${item.source_label} did not produce a transaction spec`);
+      }
+      capturedSpecs.push(captured);
       committed.push({ source_label: item.source_label, route: saved.route, stream_id: saved.stream_id });
     }
-    // Phase 3: pack reconcile envelope over exactly the streams committed in this batch.
-    const pack = this.packReconcile({
-      projectId: params.projectId,
-      threadId: params.threadId,
-      sourceStreamIds: committed.map((c) => c.stream_id),
-      mainGoal: params.mainGoal,
-      workspaceDir: params.workspaceDir,
-      budget: params.budget,
-      writeAttachment: params.writeAttachment,
-      writePartAttachments: params.writePartAttachments,
-    }) as unknown as Record<string, unknown>;
-    return { items: committed, pack };
+
+    // Single Certificate-as-Commit boundary for the whole batch: either every captured save
+    // becomes canonical together, or none does.
+    const batchTxn = this.engine.executeTransactionBatch(params.projectId, capturedSpecs);
+
+    // Phase 3: packing is a retryable derived artifact after the complete legal commit state.
+    // If it fails, the error must honestly expose that adoption/continuation already committed.
+    let pack: Record<string, unknown>;
+    try {
+      pack = this.packReconcile({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        sourceStreamIds: committed.map((c) => c.stream_id),
+        mainGoal: params.mainGoal,
+        workspaceDir: params.workspaceDir,
+        budget: params.budget,
+        writeAttachment: params.writeAttachment,
+        writePartAttachments: params.writePartAttachments,
+      }) as unknown as Record<string, unknown>;
+    } catch (err) {
+      throw new BatchPackPhaseError(
+        'pack',
+        `batch commit succeeded as ${batchTxn.txn_id} (${committed.length} items), but reconcile pack phase failed: ${(err as Error).message}; retry packReconcile over the committed streams`,
+        batchTxn.txn_id,
+        committed,
+        err,
+      );
+    }
+    return { items: committed, commit_txn_id: batchTxn.txn_id, pack };
   }
 
   adoptExternal(params: {
@@ -2275,6 +2332,8 @@ export class ThreadPassService {
     confirmationProof?: ConfirmationProof;
     allowForeignCanonical?: boolean;
     workspaceDir?: string;
+    /** Internal batching hook: capture/defer the final atomic transaction instead of committing it immediately. */
+    transactionExecutor?: TransactionExecutor;
   } & TranscriptInputOptions): {
     stream_id: string;
     anchor_id: string;
@@ -2538,7 +2597,8 @@ export class ThreadPassService {
       requirePlaceholderIfEmpty: true,
     });
 
-    const res = this.engine.executeTransaction(params.projectId, {
+    const executeTxn = params.transactionExecutor ?? ((spec: TransactionSpec) => this.engine.executeTransaction(params.projectId, spec));
+    const res = executeTxn({
       space_id: params.threadId,
       expected_journal_head: threadRow!.journal_head_id,
       affected_lineages: [
@@ -3727,6 +3787,8 @@ export class ThreadPassService {
     hostSessionId?: string;
     /** Operator-supplied host_window_epoch when the checkpoint JSON omitted it. */
     hostWindowEpoch?: number;
+    /** Internal batching hook: capture/defer the final atomic transaction instead of committing it immediately. */
+    transactionExecutor?: TransactionExecutor;
   } & TranscriptInputOptions): {
     anchor_id: string;
     txn_id: string;
@@ -3943,7 +4005,8 @@ export class ThreadPassService {
         : {}),
     };
 
-    const res = this.engine.executeTransaction(params.projectId, {
+    const executeTxn = params.transactionExecutor ?? ((spec: TransactionSpec) => this.engine.executeTransaction(params.projectId, spec));
+    const res = executeTxn({
       space_id: params.threadId,
       affected_lineages: [
         {

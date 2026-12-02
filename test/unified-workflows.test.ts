@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { BatchPackPhaseError, ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 
 const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
@@ -202,6 +202,18 @@ test('reconcile batch-pack: batch adoption plus one-shot pack; validation failur
     const pack = out.pack as { pack_manifest: { sources?: unknown[] }; full_markdown: string };
     assert.equal(pack.pack_manifest.sources?.length, 7);
     assert.ok(pack.full_markdown.length > 0);
+    const batchStore = svc.engine.openExistingStore('proj_bp', 'thr_bp');
+    try {
+      assert.equal(
+        batchStore.getSpace('thr_bp')?.journal_last_seq,
+        8,
+        'one batch shard carrying seven journal events must advance journal_last_seq by all events, not by one shard',
+      );
+      const adoptionEvents = batchStore.listJournalEvents('thr_bp').filter((je) => je.event_type === 'core:adoption_committed');
+      assert.deepEqual(adoptionEvents.map((je) => je.coordinator_epoch), [2, 3, 4, 5, 6, 7, 8]);
+    } finally {
+      batchStore.close();
+    }
 
     // validation failure: one empty item -> zero writes for the whole batch
     const before = svc.getStatus('proj_bp', 'thr_bp');
@@ -311,6 +323,48 @@ test('reconcile batch-pack: batch adoption plus one-shot pack; validation failur
     const contItem = contOut.items.find((i) => i.source_label === 'solo_cont');
     assert.equal(contItem?.route, 'ingest');
     assert.equal(contItem?.stream_id, 'strm_main');
+
+    // commit-phase regression: a continuation that only fails inside save preparation
+    // (invalid mailbox ack) must still leave the earlier adoption uncommitted because
+    // the batch has a single atomic commit boundary.
+    const beforeAtomicCount = (svc.getStatus('proj_bp', 'thr_bp').streams as unknown[]).length;
+    const atomicHead = (svc.getStatus('proj_bp', 'thr_bp').streams as Array<{ stream_id: string; head_anchor_id?: string }>).find((row) => row.stream_id === 'strm_main')!.head_anchor_id!;
+    assert.throws(
+      () => svc.reconcileBatchPack({
+        projectId: 'proj_bp', threadId: 'thr_bp',
+        items: [
+          { source_label: 'atomic_first', raw_text: handoffJson('atomic_first', 'must roll back with the batch') },
+          { source_label: 'atomic_bad_ack', raw_text: handoffJson('atomic_bad_ack', 'invalid ack continuation', {
+            base_anchor_id: atomicHead,
+            mailbox_ack: { batch_id: 'batch_missing', message_ids: ['msg_missing'] },
+          }) },
+        ],
+      }),
+      /Invalid mailbox acknowledgement/,
+    );
+    assert.equal((svc.getStatus('proj_bp', 'thr_bp').streams as unknown[]).length, beforeAtomicCount, 'commit-phase failure must produce zero writes');
+
+    // Pack is a post-commit derived phase: failure must honestly say the batch committed,
+    // rather than pretending the whole operation vanished.
+    const beforePackFailCount = (svc.getStatus('proj_bp', 'thr_bp').streams as unknown[]).length;
+    let packPhaseError: unknown;
+    try {
+      svc.reconcileBatchPack({
+        projectId: 'proj_bp', threadId: 'thr_bp',
+        items: [{ source_label: 'packfail_src', raw_text: handoffJson('packfail_src', 'committed before pack failure') }],
+        budget: { effective_context_budget: 1, per_turn_input_limit: 16, budget_confidence: 'exact', supports_attachments: false },
+      });
+    } catch (err) {
+      packPhaseError = err;
+    }
+    assert.ok(packPhaseError instanceof BatchPackPhaseError);
+    assert.equal((packPhaseError as BatchPackPhaseError).stage, 'pack');
+    assert.match((packPhaseError as Error).message, /batch commit succeeded .* pack phase failed/);
+    assert.equal(
+      (svc.getStatus('proj_bp', 'thr_bp').streams as unknown[]).length,
+      beforePackFailCount + 1,
+      'pack failure is post-commit and must leave the complete adoption state honestly visible',
+    );
 
     // CLI end-to-end with --item repeatable flags
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-bp-files-'));

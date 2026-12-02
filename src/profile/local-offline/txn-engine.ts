@@ -575,11 +575,21 @@ function assertCanonicalWireType(domain: 'journal' | 'control' | 'event', type: 
 function assertSpecCertificateContracts(registry: RecordTypeRegistry, spec: TransactionSpec): void {
   const verifyOne = (domain: 'journal' | 'control' | 'event', type: string, payload: unknown): void => {
     const def = registry.get(domain, type);
-    if (!def.policy.requires_certificate) return;
+    // `certified` is itself the contract requiring commit-time certificate verification;
+    // `requires_certificate` is only a stricter legacy marker for types that must carry
+    // an explicit payload certificate. In the Local-Offline profile, types without a
+    // type-specific verifier are certified implicitly by the signed commit-intent proof
+    // and the engine's fencing/epoch CAS under the local device owner lease. That implicit
+    // path is valid only for synchronous local certification; async certified degradation
+    // and explicit certificate-carrying types must register their own verifier.
+    if (def.policy.policy !== 'certified' && !def.policy.requires_certificate) return;
     if (!def.verifyCertificate) {
-      throw new UndeclaredOperationPolicyError(
-        `${domain} ${type} requires a certificate but registers no verifier`,
-      );
+      if (def.policy.requires_certificate || def.policy.latency !== 'sync') {
+        throw new UndeclaredOperationPolicyError(
+          `${domain} ${type} requires a certificate but registers no verifier`,
+        );
+      }
+      return;
     }
     def.verifyCertificate(payload, spec.resource_epoch_claims ?? []);
   };
@@ -731,6 +741,97 @@ export class SpaceDirLayout {
 export interface LineageIndexExporter {
   file_name: string;
   build(projections: ProjectionContext['store'], machine: Record<string, unknown>): unknown;
+}
+
+function mergeBatchTransactionSpecs(specs: readonly TransactionSpec[]): TransactionSpec {
+  if (specs.length === 0) throw new TransactionContractError('executeTransactionBatch requires at least one transaction spec');
+  const first = specs[0];
+  for (const spec of specs) {
+    if (spec.space_id !== first.space_id) {
+      throw new TransactionContractError('executeTransactionBatch requires all specs to target the same space_id');
+    }
+    if (spec.is_new_space) {
+      throw new TransactionContractError('executeTransactionBatch does not support genesis specs; initialize the space first');
+    }
+  }
+
+  const seenLineages = new Set<string>();
+  const affectedLineages: StagedLineageInput[] = [];
+  const blobs: Record<string, StagedBlobInput> = {};
+  const inputDependencyManifests: InputDependencyManifest[] = [];
+  const provenanceRefs: string[] = [];
+  const resourceClaims = new Map<string, number>();
+  const journalEvents: JournalEventRecord[] = [];
+  let expectedJournalHead: string | null | undefined;
+  let coordinatorLineageId: string | undefined;
+  let blobIndex = 0;
+
+  for (const spec of specs) {
+    for (const sInput of spec.affected_lineages) {
+      if (seenLineages.has(sInput.lineage_id)) {
+        throw new TransactionContractError(
+          `executeTransactionBatch cannot linearize two specs affecting lineage ${JSON.stringify(sInput.lineage_id)}`,
+        );
+      }
+      seenLineages.add(sInput.lineage_id);
+      affectedLineages.push(sInput);
+    }
+    for (const input of Object.values(spec.blobs ?? {})) {
+      blobs[`batch_blob_${blobIndex++}`] = input;
+    }
+    inputDependencyManifests.push(...(spec.input_dependency_manifests ?? []));
+    for (const ref of spec.provenance_refs ?? []) {
+      if (!provenanceRefs.includes(ref)) provenanceRefs.push(ref);
+    }
+    for (const claim of spec.resource_epoch_claims ?? []) {
+      if (resourceClaims.has(claim.resource_id)) {
+        throw new TransactionContractError(
+          `executeTransactionBatch cannot linearize two epoch claims for ${claim.resource_id}`,
+        );
+      }
+      resourceClaims.set(claim.resource_id, claim.expected_epoch);
+    }
+    if ((spec.journal_events ?? []).length > 0) {
+      if (spec.expected_journal_head === undefined) {
+        throw new TransactionContractError('journal-writing batch specs must declare expected_journal_head');
+      }
+      if (expectedJournalHead === undefined) {
+        expectedJournalHead = spec.expected_journal_head;
+      } else if (expectedJournalHead !== spec.expected_journal_head) {
+        throw new TransactionContractError('executeTransactionBatch specs disagree on expected_journal_head');
+      }
+      if (coordinatorLineageId === undefined) coordinatorLineageId = spec.coordinator_lineage_id;
+      if (coordinatorLineageId !== spec.coordinator_lineage_id) {
+        throw new TransactionContractError('executeTransactionBatch specs disagree on coordinator_lineage_id');
+      }
+      journalEvents.push(...(spec.journal_events ?? []));
+    }
+  }
+
+  // Independently prepared journal events all point at the same pre-batch head/epoch.
+  // Linearize them into one explicit causal chain inside the single atomic transaction.
+  const linearizedJournalEvents = journalEvents.map((je, idx, arr) => {
+    if (idx === 0) return je;
+    return {
+      ...je,
+      causal_predecessors: [arr[idx - 1].journal_event_id],
+      coordinator_epoch: arr[0].coordinator_epoch + idx,
+    };
+  });
+
+  return {
+    space_id: first.space_id,
+    ...(coordinatorLineageId ? { coordinator_lineage_id: coordinatorLineageId } : {}),
+    affected_lineages: affectedLineages,
+    ...(expectedJournalHead !== undefined ? { expected_journal_head: expectedJournalHead } : {}),
+    ...(linearizedJournalEvents.length > 0 ? { journal_events: linearizedJournalEvents } : {}),
+    ...(Object.keys(blobs).length > 0 ? { blobs } : {}),
+    ...(inputDependencyManifests.length > 0 ? { input_dependency_manifests: inputDependencyManifests } : {}),
+    ...(provenanceRefs.length > 0 ? { provenance_refs: provenanceRefs } : {}),
+    ...(resourceClaims.size > 0
+      ? { resource_epoch_claims: [...resourceClaims.entries()].map(([resource_id, expected_epoch]) => ({ resource_id, expected_epoch })) }
+      : {}),
+  };
 }
 
 export class LocalOfflineEngine {
@@ -1293,6 +1394,7 @@ export class LocalOfflineEngine {
 
     const blobManifestEntries: BlobManifestEntry[] = [];
     const stagedBlobs: PreparedTxnContext['staged_blobs'] = [];
+    const seenBlobDigests = new Map<string, number>();
     if (ctx.spec.blobs) {
       for (const key of Object.keys(ctx.spec.blobs).sort()) {
         const bInput = ctx.spec.blobs[key];
@@ -1323,6 +1425,18 @@ export class LocalOfflineEngine {
         }
 
         const digest = sha256Hex(finalBytes);
+        const priorDigestIndex = seenBlobDigests.get(digest);
+        if (priorDigestIndex !== undefined) {
+          // Same sanitized bytes may be referenced by several inputs in one atomic batch.
+          // Publish one object, but never let an `approved` duplicate weaken a local-only one.
+          const prior = blobManifestEntries[priorDigestIndex];
+          if (syncPolicy !== 'approved') {
+            prior.sync_policy = syncPolicy;
+            prior.isolation_level = 'local_only';
+          }
+          continue;
+        }
+        seenBlobDigests.set(digest, blobManifestEntries.length);
         const stagingPath = path.join(blobDir, digest);
         const fd = fs.openSync(stagingPath, 'w', 0o600);
         try {
@@ -1847,6 +1961,24 @@ export class LocalOfflineEngine {
   }
 
   /**
+   * Executes independently prepared specs as one linearized atomic transaction.
+   * Either the merged transaction reaches Certificate-as-Commit, or no spec in the
+   * batch advances canonical state; there is no per-item partial commit boundary.
+   */
+  executeTransactionBatch(
+    namespaceId: string,
+    specs: readonly TransactionSpec[],
+    faultHooks?: TxnFaultHooks,
+  ): {
+    txn_id: string;
+    manifest: TransactionManifest;
+    certificate: TransactionFinalizationCertificate;
+  } {
+    if (specs.length === 1) return this.executeTransaction(namespaceId, specs[0], faultHooks);
+    return this.executeTransaction(namespaceId, mergeBatchTransactionSpecs(specs), faultHooks);
+  }
+
+  /**
    * Executes the complete 5-step dual-domain transaction.
    */
   executeTransaction(
@@ -1936,7 +2068,9 @@ export class LocalOfflineEngine {
         }
         journalHeadId = je.journal_event_id;
       }
-      journalSeq = manifest.journal_shard.seq ?? journalSeq + 1;
+      journalSeq = manifest.journal_shard.seq !== undefined
+        ? manifest.journal_shard.seq + Math.max(parsedJournalEvents.length - 1, 0)
+        : journalSeq + 1;
     }
 
     if (!coordinatorLineageId && manifest.affected_lineages.length > 0) {
