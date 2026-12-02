@@ -241,6 +241,19 @@ function renderHtmlPage(
       <div style="flex:1; min-width:200px;"><label>合并目标（可选）</label><input id="outGoal" type="text" /></div>
     </div>
     <label style="display:block;margin-top:8px;">任务书（可选，每份用单独一行 <code>---</code> 分隔；填了即走分裂 fan-out）<textarea id="outBriefs" rows="4" style="width:100%;" placeholder="任务书一：审查模块 X 的安全性\n---\n任务书二：重写模块 Y 的测试"></textarea></label>
+    <details class="adv" style="margin-top:8px;">
+      <summary>高级参数（预算 / 附件 / 迁移与分裂选项）</summary>
+      <div class="row" style="margin-top:8px;">
+        <div style="flex:1; min-width:130px;"><label>每轮字符预算</label><input id="outLimit" type="number" value="24000" /></div>
+        <div style="flex:1; min-width:170px;"><label>Workspace 目录（可选）</label><input id="outWorkspace" type="text" /></div>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);align-self:flex-end;"><input id="outWriteAtt" type="checkbox" checked /> 写信封附件</label>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);align-self:flex-end;"><input id="outWriteParts" type="checkbox" /> 写分片附件</label>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);"><input id="outTargetHarvested" type="checkbox" /> 迁移目标已收割（target-harvested）</label>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);"><input id="outRequireDR" type="checkbox" /> 分裂要求灾备冗余（require-disaster-redundant）</label>
+      </div>
+    </details>
     <div class="row" style="margin-top:8px;">
       <button onclick="runUiAction('outOut', doOut)">统一送出 (Out)</button>
       <span style="font-size:12px;color:var(--muted);align-self:center;">形状歧义（同时填来源和任务书）会被拒绝并要求澄清</span>
@@ -1593,6 +1606,12 @@ async function doOut() {
   } else if (hostSessionId) {
     body.migrateToHostSessionId = hostSessionId;
   }
+  body.perTurnLimit = Number(document.getElementById('outLimit').value) || 24000;
+  body.writeAttachment = Boolean(document.getElementById('outWriteAtt').checked);
+  body.writePartAttachments = Boolean(document.getElementById('outWriteParts').checked);
+  if (valOrUndef('outWorkspace')) body.workspaceDir = valOrUndef('outWorkspace');
+  if (document.getElementById('outTargetHarvested').checked) body.targetHarvested = true;
+  if (document.getElementById('outRequireDR').checked) body.requireDisasterRedundant = true;
   const res = await api('/api/out', body);
   const shape = res.shape || 'unknown';
   const payload = res.result || res;
@@ -2864,6 +2883,9 @@ export async function startThreadPassWeb(
             ...(trimStr(body.goal) ? { goal: trimStr(body.goal) } : {}),
             ...(briefs && briefs.length ? { briefs } : {}),
             ...(confirmationProof ? { confirmationProof } : {}),
+            ...(body.targetHarvested === true ? { targetHarvested: true } : {}),
+            ...(body.requireDisasterRedundant === true ? { requireDisasterRedundant: true } : {}),
+            ...(trimStr(body.workspaceDir) ? { workspaceDir: trimStr(body.workspaceDir) } : {}),
             budget: parseWebBudget(body),
             attachment: Boolean(body.writeAttachment),
             attachmentParts: Boolean(body.writePartAttachments),
