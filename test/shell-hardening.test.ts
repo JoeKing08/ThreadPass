@@ -1244,3 +1244,39 @@ test('disaster recovery evidence derives durability state and controls the fork 
     fs.rmSync(outParent, { recursive: true, force: true });
   }
 });
+
+test('harvestIncremental cursor never skips unscanned lines when maxEvents truncates', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-harvest-cursor-'));
+  try {
+    const file = path.join(dir, 'session.jsonl');
+    const total = 100;
+    const lines: string[] = [];
+    for (let n = 1; n <= total; n++) {
+      lines.push(JSON.stringify({ type: 'user', message: { role: 'user', content: `message-${n}` } }));
+    }
+    fs.writeFileSync(file, lines.join('\n') + '\n');
+    const { harvestIncremental } = await import('../src/apps/threadpass/shell/harvest.js');
+    {
+      let cursor = 0;
+      const seen = new Set<string>();
+      for (let round = 0; round < total; round++) {
+        const result = harvestIncremental({ filePath: file, sessionFileId: 'sf_test', cursorOffset: cursor, maxEvents: 1 });
+        assert.equal(result.turns.length, 1, `round ${round}: expected exactly 1 turn`);
+        assert.equal(
+          result.new_cursor_offset,
+          cursor + 1,
+          `round ${round}: cursor must advance by exactly the scanned lines (got ${result.new_cursor_offset}, was ${cursor})`,
+        );
+        seen.add(result.turns[0].text);
+        cursor = result.new_cursor_offset;
+      }
+      assert.equal(seen.size, total, `all ${total} messages must be harvested exactly once, no skips`);
+      assert.equal(cursor, total);
+      const drain = harvestIncremental({ filePath: file, sessionFileId: 'sf_test', cursorOffset: cursor, maxEvents: 1 });
+      assert.equal(drain.turns.length, 0);
+      assert.equal(drain.new_cursor_offset, total);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

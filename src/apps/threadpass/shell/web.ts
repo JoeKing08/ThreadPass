@@ -12,7 +12,7 @@ import { evaluateExtensionRoute } from './host-extension.js';
 import { runProfileMigrationDrill } from './migration-drill.js';
 import type { ThreadPassService } from './service.js';
 import { renderOperationAuthorization } from './operation-auth.js';
-import { normalizeConfirmationText } from './trust.js';
+import { normalizeConfirmationText, reconcileAuthorizationContent } from './trust.js';
 import {
   loadWebAuthnCredentials,
   prepareWebAuthnAuthentication,
@@ -344,7 +344,8 @@ function renderHtmlPage(
     </details>
     <div class="row" style="margin-top:8px;">
       <div style="flex:1; min-width:220px;"><label>Bound Reconcile Pack ID（生成信封时自动填入，防止来源漂移）</label><input id="recPackId" type="text" placeholder="env_xxx" /></div>
-      <div style="flex:1; min-width:220px;"><label>仅确认指定冲突主题（可选，逗号分隔；留空且勾选确认则确认全部）</label><input id="recConfirmTopics" type="text" placeholder="Topic A, Topic B" /></div>
+      <div style="flex:1; min-width:220px;"><label>仅确认指定冲突主题（可选，逗号分隔；留空=不确认任何冲突）</label><input id="recConfirmTopics" type="text" placeholder="Topic A, Topic B" /></div>
+      <div style="display:flex; align-items:flex-end; padding-bottom:6px;"><label style="display:flex; gap:4px; align-items:center;"><input id="recConfirmAll" type="checkbox" /> 确认全部冲突</label></div>
     </div>
     <div class="row" style="margin-top:8px;">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
@@ -1198,19 +1199,29 @@ async function packReconcile() {
   }, null, 2);
 }
 
+function reconcileAuthorizationContentClient(receiptRawText, confirmedConflictTopics, confirmAllConflicts) {
+  const topics = (confirmedConflictTopics || []).map(t => t.trim()).filter(Boolean).sort();
+  if (topics.length === 0 && confirmAllConflicts !== true) return receiptRawText;
+  const selection = topics.length > 0 ? 'topics:' + topics.join('|') : 'all';
+  return receiptRawText + '\\n\\n[threadpass-conflict-confirmations]\\n' + selection;
+}
+
 async function commitReconcile() {
   const { projectId, threadId } = getIds();
   const selected = Array.from(document.querySelectorAll('.rec-src:checked')).map(c => c.value);
   const receiptRawText = document.getElementById('recReceipt').value;
   const packEnvelopeId = valOrUndef('recPackId');
   const noConfirmConflicts = document.getElementById('recNoConfirmConflicts').checked;
-  const confirmTopicsRaw = noConfirmConflicts ? '' : document.getElementById('recConfirmTopics').value.trim();
+  const confirmAllChecked = !noConfirmConflicts && document.getElementById('recConfirmAll').checked;
+  const confirmTopicsRaw = (noConfirmConflicts || confirmAllChecked) ? '' : document.getElementById('recConfirmTopics').value.trim();
   const confirmedConflictTopics = confirmTopicsRaw
     ? confirmTopicsRaw.split(',').map(s => s.trim()).filter(Boolean)
     : undefined;
   const confirmAuthorize = document.getElementById('recConfirm').checked;
-  const confirmAllConflicts = noConfirmConflicts ? false : undefined;
-  const authFields = confirmAuthorize ? await prepareWebAuthChallenge(receiptRawText) : {};
+  const confirmAllConflicts = noConfirmConflicts ? false : confirmAllChecked ? true : undefined;
+  const authFields = confirmAuthorize
+    ? await prepareWebAuthChallenge(reconcileAuthorizationContentClient(receiptRawText, confirmedConflictTopics, confirmAllConflicts))
+    : {};
   const workspaceDir = valOrUndef('recCommitWorkspace') || valOrUndef('recWorkspace');
   const transcriptFilePath = valOrUndef('recTranscriptPath');
   const cloudProvider = valOrUndef('recCloudHost');
@@ -1616,6 +1627,7 @@ async function doBatchPack() {
   const res = await api('/api/reconcile/batch-pack', {
     projectId, threadId, items,
     mainGoal: valOrUndef('bpGoal'),
+    perTurnLimit: Number(document.getElementById('recLimit').value) || undefined,
     writeAttachment: Boolean(document.getElementById('bpWriteAtt').checked),
     writePartAttachments: Boolean(document.getElementById('bpWriteParts').checked),
   });
@@ -1689,7 +1701,7 @@ async function doHarvest() {
     streamId: document.getElementById('hvStream').value.trim(),
     host: document.getElementById('hvHost').value || undefined,
     roots: document.getElementById('hvRoots').value.trim() || undefined,
-    maxEvents: Number(document.getElementById('hvMaxEvents').value) || 1,
+    maxEvents: Number(document.getElementById('hvMaxEvents').value) || undefined,
   });
   document.getElementById('lcOut').textContent = JSON.stringify(res, null, 2);
   showAlert('采集完成', 'ok');
@@ -2453,7 +2465,16 @@ export async function startThreadPassWeb(
         }
         if (reqUrl.pathname === '/api/reconcile/commit') {
           const receiptRawText = String(body.receiptRawText ?? '');
-          const proof = consumeWebChallengeProof(svc, body, receiptRawText);
+          const commitTopics = Array.isArray(body.confirmedConflictTopics)
+            ? body.confirmedConflictTopics.map(String)
+            : undefined;
+          const commitConfirmAll =
+            typeof body.confirmAllConflicts === 'boolean' ? body.confirmAllConflicts : undefined;
+          const proof = consumeWebChallengeProof(
+            svc,
+            body,
+            reconcileAuthorizationContent(receiptRawText, commitTopics, commitConfirmAll),
+          );
           sendJson(
             res,
             200,
@@ -2465,11 +2486,8 @@ export async function startThreadPassWeb(
                 : [],
               receiptRawText,
               packEnvelopeId: trimStr(body.packEnvelopeId),
-              confirmedConflictTopics: Array.isArray(body.confirmedConflictTopics)
-                ? body.confirmedConflictTopics.map(String)
-                : undefined,
-              confirmAllConflicts:
-                typeof body.confirmAllConflicts === 'boolean' ? body.confirmAllConflicts : undefined,
+              confirmedConflictTopics: commitTopics,
+              confirmAllConflicts: commitConfirmAll,
               confirmationProof: proof,
               workspaceDir: trimStr(body.workspaceDir),
               ...readWebTranscriptOptions(body),
@@ -2777,7 +2795,7 @@ export async function startThreadPassWeb(
               threadId: reqBodyStr(body, 'threadId'),
               streamId: reqBodyStr(body, 'streamId'),
               roots: typeof body.roots === 'string' && body.roots.trim() ? splitRootList(body.roots.trim()) : undefined,
-              maxEvents: typeof body.maxEvents === 'number' && Number.isInteger(body.maxEvents) && body.maxEvents > 0 ? body.maxEvents : 1,
+              maxEvents: typeof body.maxEvents === 'number' && Number.isInteger(body.maxEvents) && body.maxEvents > 0 ? body.maxEvents : undefined,
             }));
             return;
           }
@@ -2790,6 +2808,7 @@ export async function startThreadPassWeb(
             sourceLabel: trimStr(body.sourceLabel),
             streamId: trimStr(body.streamId),
             expectedBaseAnchorId: trimStr(body.expectedBaseAnchorId),
+            allowForeignCanonical: body.allowForeignCanonical === true ? true : undefined,
             confirmationProof: proof,
             workspaceDir: trimStr(body.workspaceDir),
             ...readWebTranscriptOptions(body),
@@ -2812,6 +2831,7 @@ export async function startThreadPassWeb(
             items,
             mainGoal: trimStr(body.mainGoal),
             workspaceDir: trimStr(body.workspaceDir),
+            budget: parseWebBudget(body),
             writeAttachment: Boolean(body.writeAttachment),
             writePartAttachments: Boolean(body.writePartAttachments),
           }));
@@ -2865,7 +2885,7 @@ export async function startThreadPassWeb(
             threadId: reqBodyStr(body, 'threadId'),
             streamId: reqBodyStr(body, 'streamId'),
             roots: typeof body.roots === 'string' && body.roots.trim() ? splitRootList(body.roots.trim()) : undefined,
-            maxEvents: typeof body.maxEvents === 'number' && Number.isInteger(body.maxEvents) && body.maxEvents > 0 ? body.maxEvents : 1,
+            maxEvents: typeof body.maxEvents === 'number' && Number.isInteger(body.maxEvents) && body.maxEvents > 0 ? body.maxEvents : undefined,
           }));
           return;
         }

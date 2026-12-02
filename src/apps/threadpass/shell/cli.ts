@@ -7,7 +7,7 @@ import { loadTrustedDeviceKeys } from '../../../profile/local-offline/crypto-key
 import { splitRootList } from './locate.js';
 import { DEFAULT_HOST_BUDGET, type HostBudgetSpec } from './budget.js';
 import { ThreadPassService, type TranscriptInputOptions } from './service.js';
-import { normalizeConfirmationText } from './trust.js';
+import { normalizeConfirmationText, reconcileAuthorizationContent } from './trust.js';
 import { startThreadPassWeb } from './web.js';
 import { bundledHostAdapters } from './host-adapters.js';
 import { validateHostDescriptor } from './host-descriptor.js';
@@ -456,7 +456,17 @@ async function main(): Promise<void> {
 
   if (cmd === 'reconcile' && sub === 'commit') {
     const rawText = readInputText(parsed);
-    const proof = await maybeIssueCliConfirmationProof(svc, flags, rawText);
+    const confirmTopicsForAuth = strFlag(flags, 'confirm-topics')
+      ?.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const confirmAllForAuth =
+      flags['confirm-all'] === true ? true : flags['no-confirm-conflicts'] === true ? false : undefined;
+    const proof = await maybeIssueCliConfirmationProof(
+      svc,
+      flags,
+      reconcileAuthorizationContent(rawText, confirmTopicsForAuth, confirmAllForAuth),
+    );
     const tOpts = readTranscriptOptions(flags);
     const sourcesStr = strFlag(flags, 'sources');
     const confirmTopicsStr = strFlag(flags, 'confirm-topics');

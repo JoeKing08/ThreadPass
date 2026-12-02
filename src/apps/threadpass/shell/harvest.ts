@@ -129,7 +129,8 @@ export function harvestIncremental(params: {
   };
 
   const limit = params.maxEvents ?? Number.POSITIVE_INFINITY;
-  for (let i = startLine; i < totalLines && turns.length < limit; i++) {
+  let i = startLine;
+  for (; i < totalLines && turns.length < limit; i++) {
     const parsed = parseTranscriptLine(lines[i], i + 1);
     if (!parsed) {
       if (lines[i].trim()) {
@@ -148,7 +149,7 @@ export function harvestIncremental(params: {
 
   return {
     turns,
-    new_cursor_offset: totalLines,
+    new_cursor_offset: i,
     gaps,
     rotation_detected: rotation,
     unparseable_lines: unparseable,

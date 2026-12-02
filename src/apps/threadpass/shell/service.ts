@@ -106,6 +106,7 @@ import {
   formatOriginLabel,
   issueConfirmationProof,
   normalizeConfirmationText,
+  reconcileAuthorizationContent,
   renderNonInstructionFence,
   TRUST_ADAPTER_VERSION,
   type ConfirmationVerifier,
@@ -2850,7 +2851,11 @@ export class ThreadPassService {
       throw new Error('commitReconcile requires non-empty receiptRawText');
     }
     const parsed = parseReconcileReceipt(params.receiptRawText);
-    const exactReceiptSha = sha256Hex(normalizeConfirmationText(params.receiptRawText));
+    const exactReceiptSha = sha256Hex(normalizeConfirmationText(reconcileAuthorizationContent(
+      params.receiptRawText,
+      params.confirmedConflictTopics,
+      params.confirmAllConflicts,
+    )));
     const sanitizedSummary = this.engine.redactor.sanitizeText(parsed.synthesis_summary).sanitized;
     const sanitizedAdopted = this.sanitizeTextList(parsed.adopted_items).items;
     const sanitizedPartial = this.sanitizeTextList(parsed.partial_items).items;
@@ -3086,10 +3091,10 @@ export class ThreadPassService {
       const confirmedByHuman =
         proofAccepted &&
         reconcileTrustTier === 'human_authority' &&
-        (normalizedConfirmTopics
+        (normalizedConfirmTopics && normalizedConfirmTopics.length > 0
           ? normalizedConfirmTopics.includes(c.topic) ||
             normalizedConfirmTopics.includes(topic)
-          : params.confirmAllConflicts !== false);
+          : params.confirmAllConflicts === true);
       return {
         ...c,
         topic,

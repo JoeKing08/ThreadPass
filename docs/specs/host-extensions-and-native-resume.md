@@ -64,7 +64,7 @@ interface HostExtensionDescriptor {
 
 1. **定位宿主与版本**：读取 Host Descriptor、宿主版本指纹、数据目录与进程状态。
 2. **采集快照**：对小文件直接流式读；对 SQLite/多文件存储优先制作一致性快照或只读副本；无法得到一致快照时标 `partial_observation`。
-3. **增量游标**：每个 source 维护 `(source_id, cursor_kind, cursor_value, last_seen_sha256, last_observed_size)`。游标只是优化，不是正确性权威；重启后必须能通过内容哈希和事件 fingerprint 幂等去重。
+3. **增量游标**：每个 source 维护 `(source_id, cursor_kind, cursor_value, last_seen_sha256, last_observed_size)`。游标只是优化，不是正确性权威；重启后必须能通过内容哈希和事件 fingerprint 幂等去重。游标必须记录本轮实际扫描到的位置而非文件总行数；达到事件上限时未扫描部分必须保留给后续轮次，任何情况下不得跳过未读记录造成永久性数据遗漏。
 4. **分页与空洞检测**：按宿主原生分页/行号/时间桶扫描。若页码、sequence 或文件 offset 出现空缺，记录 `harvest_gap`；空洞覆盖范围内的数据不得标 complete。
 5. **规范化与入库**：转换为 Canonical Session IR，`verification_method` 通常为 `unverified_text_import` 或宿主结构化能力对应的更可验证方法；信任级默认 `untrusted_observation` / `unverified_import`。
 6. **审计输出**：列出新增事件数、重复跳过数、空洞、被脱敏计数与未扫描二进制/附件。

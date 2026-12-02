@@ -92,6 +92,26 @@ export function normalizeConfirmationText(text: string): string {
   return text.replace(/\r\n/g, '\n').trim();
 }
 
+/**
+ * Canonical authorization content for reconcile commits: the receipt text plus a
+ * deterministic encoding of the human's conflict-confirmation selection, so the
+ * ConfirmationProof hash binds BOTH the receipt and the exact conflict choices.
+ * Mirrors the client-side builder in web.ts; keep formats in sync.
+ */
+export function reconcileAuthorizationContent(
+  receiptRawText: string,
+  confirmedConflictTopics?: string[],
+  confirmAllConflicts?: boolean,
+): string {
+  const topics = (confirmedConflictTopics ?? []).map((t) => t.trim()).filter(Boolean).sort();
+  if (topics.length === 0 && confirmAllConflicts !== true) {
+    // No confirmation is being granted: the plain receipt fully captures the authorization.
+    return receiptRawText;
+  }
+  const selection = topics.length > 0 ? `topics:${topics.join('|')}` : 'all';
+  return `${receiptRawText}\n\n[threadpass-conflict-confirmations]\n${selection}`;
+}
+
 export function issueConfirmationProof(
   contentText: string,
   purpose: ConfirmationPurpose,

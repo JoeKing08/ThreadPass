@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ReconcileDriftError, ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { reconcileAuthorizationContent } from '../src/apps/threadpass/shell/trust.js';
 
 function makeTempHome(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-recmatrix-${label}-`));
@@ -245,7 +246,11 @@ test('matrix: conflict confirmation is bound per-topic, not a blanket approval',
         { topic: 'TopicBeta', kind: 'semantic', positions: ['p', 'q'], resolution: 'pick p', human_confirmed: true },
       ],
     });
-    const proof = svc.issueConfirmationProofForTrustedChannel(receipt, 'authorize_instruction', 'local_cli');
+    const proof = svc.issueConfirmationProofForTrustedChannel(
+      reconcileAuthorizationContent(receipt, ['TopicAlpha'], undefined),
+      'authorize_instruction',
+      'local_cli',
+    );
     svc.commitReconcile({
       projectId: 'proj_mx',
       threadId: 'thr_mx',

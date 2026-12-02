@@ -27,6 +27,7 @@ import {
 import {
   issueConfirmationProof,
   normalizeConfirmationText,
+  reconcileAuthorizationContent,
   verifyConfirmationProof,
   renderNonInstructionFence,
   sanitizeXmlAttr,
@@ -1740,8 +1741,9 @@ test('Identity continuity framing and sensitive-model anti-false-positive prompt
       sourceStreamIds: ['strm_alpha', 'strm_beta'],
       packEnvelopeId: recPack.envelope_id,
       receiptRawText: recText,
+      confirmAllConflicts: true,
       confirmationProof: svc.issueConfirmationProofForTrustedChannel(
-        recText,
+        reconcileAuthorizationContent(recText, undefined, true),
         'authorize_instruction',
         'local_cli',
       ),
@@ -2166,7 +2168,7 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
       synthesis_summary: 'Operator reviewed Auth Mode only.',
     });
     const recProof = svc.issueConfirmationProofForTrustedChannel(
-      receiptConfirmed,
+      reconcileAuthorizationContent(receiptConfirmed, ['Auth Mode'], undefined),
       'authorize_instruction',
       'local_cli',
     );
@@ -2451,7 +2453,7 @@ test('Audit fixes: small per_turn_input_limit (700) XML fences, continuation mul
       await fetch(`http://127.0.0.1:${web.port}/api/confirm/prepare`, {
         method: 'POST',
         headers: hdrs,
-        body: JSON.stringify({ contentText: receiptText, purpose: 'authorize_instruction' }),
+        body: JSON.stringify({ contentText: reconcileAuthorizationContent(receiptText, ['Topic A'], undefined), purpose: 'authorize_instruction' }),
       })
     ).json()) as { challenge_id: string; content_sha256: string };
 
@@ -2784,7 +2786,7 @@ test('Regression checks for continuation filter, adversarial XML attr escaping, 
         }),
       /without a valid human_authority ConfirmationProof/,
     );
-    const recProof = svc.issueConfirmationProofForTrustedChannel(recText, 'authorize_instruction', 'local_cli');
+    const recProof = svc.issueConfirmationProofForTrustedChannel(reconcileAuthorizationContent(recText, [' Topic A '], undefined), 'authorize_instruction', 'local_cli');
     assert.throws(
       () =>
         svc.commitReconcile({
