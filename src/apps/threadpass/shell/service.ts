@@ -1389,6 +1389,24 @@ export class ThreadPassService {
     for (const group of bySession.values()) {
       group.sort((a, b) => (b.file_size - a.file_size) || String(b.file_mtime).localeCompare(String(a.file_mtime)));
       const canonical = group[0];
+      let divergent = false;
+      const canonicalBytes = group.length > 1 ? fs.readFileSync(canonical.file_path) : Buffer.alloc(0);
+      for (const replica of group.slice(1)) {
+        const replicaBytes = fs.readFileSync(replica.file_path);
+        const shorter = canonicalBytes.length <= replicaBytes.length ? canonicalBytes : replicaBytes;
+        const longer = canonicalBytes.length <= replicaBytes.length ? replicaBytes : canonicalBytes;
+        const prefixRelated = longer.subarray(0, shorter.length).equals(shorter);
+        if (!prefixRelated) {
+          divergent = true;
+          gaps.push(
+            `harvest_gap: divergent host transcripts share session_file_id ${replica.session_file_id} (${canonical.file_path} vs ${replica.file_path}); refusing to silently choose a winner`,
+          );
+          auditNotes.push(
+            `blocked divergent transcript pair ${canonical.file_path} / ${replica.file_path}: same marker prefix is not proof of replica identity; resolve the duplicate host windows or harvest one root at a time`,
+          );
+        }
+      }
+      if (divergent) continue;
       harvestable.push(canonical);
       for (const replica of group.slice(1)) {
         auditNotes.push(

@@ -1347,6 +1347,32 @@ test('harvest treats byte-identical transcript copies as replicas, no false rota
   }
 });
 
+test('harvest refuses to silently choose between divergent transcripts sharing a marker prefix', async () => {
+  const home = makeTempHome('harvest-divergent');
+  const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-divergent-host-'));
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_dv', threadId: 'thr_dv', mainStreamId: 'strm_main' });
+    const { transcriptLocateMarker } = await import('../src/apps/threadpass/shell/locate.js');
+    const marker = transcriptLocateMarker('proj_dv', 'thr_dv', init.main_stream_id);
+    const turn = (t: string) => JSON.stringify({ type: 'user', message: { role: 'user', content: t } });
+    fs.writeFileSync(path.join(hostDir, 'branch-a.jsonl'), [marker, turn('shared'), turn('branch A output')].join('\n') + '\n');
+    fs.writeFileSync(path.join(hostDir, 'branch-b.jsonl'), [marker, turn('shared'), turn('branch B output')].join('\n') + '\n');
+
+    const first = svc.harvestTranscript({ projectId: 'proj_dv', threadId: 'thr_dv', streamId: init.main_stream_id, roots: [hostDir] });
+    assert.equal(first.new_events, 0, 'divergent same-marker files must not be treated as replicas with a winner');
+    assert.ok(first.gaps.some((g) => g.includes('divergent host transcripts share session_file_id')), JSON.stringify(first.gaps));
+    assert.ok(first.audit_notes.some((n) => n.includes('blocked divergent transcript pair')));
+
+    const second = svc.harvestTranscript({ projectId: 'proj_dv', threadId: 'thr_dv', streamId: init.main_stream_id, roots: [hostDir] });
+    assert.equal(second.new_events, 0);
+    assert.ok(second.gaps.some((g) => g.includes('divergent host transcripts share session_file_id')), 'the conflict must remain visible instead of being silently forgotten');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(hostDir, { recursive: true, force: true });
+  }
+});
+
 test('harvestIncremental cursor never advances past an unparseable host record', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-harvest-unparseable-'));
   try {
