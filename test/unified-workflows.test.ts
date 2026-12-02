@@ -189,6 +189,55 @@ test('reconcile batch-pack: batch adoption plus one-shot pack; validation failur
       /duplicate source_label/,
     );
 
+    // round-2 regression: a continuation item whose base_anchor_id is stale must fail in
+    // validation phase with zero writes — not mid-commit after earlier items were adopted.
+    const staleBase = svc.getStatus('proj_bp', 'thr_bp');
+    const mainStreamRow = (staleBase.streams as Array<{ stream_id: string; head_anchor_id?: string }>).find((s) => s.stream_id === 'strm_main');
+    assert.ok(mainStreamRow?.head_anchor_id);
+    // advance strm_main head so the captured anchor becomes stale
+    svc.saveUnified({
+      projectId: 'proj_bp', threadId: 'thr_bp', streamId: 'strm_main',
+      rawText: handoffJson('advancer', 'advance main head', { base_anchor_id: mainStreamRow.head_anchor_id }),
+    });
+    const beforeStale = (svc.getStatus('proj_bp', 'thr_bp').streams as unknown[]).length;
+    assert.throws(
+      () => svc.reconcileBatchPack({
+        projectId: 'proj_bp', threadId: 'thr_bp',
+        items: [
+          { source_label: 'stale_fresh', raw_text: handoffJson('stale_fresh', 'would otherwise be partially committed') },
+          { source_label: 'stale_cp', raw_text: handoffJson('stale_cp', 'stale continuation', { base_anchor_id: mainStreamRow.head_anchor_id }) },
+        ],
+      }),
+      /does not match current stream/,
+    );
+    assert.equal((svc.getStatus('proj_bp', 'thr_bp').streams as unknown[]).length, beforeStale, 'stale continuation must produce zero writes');
+
+    // round-2 regression: two continuation items resolving to the same existing stream rejected upfront
+    const headNow = (svc.getStatus('proj_bp', 'thr_bp').streams as Array<{ stream_id: string; head_anchor_id?: string }>).find((s) => s.stream_id === 'strm_main')!.head_anchor_id!;
+    assert.throws(
+      () => svc.reconcileBatchPack({
+        projectId: 'proj_bp', threadId: 'thr_bp',
+        items: [
+          { source_label: 'cont_a', raw_text: handoffJson('cont_a', 'continuation one', { base_anchor_id: headNow }) },
+          { source_label: 'cont_b', raw_text: handoffJson('cont_b', 'continuation two', { base_anchor_id: headNow }) },
+        ],
+      }),
+      /both continue stream/,
+    );
+    assert.equal((svc.getStatus('proj_bp', 'thr_bp').streams as unknown[]).length, beforeStale, 'duplicate continuation target must produce zero writes');
+
+    // round-2 regression: a single valid continuation item in batch still works end-to-end
+    const contOut = svc.reconcileBatchPack({
+      projectId: 'proj_bp', threadId: 'thr_bp',
+      items: [
+        { source_label: 'solo_new', raw_text: handoffJson('solo_new', 'fresh alongside continuation') },
+        { source_label: 'solo_cont', raw_text: handoffJson('solo_cont', 'valid continuation', { base_anchor_id: headNow }) },
+      ],
+    });
+    const contItem = contOut.items.find((i) => i.source_label === 'solo_cont');
+    assert.equal(contItem?.route, 'ingest');
+    assert.equal(contItem?.stream_id, 'strm_main');
+
     // CLI end-to-end with --item repeatable flags
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-bp-files-'));
     fs.writeFileSync(path.join(dir, 'claude.md'), handoffJson('x1', 'claude reply'));

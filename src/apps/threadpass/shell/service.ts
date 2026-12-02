@@ -2123,6 +2123,7 @@ export class ThreadPassService {
     }
     // Phase 1: validate every input before any commit. Parse failures here produce zero writes.
     const seenLabels = new Set<string>();
+    const continuationTargets = new Map<string, string>();
     for (const item of params.items) {
       if (!item || typeof item.source_label !== 'string' || !item.source_label.trim()) {
         throw new Error('every batch item requires a non-empty source_label');
@@ -2148,18 +2149,73 @@ export class ThreadPassService {
           throw new Error(`batch item ${item.source_label} failed validation: ${parseError}`);
         }
       }
-      // Validate deterministic re-adoption collisions only when no explicit continuation
-      // evidence (base anchor / host session) will route the input into an existing stream.
-      if (!parsedForValidation?.base_anchor_id && !parsedForValidation?.host_session_id) {
-        const wouldBeStream = defaultAdoptStreamId(item.source_label, item.raw_text);
-        const collisionStore = this.engine.openExistingStore(params.projectId, params.threadId);
-        try {
-          if (collisionStore.getLineage(wouldBeStream)) {
+      // Pre-validate the exact routing outcome of each item against current store state.
+      // Continuation items that resolve to an existing stream must pass the ingest baseline
+      // guards NOW, or phase 2 would fail mid-batch leaving committed earlier items behind.
+      // Items that will adopt must not collide with an already-adopted deterministic stream.
+      const validStore = this.engine.openExistingStore(params.projectId, params.threadId);
+      try {
+        let targetStream: string | undefined;
+        const baseAnchorId = parsedForValidation?.base_anchor_id;
+        if (baseAnchorId) {
+          const anchor = validStore.getAnchor(baseAnchorId);
+          if (anchor && anchor.space_id === params.threadId && validStore.getLineage(anchor.lineage_id)) {
+            targetStream = anchor.lineage_id;
+          }
+        }
+        const hsId = parsedForValidation?.host_session_id;
+        if (!targetStream && hsId) {
+          const hb = lookupHostBinding(validStore.projections(), hsId);
+          if (hb && hb.thread_id === params.threadId) {
+            targetStream = hb.stream_id;
+          }
+        }
+        if (targetStream) {
+          if (continuationTargets.has(targetStream)) {
+            throw new Error(
+              `batch items ${continuationTargets.get(targetStream)} and ${item.source_label} both continue stream ${targetStream}; continuing the same stream twice in one batch is not supported`,
+            );
+          }
+          continuationTargets.set(targetStream, item.source_label);
+          const sRow = validStore.getLineage(targetStream);
+          if (!sRow || sRow.health === 'quarantined' || sRow.health === 'divergent_heads') {
+            throw new Error(`batch item ${item.source_label} targets stream ${targetStream} which is missing or unhealthy; resolve before batch`);
+          }
+          const headAnchorId = sRow.head_anchor_id;
+          if (parsedForValidation?.structured_json && !baseAnchorId && headAnchorId) {
+            throw new Error(
+              `batch item ${item.source_label} is a structured checkpoint without base_anchor_id but stream ${targetStream} has head ${headAnchorId}; ingest would fail mid-batch`,
+            );
+          }
+          if (baseAnchorId && !headDiffersOnlyByLocatorAnchors(validStore, headAnchorId, baseAnchorId)) {
+            throw new Error(
+              `batch item ${item.source_label} base_anchor_id (${baseAnchorId}) does not match current stream ${targetStream} head (${headAnchorId ?? 'none'}); re-pack instead of batch-appending stale context`,
+            );
+          }
+          const hostWindow = getHostWindow(validStore.projections(), targetStream);
+          if (hostWindow && hostWindow.host_session_id === '') {
+            throw new Error(
+              `batch item ${item.source_label} targets stream ${targetStream} whose host window was migrated away (epoch ${hostWindow.epoch}); migrate a window before batch-ingesting`,
+            );
+          }
+          const expectedEpoch = hostWindow?.epoch ?? 0;
+          const claimedEpoch = parsedForValidation?.host_window_epoch;
+          if (
+            (expectedEpoch > 0 && claimedEpoch !== expectedEpoch) ||
+            (expectedEpoch === 0 && claimedEpoch !== undefined && claimedEpoch !== 0)
+          ) {
+            throw new Error(
+              `batch item ${item.source_label} host_window_epoch (${claimedEpoch}) does not match stream ${targetStream} active epoch (${expectedEpoch}); batch would fail mid-commit`,
+            );
+          }
+        } else {
+          const wouldBeStream = defaultAdoptStreamId(item.source_label, item.raw_text);
+          if (validStore.getLineage(wouldBeStream)) {
             throw new Error(`batch item ${item.source_label} targets already-adopted stream ${wouldBeStream}; use save/ingest explicitly instead of batch re-adoption`);
           }
-        } finally {
-          collisionStore.close();
         }
+      } finally {
+        validStore.close();
       }
     }
     // Phase 2: commit each item through the unified save routing.
