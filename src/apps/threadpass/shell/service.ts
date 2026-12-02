@@ -4827,7 +4827,7 @@ export class ThreadPassService {
       for (const proof of [item.confirmationProof, item.operationProof]) {
         if (!proof) continue;
         if (seenNonces.has(proof.nonce)) {
-          throw new Error(`fork batch duplicate confirmation proof nonce ${proof.nonce}: one proof may authorize exactly one brief; issue a separate proof per brief`);
+          throw new Error(`reusing confirmation proof nonce in fork batch ${proof.nonce}: one proof may authorize exactly one brief; issue a separate proof per brief`);
         }
         seenNonces.add(proof.nonce);
       }

@@ -104,7 +104,7 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
           { taskBrief: 'dup2', confirmationProof: { nonce: 'n_dup' } as never },
         ],
       }),
-      /duplicate confirmation proof nonce/,
+      /reusing confirmation proof nonce/,
     );
 
     // xaudit round 2: absent vs explicitly-empty boundary must NOT share an encoding
