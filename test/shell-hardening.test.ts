@@ -1127,14 +1127,16 @@ test('disaster recovery evidence derives durability state and controls the fork 
     const svc = new ThreadPassService({ homeDir: home });
     const init = svc.initThread({ projectId: 'proj_disaster', threadId: 'thr_disaster', mainStreamId: 'strm_main' });
     assert.equal(svc.getDisasterStatus('proj_disaster', 'thr_disaster').state, 'local_committed');
-    const gatedWithoutEvidence = svc.forkDispatch({
-      projectId: 'proj_disaster',
-      threadId: 'thr_disaster',
-      taskBrief: 'must stay gated',
-      requireDisasterRedundant: true,
-    });
-    assert.equal(gatedWithoutEvidence.release_gated, true);
-    assert.equal(gatedWithoutEvidence.worker_prompt, undefined);
+    assert.throws(
+      () =>
+        svc.forkDispatch({
+          projectId: 'proj_disaster',
+          threadId: 'thr_disaster',
+          taskBrief: 'must stay gated',
+          requireDisasterRedundant: true,
+        }),
+      /Release Gate closed/,
+    );
 
     const packageDir = path.join(outParent, 'pkg');
     svc.exportSyncPackage('proj_disaster', 'thr_disaster', packageDir);

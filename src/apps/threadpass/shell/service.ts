@@ -4475,6 +4475,14 @@ export class ThreadPassService {
     const durabilityState = disasterStatus.state;
     const releaseGated =
       Boolean(params.requireDisasterRedundant) && durabilityState !== 'disaster_redundant';
+    if (releaseGated) {
+      // The gate is a fail-closed write barrier, not a content filter: committing the
+      // dispatch anyway would leave a permanently unactivatable ghost stream in the
+      // canonical lineage (no re-release path exists) and make the evidence even staler.
+      throw new Error(
+        `Release Gate closed: durability state is ${durabilityState}, not disaster_redundant — verify a disaster replica first (thp disaster verify) or fork without requireDisasterRedundant`,
+      );
+    }
 
     const res = this.engine.executeTransaction(params.projectId, {
       space_id: params.threadId,

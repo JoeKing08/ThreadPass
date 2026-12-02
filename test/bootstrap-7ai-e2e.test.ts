@@ -264,28 +264,37 @@ test('ForeignCanonicalDetectedError triggers on cross-thread host_session_id col
       store1.close();
     }
 
-    // Fork with Release Gate requiring disaster redundancy blocks prompt release when unverified
-    const gated = svc.forkDispatch({
-      projectId: 'proj_x',
-      threadId: 'thr_1',
-      taskBrief: 'Run isolated experiment',
-      requireDisasterRedundant: true,
-    });
-    assert.equal(gated.release_gated, true);
-    assert.equal(gated.durability_state, 'local_committed');
-    assert.equal(gated.worker_prompt, undefined);
-
-    const allowed = svc.forkDispatch({
-      projectId: 'proj_x',
-      threadId: 'thr_1',
-      taskBrief: 'Run verified experiment',
-      requireDisasterRedundant: true,
-    });
-    // Caller self-certification is not authoritative: without evidence-derived
-    // disaster_redundant state, the Release Gate remains closed even if the legacy flag is set.
-    assert.equal(allowed.release_gated, true);
-    assert.equal(allowed.durability_state, 'local_committed');
-    assert.equal(allowed.worker_prompt, undefined);
+    // Release Gate is fail-closed: without evidence-derived disaster_redundant state the
+    // fork is rejected before any commit (no ghost worker streams in the canonical lineage).
+    const seqBefore = svc.engine.openStore('proj_x', 'thr_1');
+    let journalBefore = 0;
+    try {
+      journalBefore = seqBefore.getSpace('thr_1')?.journal_last_seq ?? 0;
+    } finally {
+      seqBefore.close();
+    }
+    for (const brief of ['Run isolated experiment', 'Run verified experiment']) {
+      assert.throws(
+        () =>
+          svc.forkDispatch({
+            projectId: 'proj_x',
+            threadId: 'thr_1',
+            taskBrief: brief,
+            requireDisasterRedundant: true,
+          }),
+        /Release Gate closed/,
+      );
+    }
+    const seqAfter = svc.engine.openStore('proj_x', 'thr_1');
+    try {
+      assert.equal(
+        seqAfter.getSpace('thr_1')?.journal_last_seq,
+        journalBefore,
+        'gated fork attempts must be write-free',
+      );
+    } finally {
+      seqAfter.close();
+    }
 
     // Cross-thread adopt with colliding host_session_id MUST throw ForeignCanonicalDetectedError
     assert.throws(
