@@ -11,6 +11,7 @@ import { validateHostDescriptor } from './host-descriptor.js';
 import { evaluateExtensionRoute } from './host-extension.js';
 import { runProfileMigrationDrill } from './migration-drill.js';
 import type { ThreadPassService } from './service.js';
+import { serializeShellError } from './service.js';
 import { renderOperationAuthorization } from './operation-auth.js';
 import { normalizeConfirmationText, reconcileAuthorizationContent } from './trust.js';
 import {
@@ -227,7 +228,8 @@ function renderHtmlPage(
           <option value="gemini-cli">gemini-cli</option>
           <option value="grok">grok</option>
         </select></div>
-        <div style="flex:2; min-width:180px;"><label>扫描根目录（可选）</label><input id="saveHostRoots" type="text" /></div>
+        <div style="flex:2; min-width:180px;"><label>扫描根目录（可选）</label><input id="saveHostRoots" type="text" />
+        <input id="saveHostMaxEvents" type="number" min="1" value="1" title="单次最大采集事件数（与 CLI --max-events 默认一致）" style="width:110px;align-self:flex-end;" /></div>
         <div style="align-self:flex-end;"><button onclick="runUiAction('saveOut', doSaveFromHost)">拉取入库</button></div>
       </div>
     </details>
@@ -1719,6 +1721,7 @@ async function doSaveFromHost() {
     streamId,
     host: document.getElementById('saveHostProduct').value || undefined,
     roots: valOrUndef('saveHostRoots'),
+    maxEvents: Number(document.getElementById('saveHostMaxEvents')?.value) || 1,
   });
   document.getElementById('saveOut').textContent = JSON.stringify(res, null, 2);
   showAlert(res.locate_run ? '已自动 locate 并 harvest 入库' : '已有验证定位符，直接 harvest 增量入库', 'ok');
@@ -3297,7 +3300,7 @@ export async function startThreadPassWeb(
 
         sendJson(res, 404, { error: `Unknown endpoint ${reqUrl.pathname}` });
       } catch (err) {
-        sendJson(res, 400, { error: (err as Error).message });
+        sendJson(res, 400, serializeShellError(err));
       }
       return;
     }

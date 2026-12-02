@@ -194,6 +194,31 @@ export class ForkBatchAttachmentPhaseError extends Error {
   }
 }
 
+/** Serialize an error for shell surfaces (CLI/Web): preserves the machine-readable
+ * structured fields carried by phase errors (commit ids, committed workers/items,
+ * artifact paths) instead of dropping them to a bare message string. */
+export function serializeShellError(err: unknown): Record<string, unknown> {
+  const e = err as Error & Record<string, unknown>;
+  const out: Record<string, unknown> = {
+    error: e?.message ?? String(err),
+    error_type: e?.name ?? 'Error',
+  };
+  if (e && typeof e === 'object') {
+    for (const key of Object.keys(e)) {
+      if (key === 'cause' || key === 'stack' || key in out) continue;
+      const val = e[key];
+      if (val === undefined || typeof val === 'function') continue;
+      try {
+        JSON.stringify(val);
+        out[key] = val;
+      } catch {
+        out[key] = String(val);
+      }
+    }
+  }
+  return out;
+}
+
 function hostWindowMigrationText(p: {
   projectId: string;
   threadId: string;

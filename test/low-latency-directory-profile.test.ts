@@ -50,7 +50,7 @@ test('batch proof covers ten thousand micro-states in one checkpoint artifact', 
   assert.equal(artifact.end_tick, count - 1);
   assert.equal(artifact.proof_algorithm, BATCH_PROOF_ALGORITHM);
   const verification = verifyBatchProofBlob(artifact.proof_blob_bytes, {
-    resource_scope: artifact.resource_scope,
+    trust_domain_id: 'dom_1', resource_scope: artifact.resource_scope,
     start_tick: artifact.start_tick,
     end_tick: artifact.end_tick,
     state_root_sha256: artifact.state_root_sha256,
@@ -76,7 +76,7 @@ test('tampered or wrong-algorithm proof blobs fail verification closed', () => {
   const tampered = new Uint8Array(artifact.proof_blob_bytes);
   tampered[Math.floor(tampered.length / 2)] ^= 0x01;
   const bad = verifyBatchProofBlob(tampered, {
-    resource_scope: 'scope_x',
+    trust_domain_id: 'dom_1', resource_scope: 'scope_x',
     start_tick: sealed.start_tick,
     end_tick: sealed.end_tick,
     state_root_sha256: artifact.state_root_sha256,
@@ -87,7 +87,7 @@ test('tampered or wrong-algorithm proof blobs fail verification closed', () => {
   wrongAlgo.algorithm = 'threadpass.batchproof.experimental.0';
   const wrongAlgoBytes = new TextEncoder().encode(JSON.stringify(wrongAlgo));
   const algoResult = verifyBatchProofBlob(wrongAlgoBytes, {
-    resource_scope: 'scope_x',
+    trust_domain_id: 'dom_1', resource_scope: 'scope_x',
     start_tick: sealed.start_tick,
     end_tick: sealed.end_tick,
     state_root_sha256: artifact.state_root_sha256,
@@ -119,7 +119,7 @@ test('release barrier blocks consumption without certified fact, blob closure, o
     transitions: sealed.transitions,
   });
   const base = {
-    resource_scope: 'scope_barrier',
+    trust_domain_id: 'dom_1', resource_scope: 'scope_barrier',
     start_tick: artifact.start_tick,
     end_tick: artifact.end_tick,
     state_root_sha256: artifact.state_root_sha256,
@@ -193,6 +193,7 @@ test('end-to-end: checkpoint enters recovery closure and release barrier consume
 
     const barrier = releaseBarrierCheck({
       checkpoint_present: true,
+      trust_domain_id: 'dom_1',
       proof_blob_bytes: artifact.proof_blob_bytes,
       resource_scope: artifact.resource_scope,
       start_tick: artifact.start_tick,
@@ -200,6 +201,16 @@ test('end-to-end: checkpoint enters recovery closure and release barrier consume
       state_root_sha256: artifact.state_root_sha256,
     });
     assert.deepEqual(barrier, { release: true });
+    const foreignBarrier = releaseBarrierCheck({
+      checkpoint_present: true,
+      trust_domain_id: 'dom_foreign',
+      proof_blob_bytes: artifact.proof_blob_bytes,
+      resource_scope: artifact.resource_scope,
+      start_tick: artifact.start_tick,
+      end_tick: artifact.end_tick,
+      state_root_sha256: artifact.state_root_sha256,
+    });
+    assert.equal(foreignBarrier.release, false, 'proof minted in another trust domain must not release the barrier');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -228,6 +239,7 @@ test('end-to-end: missing proof blob breaks fsck closure and the release barrier
     assert.equal(fsck.txn_reports[0]?.status, 'broken_dependency_closure');
     const barrier = releaseBarrierCheck({
       checkpoint_present: true,
+      trust_domain_id: 'dom_1',
       proof_blob_bytes: null,
       resource_scope: artifact.resource_scope,
       start_tick: artifact.start_tick,

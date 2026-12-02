@@ -174,6 +174,7 @@ export type ProofVerification =
 
 /** Verifies a proof blob against the claimed checkpoint fact. Unknown algorithms fail closed. */
 export function verifyBatchProofBlob(blobBytes: Uint8Array, expected: {
+  trust_domain_id: string;
   resource_scope: string;
   start_tick: number;
   end_tick: number;
@@ -187,6 +188,9 @@ export function verifyBatchProofBlob(blobBytes: Uint8Array, expected: {
   }
   if (blob.algorithm !== BATCH_PROOF_ALGORITHM) {
     return { ok: false, reason: `unsupported proof algorithm ${String(blob.algorithm)}` };
+  }
+  if (blob.trust_domain_id !== expected.trust_domain_id) {
+    return { ok: false, reason: `proof trust domain ${String(blob.trust_domain_id)} does not match expected ${expected.trust_domain_id}` };
   }
   if (blob.resource_scope !== expected.resource_scope) return { ok: false, reason: 'resource scope mismatch' };
   if (blob.start_tick !== expected.start_tick || blob.end_tick !== expected.end_tick) {
@@ -209,6 +213,7 @@ export function verifyBatchProofBlob(blobBytes: Uint8Array, expected: {
 export function releaseBarrierCheck(params: {
   checkpoint_present: boolean;
   proof_blob_bytes: Uint8Array | null;
+  trust_domain_id: string;
   resource_scope: string;
   start_tick: number;
   end_tick: number;
@@ -217,6 +222,7 @@ export function releaseBarrierCheck(params: {
   if (!params.checkpoint_present) return { release: false, reason: 'checkpoint fact is not certified/present' };
   if (!params.proof_blob_bytes) return { release: false, reason: 'proof blob missing: dependency closure is broken' };
   const verification = verifyBatchProofBlob(params.proof_blob_bytes, {
+    trust_domain_id: params.trust_domain_id,
     resource_scope: params.resource_scope,
     start_tick: params.start_tick,
     end_tick: params.end_tick,

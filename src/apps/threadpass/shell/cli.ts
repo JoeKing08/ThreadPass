@@ -6,7 +6,7 @@ import { sha256Hex } from '../../../core/canonical.js';
 import { loadTrustedDeviceKeys } from '../../../profile/local-offline/crypto-keys.js';
 import { splitRootList } from './locate.js';
 import { DEFAULT_HOST_BUDGET, type HostBudgetSpec } from './budget.js';
-import { ThreadPassService, type TranscriptInputOptions } from './service.js';
+import { serializeShellError, ThreadPassService, type TranscriptInputOptions } from './service.js';
 import { normalizeConfirmationText, reconcileAuthorizationContent } from './trust.js';
 import { startThreadPassWeb } from './web.js';
 import { bundledHostAdapters } from './host-adapters.js';
@@ -1193,6 +1193,13 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error(`thp error: ${(err as Error).message}`);
+  {
+    const serialized = serializeShellError(err);
+    console.error(`thp error: ${serialized.error}`);
+    const extra = Object.keys(serialized).filter((k) => k !== 'error' && k !== 'error_type');
+    if (extra.length > 0) {
+      console.error(`thp error details: ${JSON.stringify(serialized, null, 2)}`);
+    }
+  }
   process.exit(1);
 });
