@@ -4882,11 +4882,15 @@ export class ThreadPassService {
       };
     }
     if (hasBriefs) {
+      if (params.confirmationProof !== undefined && params.briefs!.length > 1) {
+        throw new Error('Ambiguous dispatch authorization: one top-level confirmationProof cannot honestly authorize multiple task briefs. Provide a per-brief confirmationProof for each brief that needs human_authority, or omit the top-level proof.');
+      }
       const batch = this.forkBatch({
         projectId: params.projectId,
         threadId: params.threadId,
         originStreamId: params.streamId,
         briefs: params.briefs!.map((item) => ({
+          ...(params.workspaceDir !== undefined ? { workspaceDir: params.workspaceDir } : {}),
           ...(params.confirmationProof !== undefined ? { confirmationProof: params.confirmationProof } : {}),
           ...item,
         })),

@@ -2918,9 +2918,36 @@ export async function startThreadPassWeb(
                 const briefProof = rec.confirmChallengeId !== undefined
                   ? consumeWebChallengeProof(svc, rec, taskBrief)
                   : undefined;
+                const stringArrayField = (name: string): string[] | undefined => {
+                  const value = rec[name];
+                  if (value === undefined) return undefined;
+                  if (!Array.isArray(value) || value.some((x) => typeof x !== 'string' || !x.trim())) {
+                    throw new Error(`briefs.${name} must be an array of non-empty strings`);
+                  }
+                  return value.map((x) => String(x).trim());
+                };
+                const optionalStringField = (name: string): string | undefined => {
+                  const value = rec[name];
+                  if (value === undefined) return undefined;
+                  if (typeof value !== 'string' || !value.trim()) throw new Error(`briefs.${name} must be a non-empty string`);
+                  return value.trim();
+                };
+                if (rec.actAsMain !== undefined && typeof rec.actAsMain !== 'boolean') {
+                  throw new Error('briefs.actAsMain must be a boolean');
+                }
+                const workerStreamId = optionalStringField('workerStreamId');
+                const workspaceDir = optionalStringField('workspaceDir');
+                const grantId = optionalStringField('grantId');
+                const permissionBoundary = stringArrayField('permissionBoundary');
+                const expectedArtifacts = stringArrayField('expectedArtifacts');
                 return {
                   taskBrief,
-                  ...(typeof rec.workspaceDir === 'string' && rec.workspaceDir.trim() ? { workspaceDir: rec.workspaceDir.trim() } : {}),
+                  ...(workerStreamId ? { workerStreamId } : {}),
+                  ...(workspaceDir ? { workspaceDir } : {}),
+                  ...(grantId ? { grantId } : {}),
+                  ...(permissionBoundary ? { permissionBoundary } : {}),
+                  ...(expectedArtifacts ? { expectedArtifacts } : {}),
+                  ...(rec.actAsMain !== undefined ? { actAsMain: rec.actAsMain } : {}),
                   ...(briefProof ? { confirmationProof: briefProof } : {}),
                 };
               })

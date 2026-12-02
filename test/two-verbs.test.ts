@@ -19,6 +19,14 @@ function streamIds(svc: ThreadPassService): string[] {
   const store = svc.engine.openExistingStore('p_out', 't_out');
   try { return store.listLineages('t_out').map((r) => r.lineage_id).sort(); } finally { store.close(); }
 }
+function capsuleFor(svc: ThreadPassService, streamId: string): { target_workspace_id?: string; permission_boundary?: string[] } {
+  const line = svc.engine.readCommittedLineageLines('p_out', 't_out', streamId).find(
+    (l) => l.kind === 'control' && l.payload.type === 'core:dispatch_recovery_capsule',
+  ) as { payload?: { capsule?: { target_workspace_id?: string; permission_boundary?: string[]; application_payload?: unknown } } } | undefined;
+  const capsule = line?.payload?.capsule;
+  if (!capsule) throw new Error(`missing dispatch capsule for ${streamId}`);
+  return capsule;
+}
 
 test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes', () => {
   const home = homeOf('routes');
@@ -40,9 +48,12 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
     assert.equal(migrated.shape, 'handoff');
     assert.ok(migrated.migration_txn_id);
 
-    const dispatch = svc.outUnified({ projectId: 'p_out', threadId: 't_out', briefs: [{ taskBrief: 'task one' }, { taskBrief: 'task two' }] });
+    const dispatch = svc.outUnified({ projectId: 'p_out', threadId: 't_out', workspaceDir: home, briefs: [{ taskBrief: 'task one' }, { taskBrief: 'task two' }] });
     assert.equal(dispatch.shape, 'dispatch');
     assert.equal((dispatch.workers as unknown[]).length, 2);
+    for (const worker of dispatch.workers as Array<{ worker_stream_id: string }>) {
+      assert.notEqual(capsuleFor(svc, worker.worker_stream_id).target_workspace_id, 'ws_none', 'top-level out workspace must be inherited by dispatch briefs');
+    }
 
     assert.throws(() => svc.outUnified({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [a.stream_id, b.stream_id], briefs: [{ taskBrief: 'x' }] }), /Ambiguous 出 shape/);
     assert.throws(() => svc.outUnified({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [a.stream_id] }), /at least two source streams/);
@@ -54,6 +65,15 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
     assert.throws(
       () => svc.packReconcile({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [b.stream_id, b.stream_id] }),
       /duplicate source stream .* cannot count as two independent sources/,
+    );
+    const briefProof = svc.issueConfirmationProofForTrustedChannel('task one', 'authorize_instruction', 'local_cli');
+    assert.throws(
+      () => svc.outUnified({
+        projectId: 'p_out', threadId: 't_out',
+        confirmationProof: briefProof,
+        briefs: [{ taskBrief: 'task one' }, { taskBrief: 'task two' }],
+      }),
+      /one top-level confirmationProof cannot honestly authorize multiple task briefs/,
     );
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
@@ -198,7 +218,13 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       projectId: 'p_out',
       threadId: 't_out',
       briefs: [
-        { taskBrief: 'confirmed brief one', confirmChallengeId: prep.body.challenge_id, confirmContentSha256: prep.body.content_sha256 },
+        {
+          taskBrief: 'confirmed brief one',
+          confirmChallengeId: prep.body.challenge_id,
+          confirmContentSha256: prep.body.content_sha256,
+          permissionBoundary: ['read_only_audit_boundary'],
+          expectedArtifacts: ['audit_receipt'],
+        },
         { taskBrief: 'unconfirmed brief two' },
       ],
     });
@@ -209,6 +235,9 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
     assert.equal(workers[0].trust_tier, 'human_authority');
     assert.equal(workers[1].trust_tier, 'untrusted_peer');
     assert.ok(workers[0].worker_prompt && workers[1].worker_prompt);
+    const firstCapsule = capsuleFor(svc, (workers[0] as { worker_stream_id: string }).worker_stream_id);
+    assert.deepEqual(firstCapsule.permission_boundary, ['read_only_audit_boundary']);
+    assert.ok(String(workers[0].worker_prompt).includes('audit_receipt'));
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });
