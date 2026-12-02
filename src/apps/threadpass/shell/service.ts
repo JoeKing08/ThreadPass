@@ -113,7 +113,7 @@ import {
   type ConfirmationVerifier,
   type ReferenceOriginSummary,
 } from './trust.js';
-import { renderOperationAuthorization } from './operation-auth.js';
+import { canonicalDispatchBriefText, renderOperationAuthorization } from './operation-auth.js';
 import { captureWorkspaceManifest } from './workspace.js';
 import {
   DISASTER_EVIDENCE_VERSION,
@@ -4330,7 +4330,17 @@ export class ThreadPassService {
     );
     if (params.grantId !== undefined) assertSafeIdentifier('grant_id', params.grantId);
     const ws = captureWorkspaceManifest(params.workspaceDir);
-    const exactBriefSha = sha256Hex(normalizeConfirmationText(params.taskBrief));
+    const exactBriefSha = sha256Hex(
+      normalizeConfirmationText(
+        canonicalDispatchBriefText({
+          taskBrief: params.taskBrief,
+          workspaceDir: params.workspaceDir,
+          permissionBoundary: params.permissionBoundary,
+          expectedArtifacts: params.expectedArtifacts,
+          grantId: params.grantId,
+        }),
+      ),
+    );
     const rawForkProvenance: ProvenanceChain = {
       capture_origin: 'thp_dispatch',
       verification_method: 'model_reported',

@@ -7,6 +7,7 @@ import { loadTrustedDeviceKeys } from '../../../profile/local-offline/crypto-key
 import { splitRootList } from './locate.js';
 import { DEFAULT_HOST_BUDGET, type HostBudgetSpec } from './budget.js';
 import { serializeShellError, ThreadPassService, type TranscriptInputOptions } from './service.js';
+import { canonicalDispatchBriefText } from './operation-auth.js';
 import { normalizeConfirmationText, reconcileAuthorizationContent } from './trust.js';
 import { startThreadPassWeb } from './web.js';
 import { bundledHostAdapters } from './host-adapters.js';
@@ -746,10 +747,13 @@ async function main(): Promise<void> {
     const topWorkspace = strFlag(flags, 'workspace');
     const items = [];
     for (const spec of briefSpecs) {
-      const proof = await maybeIssueCliConfirmationProof(svc, flags, spec.taskBrief);
-      items.push({
+      const effective = {
         ...(topWorkspace ? { workspaceDir: topWorkspace } : {}),
         ...spec,
+      };
+      const proof = await maybeIssueCliConfirmationProof(svc, flags, canonicalDispatchBriefText(effective));
+      items.push({
+        ...effective,
         confirmationProof: proof,
       });
     }
@@ -785,8 +789,13 @@ async function main(): Promise<void> {
       proof = await maybeIssueCliConfirmationProof(svc, flags, desc.confirmation_text);
     }
     const briefs = [];
+    const outTopWorkspace = strFlag(flags, 'workspace');
     for (const spec of briefSpecs) {
-      briefs.push({ ...spec, confirmationProof: await maybeIssueCliConfirmationProof(svc, flags, spec.taskBrief) });
+      const effective = {
+        ...(outTopWorkspace ? { workspaceDir: outTopWorkspace } : {}),
+        ...spec,
+      };
+      briefs.push({ ...effective, confirmationProof: await maybeIssueCliConfirmationProof(svc, flags, canonicalDispatchBriefText(effective)) });
     }
     const out = svc.outUnified({
       projectId: reqFlag(flags, 'project'),
@@ -830,7 +839,17 @@ async function main(): Promise<void> {
       workerStreamId = desc.worker_stream_id;
       operationProof = await maybeIssueCliConfirmationProof(svc, flags, desc.authorization_text);
     } else {
-      proof = await maybeIssueCliConfirmationProof(svc, flags, taskBrief);
+      proof = await maybeIssueCliConfirmationProof(
+        svc,
+        flags,
+        canonicalDispatchBriefText({
+          taskBrief,
+          workspaceDir: strFlag(flags, 'workspace'),
+          permissionBoundary: undefined,
+          expectedArtifacts: undefined,
+          grantId: strFlag(flags, 'grant'),
+        }),
+      );
     }
     const tOpts = readTranscriptOptions(flags);
     const out = svc.forkDispatch({

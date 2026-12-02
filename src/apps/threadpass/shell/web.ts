@@ -12,6 +12,7 @@ import { evaluateExtensionRoute } from './host-extension.js';
 import { runProfileMigrationDrill } from './migration-drill.js';
 import type { ThreadPassService } from './service.js';
 import { serializeShellError } from './service.js';
+import { canonicalDispatchBriefText } from './operation-auth.js';
 import { renderOperationAuthorization } from './operation-auth.js';
 import { normalizeConfirmationText, reconcileAuthorizationContent } from './trust.js';
 import {
@@ -1750,6 +1751,26 @@ function renderOutWorkers(containerId, workers) {
   }
 }
 
+function sortCanonicalValue(v) {
+  if (Array.isArray(v)) return v.map(sortCanonicalValue);
+  if (v && typeof v === 'object') {
+    const out = {};
+    for (const k of Object.keys(v).sort()) out[k] = sortCanonicalValue(v[k]);
+    return out;
+  }
+  return v;
+}
+function canonicalJsonStr(v) { return JSON.stringify(sortCanonicalValue(v)); }
+function canonicalBriefAuthText(brief) {
+  return canonicalJsonStr({
+    dispatch_brief_authorization: true,
+    task_brief: brief.taskBrief,
+    workspace_dir: brief.workspaceDir || '',
+    permission_boundary: (brief.permissionBoundary || []).slice().sort(),
+    expected_artifacts: (brief.expectedArtifacts || []).slice().sort(),
+    grant_id: brief.grantId || ''
+  });
+}
 function addBriefRow(prefill) {
   const box = document.getElementById('briefRows');
   const row = document.createElement('div');
@@ -1806,10 +1827,12 @@ async function doOut() {
   const sources = (valOrUndef('outSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
   const confirmBriefs = Boolean(document.getElementById('outConfirmBriefs').checked);
   const briefs = [];
+  const topWs = valOrUndef('outWorkspace');
   for (const b of collectBriefRows()) {
     const brief = b;
+    if (!brief.workspaceDir && topWs) brief.workspaceDir = topWs;
     if (confirmBriefs) {
-      const auth = await prepareWebAuthChallenge(b.taskBrief);
+      const auth = await prepareWebAuthChallenge(canonicalBriefAuthText(brief));
       Object.assign(brief, auth);
     }
     briefs.push(brief);
@@ -2864,7 +2887,17 @@ export async function startThreadPassWeb(
         }
         if (reqUrl.pathname === '/api/fork') {
           const taskBrief = reqBodyStr(body, 'taskBrief');
-          const proof = consumeWebChallengeProof(svc, body, taskBrief);
+          const proof = consumeWebChallengeProof(
+            svc,
+            body,
+            canonicalDispatchBriefText({
+              taskBrief,
+              workspaceDir: trimStr(body.workspaceDir),
+              permissionBoundary: Array.isArray(body.permissionBoundary) ? body.permissionBoundary.map((x) => String(x)) : undefined,
+              expectedArtifacts: Array.isArray(body.expectedArtifacts) ? body.expectedArtifacts.map((x) => String(x)) : undefined,
+              grantId: trimStr(body.grantId),
+            }),
+          );
           const actAsMain = Boolean(body.actAsMain);
           let operationProof;
           if (actAsMain) {
@@ -3083,9 +3116,6 @@ export async function startThreadPassWeb(
                 if (!b || typeof b !== 'object') throw new Error('briefs must be objects');
                 const rec = b as Record<string, unknown>;
                 const taskBrief = typeof rec.taskBrief === 'string' ? rec.taskBrief : '';
-                const briefProof = rec.confirmChallengeId !== undefined
-                  ? consumeWebChallengeProof(svc, rec, taskBrief)
-                  : undefined;
                 const stringArrayField = (name: string): string[] | undefined => {
                   const value = rec[name];
                   if (value === undefined) return undefined;
@@ -3108,6 +3138,20 @@ export async function startThreadPassWeb(
                 const grantId = optionalStringField('grantId');
                 const permissionBoundary = stringArrayField('permissionBoundary');
                 const expectedArtifacts = stringArrayField('expectedArtifacts');
+                const effectiveWorkspace = workspaceDir ?? trimStr(body.workspaceDir);
+                const briefProof = rec.confirmChallengeId !== undefined
+                  ? consumeWebChallengeProof(
+                      svc,
+                      rec,
+                      canonicalDispatchBriefText({
+                        taskBrief,
+                        workspaceDir: effectiveWorkspace,
+                        permissionBoundary,
+                        expectedArtifacts,
+                        grantId,
+                      }),
+                    )
+                  : undefined;
                 return {
                   taskBrief,
                   ...(workerStreamId ? { workerStreamId } : {}),

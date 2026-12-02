@@ -33,6 +33,7 @@ import {
   sanitizeXmlAttr,
 } from '../src/apps/threadpass/shell/trust.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
+import { canonicalDispatchBriefText } from '../src/apps/threadpass/shell/operation-auth.js';
 
 function makeTempHome(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-e2e-${label}-`));
@@ -2896,7 +2897,7 @@ test('GPT P1 & P2-A fixes: fork/mailbox untrusted_peer default vs explicit Confi
       await fetch(`http://127.0.0.1:${web.port}/api/confirm/prepare`, {
         method: 'POST',
         headers: hdrs,
-        body: JSON.stringify({ contentText: verifiedBrief, purpose: 'authorize_instruction' }),
+        body: JSON.stringify({ contentText: canonicalDispatchBriefText({ taskBrief: verifiedBrief }), purpose: 'authorize_instruction' }),
       })
     ).json()) as { challenge_id: string; content_sha256: string };
     const forkRes = await fetch(`http://127.0.0.1:${web.port}/api/fork`, {

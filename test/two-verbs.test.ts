@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { ReconcilePackAttachmentPhaseError, ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import vm from 'node:vm';
 import { briefsFromRowValues, startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
+import { canonicalDispatchBriefText } from '../src/apps/threadpass/shell/operation-auth.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-twoverb-${label}-`));
@@ -405,7 +406,12 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
     assert.equal(merge.body.shape, 'merge');
     assert.ok(merge.body.envelope_id);
 
-    const prep = await post('/api/confirm/prepare', { contentText: 'confirmed brief one', purpose: 'authorize_instruction' });
+    const briefOneAuthText = canonicalDispatchBriefText({
+      taskBrief: 'confirmed brief one',
+      permissionBoundary: ['read_only_audit_boundary'],
+      expectedArtifacts: ['audit_receipt'],
+    });
+    const prep = await post('/api/confirm/prepare', { contentText: briefOneAuthText, purpose: 'authorize_instruction' });
     assert.equal(prep.status, 200);
 
     const dispatch = await post('/api/out', {
