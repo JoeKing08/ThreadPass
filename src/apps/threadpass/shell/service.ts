@@ -74,6 +74,7 @@ import {
 } from './ir.js';
 import {
   buildCurrentRoleBriefing,
+  formatLineageDagSection,
   formatTranscriptLocatorsSection,
   generateBatchId,
   packHandoffEnvelope,
@@ -620,6 +621,41 @@ export class ThreadPassService {
       checkFileExists: (p: string) => fs.existsSync(p),
       resolveThreadPath: (rel: string) => path.join(layout.rootDir, ...rel.split('/')),
     };
+  }
+
+  private getLineageDagInput(
+    projectId: string,
+    threadId: string,
+    mainStreamId: string,
+    targetStreamIds: readonly string[],
+  ): {
+    projectId: string;
+    threadId: string;
+    mainStreamId: string;
+    targetStreamIds: readonly string[];
+    anchors: LineageAnchor[];
+    linesByStream: Map<string, readonly LineageShardLine[]>;
+  } {
+    const store = this.engine.openExistingStore(projectId, threadId);
+    let anchors: LineageAnchor[];
+    let streamIds: string[];
+    try {
+      anchors = store.listAnchors(threadId);
+      streamIds = store.listLineages(threadId).map((s) => s.lineage_id);
+    } finally {
+      store.close();
+    }
+    const grouped = new Map<string, LineageShardLine[]>();
+    for (const line of this.engine.readCommittedLineageLines(projectId, threadId)) {
+      const rows = grouped.get(line.lineage_id) ?? [];
+      rows.push(line);
+      grouped.set(line.lineage_id, rows);
+    }
+    const linesByStream = new Map<string, readonly LineageShardLine[]>();
+    for (const sid of streamIds) {
+      linesByStream.set(sid, grouped.get(sid) ?? []);
+    }
+    return { projectId, threadId, mainStreamId, targetStreamIds, anchors, linesByStream };
   }
 
   private prepareTranscriptArtifacts(params: {
@@ -2619,6 +2655,12 @@ export class ThreadPassService {
     }
 
     const targetWs = captureWorkspaceManifest(params.workspaceDir);
+    const lineageDag = this.getLineageDagInput(
+      params.projectId,
+      params.threadId,
+      threadRow.coordinator_lineage_id,
+      [threadRow.coordinator_lineage_id, ...sources.map((s) => s.streamId)],
+    );
     const packed = packReconcileEnvelope({
       threadId: params.threadId,
       mainStreamId: threadRow.coordinator_lineage_id,
@@ -2629,6 +2671,7 @@ export class ThreadPassService {
       targetWorkspace: targetWs,
       transcriptLocators,
       transcriptContext: this.getTranscriptFormatContext(params.projectId, params.threadId),
+      lineageDag,
       budget: params.budget,
     });
 
@@ -3356,6 +3399,7 @@ export class ThreadPassService {
   } {
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
     let targetStreamId: string;
+    let coordinatorStreamId = '';
     let isMain: boolean;
     let headAnchor: LineageAnchor;
     let summaryHeadEventIds: readonly string[] = [];
@@ -3372,6 +3416,7 @@ export class ThreadPassService {
     try {
       const threadRow = store.getSpace(params.threadId);
       if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
+      coordinatorStreamId = threadRow.coordinator_lineage_id;
       targetStreamId = params.streamId ?? threadRow.coordinator_lineage_id;
       const sRow = store.getLineage(targetStreamId);
       if (!sRow) {
@@ -3508,6 +3553,12 @@ export class ThreadPassService {
       targetStreamId,
     ) as ThreadPassShardLine[];
     const ws = captureWorkspaceManifest(params.workspaceDir);
+    const lineageDag = this.getLineageDagInput(
+      params.projectId,
+      params.threadId,
+      coordinatorStreamId,
+      [coordinatorStreamId, targetStreamId],
+    );
     const packed = packHandoffEnvelope({
       threadId: params.threadId,
       streamId: targetStreamId,
@@ -3519,6 +3570,7 @@ export class ThreadPassService {
       mailboxBatch: offeredBatch,
       transcriptLocators,
       transcriptContext: this.getTranscriptFormatContext(params.projectId, params.threadId),
+      lineageDag,
       goalOverride: params.goalOverride,
       summaryHeadEventIds,
       locateMarker: transcriptLocateMarker(params.projectId, params.threadId, targetStreamId),
@@ -4264,13 +4316,26 @@ export class ThreadPassService {
         `- If the report exceeds your single-turn output limit, split it into standalone valid \`\`\`json objects using \`part_group_id\`, \`part_index\`, \`total_parts\` (or \`null\`), and \`is_final\`.`,
       ].join('\n');
       const allWorkerLocators = [...transcriptArtifacts.locators, ...existingLocators];
-      const locatorText =
+      const transcriptContext = this.getTranscriptFormatContext(params.projectId, params.threadId);
+      const flatLocatorText =
         allWorkerLocators.length > 0
           ? formatTranscriptLocatorsSection({
               locators: allWorkerLocators,
-              context: this.getTranscriptFormatContext(params.projectId, params.threadId),
+              context: transcriptContext,
             })
           : '';
+      const forkDag = formatLineageDagSection({
+        ...this.getLineageDagInput(
+          params.projectId,
+          params.threadId,
+          threadRow.coordinator_lineage_id,
+          [workerStreamId, sourceAnchor.lineage_id],
+        ),
+        locators: allWorkerLocators,
+        context: transcriptContext,
+      });
+      const flatLocatorDetails = flatLocatorText.split('\n').slice(1).join('\n');
+      const locatorText = [forkDag, flatLocatorDetails].filter(Boolean).join('\n\n');
       const locatorBlock = locatorText
         ? `\n\n## Session Transcript Locators (Machine-Scoped Paths & Reachability)\n${locatorText}`
         : '';

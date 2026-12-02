@@ -23,6 +23,7 @@ import {
   RECONCILE_CONTINUATION_KEYS,
   type AssembledMultipartInfo,
 } from './ir.js';
+import { transcriptLocateMarker } from './locate.js';
 import {
   formatOriginLabel,
   renderNonInstructionFence,
@@ -245,6 +246,28 @@ function observationOrder(a: HostTranscriptLocator, b: HostTranscriptLocator): n
   );
 }
 
+function transcriptLocatorOnCurrentDevice(
+  loc: HostTranscriptLocator,
+  context: TranscriptLocatorFormatContext,
+): boolean {
+  const fpMatch =
+    loc.machine_fingerprint && context.currentMachineFingerprint
+      ? loc.machine_fingerprint === context.currentMachineFingerprint
+      : true;
+  const devMatch =
+    !loc.machine_device_id ||
+    loc.machine_device_id === context.currentDeviceId ||
+    Boolean(
+      loc.machine_fingerprint &&
+        context.currentMachineFingerprint &&
+        loc.machine_fingerprint === context.currentMachineFingerprint,
+    );
+  const hostMatch =
+    !loc.machine_hostname ||
+    loc.machine_hostname.toLowerCase() === context.currentHostname.toLowerCase();
+  return fpMatch && devMatch && hostMatch;
+}
+
 export function formatTranscriptLocatorsSection(params: {
   locators: readonly HostTranscriptLocator[];
   context: TranscriptLocatorFormatContext;
@@ -268,24 +291,8 @@ export function formatTranscriptLocatorsSection(params: {
 
   const isVerifiedLocal = (loc: HostTranscriptLocator): boolean =>
     loc.host_kind === 'local_file' && Boolean(loc.file_path) && !isModelUnverifiedLocatorOrigin(loc.locator_origin);
-  const isOnCurrentDevice = (loc: HostTranscriptLocator): boolean => {
-    const fpMatch =
-      loc.machine_fingerprint && context.currentMachineFingerprint
-        ? loc.machine_fingerprint === context.currentMachineFingerprint
-        : true;
-    const devMatch =
-      !loc.machine_device_id ||
-      loc.machine_device_id === context.currentDeviceId ||
-      Boolean(
-        loc.machine_fingerprint &&
-          context.currentMachineFingerprint &&
-          loc.machine_fingerprint === context.currentMachineFingerprint,
-      );
-    const hostMatch =
-      !loc.machine_hostname ||
-      loc.machine_hostname.toLowerCase() === context.currentHostname.toLowerCase();
-    return fpMatch && devMatch && hostMatch;
-  };
+  const isOnCurrentDevice = (loc: HostTranscriptLocator): boolean =>
+    transcriptLocatorOnCurrentDevice(loc, context);
 
   // One host session file may be observed at several (machine, path) locations over time,
   // e.g. after a cloud VM swap. Keep one current location per session_file_id.
@@ -458,6 +465,241 @@ export function formatTranscriptLocatorsSection(params: {
   return lines.join('\n');
 }
 
+export const MAX_INLINE_DAG_STAGES = 16;
+
+export interface LineageDagViewInput {
+  projectId: string;
+  threadId: string;
+  mainStreamId: string;
+  targetStreamIds: readonly string[];
+  anchors: readonly LineageAnchor[];
+  linesByStream: ReadonlyMap<string, readonly LineageShardLine[]>;
+  locators: readonly HostTranscriptLocator[];
+  context: TranscriptLocatorFormatContext;
+  maxInline?: number;
+}
+
+interface DagStage {
+  streamId: string;
+  first: LineageAnchor;
+  last: LineageAnchor;
+  anchors: LineageAnchor[];
+  sessionKey: string;
+  role: 'MAIN' | 'ADOPT' | 'WORKER';
+  locator?: HostTranscriptLocator;
+  endMs: number;
+  targetScore: number;
+  ordinal: number;
+}
+
+function payloadOf(line: LineageShardLine): Record<string, unknown> | null {
+  if (line.kind !== 'control') return null;
+  const payload = (line as { payload?: unknown }).payload;
+  return payload && typeof payload === 'object' && !Array.isArray(payload)
+    ? payload as Record<string, unknown>
+    : null;
+}
+
+function dagLocatorTag(loc: HostTranscriptLocator | undefined, context: TranscriptLocatorFormatContext): string {
+  if (!loc) return 'NO_TRANSCRIPT_FILE / UNKNOWN_NULL';
+  const existsFn = context.checkFileExists ?? (() => true);
+  const resolveRel = context.resolveThreadPath ?? ((rel: string) => `${context.threadRootDir.replace(/[\\/]$/, '')}/${rel}`);
+  if (loc.host_kind === 'local_file' && loc.file_path) {
+    if (isModelUnverifiedLocatorOrigin(loc.locator_origin)) {
+      if (loc.locator_origin === 'system_prompt_provided') return 'SYSTEM_PROMPT_PATH_UNVERIFIED';
+      if (loc.locator_origin === 'model_probed') return 'MODEL_PROBED_PATH_UNVERIFIED';
+      return 'MODEL_REPORTED_PATH_UNVERIFIED';
+    }
+    if (!transcriptLocatorOnCurrentDevice(loc, context)) return 'OTHER_MACHINE';
+    return existsFn(loc.file_path) ? 'LOCAL_GREPPABLE' : 'LOCAL_FILE_MISSING';
+  }
+  if (loc.host_kind === 'web_uploaded_blob' && loc.uploaded_blob_rel) {
+    return existsFn(resolveRel(loc.uploaded_blob_rel)) ? 'UPLOADED_TRANSCRIPT_BLOB' : 'UPLOADED_BLOB_MISSING';
+  }
+  if (loc.host_kind === 'cloud_remote') return 'CLOUD_ONLY / NO_LOCAL_FILE';
+  return loc.locator_origin === 'unknown_null' ? 'NO_TRANSCRIPT_FILE / UNKNOWN_NULL' : 'NO_TRANSCRIPT_FILE / PLACEHOLDER';
+}
+
+function latestLocatorForStage(stageAnchors: ReadonlySet<string>, streamId: string, sessionKey: string, locators: readonly HostTranscriptLocator[]): HostTranscriptLocator | undefined {
+  const exact = locators.filter((l) => l.anchor_id && stageAnchors.has(l.anchor_id));
+  const sameStream = locators.filter((l) => l.stream_id === streamId);
+  const sessionTail = sessionKey.replace(/^host:/, '').replace(/^session:/, '');
+  const sameSession = sameStream.filter((l) =>
+    (l.host_session_id && sessionTail === l.host_session_id) ||
+    (l.session_file_id && sessionTail === l.session_file_id),
+  );
+  const pool = exact.length > 0 ? exact : sameSession.length > 0 ? sameSession : sessionKey === 'unbound' ? sameStream : [];
+  return [...pool].sort((a, b) => b.recorded_at.localeCompare(a.recorded_at))[0];
+}
+
+/**
+ * Render a compact, stage-compressed lineage DAG instead of a flat per-path locator dump.
+ * Host-window ownership is reconstructed from committed control transactions: shard rows are
+ * grouped by commit_txn_id because the embedded core:anchor row is not positional metadata, a
+ * binding/migration applies to the anchor committed with it and following anchors until the next
+ * window event, and transcript locator session evidence is used only where no certified/bound
+ * window identity exists.
+ */
+export function formatLineageDagSection(input: LineageDagViewInput): string {
+  if (input.anchors.length === 0) return '';
+  const outdegree = new Map<string, number>();
+  for (const a of input.anchors) {
+    for (const p of a.parents) outdegree.set(p, (outdegree.get(p) ?? 0) + 1);
+  }
+  const targetSet = new Set(input.targetStreamIds);
+  const stages: DagStage[] = [];
+
+  for (const [streamId, lines] of input.linesByStream) {
+    const order: string[] = [];
+    const identity = new Map<string, string>();
+    let activeIdentity = 'unbound';
+    let role: DagStage['role'] = streamId === input.mainStreamId ? 'MAIN' : 'WORKER';
+    const txns: Array<{ key: string; lines: LineageShardLine[]; anchorId?: string }> = [];
+    const txnByKey = new Map<string, { key: string; lines: LineageShardLine[]; anchorId?: string }>();
+    for (const line of lines) {
+      const key = line.commit_txn_id;
+      let txn = txnByKey.get(key);
+      if (!txn) {
+        txn = { key, lines: [] };
+        txnByKey.set(key, txn);
+        txns.push(txn);
+      }
+      txn.lines.push(line);
+      const payload = payloadOf(line);
+      if (payload?.type === 'core:anchor') {
+        const anchor = (payload.anchor ?? {}) as { anchor_id?: unknown };
+        if (typeof anchor.anchor_id === 'string') txn.anchorId = anchor.anchor_id;
+      }
+    }
+
+    for (const txn of txns) {
+      const currentAnchor = txn.anchorId;
+      if (currentAnchor) {
+        order.push(currentAnchor);
+        identity.set(currentAnchor, activeIdentity);
+      }
+      for (const line of txn.lines) {
+        const payload = payloadOf(line);
+        if (!payload) continue;
+        if (payload.type === 'core:adopted_source_manifest') role = role === 'MAIN' ? role : 'ADOPT';
+        if (payload.type === 'core:dispatch_recovery_capsule' && role !== 'MAIN') role = 'WORKER';
+        if (payload.type === 'threadpass:host_binding') {
+          const hs = typeof payload.host_session_id === 'string' ? payload.host_session_id : '';
+          activeIdentity = hs ? `host:${hs}` : 'unbound';
+          if (currentAnchor) identity.set(currentAnchor, activeIdentity);
+        }
+        if (payload.type === 'threadpass:host_window_migration') {
+          const migration = (payload.migration ?? {}) as { host_session_id?: unknown };
+          const hs = typeof migration.host_session_id === 'string' ? migration.host_session_id : '';
+          activeIdentity = hs ? `host:${hs}` : 'unbound';
+          if (currentAnchor) identity.set(currentAnchor, activeIdentity);
+        }
+      }
+    }
+
+    const byId = new Map(input.anchors.filter((a) => a.lineage_id === streamId).map((a) => [a.anchor_id, a]));
+    const ordered = order.map((id) => byId.get(id)).filter((a): a is LineageAnchor => Boolean(a));
+    for (const a of [...byId.values()].sort((x, y) => x.created_at.localeCompare(y.created_at) || x.anchor_id.localeCompare(y.anchor_id))) {
+      if (!ordered.includes(a)) ordered.push(a);
+    }
+    if (ordered.length === 0) continue;
+
+    const locByAnchor = new Map<string, HostTranscriptLocator>();
+    for (const loc of input.locators.filter((l) => l.stream_id === streamId && l.anchor_id)) {
+      const prev = locByAnchor.get(loc.anchor_id!);
+      if (!prev || loc.recorded_at >= prev.recorded_at) locByAnchor.set(loc.anchor_id!, loc);
+    }
+    const effectiveIdentity = new Map<string, string>();
+    let inferredIdentity = 'unbound';
+    for (const a of ordered) {
+      const exact = locByAnchor.get(a.anchor_id);
+      const exactIdentity = exact?.host_session_id
+        ? `host:${exact.host_session_id}`
+        : exact?.session_file_id
+          ? `session:${exact.session_file_id}`
+          : undefined;
+      const controlledIdentity = identity.get(a.anchor_id);
+      const effective = controlledIdentity && controlledIdentity !== 'unbound'
+        ? controlledIdentity
+        : exactIdentity ?? inferredIdentity;
+      effectiveIdentity.set(a.anchor_id, effective);
+      if (effective !== 'unbound') inferredIdentity = effective;
+    }
+    const sessionOf = (a: LineageAnchor): string => effectiveIdentity.get(a.anchor_id) ?? 'unbound';
+
+    let group: LineageAnchor[] = [];
+    const flush = () => {
+      if (group.length === 0) return;
+      const anchorSet = new Set(group.map((a) => a.anchor_id));
+      const sessionKey = sessionOf(group[group.length - 1]);
+      stages.push({
+        streamId,
+        first: group[0],
+        last: group[group.length - 1],
+        anchors: [...group],
+        sessionKey,
+        role,
+        locator: latestLocatorForStage(anchorSet, streamId, sessionKey, input.locators),
+        endMs: Date.parse(group[group.length - 1].created_at) || 0,
+        targetScore: targetSet.has(streamId) ? 100 : 0,
+        ordinal: stages.length,
+      });
+      group = [];
+    };
+
+    for (const anchor of ordered) {
+      const prev = group[group.length - 1];
+      const canCompress = Boolean(
+        prev &&
+        sessionOf(anchor) === sessionOf(prev) &&
+        anchor.parents.length === 1 &&
+        anchor.parents[0] === prev.anchor_id &&
+        prev.parents.length <= 1 &&
+        (outdegree.get(prev.anchor_id) ?? 0) <= 1 &&
+        (outdegree.get(anchor.anchor_id) ?? 0) <= 1,
+      );
+      if (!canCompress) flush();
+      group.push(anchor);
+    }
+    flush();
+  }
+
+  if (stages.length === 0) return '';
+  const priorityOf = (stage: DagStage): number =>
+    stage.targetScore +
+    (stage.streamId === input.mainStreamId ? 40 : 0) +
+    (stage.locator && (stage.locator.host_kind === 'cloud_remote' || stage.locator.host_kind === 'web_uploaded_blob') ? 10 : 0) +
+    stage.endMs / 1e15;
+  const ranked = [...stages].sort((a, b) => priorityOf(b) - priorityOf(a));
+  const maxInline = input.maxInline ?? MAX_INLINE_DAG_STAGES;
+  const shown = ranked.slice(0, maxInline).sort((a, b) => a.ordinal - b.ordinal);
+  const omitted = Math.max(0, stages.length - shown.length);
+  const legacy = formatTranscriptLocatorsSection({ locators: input.locators, context: input.context });
+  const visibility = legacy.split('\n')[0] || 'Transcript reachability: no transcript locators recorded.';
+  const linesOut = [visibility, 'Compressed lineage DAG (stage blocks break at fork/merge/host-window switches):'];
+  for (const stage of shown) {
+    const inside = new Set(stage.anchors.map((a) => a.anchor_id));
+    const parents = [...new Set(stage.first.parents.filter((p) => !inside.has(p)))];
+    const range = stage.first.anchor_id === stage.last.anchor_id
+      ? stage.first.anchor_id
+      : `${stage.first.anchor_id}..${stage.last.anchor_id}`;
+    const loc = stage.locator;
+    const tag = dagLocatorTag(loc, input.context);
+    const unsafe = loc && loc.host_kind === 'local_file' && isModelUnverifiedLocatorOrigin(loc.locator_origin)
+      ? ' | warning=path not operator-verified; do not open/grep without explicit user confirmation'
+      : '';
+    const summary = (stage.last.summary ?? stage.first.summary ?? '(none)').replace(/\s+/g, ' ').slice(0, 180);
+    const sessionFile = loc?.session_file_id ?? '(unresolved)';
+    linesOut.push(
+      `- stage_id=\`${inl(stage.streamId)}:${inl(range)}\` role=\`${stage.role}\` parents=\`${inl(parents.join(',') || '(none)')}\` reach=\`${inl(tag)}\` session_file_id=\`${inl(sessionFile)}\` locate_marker=\`${inl(loc?.locate_marker ?? transcriptLocateMarker(input.projectId, input.threadId, stage.streamId))}\` summary="${inl(summary)}"${unsafe}`,
+    );
+  }
+  if (omitted > 0) {
+    linesOut.push(`(+${omitted} older DAG stage(s) folded; inspect full anchors in lineage.json and transcript evidence in "${input.context.transcriptIndexPath}")`);
+  }
+  return linesOut.join('\n');
+}
+
 export function packReconcileEnvelope(params: {
   threadId: string;
   mainStreamId: string;
@@ -466,6 +708,7 @@ export function packReconcileEnvelope(params: {
   targetWorkspace: WorkspaceManifest;
   transcriptLocators?: readonly HostTranscriptLocator[];
   transcriptContext?: TranscriptLocatorFormatContext;
+  lineageDag?: Omit<LineageDagViewInput, 'locators' | 'context'>;
   budget?: HostBudgetSpec;
 }): PackedEnvelopeResult {
   const envelopeId = newId('env', 8);
@@ -516,6 +759,24 @@ export function packReconcileEnvelope(params: {
     body: wsBody,
     content_hash: sha256Hex(wsBody),
   });
+
+  if (params.lineageDag && params.transcriptContext) {
+    const dagBody = formatLineageDagSection({
+      ...params.lineageDag,
+      locators: params.transcriptLocators ?? [],
+      context: params.transcriptContext,
+    });
+    if (dagBody) {
+      sections.push({
+        key: 'lineage_dag_locators',
+        priority: 2,
+        title: 'Compressed Lineage DAG & Transcript Reachability',
+        body: dagBody,
+        content_hash: sha256Hex(dagBody),
+        pointer_ref: params.transcriptContext.transcriptIndexPath,
+      });
+    }
+  }
 
   if (params.transcriptLocators && params.transcriptLocators.length > 0 && params.transcriptContext) {
     const locBody = formatTranscriptLocatorsSection({
@@ -783,6 +1044,7 @@ export function packHandoffEnvelope(params: {
   };
   transcriptLocators?: readonly HostTranscriptLocator[];
   transcriptContext?: TranscriptLocatorFormatContext;
+  lineageDag?: Omit<LineageDagViewInput, 'locators' | 'context'>;
   goalOverride?: string;
   /** Head events of the anchor that authored `anchor.summary` (control-only anchors inherit it). */
   summaryHeadEventIds?: readonly string[];
@@ -918,6 +1180,24 @@ export function packHandoffEnvelope(params: {
     body: floorSummary,
     content_hash: sha256Hex(floorSummary),
   });
+
+  if (params.lineageDag && params.transcriptContext) {
+    const dagBody = formatLineageDagSection({
+      ...params.lineageDag,
+      locators: params.transcriptLocators ?? [],
+      context: params.transcriptContext,
+    });
+    if (dagBody) {
+      sections.push({
+        key: 'lineage_dag_locators',
+        priority: 2,
+        title: 'Compressed Lineage DAG & Transcript Reachability',
+        body: dagBody,
+        content_hash: sha256Hex(dagBody),
+        pointer_ref: params.transcriptContext.transcriptIndexPath,
+      });
+    }
+  }
 
   if (params.transcriptLocators && params.transcriptLocators.length > 0 && params.transcriptContext) {
     const locBody = formatTranscriptLocatorsSection({
