@@ -25,7 +25,8 @@ function capsuleFor(svc: ThreadPassService, streamId: string): { target_workspac
   ) as { payload?: { capsule?: { target_workspace_id?: string; permission_boundary?: string[]; application_payload?: unknown } } } | undefined;
   const capsule = line?.payload?.capsule;
   if (!capsule) throw new Error(`missing dispatch capsule for ${streamId}`);
-  return capsule;
+  const appPayload = (capsule.application_payload ?? {}) as { target_workspace_id?: string };
+  return { target_workspace_id: appPayload.target_workspace_id, permission_boundary: capsule.permission_boundary };
 }
 
 test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes', () => {
@@ -277,7 +278,7 @@ test('fork parameter validation is pre-commit for single and batch dispatch', ()
 test('CLI exposes thp out and thp fork batch with shape validation', () => {
   const home = homeOf('cli');
   try {
-    initSvc(home);
+    const { svc } = initSvc(home);
     const cli = path.resolve('dist/src/apps/threadpass/shell/cli.js');
     const run = (args: string[]) => {
       try {
@@ -295,6 +296,52 @@ test('CLI exposes thp out and thp fork batch with shape validation', () => {
     assert.equal(batch.status, 0, batch.stderr);
     const batchJson = JSON.parse(batch.stdout) as { workers: unknown[] };
     assert.equal(batchJson.workers.length, 2);
+
+    const fallbackWs = path.join(home, 'fallback-ws');
+    const explicitWs = path.join(home, 'explicit-ws');
+    fs.mkdirSync(fallbackWs);
+    fs.mkdirSync(explicitWs);
+    const configured = run([
+      'fork', 'batch', '--project', 'p_out', '--thread', 't_out', '--workspace', fallbackWs,
+      '--brief-json', JSON.stringify({ taskBrief: 'uses fallback workspace', workerStreamId: 'cfg_fallback', permissionBoundary: ['read_only'], expectedArtifacts: ['fallback_receipt'] }),
+      '--brief-json', JSON.stringify({ taskBrief: 'uses explicit workspace', workerStreamId: 'cfg_explicit', workspaceDir: explicitWs, permissionBoundary: ['explicit_boundary'], expectedArtifacts: ['explicit_receipt'], grantId: 'grant_cli_cfg' }),
+    ]);
+    assert.equal(configured.status, 0, configured.stderr);
+    const cfgWorkers = (JSON.parse(configured.stdout) as { workers: Array<{ worker_stream_id: string }> }).workers;
+    assert.deepEqual(cfgWorkers.map((w) => w.worker_stream_id), ['cfg_fallback', 'cfg_explicit']);
+    const fallbackCapsule = capsuleFor(svc, 'cfg_fallback');
+    const explicitCapsule = capsuleFor(svc, 'cfg_explicit');
+    assert.deepEqual(fallbackCapsule.permission_boundary, ['read_only']);
+    assert.deepEqual(explicitCapsule.permission_boundary, ['explicit_boundary']);
+    assert.notEqual(fallbackCapsule.target_workspace_id, 'ws_none');
+    assert.notEqual(explicitCapsule.target_workspace_id, 'ws_none');
+    assert.notEqual(fallbackCapsule.target_workspace_id, explicitCapsule.target_workspace_id, 'per-brief workspace must override the batch fallback');
+
+    const grantParent = svc.forkDispatch({ projectId: 'p_out', threadId: 't_out', workerStreamId: 'grant_parent_cli', taskBrief: 'grant parent' });
+    const grantParams = { projectId: 'p_out', threadId: 't_out', granteeStreamId: grantParent.worker_stream_id, maxTotalSpawns: 1 };
+    const grantDesc = svc.describeGrantIssueOperation(grantParams);
+    const grant = svc.issueDispatchGrant({
+      ...grantParams,
+      operationProof: svc.issueConfirmationProofForTrustedChannel(grantDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+    });
+    const grantRun = run(['fork', 'batch', '--project', 'p_out', '--thread', 't_out', '--origin', grantParent.worker_stream_id, '--brief-json', JSON.stringify({ taskBrief: 'child using grant', workerStreamId: 'grant_child_cli', grantId: grant.grant_id })]);
+    assert.equal(grantRun.status, 0, grantRun.stderr);
+    const grantWorker = (JSON.parse(grantRun.stdout) as { workers: Array<{ worker_stream_id: string; dispatch_grant_id?: string }> }).workers[0];
+    assert.equal(grantWorker.worker_stream_id, 'grant_child_cli');
+    assert.equal(grantWorker.dispatch_grant_id, grant.grant_id);
+
+    const outConfigured = run(['out', '--project', 'p_out', '--thread', 't_out', '--brief-json', JSON.stringify({ taskBrief: 'out configured', workspaceDir: explicitWs, permissionBoundary: ['out_boundary'], expectedArtifacts: ['out_receipt'] })]);
+    assert.equal(outConfigured.status, 0, outConfigured.stderr);
+    const outWorker = (JSON.parse(outConfigured.stdout) as { workers: Array<{ worker_stream_id: string; worker_prompt?: string }> }).workers[0];
+    assert.deepEqual(capsuleFor(svc, outWorker.worker_stream_id).permission_boundary, ['out_boundary']);
+    assert.ok(outWorker.worker_prompt?.includes('out_receipt'));
+
+    const badJson = run(['out', '--project', 'p_out', '--thread', 't_out', '--brief-json', '{"taskBrief":"x","permissionBoundary":"read_only"}']);
+    assert.notEqual(badJson.status, 0);
+    assert.match(badJson.stderr + badJson.stdout, /permissionBoundary must be an array/);
+    const unknownJson = run(['out', '--project', 'p_out', '--thread', 't_out', '--brief-json', '{"taskBrief":"x","actAsMain":true}']);
+    assert.notEqual(unknownJson.status, 0);
+    assert.match(unknownJson.stderr + unknownJson.stdout, /unsupported field/);
 
     const ambiguous = run(['out', '--project', 'p_out', '--thread', 't_out', '--source', 'main', '--brief', 'x']);
     assert.notEqual(ambiguous.status, 0);

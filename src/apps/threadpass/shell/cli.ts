@@ -60,8 +60,8 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   adopt: ['project', 'thread', 'source', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
   save: ['project', 'thread', 'source', 'stream', 'from-host', 'roots', 'host', 'max-events', 'host-session-id', 'base-anchor', 'ack-batch', 'ack-msgs', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
   'reconcile batch-pack': ['project', 'thread', 'item', 'goal', ...PACK_FLAGS],
-  out: ['project', 'thread', 'stream', 'migrate-to-host-session-id', 'target-harvested', 'source', 'goal', 'brief', 'brief-file', 'authorize', 'require-disaster-redundant', ...PACK_FLAGS],
-  'fork batch': ['project', 'thread', 'origin', 'source-anchor', 'brief', 'brief-file', 'authorize', 'require-disaster-redundant', ...PACK_FLAGS],
+  out: ['project', 'thread', 'stream', 'migrate-to-host-session-id', 'target-harvested', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', ...PACK_FLAGS],
+  'fork batch': ['project', 'thread', 'origin', 'source-anchor', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', ...PACK_FLAGS],
   'reconcile pack': ['project', 'thread', 'sources', 'goal', ...PACK_FLAGS],
   'reconcile commit': [
     'project',
@@ -156,7 +156,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
   const items: string[] = [];
   const multi: Record<string, string[]> = {};
   const remember = (key: string, val: string) => {
-    if (['source', 'brief', 'brief-file'].includes(key)) (multi[key] ??= []).push(val);
+    if (['source', 'brief', 'brief-file', 'brief-json'].includes(key)) (multi[key] ??= []).push(val);
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -318,6 +318,75 @@ function readTranscriptOptions(
   };
 }
 
+interface CliBriefSpec {
+  taskBrief: string;
+  workerStreamId?: string;
+  workspaceDir?: string;
+  grantId?: string;
+  permissionBoundary?: string[];
+  expectedArtifacts?: string[];
+}
+
+function optionalBriefString(value: unknown, name: string, index: number): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`--brief-json #${index}: ${name} must be a non-empty string`);
+  }
+  return value;
+}
+
+function optionalBriefStringArray(value: unknown, name: string, index: number): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.some((x) => typeof x !== 'string' || !x.trim())) {
+    throw new Error(`--brief-json #${index}: ${name} must be an array of non-empty strings`);
+  }
+  return value as string[];
+}
+
+function parseBriefJson(raw: string, index: number): CliBriefSpec {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`--brief-json #${index} is invalid JSON: ${(err as Error).message}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`--brief-json #${index} must be a JSON object`);
+  }
+  const rec = parsed as Record<string, unknown>;
+  const allowed = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts']);
+  const unknown = Object.keys(rec).filter((key) => !allowed.has(key));
+  if (unknown.length > 0) {
+    throw new Error(`--brief-json #${index} has unsupported field(s) ${unknown.join(', ')}; supported fields: ${[...allowed].join(', ')}`);
+  }
+  const taskBrief = optionalBriefString(rec.taskBrief, 'taskBrief', index);
+  if (!taskBrief) throw new Error(`--brief-json #${index} requires non-empty taskBrief`);
+  const workerStreamId = optionalBriefString(rec.workerStreamId, 'workerStreamId', index);
+  const workspaceDir = optionalBriefString(rec.workspaceDir, 'workspaceDir', index);
+  const grantId = optionalBriefString(rec.grantId, 'grantId', index);
+  const permissionBoundary = optionalBriefStringArray(rec.permissionBoundary, 'permissionBoundary', index);
+  const expectedArtifacts = optionalBriefStringArray(rec.expectedArtifacts, 'expectedArtifacts', index);
+  return {
+    taskBrief,
+    ...(workerStreamId ? { workerStreamId } : {}),
+    ...(workspaceDir ? { workspaceDir } : {}),
+    ...(grantId ? { grantId } : {}),
+    ...(permissionBoundary ? { permissionBoundary } : {}),
+    ...(expectedArtifacts ? { expectedArtifacts } : {}),
+  };
+}
+
+function collectCliBriefSpecs(parsed: ParsedArgs): CliBriefSpec[] {
+  const plainTexts = [
+    ...(parsed.multi.brief ?? []),
+    ...(parsed.multi['brief-file'] ?? []).map((f) => fs.readFileSync(f, 'utf8')),
+  ];
+  return [
+    ...plainTexts.map((taskBrief) => ({ taskBrief })),
+    ...(parsed.multi['brief-json'] ?? []).map((raw, idx) => parseBriefJson(raw, idx + 1)),
+  ];
+}
+
 function readBudgetOption(flags: Record<string, string | boolean>): HostBudgetSpec | undefined {
   const limit = intFlag(flags, 'limit', 700);
   if (limit === undefined) return undefined;
@@ -341,8 +410,9 @@ Usage:
   thp handoff pack --project <id> --thread <id> [--stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp handoff migrate --project <id> --thread <id> --host-session-id <id> --authorize [--stream <id>] [--target-harvested] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--host-window-epoch <n>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
-  thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>...]
-  thp fork batch --project <id> --thread <id> --brief <text> [--brief <text>...]
+  thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>... | --brief-json <json>...]
+  thp fork batch --project <id> --thread <id> (--brief <text> | --brief-file <path> | --brief-json <json>) [...repeat per brief]
+  --brief-json schema (repeatable): {"taskBrief":"...","workspaceDir":"...","permissionBoundary":["..."],"expectedArtifacts":["..."],"grantId":"...","workerStreamId":"..."}; --workspace is the batch fallback when a brief omits workspaceDir.
   thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate] [--authorize]
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>] [--authorize]
@@ -671,15 +741,17 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'fork' && sub === 'batch') {
-    const briefs = [
-      ...(parsed.multi.brief ?? []),
-      ...(parsed.multi['brief-file'] ?? []).map((f) => fs.readFileSync(f, 'utf8')),
-    ];
-    if (briefs.length === 0) throw new Error('thp fork batch requires at least one --brief or --brief-file');
+    const briefSpecs = collectCliBriefSpecs(parsed);
+    if (briefSpecs.length === 0) throw new Error('thp fork batch requires at least one --brief, --brief-file, or --brief-json');
+    const topWorkspace = strFlag(flags, 'workspace');
     const items = [];
-    for (const taskBrief of briefs) {
-      const proof = await maybeIssueCliConfirmationProof(svc, flags, taskBrief);
-      items.push({ taskBrief, confirmationProof: proof });
+    for (const spec of briefSpecs) {
+      const proof = await maybeIssueCliConfirmationProof(svc, flags, spec.taskBrief);
+      items.push({
+        ...(topWorkspace ? { workspaceDir: topWorkspace } : {}),
+        ...spec,
+        confirmationProof: proof,
+      });
     }
     const out = svc.forkBatch({
       projectId: reqFlag(flags, 'project'),
@@ -698,15 +770,12 @@ async function main(): Promise<void> {
 
   if (cmd === 'out') {
     const sourceStreamIds = parsed.multi.source?.length ? parsed.multi.source : undefined;
-    const briefTexts = [
-      ...(parsed.multi.brief ?? []),
-      ...(parsed.multi['brief-file'] ?? []).map((f) => fs.readFileSync(f, 'utf8')),
-    ];
-    if (sourceStreamIds && briefTexts.length > 0) {
-      throw new Error('Ambiguous 出 shape: --source and --brief were both supplied. For merge use only repeated --source; for fan-out use only --brief/--brief-file; for continuation use neither.');
+    const briefSpecs = collectCliBriefSpecs(parsed);
+    if (sourceStreamIds && briefSpecs.length > 0) {
+      throw new Error('Ambiguous 出 shape: --source and a task brief were both supplied. For merge use only repeated --source; for fan-out use only --brief/--brief-file/--brief-json; for continuation use neither.');
     }
     let proof;
-    if (!sourceStreamIds && briefTexts.length === 0 && strFlag(flags, 'migrate-to-host-session-id')) {
+    if (!sourceStreamIds && briefSpecs.length === 0 && strFlag(flags, 'migrate-to-host-session-id')) {
       const desc = svc.describeHostWindowMigration({
         projectId: reqFlag(flags, 'project'),
         threadId: reqFlag(flags, 'thread'),
@@ -716,8 +785,8 @@ async function main(): Promise<void> {
       proof = await maybeIssueCliConfirmationProof(svc, flags, desc.confirmation_text);
     }
     const briefs = [];
-    for (const taskBrief of briefTexts) {
-      briefs.push({ taskBrief, confirmationProof: await maybeIssueCliConfirmationProof(svc, flags, taskBrief) });
+    for (const spec of briefSpecs) {
+      briefs.push({ ...spec, confirmationProof: await maybeIssueCliConfirmationProof(svc, flags, spec.taskBrief) });
     }
     const out = svc.outUnified({
       projectId: reqFlag(flags, 'project'),
