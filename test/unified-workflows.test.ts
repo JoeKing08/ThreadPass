@@ -508,3 +508,48 @@ test('save routing: operator base anchor that does not resolve fails closed; pay
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('save routing: operator stream id that does not exist in this thread fails closed (round-4)', () => {
+  const home = makeTempHome('stream-fail-closed');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    svc.initThread({ projectId: 'proj_sf', threadId: 'thr_sfa', mainStreamId: 'strm_main' });
+    svc.initThread({ projectId: 'proj_sf', threadId: 'thr_sfb', mainStreamId: 'strm_main' });
+    const adoptB = svc.saveUnified({
+      projectId: 'proj_sf',
+      threadId: 'thr_sfb',
+      rawText: handoffJson('xs', 'lives in thread B'),
+    });
+    // A stream that exists in another thread must not silently degrade into a fresh
+    // disconnected same-named adoption in this thread.
+    assert.throws(
+      () =>
+        svc.saveUnified({
+          projectId: 'proj_sf',
+          threadId: 'thr_sfa',
+          streamId: adoptB.stream_id,
+          rawText: handoffJson('xs', 'cross-thread misroute attempt'),
+        }),
+      /already exists in thread thr_sfb/,
+    );
+    // Nothing was written into thread A beyond genesis by the rejected attempt.
+    const store = svc.engine.openExistingStore('proj_sf', 'thr_sfa');
+    try {
+      assert.equal(store.getSpace('thr_sfa')?.journal_last_seq, 1, 'failed routing must be write-free');
+    } finally {
+      store.close();
+    }
+    // A genuinely new id remains the supported pre-naming adopt flow, loudly reasoned.
+    const named = svc.saveUnified({
+      projectId: 'proj_sf',
+      threadId: 'thr_sfa',
+      streamId: 'strm_newname',
+      rawText: handoffJson('xs', 'pre-named new stream'),
+    });
+    assert.equal(named.route, 'adopt');
+    assert.equal(named.stream_id, 'strm_newname');
+    assert.match(named.route_reason, /does not exist yet/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

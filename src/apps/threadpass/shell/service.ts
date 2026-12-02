@@ -597,6 +597,24 @@ export class ThreadPassService {
     return null;
   }
 
+  /** Returns the other thread id in this project where the stream id already exists, or null. */
+  private findStreamInOtherThreads(projectId: string, threadId: string, streamId: string): string | null {
+    const threadsRoot = path.join(this.engine.homeDir, 'namespaces', projectId, 'spaces');
+    if (!fs.existsSync(threadsRoot)) return null;
+    for (const otherTid of fs.readdirSync(threadsRoot)) {
+      if (otherTid === threadId) continue;
+      const otherDb = path.join(threadsRoot, otherTid, 'state.sqlite');
+      if (!fs.existsSync(otherDb)) continue;
+      const otherStore = this.engine.openExistingStore(projectId, otherTid);
+      try {
+        if (otherStore.getLineage(streamId)) return otherTid;
+      } finally {
+        otherStore.close();
+      }
+    }
+    return null;
+  }
+
   private get emittedArtifactsPath(): string {
     return path.join(this.engine.homeDir, 'emitted-artifacts.jsonl');
   }
@@ -2006,6 +2024,17 @@ export class ThreadPassService {
         if (row) {
           targetStreamId = params.streamId;
           routeReason = 'explicit stream id exists in thread';
+        } else {
+          // Pre-naming a genuinely new stream is a supported adopt flow, but if the id
+          // already exists in ANOTHER thread of this project the operator's continuation
+          // intent is ambiguous: silently adopting here would create a same-named stream
+          // disconnected from the one they meant. Fail closed and let them disambiguate.
+          const collision = this.findStreamInOtherThreads(params.projectId, params.threadId, params.streamId);
+          if (collision) {
+            throw new Error(
+              `stream_id ${params.streamId} already exists in thread ${collision} of this project; refusing to silently adopt a disconnected same-named stream here — re-save with --thread ${collision} or choose a different stream id`,
+            );
+          }
         }
       }
       if (!targetStreamId) {
