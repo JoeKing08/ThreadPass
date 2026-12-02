@@ -1984,6 +1984,22 @@ export class LocalOfflineEngine {
     certificate: TransactionFinalizationCertificate;
   } {
     if (specs.length === 1) return this.executeTransaction(namespaceId, specs[0], faultHooks);
+    // Single-use proof nonces are consumed only at commit time, and the merged spec dedupes
+    // same-content nonce repeats as one logical reference. Without this guard one human
+    // signature could authorize multiple independent operations inside a single batch
+    // (e.g. two identical dispatch briefs), bypassing the cross-operation replay guard
+    // that sequential transactions enforce.
+    const claimedNonces = new Set<string>();
+    for (const spec of specs) {
+      for (const proof of collectSpecConfirmationProofs(this.registry, spec)) {
+        if (claimedNonces.has(proof.nonce)) {
+          throw new TransactionContractError(
+            `executeTransactionBatch cannot linearize independent specs reusing confirmation proof nonce ${proof.nonce}; a single-use proof may authorize exactly one operation spec`,
+          );
+        }
+        claimedNonces.add(proof.nonce);
+      }
+    }
     return this.executeTransaction(namespaceId, mergeBatchTransactionSpecs(specs), faultHooks);
   }
 

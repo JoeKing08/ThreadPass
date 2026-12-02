@@ -170,6 +170,39 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+test('forkBatch rejects reuse of one confirmation proof across independent briefs', () => {
+  const home = homeOf('nonce-reuse');
+  try {
+    const { svc } = initSvc(home);
+    const text = canonicalDispatchBriefText({ taskBrief: 'identical batch task' });
+    const shared = svc.issueConfirmationProofForTrustedChannel(text, 'authorize_instruction', 'local_cli');
+    assert.throws(
+      () => svc.forkBatch({
+        projectId: 'p_out', threadId: 't_out',
+        briefs: [
+          { taskBrief: 'identical batch task', workerStreamId: 'nonce_w1', confirmationProof: shared },
+          { taskBrief: 'identical batch task', workerStreamId: 'nonce_w2', confirmationProof: shared },
+        ],
+      }),
+      /reusing confirmation proof nonce/,
+      'one single-use proof must not authorize multiple independent specs in one batch',
+    );
+    assert.deepEqual(streamIds(svc).filter((x) => x.startsWith('nonce_')), [], 'rejected batch must leave zero worker streams');
+    const p1 = svc.issueConfirmationProofForTrustedChannel(text, 'authorize_instruction', 'local_cli');
+    const p2 = svc.issueConfirmationProofForTrustedChannel(text, 'authorize_instruction', 'local_cli');
+    const ok = svc.forkBatch({
+      projectId: 'p_out', threadId: 't_out',
+      briefs: [
+        { taskBrief: 'identical batch task', workerStreamId: 'nonce_w1', confirmationProof: p1 },
+        { taskBrief: 'identical batch task', workerStreamId: 'nonce_w2', confirmationProof: p2 },
+      ],
+    });
+    assert.deepEqual(ok.workers.map((w) => w.trust_tier), ['human_authority', 'human_authority'], 'distinct proofs remain valid in one batch');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('forkBatch shares one causal parent and commit failure leaves zero canonical streams', () => {
   const home = homeOf('atomic');
   try {
