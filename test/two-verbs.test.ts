@@ -170,6 +170,40 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+test('actAsMain batch briefs can be authorized with per-position epoch offsets', () => {
+  const home = homeOf('actasmain-batch');
+  try {
+    const { svc } = initSvc(home);
+    svc.forkDispatch({ projectId: 'p_out', threadId: 't_out', workerStreamId: 'am_origin', taskBrief: 'origin worker' });
+    const briefs = [];
+    for (const [ws, task, offset] of [
+      ['am_w1', 'act as main one', 0],
+      ['am_w2', 'act as main two', 1],
+    ] as const) {
+      const confirmationProof = svc.issueConfirmationProofForTrustedChannel(
+        canonicalDispatchBriefText({ taskBrief: task }), 'authorize_instruction', 'local_cli');
+      const desc = svc.describeForkActAsMainOperation({
+        projectId: 'p_out', threadId: 't_out',
+        originStreamId: 'am_origin', workerStreamId: ws, taskBrief: task,
+        coordinatorEpochOffset: offset,
+      });
+      const operationProof = svc.issueConfirmationProofForTrustedChannel(desc.authorization_text, 'authorize_instruction', 'local_cli');
+      briefs.push({
+        taskBrief: task, workerStreamId: ws, originStreamId: 'am_origin',
+        actAsMain: true, confirmationProof, operationProof,
+      });
+    }
+    const res = svc.forkBatch({ projectId: 'p_out', threadId: 't_out', briefs });
+    assert.deepEqual(res.workers.map((w) => w.worker_stream_id), ['am_w1', 'am_w2'], 'both actAsMain briefs must commit when each operation proof is signed at its batch-position epoch');
+    assert.throws(
+      () => svc.describeForkActAsMainOperation({ projectId: 'p_out', threadId: 't_out', taskBrief: 'x', coordinatorEpochOffset: -1 }),
+      /non-negative integer/,
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('forkBatch rejects reuse of one confirmation proof across independent briefs', () => {
   const home = homeOf('nonce-reuse');
   try {

@@ -4210,6 +4210,7 @@ export class ThreadPassService {
     workerStreamId?: string;
     taskBrief: string;
     workspaceDir?: string;
+    coordinatorEpochOffset?: number;
   }): {
     authorization_text: string;
     content_sha256: string;
@@ -4240,7 +4241,13 @@ export class ThreadPassService {
       if (sourceAnchor.lineage_id !== originStreamId) {
         throw new Error(`Source anchor ${sourceAnchorId} belongs to stream ${sourceAnchor.lineage_id}, not origin stream ${originStreamId}`);
       }
-      const coordinatorEpoch = threadRow.coordinator_epoch + 1;
+      if (
+        params.coordinatorEpochOffset !== undefined &&
+        (!Number.isInteger(params.coordinatorEpochOffset) || params.coordinatorEpochOffset < 0)
+      ) {
+        throw new Error('coordinatorEpochOffset must be a non-negative integer');
+      }
+      const coordinatorEpoch = threadRow.coordinator_epoch + 1 + (params.coordinatorEpochOffset ?? 0);
       const authorizationText = forkActAsMainOperationText({
         projectId: params.projectId,
         threadId: params.threadId,
