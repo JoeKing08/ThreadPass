@@ -1202,7 +1202,7 @@ async function packReconcile() {
 function reconcileAuthorizationContentClient(receiptRawText, confirmedConflictTopics, confirmAllConflicts) {
   const topics = (confirmedConflictTopics || []).map(t => t.trim()).filter(Boolean).sort();
   if (topics.length === 0 && confirmAllConflicts !== true) return receiptRawText;
-  const selection = topics.length > 0 ? 'topics:' + topics.join('|') : 'all';
+  const selection = topics.length > 0 ? 'topics:' + JSON.stringify(topics) : 'all';
   return receiptRawText + '\\n\\n[threadpass-conflict-confirmations]\\n' + selection;
 }
 
