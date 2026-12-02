@@ -42,6 +42,66 @@ export interface WebShellHandle {
   close: () => Promise<void>;
 }
 
+export interface WebBriefRowValues {
+  taskBrief: string;
+  workspaceDir?: string;
+  permissionBoundary?: string;
+  expectedArtifacts?: string;
+  grantId?: string;
+}
+
+/** Browser-injected pure parser for dynamic out-brief rows; keep it free of imports/closures. */
+export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
+  taskBrief: string;
+  workspaceDir?: string;
+  grantId?: string;
+  permissionBoundary?: string[];
+  expectedArtifacts?: string[];
+}> {
+  const briefs: Array<{
+    taskBrief: string;
+    workspaceDir?: string;
+    grantId?: string;
+    permissionBoundary?: string[];
+    expectedArtifacts?: string[];
+  }> = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    const text = String(row.taskBrief || '').trim();
+    const ws = String(row.workspaceDir || '').trim();
+    const pb = String(row.permissionBoundary || '').trim();
+    const ea = String(row.expectedArtifacts || '').trim();
+    const gr = String(row.grantId || '').trim();
+    if (!text) {
+      if (ws || pb || ea || gr) {
+        throw new Error(`第 ${i + 1} 份任务书缺少任务内容，但其工作区/权限边界/预期产物/grant 已填写；补全任务内容或删除该行，避免被静默降级为其他形状`);
+      }
+      continue;
+    }
+    const splitList = (raw: string, label: string): string[] | undefined => {
+      if (!raw) return undefined;
+      const items = raw.split(',').map((x) => x.trim()).filter(Boolean);
+      if (items.length === 0) throw new Error(`第 ${i + 1} 份任务书的${label}只有分隔符，没有有效条目`);
+      return items;
+    };
+    const brief: {
+      taskBrief: string;
+      workspaceDir?: string;
+      grantId?: string;
+      permissionBoundary?: string[];
+      expectedArtifacts?: string[];
+    } = { taskBrief: text };
+    if (ws) brief.workspaceDir = ws;
+    const permissionBoundary = splitList(pb, '权限边界');
+    if (permissionBoundary) brief.permissionBoundary = permissionBoundary;
+    const expectedArtifacts = splitList(ea, '预期产物');
+    if (expectedArtifacts) brief.expectedArtifacts = expectedArtifacts;
+    if (gr) brief.grantId = gr;
+    briefs.push(brief);
+  }
+  return briefs;
+}
+
 function readJsonBody(req: http.IncomingMessage, maxBytes = 4 * 1024 * 1024): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -278,7 +338,7 @@ function renderHtmlPage(
       <div style="flex:1; min-width:200px;"><label>合并目标（可选）</label><input id="outGoal" type="text" /></div>
     </div>
     <div style="margin-top:8px;">
-      <label style="display:block;">任务书（可选，每份独立配置工作区/权限边界/预期产物；填了即走分裂 fan-out）</label>
+      <label style="display:block;">任务书（可选，每份独立配置工作区/权限边界/预期产物；填了即走分裂 fan-out。旧版 <code>---</code> 分隔已移除，请按“添加任务书”逐份填写）</label>
       <div id="briefRows"></div>
       <button type="button" class="sec" style="font-size:12px;padding:5px 10px;" onclick="addBriefRow()">＋ 添加任务书</button>
     </div>
@@ -1724,24 +1784,20 @@ function addBriefRow(prefill) {
   row.appendChild(fields);
   box.appendChild(row);
 }
+${briefsFromRowValues.toString()}
 function collectBriefRows() {
   const rows = Array.from(document.querySelectorAll('#briefRows .brief-row'));
-  const briefs = [];
+  const values = [];
   for (const row of rows) {
-    const text = row.querySelector('.brief-text').value.trim();
-    if (!text) continue;
-    const brief = { taskBrief: text };
-    const ws = row.querySelector('.brief-ws').value.trim();
-    const pb = row.querySelector('.brief-pb').value.trim();
-    const ea = row.querySelector('.brief-ea').value.trim();
-    const gr = row.querySelector('.brief-grant').value.trim();
-    if (ws) brief.workspaceDir = ws;
-    if (pb) brief.permissionBoundary = pb.split(',').map(function(x){return x.trim();}).filter(Boolean);
-    if (ea) brief.expectedArtifacts = ea.split(',').map(function(x){return x.trim();}).filter(Boolean);
-    if (gr) brief.grantId = gr;
-    briefs.push(brief);
+    values.push({
+      taskBrief: row.querySelector('.brief-text').value,
+      workspaceDir: row.querySelector('.brief-ws').value,
+      permissionBoundary: row.querySelector('.brief-pb').value,
+      expectedArtifacts: row.querySelector('.brief-ea').value,
+      grantId: row.querySelector('.brief-grant').value,
+    });
   }
-  return briefs;
+  return briefsFromRowValues(values);
 }
 async function doOut() {
   const { projectId, threadId } = getIds();

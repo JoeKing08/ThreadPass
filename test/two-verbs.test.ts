@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { ReconcilePackAttachmentPhaseError, ThreadPassService } from '../src/apps/threadpass/shell/service.js';
-import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
+import vm from 'node:vm';
+import { briefsFromRowValues, startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-twoverb-${label}-`));
@@ -349,6 +350,21 @@ test('CLI exposes thp out and thp fork batch with shape validation', () => {
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+
+test('web brief row parser preserves configured rows instead of silently changing shape', () => {
+  assert.deepEqual(briefsFromRowValues([{ taskBrief: '' }, { taskBrief: 'real task', permissionBoundary: 'read_only, audit', expectedArtifacts: 'receipt', workspaceDir: '/tmp/ws', grantId: 'grant_1' }]), [
+    { taskBrief: 'real task', workspaceDir: '/tmp/ws', grantId: 'grant_1', permissionBoundary: ['read_only', 'audit'], expectedArtifacts: ['receipt'] },
+  ]);
+  assert.throws(
+    () => briefsFromRowValues([{ taskBrief: '', workspaceDir: '/tmp/ws' }]),
+    /缺少任务内容.*静默降级/,
+  );
+  assert.throws(
+    () => briefsFromRowValues([{ taskBrief: 'real task', permissionBoundary: ',' }]),
+    /权限边界只有分隔符/,
+  );
+});
+
 test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirmation proof', async () => {
   const home = homeOf('web-out');
   const { svc } = initSvc(home);
@@ -375,6 +391,10 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
     assert.ok(html.includes('id="saveBaseAnchor"'));
     assert.ok(html.includes('id="saveForeignCanonical"'));
     assert.ok(html.includes('function renderOutWorkers('));
+    assert.ok(html.includes('旧版 <code>---</code> 分隔已移除'));
+    const browserScript = html.split('<script>')[1]?.split('</script>')[0];
+    assert.ok(browserScript.includes('function briefsFromRowValues'));
+    new vm.Script(browserScript, { filename: 'threadpass-web-script.js' });
 
     const handoff = await post('/api/out', { projectId: 'p_out', threadId: 't_out' });
     assert.equal(handoff.status, 200);
