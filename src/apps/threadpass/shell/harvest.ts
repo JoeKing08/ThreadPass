@@ -53,6 +53,15 @@ function extractText(content: unknown): string | undefined {
         const obj = item as Record<string, unknown>;
         if (typeof obj.text === 'string') parts.push(obj.text);
         else if (obj.type === 'text' && typeof obj.content === 'string') parts.push(obj.content);
+        else if (obj.type === 'tool_use') {
+          // Tool calls are conversational content with real-world side effects; dropping them
+          // would lose exactly the records that explain what the agent actually did.
+          const input = obj.input === undefined ? '' : ` ${JSON.stringify(obj.input)}`;
+          parts.push(`[tool_use: ${String(obj.name ?? 'unknown')}]${input}`.slice(0, 4000));
+        } else if (obj.type === 'tool_result') {
+          const inner = extractText(obj.content);
+          if (inner) parts.push(`[tool_result] ${inner}`.slice(0, 4000));
+        }
       }
     }
     if (parts.length > 0) return parts.join('\n');

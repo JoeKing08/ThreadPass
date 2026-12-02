@@ -1321,10 +1321,22 @@ test('harvestIncremental cursor never advances past an unparseable host record',
     fs.writeFileSync(file, [
       valid('before-gap'),
       JSON.stringify({ type: 'heartbeat', ts: 1 }),
-      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'exec', input: { cmd: 'important side effect' } }] } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 42 } }),
       valid('after-gap'),
     ].join('\n') + '\n');
     const { harvestIncremental } = await import('../src/apps/threadpass/shell/harvest.js');
+
+    // tool_use / tool_result blocks are conversational content and must be harvested, not
+    // treated as unparseable — otherwise every real agentic transcript would halt harvesting.
+    const toolFile = path.join(dir, 'tools.jsonl');
+    fs.writeFileSync(toolFile, [
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'exec', input: { cmd: 'important side effect' } }] } }),
+      JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'exit 0' }] } }),
+    ].join('\n') + '\n');
+    const toolScan = harvestIncremental({ filePath: toolFile, sessionFileId: 'sf_tools', cursorOffset: 0 });
+    assert.equal(toolScan.turns.length, 2, 'tool_use and tool_result blocks must harvest as content');
+    assert.ok(toolScan.turns[0].text.includes('important side effect'));
+    assert.equal(toolScan.unparseable_lines, 0);
 
     const first = harvestIncremental({ filePath: file, sessionFileId: 'sf_gap', cursorOffset: 0 });
     assert.deepEqual(first.turns.map((t) => t.text), ['before-gap']);
