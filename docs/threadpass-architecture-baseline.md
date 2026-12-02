@@ -198,7 +198,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 2. **Profile Conformance（端口一致性契约测试）：** 针对每个真实 Profile（如 `Local-Offline`、`Shared-Log`、`Online-Consensus`）的可执行契约测试集，直接验证其 `StoragePort` / `Sync/TransportPort` / `Coordination/ConsensusPort` 实现确实兑现 `Pure Core` 所依赖的原子性、Fencing Token 检查、Lease 语义与 `Transaction Finalization Certificate` 校验契约。
 3. **Profile Integration & Fault Injection（真实端到端故障测试）：** 在真实进程中断、半写落盘、文件缺片拷贝与跨机同步下验证端到端崩溃前滚与隔离恢复行为。
 
-默认 `Local-Offline Profile` 运行时基线统一为**最小化第三方运行时依赖的纯 Node.js 单包 CLI/库**；除 Web 端真人确认明确批准的服务端验证库 `@simplewebauthn/server` 外不得新增 runtime dependency，且该例外只允许出现在 ThreadPass 应用壳，不进入 `src/core/` 或 `src/profile/`（CLI 主命令统一为 `thp`，配套按需唤起、用完即退的临时本机 Web 交互入口 `thp web`，基于内置 `node:http` 与内嵌静态单页实现、不作为后台常驻守护进程，并与 CLI 保持**参数级全量功能齐平**，完整覆盖 `init` / `status` / `adopt` / `reconcile` / `handoff` / `ingest` / `fork` / `mailbox` / `grant` / `peek` / `gc` / `device` / `fsck` 以及双向 `.md` 完整/分片导入导出；包名与本机存储命名空间保持 `threadpass` / `~/.threadpass/`）：
+默认 `Local-Offline Profile` 运行时基线统一为**最小化第三方运行时依赖的纯 Node.js 单包 CLI/库**；除 Web 端真人确认明确批准的服务端验证库 `@simplewebauthn/server` 外不得新增 runtime dependency，且该例外只允许出现在 ThreadPass 应用壳，不进入 `src/core/` 或 `src/profile/`（CLI 主命令统一为 `thp`，配套按需唤起、用完即退的临时本机 Web 交互入口 `thp web`，基于内置 `node:http` 与内嵌静态单页实现、不作为后台常驻守护进程，并与 CLI 保持**参数级全量功能齐平**，完整覆盖 `init` / `status` / `adopt` / `save` / `reconcile`（含 `batch-pack`）/ `handoff` / `ingest` / `fork` / `mailbox` / `grant` / `lifecycle` / `recover` / `harvest` / `host` / `native-resume` / `profile` / `sync` / `disaster` / `migrate` / `peek` / `gc` / `device` / `fsck` 以及双向 `.md` 完整/分片导入导出；包名与本机存储命名空间保持 `threadpass` / `~/.threadpass/`）：
 - **支持与验证矩阵：** 最低支持版本为 **`Node.js 22.18.0`**；受支持 LTS 主线覆盖 **`22.x`、`24.x`、`26.x`**（优先围绕当前 **`Node.js 26 Active LTS`** 验证）；CI 须同时覆盖最低支持版本（`22.18.0`）与全部受支持 LTS 主线（`22.x`、`24.x`、`26.x`）的最新版本。源码使用 TypeScript 编写，发布前必须通过完整静态类型检查（`tsc --noEmit`）并交付标准编译产物。
 - **实验/演进 API 隔离：** 内置事务存储（`node:sqlite`）与内置压缩编解码（`node:zlib` 含 Zstandard 流原语）在部分受支持 Node 版本中仍存在实验或演进差异，二者必须封装在独立的基础设施抽象接口（`StateStore` / `CodecProvider`）之后，并配套跨上述全部受支持 LTS 版本的兼容性回归测试。持久化数据库表结构与历史归档格式严格独立于运行时内部实现细节，保证跨 Node 大版本长期可读。
 - **默认配置档架构禁区与可选外部工具：** 在当前默认 `Local-Offline Profile` 中，不得引入外部解释器形成双运行时栈，不得引入常驻后台守护进程、实时网络消息代理、外部数据库服务或自建模型推理运行时（该限制属于默认离线配置档边界，而非对 `Pure Core` 理论或其他可选 `Online-Consensus` / `Shared-Log` Profile 的封闭）。**Git 仅为可选外部增强工具，而非核心运行时前提**：在未安装 Git 或无代码仓库的场景（普通目录或纯对话）下，核心会话管理、事务归档、协调日志、脱敏与分片投喂须可完整运行。
@@ -223,7 +223,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
   - 定位符存储格式保留五类 `locator_origin`，安全语义归为四档：**`operator_verified`**（本机操作者在 CLI/Web 明确提供的本机路径、机器归属与 `host_session_id`）、**`system_prompt_provided`**（宿主系统提示词直接提供的会话 ID/路径）、**`model_probed` / `model_reported`**（模型探测或无法细分的模型报告，均属未验证模型来源）与 **`unknown_null`**（纯云端/沙箱等确实无路径可读时诚实留 `null`）；**仅 `operator_verified`** 可直接触发本机 `existsSync` 可达性判定与 `host_bindings` 绑定，模型禁止自声明 `operator_verified`（越权声明一律降级为 `model_reported` 并告警），非操作者来源路径统一标为 `SYSTEM_PROMPT_PATH_UNVERIFIED` / `MODEL_PROBED_PATH_UNVERIFIED` / `MODEL_REPORTED_PATH_UNVERIFIED`，禁止冒充本机已验证文件或劫持绑定。（注：自动脱敏覆盖已知凭证模式，不包含通用 PII 识别；Web 单次 JSON 上传上限为 4 MiB。）
   - 当工作流跨越多个同机 AI 工具（共用本机文件系统、需要 `grep` 原始历史明细）、跨设备离线同步、Web 上传导出记录及仅存于云端沙箱的 Agent（如无本机盘会话文件的云端 Agent）时，收编、检查点备份、合并提交与派发均可附带 `HostTranscriptLocator` 控制记录并持久化进不可变分片、`state.sqlite` 及派生只读索引 `transcript-index.json`（与 `lineage.json` 同级，支持 `thp fsck --rebuild` 完整重建）。
   - 定位符须**强制携带可靠机器标记与机器归属**：`LocalOfflineEngine` 基于 OS 安装级唯一标识单向 SHA-256 截断派生稳定硬件/系统指纹 **`machine_fingerprint`**（`mach_<12hex>`，Windows 取 `MachineGuid`、Linux 取 `/etc/machine-id`、macOS 取 `IOPlatformUUID`），确保同一台物理机在不同 `THREADPASS_HOME` 目录下保持一致、且不随客户端应用缓存漂移；每条定位符入库均强制打上 `recorded_by_machine_fingerprint` + `recorded_by_hostname` + `recorded_by_device_id`，本地文件路径同时绑定 `machine_fingerprint` + `machine_hostname` + `machine_device_id` + `file_path`（同物理机跨隔离目录通过 `machine_fingerprint` 仍可识别为 `LOCAL_GREPPABLE`，异机则明确标 `OTHER_MACHINE`）。支持 Web 会话**可选上传原始会话文件文本**（先全量流式脱敏再内容寻址存入 `blobs/objects/`）；对纯云端或缺失本地文件的来源，保留 `cloud_remote`（记录 `cloud_provider` / `host_session_id` / 脱敏 `remote_uri`）或 `placeholder_unavailable`（区分 `UNKNOWN_NULL` 与 `PLACEHOLDER`），禁止静默伪造本地路径。
-  - 生成 Reconcile / Handoff / Fork 信封时，系统按当前宿主机器环境动态标注每条定位符的**实际可达性**（`LOCAL_GREPPABLE` / `LOCAL_FILE_MISSING` / `OTHER_MACHINE` / `UPLOADED_TRANSCRIPT_BLOB` / `CLOUD_ONLY / NO_LOCAL_FILE` / `NO_TRANSCRIPT_FILE / PLACEHOLDER`），并明确提醒接手 AI 其对全量原始会话日志的可见性是否完整（例如本地接手 AI 可 `grep` 全部同机本地日志，但无法触及 `CLOUD_ONLY` 云端副会话；反之兼容云端宿主若可访问对应提供商 `host_session_id` 则可自行反查），同时按主机预算对信封内联条目数设硬上限（默认 12 条，溢出指向完整 `transcript-index.json`），防止定位符清单随会话增长撑爆上下文窗口。
+  - 生成 Reconcile / Handoff / Fork 信封时，系统按当前宿主机器环境动态标注每条定位符的**实际可达性**（`LOCAL_GREPPABLE` / `LOCAL_FILE_MISSING` / `OTHER_MACHINE` / `UPLOADED_TRANSCRIPT_BLOB` / `CLOUD_ONLY / NO_LOCAL_FILE` / `NO_TRANSCRIPT_FILE / PLACEHOLDER`），并明确提醒接手 AI 其对全量原始会话日志的可见性是否完整（例如本地接手 AI 可 `grep` 全部同机本地日志，但无法触及 `CLOUD_ONLY` 云端副会话；反之兼容云端宿主若可访问对应提供商 `host_session_id` 则可自行反查），并将谱系与定位符以**阶段压缩 DAG 视图（`lineage_dag_locators`）**渲染给接手 AI：同一流上连续且绑定同一会话文件的锚点合并为单个阶段块，遇 `fork`、多父 `reconcile` 或宿主窗口切换自动切块，每块直接内联可达性路径、`session_file_id` 与 `thp-loc-...` 定位标记；内联块数受主机预算约束（DAG 内联块默认 16 块；并行保留的扁平定位符明细表内联上限 12 条，承载 superseded 多位置明细），溢出部分折叠并指向 `lineage.json` 与 `transcript-index.json`。
   - **会话身份与位置分离（locate 标记）：** 生成的 checkpoint / handoff 信封嵌入确定性标记 `thp-loc-<20hex>`（由 `project_id` + `thread_id` + `stream_id` 派生）。宿主会话文件必然记录该标记，`thp locate` 在本机已知转录目录中搜索命中后，记为 `operator_verified` 定位符，并记录 `session_file_id`（由文件开头到首个标记为止的前缀哈希派生，宿主继续追加内容也不变）、全文件哈希、大小、mtime 与当前机器指纹。云端宿主换云电脑、路径变化时，同一 `session_file_id` 追加新的位置观察，旧观察标为 `SUPERSEDED_LOCATION`。**机器指纹只用于可达性判定、VM 克隆检测与共享目录路径映射，不参与“是否同一会话”的判定。** 网页 AI 的账号级导出（如 `conversations.json`）只抽取含标记的单条对话，存为脱敏 Blob；ThreadPass 自身生成的已下载信封不得被当作宿主转录：ThreadPass 须为每份外发信封、分片与 checkpoint prompt 记录内容哈希台账，`thp locate` 仅跳过与台账精确匹配的文件；禁止仅凭文件开头字样或章节标题等启发式规则跳过，以免误伤开头恰好是粘贴 prompt 的真实 `.txt` / `.log` 转录。会话导出由宿主或用户执行，不交给模型逐字复述（复述既耗尽输出 Token 又不保真）。
   - **分片方向与决策权：** ThreadPass 发往模型的信封按宿主预算由 ThreadPass 分片；模型回传的 checkpoint / receipt 是否分片由模型依据自身单轮输出上限自行决定，按 `part_group_id` / `part_index` / `total_parts` / `is_final` 输出完整的独立 JSON 片段，由 ingest 统一重组。直接粘贴与 `.md` 文件上传、CLI 与 Web 走同一重组路径。
 - 宿主工作副本产生的新增交互，只有在来源验证、凭证脱敏、事务级分片暂存刷盘、SQLite 提交意图登记、Blob/历史分片发布及最终头指针激活全部完成后，方可成为规范谱系中的可见新状态；协调操作还须在同一提交协议中落入 Coordinator Journal。
@@ -315,7 +315,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 - 将 `evidence_based` 客观现场恢复包伪装为 `model_authored` 语义交接单，或将 `Prompt Reconstruction` 表述为模型内部状态无损迁移。
 - 仅凭导入文本或模型输出中可伪造的字段授予 `human_authority` 真人授权等级，或将前任交接单、跨流来信及未知块提升为受信任系统指令。
 - 允许多个 CLI 进程直接向同一个活跃 JSONL 分片并发追加记录，或在缺少事务级暂存与崩溃对账的情况下跨 SQLite 与文件系统双域裸写。
-- 假定所有宿主均具备本机磁盘访问或 CLI 执行能力，或在不支持送达回执的纯剪贴板通道上虚构“消息已送达并被理解”的保证。
+- 假定所有宿主均具备本机磁盘访问或 CLI 执行能力，或在不支持送达回执的纯剪贴板通道上假定对方已读并理解消息。
 - 在宿主不暴露原厂系统提示词或隐藏工具定义时捏造近似文本冒充真实输入，或将 Git 离线同步直接当作多设备实时事务锁。
 - 在多路归并发生结论冲突时由底层工具静默丢弃某一方观点，或静默吞没无法识别的新型协议块。
 - 将任务/执行尝试账本扩张为 Agent 调度器、常驻监控器或模型运行时；Main 只记录显式派发、检查点、状态证据与成果采纳，不负责保证宿主持续存活。
@@ -380,31 +380,31 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 
 ```text
 ~/.threadpass/
-├── confirmation-nonces.sqlite                  # 设备级已消费 ConfirmationProof nonce 台账（BEGIN IMMEDIATE + 主键全局防重放）
-└── projects/
-    └── <project_id>/                           # 按规范项目身份隔离
-        ├── project.json                        # 可跨设备共享的规范项目身份与已脱敏远端标识
-        ├── device-local.json                   # 本机绝对路径、workspace 路径映射等设备私有信息（Git 排除）
-        └── threads/
-            └── <thread_id>/
-                ├── state.sqlite                # 本地事务/并发仲裁权威：DAG、CAS 版本、txn_log、Journal 投影、信箱状态机、可达索引、Blob 索引
-                ├── lineage.json                # 自 state.sqlite 原子导出的只读谱系快照（非权威，可随时重建）
+├── device-identity/device-key.json             # 本机 Ed25519 设备私钥与公钥（独占 ACL，不同步）
+├── trusted-device-keys.json                    # 带外钉入的受信任设备公钥与状态台账
+├── deployment-profiles.json                    # 各空间可选部署 Profile 配置（默认 local-offline）
+├── confirmation-nonces.sqlite                  # 设备级已消费 ConfirmationProof nonce 台账（BEGIN IMMEDIATE 全局防重放）
+└── namespaces/
+    └── <namespace_id>/                         # ThreadPass 应用层对应 project_id
+        └── spaces/
+            └── <space_id>/                     # ThreadPass 应用层对应 thread_id
+                ├── state.sqlite                # 本地可变控制状态与投影索引（WAL + FULL + 格式指纹）
+                ├── lineage.json                # 自 state.sqlite 导出的只读谱系快照（可随时重建）
+                ├── transcript-index.json       # 应用注册导出的完整宿主转录定位符索引（可随时重建）
                 ├── coordination/
                 │   └── journal/
-                │       ├── staging/             # 与协调事务绑定的 Journal 暂存分片 (<txn_id>.jsonl)，离线同步与检索严格排除
-                │       └── committed/           # 不可变事务分片式协调事实日志 (<seq>_<txn_id>.jsonl)，禁止单文件并发追加；不是 Main 对话历史
+                │       ├── staging/            # 未提交 Journal 暂存分片 (<txn_id>.jsonl)，同步与检索排除
+                │       └── committed/          # 已提交不可变协调事实分片 (<seq>_<txn_id>.jsonl)
                 ├── history/
-                │   ├── staging/                # 未提交事务暂存目录 (<txn_id>/<stream_id>.jsonl)，支持单流与多流原子事务，全文检索严格排除
-                │   └── committed/              # 已提交不可变只读分片，全文检索仅扫描此目录；仅存本 thread_id 原生流，不混入跨空间收编原件
-                │       └── <stream_id>/
-                │           └── <seq>_<txn_id>.jsonl
+                │   ├── staging/                # 未提交事务暂存目录 (<txn_id>/<lineage_id>.jsonl)，同步与检索排除
+                │   └── committed/              # 已提交不可变只读分片 (<seq>_<txn_id>/<lineage_id>.jsonl)
                 ├── blobs/
                 │   ├── staging/                # 未提交事务 Blob 暂存区 (<txn_id>/<sha256>)
-                │   └── objects/                # 已发布内容寻址对象 (<sha256前2位>/<sha256>)，含大负载、协调快照及跨空间收编物化快照包
+                │   └── objects/                # 内容寻址不可变对象 (<aa>/<bb>/<sha256>)，含大负载、脱敏转录与协调快照
                 ├── transactions/
-                │   ├── staging/                # 未提交事务清单暂存 (<txn_id>.manifest.json)，离线同步与检索严格排除
-                │   └── committed/              # 独立可验证事务证明：<txn_id>.manifest.json + <txn_id>.finalized.json
-                └── bundles/                    # 可重建交棒包 (<stream_id>.<anchor_id>.md)
+                │   ├── staging/                # 未提交事务清单暂存 (<txn_id>.manifest.json)，同步与检索排除
+                │   └── committed/              # 不可变事务证明：<txn_id>.manifest.json + <txn_id>.finalized.json
+                └── bundles/                    # 可重建交棒/合并包与分片 .md 附件
 ```
 
 `history/committed/` 与 `coordination/journal/committed/` 文件名中的 `<seq>` 仅为本地单调可读排序提示，**既不保证跨设备唯一，也不构成因果全序**；多设备离线并发提交在同步后并存相同 `<seq>` 但不同 `<txn_id>` 的分片完全合法，真实因果顺序一律以分片内部记录的父锚点/因果前驱引用及 `txn_id` 为唯一依据。跨空间收编所需的外部不可变事件与快照包须物化存入目标 `thread_id` 自己的 `blobs/objects/`（配套持久化 `blob_manifest` 并纳入目标 `state.sqlite` 的独立 Blob 引用计数），禁止直接混入目标 `history/committed/` 冒充本空间原生流，亦不得仅留跨 `thread_id` 脆弱指针导致原空间清理或单空间迁移时产生悬空引用。
@@ -545,7 +545,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
    - `invocation_id` 与指向环境配置的 `invocation_env_ref`；
    - `input_refs: event_id[]`：有序指向本次模型调用实际纳入上下文的既有事件（仅按引用指向，不按轮次重复复制历史事件原文）；`input_scope` 仅描述可观测事件覆盖完整度：`exact`（事件引用集合完整）/ `inferred`（由压缩边界或宿主行为推导）/ `partial` / `unobservable`，**不得据此单独推断模型实际收到的序列化请求已被精确记录**；
    - `input_projection`：有序的实际输入投影清单，逐段引用 `source_event_id` 及可选 part/range 选择器，记录投影后的角色/模态、纳入顺序、截断/过滤/摘要/角色映射/附件转换等变换，以及被排除内容与原因；不得复制历史事件全文来表示引用关系；
-   - `projection_fidelity`：描述输入投影本身的证据精度，取值为 `exact_observable_payload`（本次请求中全部可观测序列化载荷均被准确捕获并以可验证引用持久保存）、`structured_projection`（精确记录结构、顺序与已知变换，但未持久保存完整序列化载荷）、`reconstructed` 或 `unobservable`。可选记录 `observable_payload_hash`；仅有哈希而无可验证载荷引用时，不得宣称可精确重建请求。若因脱敏、隐私或授权策略不能持久保存原始可观测载荷，须降级标注为 `structured_projection` 或更低等级。隐藏 System Prompt、平台注入、不可见工具定义等不得因此被推定为已捕获。
+   - `projection_fidelity`：描述输入投影本身的证据精度，取值为 `exact_observable_payload`（本次请求中全部可观测序列化载荷均被准确捕获并以可验证引用持久保存）、`structured_projection`（精确记录结构、顺序与已知变换，但未持久保存完整序列化载荷）、`reconstructed` 或 `unobservable`。可选记录 `observable_payload_hash`；仅有哈希而无可验证载荷引用时，不能视为可精确重建请求。若因脱敏、隐私或授权策略不能持久保存原始可观测载荷，须降级标注为 `structured_projection` 或更低等级。隐藏 System Prompt、平台注入、不可见工具定义等不得因此被推定为已捕获。
    - `output_refs: event_id[]`：有序指向本次调用产出的 `assistant_part` 事件及对应工具调用批次关联。
 3. **`control`（环境配置、工作区清单、谱系锚点、回执与未知扩展）**
    - `invocation_env`：按内容哈希去重引用的调用环境配置记录（可观测的 `model_id`、推理/采样参数、输出格式约束、可见工具定义摘要及系统指令指纹）；**宿主不暴露或无法导出的原厂系统提示词、隐藏工具与内部状态必须显式标为 `unobservable`，禁止伪造近似值**；
@@ -562,7 +562,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
    - `input_dependency_manifest`：记录某次规范状态形成或模型调用实际消费的外部输入（来源锚点、Journal 事件、Artifact、消息或事件范围），包含固定身份、哈希、选择范围与可观测性等级；它不自动生成 Lineage 父边；
    - `provenance_ref`：记录结论、摘要或 Artifact 的证据出处；单纯引用不代表实际输入依赖，也不生成 Lineage 父边；
    - `reconciliation_record`：不可变记录多来源重协调的输入锚点、实际采用/排除的内容或变化、冲突与裁决依据、输出锚点及验证结果；其格式独立于最终采用何种 Patch/merge 算法；
-   - `dispatch_recovery_capsule`：与派发记录绑定、可由子会话独立携带的恢复胶囊，包含原始 Main 的 `main_stream_id` / `thread_id`、Main 源锚点、派发记录引用与哈希、派发时局部 `coordinator_epoch`、以内容寻址 `blobs/objects/` 存储的版本化 `coordinator_snapshot_ref`（派发时 Main 已知的目标/约束、已知子会话与活动派发、已采纳决策和未决事项）、任务说明、初始上下文引用、工作区身份、权限/能力边界、预期产物及完整性声明；仅携带经过脱敏且允许同步的内容或引用，且不得宣称覆盖快照之后 Main 未传播的新状态。胶囊归档用于灾备重建，实际投喂给子流宿主的 Prompt 须按最小必要任务范围与权限边界裁剪，禁止无差别将全局协调快照外泄给低权限或外部宿主；
+   - `dispatch_recovery_capsule`：与派发记录绑定、可由子会话独立携带的恢复胶囊，包含原始 Main 的 `main_stream_id` / `thread_id`、Main 源锚点、派发记录引用与哈希、派发时局部 `coordinator_epoch`、以内容寻址 `blobs/objects/` 存储的版本化 `coordinator_snapshot_ref`（派发时 Main 已知的目标/约束、已知子会话与活动派发、已采纳决策和未决事项）、任务说明、初始上下文引用、工作区身份、权限/能力边界、预期产物及完整性声明；仅携带经过脱敏且允许同步的内容或引用，且仅覆盖快照时刻已知状态，不包含快照之后 Main 未传播的新变化。胶囊归档用于灾备重建，实际投喂给子流宿主的 Prompt 须按最小必要任务范围与权限边界裁剪，禁止无差别将全局协调快照外泄给低权限或外部宿主；
    - `session_lifecycle`：追加记录不可变可用性观测事件（`Lifecycle Observations`，包含来源、宿主可用性观察值与因果前驱），**唯一权威留存于目标流 `history/committed/<target>/`**，供集合并集保存；Coordinator Journal 不双写第二份原始观测权威，仅可保存引用（若记录独立协调派生事件须有独立事件 ID 与来源引用，不得冒充原始观测）；当前可用性状态（`Lifecycle Projection`）须按因果偏序重建并允许投影为 `concurrent` / `unknown`，宿主观察值不等同于规范会话永久丢失的证明；
    - `recovery_record`：记录恢复目标（原 `stream_id` / `anchor_id` 或原 Main）、新建规范会话的 `stream_id`、实际恢复来源锚点集合、证据引用、数据缺口和 `recovery_of` / `reconstructed_from` 来源关联；该关联不取代 `anchor.parents[]`，也不自动建立 Main 继任关系；
    - `result_receipt`：记录子会话成果、Artifact、工作区状态与所属 Main 的接收/采纳/拒绝/待核对状态（对应 Journal 中的 `result_receipt_recorded`）；接收回执不自动等同于成果已被采纳；
@@ -714,7 +714,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 并发流无需以最终合并为终点；长期并跑的平行流之间在默认 `Local-Offline Profile` 下通过两种无守护进程机制协作（在 `Online-Consensus` 等在线 Profile 中亦可无缝映射为等价异步通知协议）：
 
 - **只读借阅（`peek`）：** 具备本机只读权限的宿主可按需查阅指定平行流的已提交交棒包或检索 `history/committed/<target>/`，不修改任何谱系指针或信箱状态。
-- **至少一次投递、幂等回执异步信箱（`mailbox`）：** 面向本地与隔离远端/网页端统一采用 **`pending → offered → committed_receipt`** 三态协议（明确不向纯剪贴板通道虚构“对方已读理解”承诺）：
+- **至少一次投递、幂等回执异步信箱（`mailbox`）：** 面向本地与隔离远端/网页端统一采用 **`pending → offered → committed_receipt`** 三态协议（纯剪贴板通道仅以目标回执为准，不假定对方已读）：
   1. **入队（`pending`）：** 源流提交消息，经脱敏扫描与 `message_id` 幂等去重，将消息正文/负载引用作为不可变 `cross_stream_message` 事件写入源流 `history/committed/`（大负载引用已提交 Blob）；同时在 `state.sqlite` 建立可重建的待投递队列索引与非合并性质的 `notify` 引用边。消息归档与队列登记必须处于同一事务发布协议中，不能只存在于本机 SQLite。
   2. **打包提呈（`offered`）：** 目标流加载或本机为其打包下一轮投喂信封时，系统按批次提取 `pending`（及租约超时的 `offered`）消息，赋予高熵不可预测的唯一 `batch_id`（绑定 `target_stream_id`、目标基准锚点与 `message_ids[]`）及重投租约，包裹于 `untrusted_peer` 非指令围栏内输出，并将该批次的提呈事实作为不可变 `notify_receipt` 控制记录写入目标流已提交分片。`offered` 只表示已生成并提交投递提案，不证明剪贴板内容已被复制、外部通道已发送或目标宿主已收到。
   3. **锚点回执落账（`committed_receipt` —— 单一权威定义）：** 仅当目标流后续经 `save / harvest` 或回执导入成功提交包含对应 `batch_id` 及消息级确认的新锚点，且核验该 `batch_id` 确实匹配本目标流已提呈的批次（而非源自非授信工具输出中的伪造回显）后，方可将消息级确认作为不可变 **`notify_receipt`** 控制记录写入**目标流已提交分片（跨流信箱投递与回执的唯一权威）**，并在 `state.sqlite` 更新可重建的 `committed_receipt` 队列/游标投影（支持部分确认、对重复提交的 `message_id` 幂等忽略，以及针对已归档/失效目标流的过期策略）。Coordinator Journal 不保存第二份竞争性的信箱回执权威，仅可按需记录指向目标流 `notify_receipt` 的引用。该状态只证明目标流提交了对应回执，不证明模型已理解消息或同意其内容。
@@ -784,7 +784,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 | 真人用户通过受信任 CLI 以当前 Main 协调者身份从子流检查点发起分叉 | 按 Main 自身协调权威记账并提交派发，无需先向该子流签发 `dispatch_grant`。 |
 | 获准再委派的子会话试图扩大权限范围或超额复制配额 | 拒绝超出上游授权范围或剩余配额余额的子授权（再委派配额须从父余额划拨扣减而非复制放大），并记录审计事件；离线多设备超额派生在对账时保守拒绝超额部分自动升格。 |
 | 授权撤销后，在线子会话再次派发 | Journal 校验发现不可逆撤销后拒绝新正式派发（重新授权须签发新 `grant_id`）；已有子流与既有历史保留。 |
-| 子会话离线期间未获知撤销，且与在线撤销并发产生派发 | 不宣称撤销即时全局可见，亦不得按墙钟判定先后；对账时保守拒绝自动升格为正式 Main 派发（fail-closed），保留产物为待核对/野生工作直至 Main 或真人显式追认/收编。 |
+| 子会话离线期间未获知撤销，且与在线撤销并发产生派发 | 离线场景下撤销不会即时全局可见，也不能按墙钟时间判定先后；对账时保守拒绝自动升格为正式 Main 派发（fail-closed），保留产物为待核对/野生工作直至 Main 或真人显式追认/收编。 |
 | 同一 `thread_id` 内试图把既有活流再次当野生来源 `adopt` | 拒绝重复野生收编，引导改用 `save / harvest / fork / reconciliation`，防止 `host_session_id` 双绑与拓扑污染。 |
 | 跨空间以原厂导出/宿主方式误选本机另一 `thread_id` 的正常会话 | 入库前反查命中后提示升级为 `foreign_canonical` 固定收编，保留原身份与信任级，不抢占原流活跃 `host_session_id` 绑定。 |
 | Main 对话流丢失但 Coordinator Journal 与独立副本完整 | 可重建只读历史协调视图与灾备恢复输入（派发/授权/采纳事实），原 `thread_id` 不再以原 Main 名义继续签发新派发；继续协同须建新 Main 并显式重建授权，且不得声称恢复 Journal 未记录的 Main 对话。 |
@@ -850,9 +850,9 @@ Coordinator Journal 是协作空间级的不可变协调事实日志，与 Main 
 后续演进须始终满足以下不变量：
 
 - `Pure Core ← Pluggable Profile ← Application Shell` 强制保持三层单向解耦：`Pure Core` 严格限定为业务无关、面向事件型历史可追溯协同的状态与协调内核（不写死物理部署偏向，微秒级紧耦合系统经证明摊销 Profile 共用同一 Core 语义与记录格式）；默认 `Local-Offline Profile` 的无守护进程与离线约束封装在 Profile 端口实现内部，同时开放 `Shared-Log` / `Online-Consensus` 同构可插拔 Profile 与证明摊销 `Low-Latency Directory Profile` 演进方向。
-- 严守分布式理论术语与副作用约束边界：CAP 仅针对分区期线性一致性与可用性权衡，正常连通期延迟与一致性权衡归属 PACELC；CALM 单调逻辑可在满足前提时实现协调自由的汇合计算（Confluent Computation），采用 CRDT 实现时须另行验证强最终一致（SEC）契约，均不等同于 CAP 线性一致性；仅靠追加日志无法自动满足 `main_designated` 唯一性或配额守恒等非单调不变量。仅当离线操作维持 `provisional` 待定状态、不产生不可逆副作用或具备经验证的幂等/补偿机制时才允许事后显式裁决；不可补偿的唯一性、资源守恒与不可逆副作用须在执行前经事前协调、`Escrow` 或目标资源原子条件检查守住不变量。
+- 明确分布式一致性与副作用边界：CAP 仅针对分区期线性一致性与可用性权衡，正常连通期延迟与一致性权衡归属 PACELC；CALM 单调逻辑可在满足前提时实现协调自由的汇合计算（Confluent Computation），采用 CRDT 实现时须另行验证强最终一致（SEC）契约，均不等同于 CAP 线性一致性；仅靠追加日志无法自动满足 `main_designated` 唯一性或配额守恒等非单调不变量。仅当离线操作维持 `provisional` 待定状态、不产生不可逆副作用或具备经验证的幂等/补偿机制时才允许事后显式裁决；不可补偿的唯一性、资源守恒与不可逆副作用须在执行前经事前协调、`Escrow` 或目标资源原子条件检查守住不变量。
 - 多时间预算执行路径的组合必须遵守**可见性与释放栅栏**、**`Fencing Token`**（仅在被保护资源实际校验时生效；`Local-Offline Profile` 须以 `PublishImmutable` 与 SQLite CAS 共同闭合文件系统防覆写）、**`Lease`**（携带 `clock_domain_id` 与 `boot_epoch`；挂起恢复时钟连续性不可判定时保守降级为 `unknown` 并回库复验，禁止跨重启比较或升级为跨离线设备全局租约）、**`Advisory Hint`**（`baton_handoff` 仅作防呆提示）以及**跨路径失步诚实状态契约**；且须通过**Core DST + 状态空间探索**、**`Profile Conformance` 端口一致性契约测试**与**真实集成故障注入**三层验证门禁。
-- ThreadPass 默认以**统一用户粘贴 Prompt 往返闭环**作为跨异构/隔离宿主的通用一等交互基线（分片投喂中的“等待全部分片收齐后再开始执行”属交互协议约定，不替代模型外部执行权限边界），并可配套按需唤起、用完即退的本机临时 Web 壳 **`thp web`**（强制仅监听 `127.0.0.1`、一次性高熵会话 Token、严格校验 `Host`/`Origin`、不驻留守护进程且无独立权威，与 CLI 保持全量功能齐平）；信封顶部 `Current Role Briefing` 负责向模型重框定当前认知角色并覆盖历史过时自称，但模型认知身份不授予任何内核权威或派发权；宿主内部瞬态子 Agent 仅属本流工具细节而非跨流正式派发；可选只读旁路采集外挂须严守“只旁听不插嘴、只读不抢锁、事件驱动低频增量同步”三原则，且与 `Native Resume` 同属非核心前提的可选增强。
+- ThreadPass 默认以**统一用户粘贴 Prompt 往返闭环**作为跨异构/隔离宿主的通用一等交互基线（分片投喂中的“等待全部分片收齐后再开始执行”属交互协议约定，不替代模型外部执行权限边界），并可配套按需唤起、用完即退的本机临时 Web 壳 **`thp web`**（强制仅监听 `127.0.0.1`、一次性高熵会话 Token、严格校验 `Host`/`Origin`、不驻留守护进程且无独立权威，与 CLI 保持全量功能齐平）；信封顶部 `Current Role Briefing` 负责向模型重框定当前认知角色并覆盖历史过时自称，但模型认知身份不授予任何内核权威或派发权；宿主内部瞬态子 Agent 仅属本流工具细节而非跨流正式派发；可选只读旁路采集外挂遵循“只旁听不插嘴、只读不抢锁、事件驱动低频增量同步”三原则，且与 `Native Resume` 同属非核心前提的可选增强。
 - 在默认 `Local-Offline Profile` 中，采用**证书即提交（Certificate-as-Commit）**事务语义：`history/committed/ + blobs/objects/ + transactions/committed/ + coordination/journal/committed/` 连同经 `PublishImmutable` 落盘的 `Transaction Finalization Certificate`（含经 `trusted_device_keys` 验签或单机标注的 `commit_intent_proof` 签名声明 `Signed Attestation` 与 `publication_closure_proof`）构成不可变归档与跨设备最终提交权威；`trusted_device_keys` 采用 Ed25519 带外显式钉入、按 `project_id` 隔离作用域并区分 `active / retired / revoked`（历史防线依赖已验证检查点钉死）；`state.sqlite` 活跃头、`lineage.json` 与 `bundles/` 均属可由上述不可变记录与证书确定性重建的本地并发控制/视图投影，原厂客户端会话仅作工作副本。
 - 禁止多进程向同一活跃 JSONL 分片并发追加；默认 `Local-Offline Profile` 下所有 `Publish` 写入均须执行 **`PublishImmutable`**（同文件系统临时文件 + `fsync` + `no-replace` `fs.link` + 遇 `EEXIST` 内容不匹配 `fail-closed` 隔离），且完整事务遵循「`Reserve`（带 `clock_domain_id`/`boot_epoch` 与 `fencing_epoch`）→ `staging` 暂存（含 `transactions/staging/<txn_id>.manifest.json`）→ `Commit Intent` 生成 `commit_intent_proof` → `PublishImmutable` 发布对象与 `.manifest.json` → SQLite 写锁内复验 `owner_token`/`fencing_epoch` 并 `fs.link` 发布 `.finalized.json` 成为最终提交事实 → 同事务原子更新 SQLite 投影头与 `txn_log = 'published'`」协议。`thp fsck` 须完成四步验证与跨事务依赖闭包校验，异常分别隔离为 `untrusted_unverified_txn`、`incomplete_unverified_txn` 或 `broken_dependency_closure`（均不激活流头），预期缺 `local_only` / `unscannable_binary` 负载诚实标注 `partial_blobs_local_only`。
 - Blob 孤儿回收必须同时检查已发布引用、待发布事务引用与有效准备租约；只有超过安全宽限期且经 SQLite 协调确认无引用的对象方可回收，禁止按文件系统扫描结果直接删除。
@@ -909,7 +909,7 @@ Coordinator Journal 是协作空间级的不可变协调事实日志，与 Main 
 4. **【内核】平行流只读借阅、三态异步信箱与介质无关离线同步：** 落地本机 `peek` 只读借阅、目标流唯一权威 `notify_receipt` 驱动的 `pending → offered → committed_receipt`（含高熵 `batch_id` 绑定防伪造）不可变异步信箱，以及基于已 Finalize `.manifest.json` + `.finalized.json` 白名单的介质无关离线备份同步（含 Git、可选建议性 `baton_handoff` 提示与可选外部原子 CAS 适配器）和 `blob_manifest.sync_policy` 门禁。
 5. **【应用薄壳 MVP】ThreadPass 统一粘贴 Prompt 往返闭环与 `thp web` 本机临时图形薄壳：** 落地带 `schema_version` 的 `event / invocation / control` 三层 IR 编解码、`input_scope` / `projection_fidelity` / `input_projection` 契约、来源证明链与哈希绑定的人类确认凭证、双层宿主有效预算与分片投喂协议、完整性下限与非指令隔离围栏（配合外部执行权限边界）、`Current Role Briefing` 认知角色简报与身份重框定、可选三态 `Workspace State Manifest`（`git_repo / plain_dir / none`），正式打通覆盖 `adopt / fork / reconcile / handoff / mailbox` 的统一粘贴闭环、直接粘贴原始对话触发的零模型 `Evidence Recovery` 兜底路径，以及仅含已批准 WebAuthn 服务端依赖、按需唤起/用完即退、并与 CLI 保持全量功能齐平的 `thp web` 本机临时浏览器交互层（`127.0.0.1` + 一次性 Token + 大文本框/一键剪贴板/附件拖拽/DAG 冲突对比/原文审阅签发/`grant`/`peek`/`gc`/`device` 运维面板）。
 6. **【应用与内核协同】多来源重协调模型实证与契约固化：** 依据 `7.3.5` 与 `9.3` 节候选模型与场景反例矩阵（普通分叉、部分采纳、部分共享祖先、野生收编、含语义冲突的多路归并等），完成理论比较与场景契约测试并固化最终 `reconciliation_record` 归并契约。
-7. **【可选外挂】五维宿主描述符、本地原生日志 `harvest` 与只读旁路采集触手：** 落地结构化五维 `Host Descriptor` 路由框架、面向受支持本地客户端的增量日志 `harvest`（含分页空洞检测）与 CLI/Skill `load` 快捷入口，以及严守“只旁听不插嘴、只读不抢锁、事件驱动低频增量同步”红线的框架 Hook / 浏览器旁路增量采集外挂。
+7. **【可选外挂】五维宿主描述符、本地原生日志 `harvest` 与只读旁路采集：** 落地结构化五维 `Host Descriptor` 路由框架、面向受支持本地客户端的增量日志 `harvest`（含空洞与轮转检测），以及遵循“只旁听不插嘴、只读不抢锁、事件驱动低频增量同步”原则的旁路采集外挂。
 8. **【可选外挂】本地原生投影直写与辅助交互层：** 在严格通过版本校验、CAS 事务、宿主预算预检与运行态锁冲突门禁的前提下，按需接入本地宿主 `Native Resume` 投影写入与轻量辅助交互界面。
 9. **【通用化】`Pure Core` 业务无关化、应用注册与异构应用验证（破坏性，不兼容旧数据）：**
    1. 按 0.1.3 落地通用记录格式、类型注册表与格式指纹。

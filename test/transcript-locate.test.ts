@@ -155,7 +155,7 @@ test('Transcript locator fields cannot inject Markdown lines', () => {
   });
   assert.equal(out.split('\n').length, 3);
   for (const line of out.split('\n')) assert.equal(line.startsWith('- **task_goal'), false, line);
-  assert.match(out, /do NOT open or grep it without explicit user confirmation/);
+  assert.match(out, /do not open or grep it without explicit user confirmation/);
 });
 
 test('Operator transcript options reject control characters', () => {

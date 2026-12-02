@@ -343,7 +343,7 @@ export function formatTranscriptLocatorsSection(params: {
           loc.machine_fingerprint !== context.currentMachineFingerprint
             ? `; claimed machine ${inl(loc.machine_fingerprint)} differs from current ${context.currentMachineFingerprint}`
             : '';
-        detail = `"${inl(loc.file_path)}" (origin=${originStr}; not operator-verified on this machine${mismatchNote}; may be inaccurate: do NOT open or grep it without explicit user confirmation)`;
+        detail = `"${inl(loc.file_path)}" (origin=${originStr}; not operator-verified on this machine${mismatchNote}; may be inaccurate: do not open or grep it without explicit user confirmation)`;
       } else {
         const machTag = inl(loc.machine_fingerprint ?? loc.machine_device_id ?? 'local');
         const hostTag = `${inl(loc.machine_hostname ?? context.currentHostname)} (${machTag})`;
