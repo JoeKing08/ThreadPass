@@ -66,6 +66,23 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
       () => svc.packReconcile({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [b.stream_id, b.stream_id] }),
       /duplicate source stream .* cannot count as two independent sources/,
     );
+
+    assert.throws(
+      () => svc.outUnified({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [a.stream_id, b.stream_id], requireDisasterRedundant: true }),
+      /no meaning in merge/,
+    );
+    assert.throws(
+      () => svc.outUnified({ projectId: 'p_out', threadId: 't_out', sourceStreamIds: [a.stream_id, b.stream_id], targetHarvested: true }),
+      /no meaning in merge/,
+    );
+    assert.throws(
+      () => svc.outUnified({ projectId: 'p_out', threadId: 't_out', briefs: [{ taskBrief: 'x' }], targetHarvested: true }),
+      /migration-handoff safety attestation/,
+    );
+    assert.throws(
+      () => svc.outUnified({ projectId: 'p_out', threadId: 't_out', briefs: [{ taskBrief: 'x' }], goal: 'g' }),
+      /no meaning in dispatch/,
+    );
     const briefProof = svc.issueConfirmationProofForTrustedChannel('task one', 'authorize_instruction', 'local_cli');
     assert.throws(
       () => svc.outUnified({

@@ -4867,6 +4867,9 @@ export class ThreadPassService {
       if ((params.sourceStreamIds ?? []).length < 2) {
         throw new Error('Ambiguous 出 shape: merge requires at least two source streams; remove --source for continuation handoff or provide task briefs for dispatch fan-out.');
       }
+      if (params.targetHarvested !== undefined || params.requireDisasterRedundant !== undefined) {
+        throw new Error('targetHarvested/requireDisasterRedundant have no meaning in merge 出 shape and would be silently ignored; targetHarvested belongs to migration handoff, requireDisasterRedundant belongs to dispatch fan-out. Remove them for merge.');
+      }
       return {
         shape: 'merge',
         ...this.packReconcile({
@@ -4884,6 +4887,12 @@ export class ThreadPassService {
     if (hasBriefs) {
       if (params.confirmationProof !== undefined && params.briefs!.length > 1) {
         throw new Error('Ambiguous dispatch authorization: one top-level confirmationProof cannot honestly authorize multiple task briefs. Provide a per-brief confirmationProof for each brief that needs human_authority, or omit the top-level proof.');
+      }
+      if (params.targetHarvested !== undefined) {
+        throw new Error('targetHarvested is a migration-handoff safety attestation and has no meaning in dispatch 出 shape; it would be silently ignored. Remove it or use migration handoff.');
+      }
+      if (params.goal !== undefined) {
+        throw new Error('goal has no meaning in dispatch 出 shape — each brief carries its own taskBrief; a top-level goal would be silently ignored. Remove it or use handoff/merge shape.');
       }
       const batch = this.forkBatch({
         projectId: params.projectId,
