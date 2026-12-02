@@ -135,6 +135,21 @@ function renderHtmlPage(
   .file-label { font-size: 12px; color: var(--acc); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
   details.adv { margin-top: 8px; background: #0b1220; border: 1px solid #334155; border-radius: 6px; padding: 6px 10px; }
   details.adv > summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; }
+  .layout { display: flex; gap: 16px; align-items: flex-start; }
+  .sidebar { width: 250px; flex-shrink: 0; display: flex; flex-direction: column; gap: 12px; position: sticky; top: 12px; }
+  .maincol { flex: 1; min-width: 0; display: grid; gap: 16px; }
+  .sidebar .tabs { display: flex; flex-direction: column; gap: 6px; }
+  .sidebar .tab { width: 100%; text-align: left; font-size: 12px; padding: 7px 10px; }
+  .sidebar label { font-size: 12px; }
+  .snav-title { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin: 4px 0 2px; }
+  .stream-nav-item { display: block; width: 100%; text-align: left; background: #0b1220; color: var(--fg); border: 1px solid #334155; border-radius: 6px; padding: 6px 8px; font-size: 12px; margin-bottom: 4px; cursor: pointer; font-family: ui-monospace, monospace; }
+  .stream-nav-item:hover { border-color: var(--acc); }
+  .stream-nav-item .meta { color: var(--muted); font-size: 10px; display: block; }
+  .brief-row { border: 1px solid #475569; border-radius: 8px; padding: 8px; margin-bottom: 8px; background: #0b1220; }
+  .brief-row textarea { min-height: 60px; }
+  .brief-row .brief-fields { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+  .brief-row .brief-fields input { flex: 1; min-width: 140px; font-size: 12px; padding: 5px 8px; }
+  .brief-row .brief-del { background: #334155; color: var(--fg); font-size: 11px; padding: 3px 8px; float: right; }
   .modal-backdrop { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(2, 6, 23, 0.86); z-index: 20; padding: 24px; }
   .modal-card { width: min(920px, 96vw); max-height: 92vh; display: flex; flex-direction: column; background: var(--card); border: 1px solid #64748b; border-radius: 10px; padding: 16px; box-shadow: 0 20px 60px rgba(0,0,0,.45); }
   .review-text { flex: 1; min-height: 220px; max-height: 62vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -164,8 +179,8 @@ function renderHtmlPage(
 </div>
 <main>
   <datalist id="streamIdsList"></datalist>
-  <div id="uiAlert" class="alert" role="status"></div>
-
+  <div class="layout">
+  <aside class="sidebar">
   <div class="bar">
     <div class="row">
       <div style="flex:1; min-width:150px;"><label>Project ID</label><input id="projectId" type="text" /></div>
@@ -197,6 +212,20 @@ function renderHtmlPage(
       </div>
     </details>
   </div>
+
+    <div class="card" style="padding:10px 12px;"><div class="snav-title">会话流导航</div><div id="streamNav"><span style="font-size:11px;color:var(--muted);">刷新状态后显示</span></div></div>
+  <div class="tabs">
+    <button class="tab active" onclick="showTab('adopt', this)">1. 收编外部 AI (Adopt)</button>
+    <button class="tab" onclick="showTab('reconcile', this)">2. 多源合并 (Reconcile)</button>
+    <button class="tab" onclick="showTab('handoff', this)">3. 备份、续聊与派发 (Checkpoint / Handoff / Fork / Mailbox)</button>
+    <button class="tab" onclick="showTab('fsck', this)">4. 谱系、校验与运维 (Lineage / fsck / Grant / Peek / GC / Device)</button>
+    <button class="tab" onclick="showTab('lifecycle', this)">5. 生命周期与宿主运维 (Lifecycle / Recover / Harvest / Host / Native Resume)</button>
+    <button class="tab" onclick="showTab('deploy', this)">6. 同步、灾备与部署 Profile (Sync / Disaster / Migration)</button>
+  </div>
+
+  </aside>
+  <div class="maincol">
+  <div id="uiAlert" class="alert" role="status"></div>
 
   <section class="card" style="margin-bottom:12px;">
     <h3 style="margin-top:0;">统一存入 / 更新 (Save)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 自动分流：新来源收编 (adopt) / 已有流更新 (ingest) / 宿主拉取 (locate+harvest)</span></h3>
@@ -246,7 +275,11 @@ function renderHtmlPage(
     <div class="row" style="margin-top:8px;">
       <div style="flex:1; min-width:200px;"><label>合并目标（可选）</label><input id="outGoal" type="text" /></div>
     </div>
-    <label style="display:block;margin-top:8px;">任务书（可选，每份用单独一行 <code>---</code> 分隔；填了即走分裂 fan-out）<textarea id="outBriefs" rows="4" style="width:100%;" placeholder="任务书一：审查模块 X 的安全性\n---\n任务书二：重写模块 Y 的测试"></textarea></label>
+    <div style="margin-top:8px;">
+      <label style="display:block;">任务书（可选，每份独立配置工作区/权限边界/预期产物；填了即走分裂 fan-out）</label>
+      <div id="briefRows"></div>
+      <button type="button" class="sec" style="font-size:12px;padding:5px 10px;" onclick="addBriefRow()">＋ 添加任务书</button>
+    </div>
     <label style="display:flex;align-items:center;gap:6px;margin:6px 0 0;color:var(--fg);">
       <input id="outConfirmBriefs" type="checkbox" /> 逐份审阅并签发任务书授权凭证（human_authority）
     </label>
@@ -270,15 +303,6 @@ function renderHtmlPage(
     <pre id="outOut" style="margin-top:8px;"></pre>
     <div id="outParts"></div>
   </section>
-
-  <div class="tabs">
-    <button class="tab active" onclick="showTab('adopt', this)">1. 收编外部 AI (Adopt)</button>
-    <button class="tab" onclick="showTab('reconcile', this)">2. 多源合并 (Reconcile)</button>
-    <button class="tab" onclick="showTab('handoff', this)">3. 备份、续聊与派发 (Checkpoint / Handoff / Fork / Mailbox)</button>
-    <button class="tab" onclick="showTab('fsck', this)">4. 谱系、校验与运维 (Lineage / fsck / Grant / Peek / GC / Device)</button>
-    <button class="tab" onclick="showTab('lifecycle', this)">5. 生命周期与宿主运维 (Lifecycle / Recover / Harvest / Host / Native Resume)</button>
-    <button class="tab" onclick="showTab('deploy', this)">6. 同步、灾备与部署 Profile (Sync / Disaster / Migration)</button>
-  </div>
 
   <section id="panel-adopt" class="card panel active">
     <h3>收编外部 AI 会话（支持结构化 JSON 或直接粘贴原始对话兜底）</h3>
@@ -764,6 +788,8 @@ function renderHtmlPage(
 
     <pre id="deployOut" style="margin-top:12px;"></pre>
   </section>
+  </div>
+  </div>
 </main>
 <script>
 const TOKEN = ${safeToken};
@@ -993,6 +1019,33 @@ async function refreshStatus() {
     div.appendChild(label);
     div.appendChild(meta);
     box.appendChild(div);
+  }
+  const nav = document.getElementById('streamNav');
+  if (nav) {
+    nav.textContent = '';
+    for (const s of latestStreams) {
+      const sid = String(s.stream_id || '');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'stream-nav-item';
+      const nameEl = document.createElement('span');
+      nameEl.textContent = sid + (s.is_main ? ' (MAIN)' : '');
+      const meta = document.createElement('span');
+      meta.className = 'meta';
+      meta.textContent = String(s.health || '') + ' · ' + String(s.head_anchor_id || '-');
+      btn.appendChild(nameEl);
+      btn.appendChild(meta);
+      btn.onclick = function() {
+        for (const id of ['outStream', 'saveStream', 'ckptStream', 'hoStream', 'forkOrigin']) {
+          const el = document.getElementById(id);
+          if (el && !el.value.trim()) el.value = sid;
+        }
+        const outEl = document.getElementById('outStream');
+        if (outEl) outEl.value = sid;
+        showAlert('已选中流 ' + sid + '（填入送出/存入的 Stream 输入）', 'ok');
+      };
+      nav.appendChild(btn);
+    }
   }
   document.getElementById('fsckOut').textContent = JSON.stringify(st, null, 2);
 }
@@ -1633,18 +1686,70 @@ function renderOutWorkers(containerId, workers) {
   }
 }
 
+function addBriefRow(prefill) {
+  const box = document.getElementById('briefRows');
+  const row = document.createElement('div');
+  row.className = 'brief-row';
+  const del = document.createElement('button');
+  del.type = 'button';
+  del.className = 'brief-del';
+  del.textContent = '删除';
+  del.onclick = function() { row.remove(); };
+  row.appendChild(del);
+  const ta = document.createElement('textarea');
+  ta.className = 'brief-text';
+  ta.placeholder = '任务书内容（必填）';
+  if (prefill && prefill.taskBrief) ta.value = prefill.taskBrief;
+  row.appendChild(ta);
+  const fields = document.createElement('div');
+  fields.className = 'brief-fields';
+  const specs = [
+    ['brief-ws', '工作区目录（可选）', prefill && prefill.workspaceDir],
+    ['brief-pb', '权限边界（逗号分隔，可选）', prefill && prefill.permissionBoundary],
+    ['brief-ea', '预期产物（逗号分隔，可选）', prefill && prefill.expectedArtifacts],
+    ['brief-grant', 'Grant ID（嵌套分裂用，可选）', prefill && prefill.grantId],
+  ];
+  for (const spec of specs) {
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.className = spec[0];
+    inp.placeholder = spec[1];
+    if (spec[2]) inp.value = Array.isArray(spec[2]) ? spec[2].join(',') : spec[2];
+    fields.appendChild(inp);
+  }
+  row.appendChild(fields);
+  box.appendChild(row);
+}
+function collectBriefRows() {
+  const rows = Array.from(document.querySelectorAll('#briefRows .brief-row'));
+  const briefs = [];
+  for (const row of rows) {
+    const text = row.querySelector('.brief-text').value.trim();
+    if (!text) continue;
+    const brief = { taskBrief: text };
+    const ws = row.querySelector('.brief-ws').value.trim();
+    const pb = row.querySelector('.brief-pb').value.trim();
+    const ea = row.querySelector('.brief-ea').value.trim();
+    const gr = row.querySelector('.brief-grant').value.trim();
+    if (ws) brief.workspaceDir = ws;
+    if (pb) brief.permissionBoundary = pb.split(',').map(function(x){return x.trim();}).filter(Boolean);
+    if (ea) brief.expectedArtifacts = ea.split(',').map(function(x){return x.trim();}).filter(Boolean);
+    if (gr) brief.grantId = gr;
+    briefs.push(brief);
+  }
+  return briefs;
+}
 async function doOut() {
   const { projectId, threadId } = getIds();
   const streamId = valOrUndef('outStream');
   const hostSessionId = valOrUndef('outHostSess');
   const sources = (valOrUndef('outSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
-  const briefsRaw = document.getElementById('outBriefs').value;
   const confirmBriefs = Boolean(document.getElementById('outConfirmBriefs').checked);
   const briefs = [];
-  for (const t of briefsRaw.split(/^---\\s*$/m).map(function(x){return x.trim();}).filter(Boolean)) {
-    const brief = { taskBrief: t };
+  for (const b of collectBriefRows()) {
+    const brief = b;
     if (confirmBriefs) {
-      const auth = await prepareWebAuthChallenge(t);
+      const auth = await prepareWebAuthChallenge(b.taskBrief);
       Object.assign(brief, auth);
     }
     briefs.push(brief);
