@@ -80,6 +80,14 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
       /migration-handoff safety attestation/,
     );
     assert.throws(
+      () => svc.outUnified({ projectId: 'p_out', threadId: 't_out', targetHarvested: true }),
+      /no meaning in non-migration handoff/,
+    );
+    assert.throws(
+      () => svc.outUnified({ projectId: 'p_out', threadId: 't_out', requireDisasterRedundant: true }),
+      /no meaning in non-migration handoff/,
+    );
+    assert.throws(
       () => svc.outUnified({ projectId: 'p_out', threadId: 't_out', briefs: [{ taskBrief: 'x' }], goal: 'g' }),
       /no meaning in dispatch/,
     );

@@ -4955,6 +4955,9 @@ export class ThreadPassService {
         }),
       };
     }
+    if (params.confirmationProof !== undefined || params.targetHarvested !== undefined || params.requireDisasterRedundant !== undefined) {
+      throw new Error('confirmationProof/targetHarvested/requireDisasterRedundant have no meaning in non-migration handoff 出 shape and would be silently ignored. Use migration handoff for targetHarvested/confirmationProof, dispatch fan-out for requireDisasterRedundant, or remove them.');
+    }
     return { shape: 'handoff', ...this.packHandoff(common) };
   }
 
