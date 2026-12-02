@@ -2123,6 +2123,7 @@ export class ThreadPassService {
     }
     // Phase 1: validate every input before any commit. Parse failures here produce zero writes.
     const seenLabels = new Set<string>();
+    const seenContent = new Map<string, string>();
     const continuationTargets = new Map<string, string>();
     for (const item of params.items) {
       if (!item || typeof item.source_label !== 'string' || !item.source_label.trim()) {
@@ -2136,6 +2137,14 @@ export class ThreadPassService {
       if (typeof item.raw_text !== 'string' || !item.raw_text.trim()) {
         throw new Error(`batch item ${item.source_label} has empty content`);
       }
+      const contentHash = sha256Hex(normalizeConfirmationText(item.raw_text));
+      const priorContentLabel = seenContent.get(contentHash);
+      if (priorContentLabel) {
+        throw new Error(
+          `batch items ${priorContentLabel} and ${item.source_label} contain identical normalized content; duplicate evidence cannot count as two independent sources`,
+        );
+      }
+      seenContent.set(contentHash, item.source_label);
       const trimmed = item.raw_text.trim();
       let parsedForValidation: ReturnType<typeof parseExternalConversationInput> | undefined;
       if (trimmed.startsWith('{')) {

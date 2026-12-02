@@ -177,6 +177,21 @@ test('reconcile batch-pack: batch adoption plus one-shot pack; validation failur
     );
     assert.equal((svc.getStatus('proj_bp', 'thr_bp').streams as unknown[]).length, beforeCollision);
 
+    // identical content under two file names/labels is duplicate evidence, not two independent sources
+    const beforeDupeContent = (svc.getStatus('proj_bp', 'thr_bp').streams as unknown[]).length;
+    const copied = handoffJson('copied_model', 'same answer copied across files');
+    assert.throws(
+      () => svc.reconcileBatchPack({
+        projectId: 'proj_bp', threadId: 'thr_bp',
+        items: [
+          { source_label: 'copy_a', raw_text: copied },
+          { source_label: 'copy_b', raw_text: copied.replace(/\n$/, '') + '\r\n' },
+        ],
+      }),
+      /identical normalized content/,
+    );
+    assert.equal((svc.getStatus('proj_bp', 'thr_bp').streams as unknown[]).length, beforeDupeContent);
+
     // duplicate label in batch rejected in validation phase
     assert.throws(
       () => svc.reconcileBatchPack({
