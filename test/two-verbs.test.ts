@@ -95,6 +95,18 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
       /no meaning in dispatch/,
     );
 
+    // xaudit round 4: one proof nonce may not authorize two briefs in one batch
+    assert.throws(
+      () => svc.outUnified({
+        projectId: 'p_out', threadId: 't_out',
+        briefs: [
+          { taskBrief: 'dup1', confirmationProof: { nonce: 'n_dup' } as never },
+          { taskBrief: 'dup2', confirmationProof: { nonce: 'n_dup' } as never },
+        ],
+      }),
+      /duplicate confirmation proof nonce/,
+    );
+
     // xaudit round 2: absent vs explicitly-empty boundary must NOT share an encoding
     {
       const absent = canonicalDispatchBriefText({ taskBrief: 't' });

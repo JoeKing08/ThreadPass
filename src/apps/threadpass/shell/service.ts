@@ -4822,6 +4822,16 @@ export class ThreadPassService {
     if (!Array.isArray(params.briefs) || params.briefs.length === 0) {
       throw new Error('fork batch requires at least one task brief');
     }
+    const seenNonces = new Set<string>();
+    for (const item of params.briefs) {
+      for (const proof of [item.confirmationProof, item.operationProof]) {
+        if (!proof) continue;
+        if (seenNonces.has(proof.nonce)) {
+          throw new Error(`fork batch duplicate confirmation proof nonce ${proof.nonce}: one proof may authorize exactly one brief; issue a separate proof per brief`);
+        }
+        seenNonces.add(proof.nonce);
+      }
+    }
     const seen = new Set<string>();
     for (const item of params.briefs) {
       if (typeof item.taskBrief !== 'string' || !item.taskBrief.trim()) throw new Error('fork batch task briefs must be non-empty strings');
