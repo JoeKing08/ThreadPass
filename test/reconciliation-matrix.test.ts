@@ -203,12 +203,35 @@ test('matrix: model self-claimed human_confirmed is never elevated without human
         },
       ],
     });
+    // Certified semantics: a proofless commit is rejected outright — the receipt carrying
+    // a model self-claimed human_confirmed can never enter canonical history without proof.
+    assert.throws(
+      () =>
+        svc.commitReconcile({
+          projectId: 'proj_mx',
+          threadId: 'thr_mx',
+          sourceStreamIds: [streams.a],
+          packEnvelopeId: pack.envelope_id,
+          receiptRawText: receipt,
+        }),
+      /operation_confirmation_proof|ConfirmationProof/i,
+      'proofless commitReconcile must hard-fail under certified semantics',
+    );
+
+    // With a valid proof that confirms NO conflict topics, the commit succeeds but the
+    // self-claimed elevation is still stripped.
+    const proof = svc.issueConfirmationProofForTrustedChannel(
+      reconcileAuthorizationContent(receipt, undefined, undefined),
+      'authorize_instruction',
+      'local_cli',
+    );
     svc.commitReconcile({
       projectId: 'proj_mx',
       threadId: 'thr_mx',
       sourceStreamIds: [streams.a],
       packEnvelopeId: pack.envelope_id,
       receiptRawText: receipt,
+      confirmationProof: proof,
     });
 
     const lines = svc.engine.readCommittedLineageLines('proj_mx', 'thr_mx', streams.main);

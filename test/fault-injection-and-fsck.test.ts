@@ -39,6 +39,7 @@ import {
   manifestDigestPayload,
 } from '../src/profile/local-offline/txn-engine.js';
 import { ThreadPassService, ForeignCanonicalDetectedError } from '../src/apps/threadpass/shell/service.js';
+import { reconcileAuthorizationContent } from '../src/apps/threadpass/shell/trust.js';
 import { captureWorkspaceManifest } from '../src/apps/threadpass/shell/workspace.js';
 
 function makeTempHome(label: string): string {
@@ -748,16 +749,22 @@ test('runFsck detects offline divergent heads on same stream_id without silent w
     );
 
     // commitReconcile heals both divergent Main stream heads and divergent Journal heads
+    const divReceipt = JSON.stringify({
+      reconciliation_receipt: true,
+      adopted_items: ['strm_main: joined offline heads'],
+      conflicts: [],
+      synthesis_summary: 'Unified Device A and Device B commits on Main.',
+    });
     svcA.commitReconcile({
       projectId: 'proj_div',
       threadId: 'thr_div',
       sourceStreamIds: [],
-      receiptRawText: JSON.stringify({
-        reconciliation_receipt: true,
-        adopted_items: ['strm_main: joined offline heads'],
-        conflicts: [],
-        synthesis_summary: 'Unified Device A and Device B commits on Main.',
-      }),
+      receiptRawText: divReceipt,
+      confirmationProof: svcA.issueConfirmationProofForTrustedChannel(
+        reconcileAuthorizationContent(divReceipt, undefined, undefined),
+        'authorize_instruction',
+        'local_cli',
+      ),
     });
     const healed = svcA.runFsck('proj_div', 'thr_div', { rebuildSqlite: true });
     assert.equal(healed.ok, true);
@@ -1710,17 +1717,23 @@ test('runFsck detects offline Coordinator Journal divergence across synced devic
       threadId: 'thr_jd',
       sourceStreamIds: ['strm_ext_a', 'strm_ext_b'],
     });
+    const jdReceipt = JSON.stringify({
+      reconciliation_receipt: true,
+      adopted_items: ['strm_ext_a', 'strm_ext_b'],
+      conflicts: [],
+      synthesis_summary: 'Resolved offline journal divergence onto Main.',
+    });
     svcA.commitReconcile({
       projectId: 'proj_jd',
       threadId: 'thr_jd',
       sourceStreamIds: ['strm_ext_a', 'strm_ext_b'],
       packEnvelopeId: recPack.envelope_id,
-      receiptRawText: JSON.stringify({
-        reconciliation_receipt: true,
-        adopted_items: ['strm_ext_a', 'strm_ext_b'],
-        conflicts: [],
-        synthesis_summary: 'Resolved offline journal divergence onto Main.',
-      }),
+      receiptRawText: jdReceipt,
+      confirmationProof: svcA.issueConfirmationProofForTrustedChannel(
+        reconcileAuthorizationContent(jdReceipt, undefined, undefined),
+        'authorize_instruction',
+        'local_cli',
+      ),
     });
     const fsckHealed = svcA.runFsck('proj_jd', 'thr_jd', { rebuildSqlite: true });
     assert.equal(fsckHealed.ok, true);
