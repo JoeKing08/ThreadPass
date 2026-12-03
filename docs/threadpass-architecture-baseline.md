@@ -787,7 +787,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 | 子会话离线期间未获知撤销，且与在线撤销并发产生派发 | 离线场景下撤销不会即时全局可见，也不能按墙钟时间判定先后；对账时保守拒绝自动升格为正式 Main 派发（fail-closed），保留产物为待核对/野生工作直至 Main 或真人显式追认/收编。 |
 | 同一 `thread_id` 内试图把既有活流再次当野生来源 `adopt` | 拒绝重复野生收编，引导改用 `save / harvest / fork / reconciliation`，防止 `host_session_id` 双绑与拓扑污染。 |
 | 跨空间以原厂导出/宿主方式误选本机另一 `thread_id` 的正常会话 | 入库前反查命中后提示升级为 `foreign_canonical` 固定收编，保留原身份与信任级，不抢占原流活跃 `host_session_id` 绑定。 |
-| Main 对话流丢失但 Coordinator Journal 与独立副本完整 | 可重建只读历史协调视图与灾备恢复输入（派发/授权/采纳事实），原 `thread_id` 不再以原 Main 名义继续签发新派发；继续协同须建新 Main 并显式重建授权，且不得声称恢复 Journal 未记录的 Main 对话。 |
+| Main 对话流丢失但 Coordinator Journal 与独立副本完整 | 可重建只读历史协调视图与灾备恢复输入（派发/授权/采纳事实），原 `thread_id` 不再以原 Main 名义继续签发新派发；继续协同须建新 Main 并显式重建授权，Journal 未记录的 Main 对话内容不可恢复。 |
 | 只有本机 Journal，没有独立故障域副本 | 状态只能标记 `local_committed` / `local_only`，不得标记 `disaster_redundant`。 |
 | 两个离线设备并发追加纯单调 Journal 事件（如互不相交的 `result_receipt_recorded` / `Lifecycle Observations` 追加 / 不可逆 `grant_revoked`） | 不可变日志保留全部原始分片与真实多前驱，观测集与纯单调事实投影按单调半格规则确定性并合，不误报人工假冲突。 |
 | 两个离线设备对同一产物或同一协调目标提交非单调互斥裁决（如同时 `accepted` 与 `rejected`/`abandoned`） | 保留全部并发日志头并强制阻断，要求显式人工/Main 对账裁决；不得用最大 epoch 或墙钟时间自动裁决。 |
@@ -869,7 +869,7 @@ Coordinator Journal 是协作空间级的不可变协调事实日志，与 Main 
 - Main 是某个 `thread_id` 内被指定的具体规范会话流（`main_stream_id`），不是跨灾难恢复永久不变的抽象 Agent 身份；每个 Main 仅对自己的协作空间拥有最高协调权，ThreadPass 支持多个彼此独立但可显式关联的 Main。
 - Main 规范会话不可恢复时，幸存子会话按野生来源显式 `adopt`，以新 `thread_id` / `main_stream_id` 创建独立 Main，并将来源 pin 到不可变检查点与内容清单；收编来源不移动、不改写、不跟随更新，来源内容须在新 Main 的存储或自包含灾备包中可验证可用。旧 Main 若后来恢复，则与新 Main 独立并存，只有显式跨 Main 操作才能建立新联系。
 - Coordinator Journal 独立于 Main 对话历史、采用事务级不可变分片保存关键协调事实（含 `main_designated`），并按 CALM 原则区分纯单调事实与非单调互斥裁决；SQLite 协调索引须可由 Journal 重建。离线多头下不可变分片与多前驱永远保留，仅纯单调事实允许在派生投影层无冲突并合，非单调冲突须显式对账。每次正式派发须先在同一事务中完成源检查点、Journal 派发事件、目标子会话身份、内容寻址快照 Blob（附带持久化 `blob_manifest`）及 Dispatch Recovery Capsule 的提交、发布与 `Finalize`，且胶囊归档面与宿主 Prompt 投喂面严格分离。独立灾备状态（`disaster_redundant`）须经异地/异介质副本校验，作为 `Finalize` 之后的投喂门禁（Release Gate）而非本地 SQLite 写锁的一部分；Dispatch Recovery Capsule 只覆盖派发时快照，全部恢复来源消失时不得承诺恢复。`coordinator_epoch` 仅在单一 Main 的本地规范控制库内提供 fencing，不得以 epoch 数值冒充跨设备共识或跨 Main 继任关系。
-- 每个规范会话以自己的 `stream_id` 和锚点历史为身份基础；可选 `work_item_id` 只用于关联相关会话。恢复会话通过 `recovery_of` / `recovery_id` 关联来源会话，该关系不等于因果父边或身份继任。`anchor.parents[]` 只表示实际继承的已提交状态基础；恢复时额外消费的 Main 摘要、Journal 快照或 Artifact 须通过 `input_dependency_manifest` 明确记录，未归档信息不得声称可恢复。
+- 每个规范会话以自己的 `stream_id` 和锚点历史为身份基础；可选 `work_item_id` 只用于关联相关会话。恢复会话通过 `recovery_of` / `recovery_id` 关联来源会话，该关系不等于因果父边或身份继任。`anchor.parents[]` 只表示实际继承的已提交状态基础；恢复时额外消费的 Main 摘要、Journal 快照或 Artifact 须通过 `input_dependency_manifest` 明确记录，未归档信息不纳入可恢复范围。
 - 子会话宿主失联仅更新宿主可用性观察，不证明规范会话永久丢失；规范会话不可恢复时创建新的恢复会话并保留原分支。原分支迟到复活时允许与恢复分支并存，成果由其所属 Main 核对/采纳，不按代际或时间自动择优；并存会话的可变工作区必须隔离或受写租约保护。
 - 子流自身发起的嵌套派发必须通过显式、范围与有界配额受限、不可逆可撤销的授权链授予（默认禁止再委派；再委派配额须从父余额实扣切分，防止子流爆炸），区别于真人通过受信任 CLI 直接以 Main 协调者身份从子流检查点发起的分叉；历史继承、宿主迁移、恢复和收编均不自动传递权限，离线撤销与离线超额派生在对账时遵循 fail-closed 保守裁决。
 - Main 的协调权威不等于真人操作授权；Journal 中的协调委派不得替代外部副作用、凭证与工作区访问的独立权限检查。

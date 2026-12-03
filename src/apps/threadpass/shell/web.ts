@@ -403,15 +403,15 @@ function renderHtmlPage(
   </section>
 
   <section class="card" style="margin-bottom:12px;">
-    <h3 style="margin-top:0;">复合手势 (Relay)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 入N → 机械并集合成的草稿 → 人证仪式 → 合并落账 → 出N fan-out，一键编排但仪式从不跳过</span></h3>
+    <h3 style="margin-top:0;">批量合并 / 派发 (Relay)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 一次完成导入或选流 → 机械合并 → 可选派发子任务</span></h3>
     <div class="row">
-      <div style="flex:2; min-width:220px;"><label>批量来源文件（入N，多选；与已有流二选一）</label><input id="relayFiles" type="file" multiple onchange="relaySyncLabels()" /></div>
-      <div style="flex:2; min-width:200px;"><label>或：已有来源流（逗号分隔，≥2，多→单/多→多 机械并集）</label><input id="relaySources" type="text" placeholder="strm_a, strm_b" /></div>
+      <div style="flex:2; min-width:220px;"><label>批量导入文件（多选，与右侧已有流二选一）</label><input id="relayFiles" type="file" multiple onchange="relaySyncLabels()" /></div>
+      <div style="flex:2; min-width:200px;"><label>或：合并已有流（逗号分隔，至少 2 个）</label><input id="relaySources" type="text" placeholder="strm_a, strm_b" /></div>
       <div style="flex:1; min-width:160px;"><label>合并目标（可选）</label><input id="relayGoal" type="text" /></div>
     </div>
     <div id="relayLabelRows"></div>
     <div style="margin-top:8px;">
-      <label style="display:block;">fan-out 任务书（出N，每份独立配置；<strong>留空即多→单 纯合并形状</strong>，merge 为终态不派发；actAsMain 在复合手势中显式拒绝，请用单 fork）</label>
+      <label style="display:block;">下游任务（可选；<strong>留空则仅合并到主线</strong>，填写后将在合并后派发子任务；actAsMain 在复合手势中显式拒绝，请使用单 fork）</label>
       <div id="relayBriefRows"></div>
       <button type="button" class="sec" style="font-size:12px;padding:5px 10px;" onclick="addBriefRow(null, 'relayBriefRows')">＋ 添加任务</button>
     </div>
@@ -426,17 +426,17 @@ function renderHtmlPage(
       </div>
     </details>
     <div class="row" style="margin-top:8px;">
-      <button onclick="runUiAction('relayOut', doRelayPrepare)">① 预校验+批量入+生成草稿</button>
-      <span style="font-size:12px;color:var(--muted);align-self:center;">预校验失败零写入；草稿为机械并集，诚实标注未做智力合成</span>
+      <button onclick="runUiAction('relayOut', doRelayPrepare)">① 生成合并草稿</button>
+      <span style="font-size:12px;color:var(--muted);align-self:center;">先校验再导入，草稿为机械并集（不做语义综合）</span>
     </div>
     <div id="relayDraftArea" style="display:none;margin-top:8px;">
-      <label style="display:block;">合并草稿全文（机械并集，只读——审阅后完成人证仪式）</label>
+      <label style="display:block;">合并草稿预览（机械并集，只读）</label>
       <textarea id="relayDraft" rows="10" style="width:100%;" readonly></textarea>
       <div id="relayConflicts" style="margin-top:4px;font-size:12px;"></div>
       <div id="relayShape" style="margin-top:4px;font-size:12px;color:var(--muted);"></div>
       <div class="row" style="margin-top:8px;">
-        <button onclick="runUiAction('relayOut', doRelayCommit)">② 人证仪式 + 合并落账 + fan-out</button>
-        <span style="font-size:12px;color:var(--muted);align-self:center;">草稿禁止改写（确认段逐字重算比对，偏差即拒绝）；仪式从不跳过；fan-out 段失败会结构化明示"合并已落账"并按 worker 是否落账区分可否重试</span>
+        <button onclick="runUiAction('relayOut', doRelayCommit)">② 确认并执行</button>
+        <span style="font-size:12px;color:var(--muted);align-self:center;">需本人确认后执行；若后续派发失败，会明确提示合并已保存，避免重复合并</span>
       </div>
     </div>
     <pre id="relayOut" style="margin-top:8px;"></pre>
@@ -2067,7 +2067,7 @@ function relaySyncLabels() {
     const input = document.createElement('input');
     input.type = 'text';
     input.id = 'relayLabel' + i;
-    input.value = f.name.replace(/\.(md|json|txt)$/i, '').replace(/[^a-z0-9_]/gi, '_').slice(0, 40) || ('ai_' + (i + 1));
+    input.value = f.name.replace(/\\.(md|json|txt)$/i, '').replace(/[^a-z0-9_]/gi, '_').slice(0, 40) || ('ai_' + (i + 1));
     div.appendChild(label);
     div.appendChild(input);
     rows.appendChild(div);
@@ -2103,37 +2103,28 @@ async function doRelayPrepare() {
   if (items.length > 0 && sourcesRaw.length > 0) throw new Error('文件来源与已有流来源二选一，不可混用（形状不得静默合并）');
   if (items.length === 0 && sourcesRaw.length === 0) throw new Error('请选择批量来源文件（入N）或填写已有来源流（多→单/多→多 机械并集）');
   const briefs = relayCollectBriefs();
+  const mainGoal = valOrUndef('relayGoal');
   relayPrepared = null;
   document.getElementById('relayDraftArea').style.display = 'none';
+  document.getElementById('relayParts').textContent = '';
   const res = await api('/api/relay/prepare', {
     projectId, threadId, briefs,
     ...(items.length > 0 ? { items } : {}),
     ...(sourcesRaw.length > 0 ? { sourceStreamIds: sourcesRaw } : {}),
-    mainGoal: valOrUndef('relayGoal'),
+    mainGoal,
     workspaceDir: valOrUndef('relayWorkspace'),
     perTurnLimit: Number(document.getElementById('relayLimit').value) || undefined,
     writeAttachment: Boolean(document.getElementById('relayWriteAtt').checked),
     writePartAttachments: Boolean(document.getElementById('relayWriteParts').checked),
   });
-  relayPrepared = { res: res, briefs: briefs };
+  relayPrepared = { res: res, briefs: briefs, mainGoal: mainGoal };
   document.getElementById('relayDraft').value = res.receipt_draft || '';
-  const conflicts = Array.isArray(res.conflicts) ? res.conflicts : [];
   const cdiv = document.getElementById('relayConflicts');
   cdiv.textContent = '';
-  if (conflicts.length > 0) {
-    const strong = document.createElement('strong');
-    strong.textContent = '冲突 ' + conflicts.length + ' 项：';
-    const pre = document.createElement('pre');
-    pre.style.marginTop = '4px';
-    pre.textContent = JSON.stringify(conflicts, null, 2);
-    cdiv.appendChild(strong);
-    cdiv.appendChild(pre);
-  } else {
-    const span = document.createElement('span');
-    span.style.color = 'var(--muted)';
-    span.textContent = '零冲突——仪式退化为一键确认，但不会跳过';
-    cdiv.appendChild(span);
-  }
+  const span = document.createElement('span');
+  span.style.color = 'var(--muted)';
+  span.textContent = '机械并集不做语义冲突裁决，点击下方按钮确认后生效。';
+  cdiv.appendChild(span);
   document.getElementById('relayDraftArea').style.display = 'block';
   document.getElementById('relayOut').textContent = JSON.stringify({
     items: res.items,
@@ -2142,14 +2133,15 @@ async function doRelayPrepare() {
     source_stream_ids: res.source_stream_ids,
     signing_content_sha256: res.signing_content_sha256,
   }, null, 2);
-  const shapeHint = briefs.length > 0 ? ('多→多：合并 + fan-out ' + briefs.length + ' 份任务书') : '多→单 纯合并：merge 即终态，无 fan-out';
-  document.getElementById('relayShape').textContent = '形状：' + shapeHint + '；草稿确定性生成、禁止改写，确认段逐字重算比对';
-  showAlert('草稿已生成（机械并集，' + shapeHint + '）——请审阅全文后执行人证仪式', 'ok');
+  const shapeHint = briefs.length > 0 ? ('多→多：合并并派发 ' + briefs.length + ' 个子任务') : '多→单：仅合并到主线';
+  document.getElementById('relayShape').textContent = '当前模式：' + shapeHint + '（草稿按内容自动生成，确认时将原样校验）';
+  showAlert('合并草稿已生成（' + shapeHint + '），请确认后执行', 'ok');
+  if (items.length > 0) await refreshStatus();
 }
 
 async function doRelayCommit() {
   const { projectId, threadId } = getIds();
-  if (!relayPrepared) throw new Error('请先执行 ① 生成草稿');
+  if (!relayPrepared) throw new Error('请先点击 ① 生成合并草稿');
   const res0 = relayPrepared.res;
   const receiptRawText = res0.receipt_draft;
   const authFields = await prepareWebAuthChallenge(receiptRawText, 'accept_import');
@@ -2158,7 +2150,7 @@ async function doRelayCommit() {
     packEnvelopeId: res0.pack && res0.pack.envelope_id,
     sourceStreamIds: res0.source_stream_ids,
     receiptRawText: receiptRawText,
-    mainGoal: valOrUndef('relayGoal'),
+    mainGoal: relayPrepared.mainGoal,
     briefs: relayPrepared.briefs,
     requireDisasterRedundant: Boolean(document.getElementById('relayRequireDR').checked),
     workspaceDir: valOrUndef('relayWorkspace'),
@@ -2172,7 +2164,10 @@ async function doRelayCommit() {
   document.getElementById('relayOut').textContent = JSON.stringify(res, null, 2).slice(0, 6000);
   const fanout = res.fanout || {};
   const workers = fanout.workers || [];
-  showAlert(res.fanout ? ('复合手势完成：合并落账 + fan-out ' + workers.length + ' 个 worker') : '复合手势完成：多→单 纯合并已落账（merge 终态，无 fan-out）', 'ok');
+  if (workers.length > 0) {
+    renderOutWorkers('relayParts', workers);
+  }
+  showAlert(res.fanout ? ('已完成：合并已保存，并派发 ' + workers.length + ' 个子任务') : '已完成：多流已合并到主线', 'ok');
   await refreshStatus();
 }
 
