@@ -2148,6 +2148,24 @@ let outPrepared = null;
 async function doOutCommit() {
   const { projectId, threadId } = getIds();
   if (!outPrepared) throw new Error('请先点击 ① 生成合并草稿');
+  // stale-input guard: the draft and the ceremony bind the briefs/sources/goal frozen at
+  // prepare time. if the operator edited any of them afterwards, committing would silently
+  // execute the OLD plan while the screen shows the NEW one — fail closed and demand re-prepare.
+  const nowSources = (valOrUndef('outSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
+  if (JSON.stringify(nowSources) !== JSON.stringify(outPrepared.res.source_stream_ids || [])) {
+    throw new Error('来源流在生成草稿后被修改——确认将执行旧草稿而非屏幕上的新输入；请重新点击 ① 生成合并草稿');
+  }
+  if ((valOrUndef('outGoal') || undefined) !== (outPrepared.mainGoal || undefined)) {
+    throw new Error('下游任务目标在生成草稿后被修改——确认将执行旧草稿；请重新点击 ① 生成合并草稿');
+  }
+  let nowBriefs;
+  try { nowBriefs = collectBriefRows(); } catch (e) { throw new Error('任务书行已变化且无效——请重新点击 ① 生成合并草稿'); }
+  const topWsNow = valOrUndef('outWorkspace');
+  for (const nb of nowBriefs) { if (!nb.workspaceDir && topWsNow) nb.workspaceDir = topWsNow; }
+  const stripWs = function(b){ const c = Object.assign({}, b); delete c.confirmChallengeId; delete c.confirmContentSha256; return c; };
+  if (JSON.stringify(nowBriefs.map(stripWs)) !== JSON.stringify((outPrepared.briefs || []).map(stripWs))) {
+    throw new Error('任务书在生成草稿后被修改——确认将执行旧草稿而非屏幕上的新内容；请重新点击 ① 生成合并草稿');
+  }
   const res0 = outPrepared.res;
   const receiptRawText = res0.receipt_draft;
   const authFields = await prepareWebAuthChallenge(receiptRawText, 'accept_import');
