@@ -192,7 +192,7 @@ export interface ArbiterPort<Evidence = unknown> {
 单写者租约仲裁的最低规范：
 
 - 证书必须携带 lease owner、`fencing_epoch`、`clock_domain_id`、`boot_epoch`、lease 有效期与 owner 签名；
-- 目标资源必须实际校验 fencing epoch；不能接受 fencing 的介质不得声称硬隔离；
+- 目标资源必须实际校验 fencing epoch；不支持 fencing 校验的介质不构成硬隔离；
 - lease 只在同一可信时钟域内本地有效，不是跨离线设备的全局锁；
 
 **单 owner 退化形式（隐式证书路径）**：仅当类型声明 `arbiter: owner_lease` 且 `latency: sync`、运行于单 owner 本地权威存储时，仲裁者与事务执行者是同一主体——此时 OwnerLease 证书以退化形式实现：事务自身的 commit intent 签名、fencing-epoch CAS 与 resource epoch claims 一致性校验共同构成该类型的证书验证内容，事务引擎在提交期执行这些校验即视为完成 certified 证书验证，不要求存在一份独立的 ArbitrationCertificate 记录。该退化形式仅在单 owner 本地时钟域内有效；跨设备/多主体场景必须改用显式证书路径（`requires_certificate` 或类型专属验证器），不得把单 owner 退化语义冒充为跨主体仲裁。声明 `arbiter: human`、`arbiter: quorum` 或 `arbiter: deterministic_rule` 的 certified 类型不得走该隐式路径：它们必须在注册时携带类型专属验证器，由验证器校验与该仲裁者相匹配的证书证据——human 仲裁的证书证据是绑定操作内容的有效人工确认凭证（ConfirmationProof），其密码学验证由提交期凭证机制完成，验证器至少强制凭证在场；无任何验证器的非 owner_lease certified 类型写入必须被拒。

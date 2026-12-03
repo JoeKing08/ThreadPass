@@ -63,7 +63,7 @@
 ### 阶段 5：可选演进 Profile 与宿主外挂
 
 - **演进 Profile**：`docs/specs/alternative-profile-contracts.md` 定义 `Shared-Log / Cloud-Object Profile`（云端条件写共享日志）、`Online-Consensus Profile`（在线多节点强定序）、`Low-Latency Directory Profile`（热路径证明摊销）的通用契约、故障边界、迁移与三层验收要求；各 Profile 的物理偏向不得回流污染 `Pure Core`。
-- **Low-Latency Directory 验收范围声明**：当前实现处于 conformance fixture 层级——BatchProofBlob 的信任域/资源范围/tick 区间/Merkle 根绑定与外域证明拒绝已验证；完整的证书闭环（证明覆盖 epoch、生产者身份、输入依赖、证书引用的全字段绑定，以及 Release Barrier 实际验证 Checkpoint Certificate 而非调用方布尔断言）属于内核级后续验收范围，在补齐之前不得宣称 WaveVM/PASM 靶标可依赖完整通用内核证书语义。
+- **Low-Latency Directory 验收范围声明**：当前实现处于 conformance fixture 层级——BatchProofBlob 的信任域/资源范围/tick 区间/Merkle 根绑定与外域证明拒绝已验证；完整的证书闭环（证明覆盖 epoch、生产者身份、输入依赖、证书引用的全字段绑定，以及 Release Barrier 实际验证 Checkpoint Certificate 而非调用方布尔断言）属于内核级后续验收范围，在补齐之前，WaveVM/PASM 靶标尚不具备完整通用内核证书闭环。
 - **可选宿主外挂**：`docs/specs/host-descriptors-and-adapters.md` 定义版本化 `HostDescriptor`、声明非证明、动态探测与恶意描述符 fail-closed 路由；`docs/specs/host-extensions-and-native-resume.md` 定义只读旁路采集外挂与 `Native Resume` 原生写回的版本/锁/预算/授权/备份/回滚门禁。通用粘贴路径始终为一等默认路径，任何不确定状态 fail-closed 回退；交付物包含描述符注册/探测路由器与各宿主外挂实现。
 
 ## 3. 持续验证门禁（CI 与本地）

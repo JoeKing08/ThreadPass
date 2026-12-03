@@ -174,66 +174,82 @@ function renderHtmlPage(
 <style>
   :root {
     --bg: #131314; --surface: #1e1f20; --surface-2: #282a2c; --surface-3: #333537;
-    --fg: #e3e3e3; --muted: #9aa0a6; --acc: #a8c7fa; --acc-on: #062e6f;
+    --fg: #e3e3e3; --muted: #9aa0a6; --acc: #a8c7fa; --acc-on: #062e6f; --acc-soft: rgba(168,199,250,.14);
     --ok: #81c995; --warn: #fdd663; --err: #f28b82;
-    --outline: #444746; --shadow: 0 1px 2px rgba(0,0,0,.5), 0 2px 6px rgba(0,0,0,.35);
-    --shadow-raised: 0 4px 8px rgba(0,0,0,.45), 0 1px 3px rgba(0,0,0,.5);
+    --outline: #3c4043; --outline-subtle: rgba(255,255,255,.07);
+    --shadow: 0 1px 2px rgba(0,0,0,.45), 0 2px 8px rgba(0,0,0,.28);
+    --shadow-raised: 0 4px 12px rgba(0,0,0,.45), 0 1px 3px rgba(0,0,0,.4);
   }
-  body { margin: 0; font-family: 'Google Sans', 'Roboto', system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); line-height: 1.5; }
-  header { display: flex; justify-content: space-between; align-items: center; padding: 12px 24px; background: var(--surface); border-bottom: 1px solid var(--outline); position: sticky; top: 0; z-index: 10; }
-  header strong { font-size: 18px; font-weight: 500; letter-spacing: .2px; }
-  .badge { font-size: 11px; padding: 4px 10px; border-radius: 999px; background: var(--surface-3); color: var(--acc); font-weight: 500; }
-  main { max-width: 1280px; margin: 20px auto; padding: 0 20px; }
-  .layout { display: flex; gap: 20px; align-items: flex-start; }
-  .sidebar { width: 264px; flex-shrink: 0; display: flex; flex-direction: column; gap: 14px; position: sticky; top: 76px; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: 'Google Sans', 'Roboto', system-ui, -apple-system, 'Segoe UI', sans-serif; background: var(--bg); color: var(--fg); line-height: 1.55; -webkit-font-smoothing: antialiased; }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 12px 24px; background: rgba(30,31,32,.9); backdrop-filter: blur(12px); border-bottom: 1px solid var(--outline-subtle); position: sticky; top: 0; z-index: 10; }
+  header strong { font-size: 18px; font-weight: 500; letter-spacing: .15px; }
+  .badge { font-size: 11px; padding: 4px 11px; border-radius: 999px; background: var(--acc-soft); color: var(--acc); font-weight: 500; margin-left: 8px; vertical-align: middle; }
+  main { max-width: 1320px; margin: 22px auto 40px; padding: 0 22px; }
+  .layout { display: flex; gap: 22px; align-items: flex-start; }
+  .sidebar { width: 272px; flex-shrink: 0; display: flex; flex-direction: column; gap: 14px; position: sticky; top: 74px; max-height: calc(100vh - 94px); overflow-y: auto; }
   .maincol { flex: 1; min-width: 0; display: grid; gap: 18px; }
-  .bar, .card { background: var(--surface); border: none; border-radius: 16px; padding: 16px 18px; box-shadow: var(--shadow); }
+  .bar, .card { background: var(--surface); border: 1px solid var(--outline-subtle); border-radius: 16px; padding: 18px 20px; box-shadow: var(--shadow); }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-  label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px; font-weight: 500; letter-spacing: .1px; }
-  input[type=text], input[type=number], textarea { width: 100%; box-sizing: border-box; background: var(--surface-2); color: var(--fg); border: 1px solid var(--outline); border-radius: 8px; padding: 9px 12px; font-family: 'Roboto Mono', ui-monospace, monospace; font-size: 13px; transition: border-color .15s, box-shadow .15s; }
-  input[type=text]:focus, input[type=number]:focus, textarea:focus { outline: none; border-color: var(--acc); box-shadow: 0 0 0 2px rgba(168,199,250,.25); }
-  input[type=checkbox] { accent-color: var(--acc); width: 16px; height: 16px; }
-  textarea { min-height: 120px; resize: vertical; }
+  label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 5px; font-weight: 500; letter-spacing: .1px; }
+  input[type=text], input[type=number], select, textarea { width: 100%; background: var(--surface-2); color: var(--fg); border: 1px solid var(--outline); border-radius: 10px; padding: 9px 12px; font-family: 'Roboto Mono', ui-monospace, monospace; font-size: 13px; transition: border-color .15s, box-shadow .15s, background .15s; }
+  select { font-family: inherit; cursor: pointer; }
+  input[type=text]:hover, input[type=number]:hover, select:hover, textarea:hover { border-color: #5f6368; }
+  input[type=text]:focus, input[type=number]:focus, select:focus, textarea:focus { outline: none; border-color: var(--acc); box-shadow: 0 0 0 3px rgba(168,199,250,.22); background: #2d2f31; }
+  input[type=checkbox] { accent-color: var(--acc); width: 16px; height: 16px; cursor: pointer; }
+  input[type=file] { font-size: 12px; color: var(--muted); }
+  textarea { min-height: 112px; resize: vertical; line-height: 1.5; }
   textarea.drag-over { border-color: var(--acc); background: var(--surface-3); }
-  button { background: var(--acc); color: var(--acc-on); border: none; border-radius: 999px; padding: 9px 18px; font-weight: 600; font-size: 13px; cursor: pointer; font-family: inherit; transition: box-shadow .15s, filter .15s; }
-  button:hover { filter: brightness(1.08); box-shadow: var(--shadow-raised); }
+  button { background: var(--acc); color: var(--acc-on); border: none; border-radius: 999px; padding: 9px 18px; font-weight: 600; font-size: 13px; cursor: pointer; font-family: inherit; transition: box-shadow .15s, filter .15s, background .15s; }
+  button:hover { filter: brightness(1.06); box-shadow: var(--shadow-raised); }
+  button:active { transform: translateY(0.5px); }
   button.sec { background: var(--surface-3); color: var(--acc); }
-  button.danger { background: var(--err); color: #601410; }
+  button.sec:hover { background: #3c3f42; }
+  button.danger { background: #5c1410; color: #f9dedc; border: 1px solid rgba(242,139,130,.35); }
+  button.danger:hover { background: #731a15; }
+  hr.divider { border: none; border-top: 1px solid var(--outline-subtle); margin: 18px 0; }
   .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
-  .tab { background: transparent; color: var(--muted); border: none; border-radius: 999px; font-weight: 500; }
-  .tab:hover { background: var(--surface-3); filter: none; box-shadow: none; }
-  .tab.active { background: rgba(168,199,250,.16); color: var(--acc); }
+  .tab { background: transparent; color: var(--muted); border: none; border-radius: 999px; font-weight: 500; transition: background .15s, color .15s; }
+  .tab:hover { background: var(--surface-3); color: var(--fg); filter: none; box-shadow: none; }
+  .tab.active { background: var(--acc-soft); color: var(--acc); font-weight: 600; }
   .panel { display: none; }
   .panel.active { display: block; }
-  pre { background: #111112; border: 1px solid var(--outline); border-radius: 10px; padding: 12px; overflow: auto; max-height: 320px; font-size: 12px; white-space: pre-wrap; font-family: 'Roboto Mono', ui-monospace, monospace; }
-  .part-box { border: 1px solid var(--outline); border-radius: 10px; padding: 10px; margin-top: 8px; background: var(--surface-2); }
-  .streams-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; margin: 8px 0; }
-  .stream-item { background: var(--surface-2); border: 1px solid var(--outline); border-radius: 10px; padding: 8px; font-size: 12px; }
-  .alert { display: none; padding: 12px 16px; border-radius: 12px; font-size: 13px; border: none; box-shadow: var(--shadow); }
+  pre { background: #0e0f10; border: 1px solid var(--outline-subtle); border-radius: 12px; padding: 12px 14px; overflow: auto; max-height: 320px; font-size: 12px; white-space: pre-wrap; font-family: 'Roboto Mono', ui-monospace, monospace; line-height: 1.5; }
+  pre:empty { display: none; }
+  .part-box { border: 1px solid var(--outline); border-radius: 12px; padding: 12px; margin-top: 10px; background: var(--surface-2); }
+  .streams-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; margin: 10px 0; }
+  .stream-item { background: var(--surface-2); border: 1px solid var(--outline-subtle); border-radius: 12px; padding: 10px 12px; font-size: 12px; }
+  .alert { display: none; padding: 12px 16px; border-radius: 12px; font-size: 13px; border: 1px solid transparent; box-shadow: var(--shadow); }
   .alert.show { display: block; }
-  .alert.err { background: #5c1410; color: #f9dedc; }
-  .alert.ok { background: #0f3520 ; color: #c4eed0; }
+  .alert.err { background: #3e1412; color: #f9dedc; border-color: rgba(242,139,130,.35); }
+  .alert.ok { background: #0f3220; color: #c4eed0; border-color: rgba(129,201,149,.35); }
   .file-label { font-size: 12px; color: var(--acc); cursor: pointer; display: inline-flex; align-items: center; gap: 6px; font-weight: 500; }
-  details.adv { margin-top: 8px; background: var(--surface-2); border: 1px solid var(--outline); border-radius: 10px; padding: 8px 12px; }
+  details.adv { margin-top: 10px; background: var(--surface-2); border: 1px solid var(--outline-subtle); border-radius: 12px; padding: 10px 14px; }
   details.adv > summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; font-weight: 500; }
-  .modal-backdrop { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,.7); z-index: 20; padding: 24px; }
-  .modal-card { width: min(920px, 96vw); max-height: 92vh; display: flex; flex-direction: column; background: var(--surface); border: none; border-radius: 20px; padding: 18px; box-shadow: 0 24px 64px rgba(0,0,0,.6); }
-  .sidebar .tabs { display: flex; flex-direction: column; gap: 4px; }
-  .sidebar .tab { width: 100%; text-align: left; font-size: 12px; padding: 8px 14px; }
+  details.adv > summary:hover { color: var(--fg); }
+  .modal-backdrop { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,.68); backdrop-filter: blur(4px); z-index: 20; padding: 24px; }
+  .modal-card { width: min(920px, 96vw); max-height: 92vh; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--outline); border-radius: 22px; padding: 20px 22px; box-shadow: 0 24px 64px rgba(0,0,0,.6); }
+  .sidebar .tabs { display: flex; flex-direction: column; gap: 3px; }
+  .sidebar .tab { width: 100%; text-align: left; font-size: 12px; padding: 9px 14px; }
   .sidebar label { font-size: 11px; }
-  .snav-title { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; margin: 4px 0 4px; font-weight: 600; }
-  .stream-nav-item { display: block; width: 100%; text-align: left; background: transparent; color: var(--fg); border: none; border-radius: 999px; padding: 8px 14px; font-size: 12px; margin-bottom: 2px; cursor: pointer; font-family: 'Roboto Mono', ui-monospace, monospace; transition: background .15s; }
+  .snav-title { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; margin: 6px 0 6px; font-weight: 600; }
+  .stream-nav-item { display: block; width: 100%; text-align: left; background: transparent; color: var(--fg); border: none; border-radius: 12px; padding: 8px 12px; font-size: 12px; margin-bottom: 3px; cursor: pointer; font-family: 'Roboto Mono', ui-monospace, monospace; transition: background .15s; }
   .stream-nav-item:hover { background: var(--surface-3); filter: none; box-shadow: none; }
-  .stream-nav-item .meta { color: var(--muted); font-size: 10px; display: block; margin-left: 2px; }
-  .brief-row { border: 1px solid var(--outline); border-radius: 12px; padding: 10px; margin-bottom: 10px; background: var(--surface-2); }
-  .brief-row textarea { min-height: 60px; }
-  .brief-row .brief-fields { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
-  .brief-row .brief-fields input { flex: 1; min-width: 140px; font-size: 12px; padding: 6px 10px; }
-  .brief-row .brief-del { background: var(--surface-3); color: var(--err); font-size: 11px; padding: 4px 10px; float: right; }
-  h3 { font-weight: 500; letter-spacing: .2px; }
+  .stream-nav-item .meta { color: var(--muted); font-size: 10px; display: block; margin-left: 2px; margin-top: 2px; }
+  .brief-row { border: 1px solid var(--outline); border-radius: 12px; padding: 12px; margin-bottom: 10px; background: var(--surface-2); }
+  .brief-row textarea { min-height: 64px; }
+  .brief-row .brief-fields { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .brief-row .brief-fields input { flex: 1; min-width: 140px; font-size: 12px; padding: 7px 10px; }
+  .brief-row .brief-del { background: transparent; color: var(--err); border: 1px solid rgba(242,139,130,.3); font-size: 11px; padding: 4px 10px; float: right; }
+  .brief-row .brief-del:hover { background: rgba(242,139,130,.12); box-shadow: none; }
+  h3 { font-weight: 500; font-size: 15px; letter-spacing: .15px; margin: 0 0 10px; }
   .review-text { flex: 1; min-height: 280px; }
   .review-meta { font-size: 12px; color: var(--muted); margin-top: 6px; }
-  code { background: var(--surface-3); border-radius: 4px; padding: 1px 5px; font-size: 12px; }
+  code { background: var(--surface-3); border-radius: 5px; padding: 1px 6px; font-size: 12px; font-family: 'Roboto Mono', ui-monospace, monospace; }
+  @media (max-width: 900px) {
+    .layout { flex-direction: column; }
+    .sidebar { width: 100%; position: static; max-height: none; }
+  }
 </style>
 </head>
 <body>
@@ -243,17 +259,17 @@ function renderHtmlPage(
   </div>
   <div class="row">
     <button class="sec" onclick="runUiAction('fsckOut', refreshStatus)">刷新状态</button>
-    <button class="danger" onclick="shutdownServer()">退出并关闭服务</button>
+    <button class="danger" onclick="shutdownServer()">关闭服务</button>
   </div>
 </header>
 <div id="reviewModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="reviewTitle">
   <div class="modal-card">
-    <h3 id="reviewTitle" style="margin-top:0;">人工授权审阅</h3>
+    <h3 id="reviewTitle" style="margin-top:0;">确认操作</h3>
     <div id="reviewMeta" class="review-meta"></div>
     <pre id="reviewText" class="review-text" tabindex="0"></pre>
     <div class="row" style="justify-content:flex-end;margin-top:12px;">
       <button id="reviewCancel" class="sec" type="button">取消</button>
-      <button id="reviewApprove" type="button">我已审阅完整内容，继续验证</button>
+      <button id="reviewApprove" type="button">确认并继续</button>
     </div>
   </div>
 </div>
@@ -270,7 +286,7 @@ function renderHtmlPage(
         <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
           <input id="initConfirm" type="checkbox" /> 确认目标并授权
         </label>
-        <button onclick="runUiAction('adoptOut', initThread)">新建 / 初始化 Main</button>
+        <button onclick="runUiAction('adoptOut', initThread)">初始化主线</button>
       </div>
     </div>
     <details class="adv">
@@ -294,14 +310,14 @@ function renderHtmlPage(
   </div>
 
     <div class="card" style="padding:10px 12px;"><div class="snav-title">会话流导航</div><div id="streamNav"><span style="font-size:11px;color:var(--muted);">刷新状态后显示</span></div></div>
-  <details class="adv"><summary style="font-size:12px;">高级原子操作（调试用，两动词已覆盖日常流程）</summary>
+  <details class="adv"><summary style="font-size:12px;">更多高级操作（调试用）</summary>
   <div class="tabs" style="margin-top:6px;">
-    <button class="tab" onclick="showTab('adopt', this)">1. 收编外部 AI (Adopt)</button>
-    <button class="tab" onclick="showTab('reconcile', this)">2. 多源合并 (Reconcile)</button>
-    <button class="tab" onclick="showTab('handoff', this)">3. 备份、续聊与派发 (Checkpoint / Handoff / Fork / Mailbox)</button>
-    <button class="tab" onclick="showTab('fsck', this)">4. 谱系、校验与运维 (Lineage / fsck / Grant / Peek / GC / Device)</button>
-    <button class="tab" onclick="showTab('lifecycle', this)">5. 生命周期与宿主运维 (Lifecycle / Recover / Harvest / Host / Native Resume)</button>
-    <button class="tab" onclick="showTab('deploy', this)">6. 同步、灾备与部署 Profile (Sync / Disaster / Migration)</button>
+    <button class="tab" onclick="showTab('adopt', this)">1. 导入外部对话</button>
+    <button class="tab" onclick="showTab('reconcile', this)">2. 合并多条记录</button>
+    <button class="tab" onclick="showTab('handoff', this)">3. 备份、交接与派发</button>
+    <button class="tab" onclick="showTab('fsck', this)">4. 检查、权限与设备</button>
+    <button class="tab" onclick="showTab('lifecycle', this)">5. 恢复与宿主工具</button>
+    <button class="tab" onclick="showTab('deploy', this)">6. 同步与灾备</button>
   </div>
 
   </details>
@@ -310,7 +326,7 @@ function renderHtmlPage(
   <div id="uiAlert" class="alert" role="status"></div>
 
   <section class="card" style="margin-bottom:12px;">
-    <h3 style="margin-top:0;">统一存入 / 更新 (Save)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 自动分流：新来源收编 (adopt) / 已有流更新 (ingest) / 宿主拉取 (locate+harvest)</span></h3>
+    <h3 style="margin-top:0;">存入记录 (Save)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 自动判断：新对话导入 / 已有流更新 / 从本机拉取</span></h3>
     <div class="row">
       <div style="flex:1; min-width:150px;"><label>Stream ID（可选，指定已有流则走更新）</label><input id="saveStream" type="text" list="streamIdsList" /></div>
       <div style="flex:1; min-width:150px;"><label>Source Label（新来源名，可选）</label><input id="saveSource" type="text" placeholder="ai_1" /></div>
@@ -326,10 +342,10 @@ function renderHtmlPage(
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="saveForeignCanonical" type="checkbox" /> 显式允许跨 thread 规范流命中（foreign-canonical）
       </label>
-      <button onclick="runUiAction('saveOut', doSave)">统一存入 (Save)</button>
+      <button onclick="runUiAction('saveOut', doSave)">存入</button>
     </div>
     <details class="adv" style="margin-top:8px;">
-      <summary>从本机宿主日志拉取（locate + harvest）</summary>
+      <summary>从本机应用日志拉取</summary>
       <div class="row" style="margin-top:8px;">
         <div style="flex:1; min-width:140px;"><label>Stream ID</label><input id="saveHostStream" type="text" list="streamIdsList" /></div>
         <div style="flex:1; min-width:140px;"><label>宿主产品（可选路由门禁）</label><select id="saveHostProduct">
@@ -341,14 +357,14 @@ function renderHtmlPage(
         </select></div>
         <div style="flex:2; min-width:180px;"><label>扫描根目录（可选）</label><input id="saveHostRoots" type="text" />
         <input id="saveHostMaxEvents" type="number" min="1" value="1" title="单次最大采集事件数（与 CLI --max-events 默认一致）" style="width:110px;align-self:flex-end;" /></div>
-        <div style="align-self:flex-end;"><button onclick="runUiAction('saveOut', doSaveFromHost)">拉取入库</button></div>
+        <div style="align-self:flex-end;"><button onclick="runUiAction('saveOut', doSaveFromHost)">拉取并存入</button></div>
       </div>
     </details>
     <pre id="saveOut" style="margin-top:8px;"></pre>
   </section>
 
   <section class="card" style="margin-bottom:12px;">
-    <h3 style="margin-top:0;">统一送出 (Out)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 按形状自动路由：什么都不填→续聊交棒 / 勾选来源→合并信封 / 填写任务书→分裂 fan-out</span></h3>
+    <h3 style="margin-top:0;">生成交接 / 派发 (Out)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 按填写内容自动判断：留空→续聊交接 / 填来源→多流合并 / 填任务→派发子任务</span></h3>
     <div class="row">
       <div style="flex:1; min-width:150px;"><label>源流 Stream ID（续聊用，缺省主流）</label><input id="outStream" type="text" list="streamIdsList" /></div>
       <div style="flex:1; min-width:150px;"><label>新宿主窗口 ID（可选，填了则迁移+交棒）</label><input id="outHostSess" type="text" /></div>
@@ -360,7 +376,7 @@ function renderHtmlPage(
     <div style="margin-top:8px;">
       <label style="display:block;">任务书（可选，每份独立配置工作区/权限边界/预期产物；填了即走分裂 fan-out。旧版 <code>---</code> 分隔已移除，请按“添加任务书”逐份填写）</label>
       <div id="briefRows"></div>
-      <button type="button" class="sec" style="font-size:12px;padding:5px 10px;" onclick="addBriefRow()">＋ 添加任务书</button>
+      <button type="button" class="sec" style="font-size:12px;padding:5px 10px;" onclick="addBriefRow()">＋ 添加任务</button>
     </div>
     <label style="display:flex;align-items:center;gap:6px;margin:6px 0 0;color:var(--fg);">
       <input id="outConfirmBriefs" type="checkbox" /> 逐份审阅并签发任务书授权凭证（human_authority）
@@ -379,7 +395,7 @@ function renderHtmlPage(
       </div>
     </details>
     <div class="row" style="margin-top:8px;">
-      <button onclick="runUiAction('outOut', doOut)">统一送出 (Out)</button>
+      <button onclick="runUiAction('outOut', doOut)">生成并导出</button>
       <span style="font-size:12px;color:var(--muted);align-self:center;">形状歧义（同时填来源和任务书）会被拒绝并要求澄清</span>
     </div>
     <pre id="outOut" style="margin-top:8px;"></pre>
@@ -390,7 +406,7 @@ function renderHtmlPage(
     <h3>收编外部 AI 会话（支持结构化 JSON 或直接粘贴原始对话兜底）</h3>
     <div class="row">
       <div style="flex:1;"><label>Source Label（如 ai_gpt / ai_claude / ai_1）</label><input id="adoptSource" type="text" value="external_ai_1" /></div>
-      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('adoptOut', () => copyAdoptPrompt(this))">复制提取 Prompt 模板</button></div>
+      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('adoptOut', () => copyAdoptPrompt(this))">复制整理提示词</button></div>
     </div>
     <div class="row" style="margin-top:8px;">
       <div style="flex:2; min-width:220px;"><label>原宿主本地会话文件路径（可选，同机 grep 定位）</label><input id="adoptTranscriptPath" type="text" placeholder="例如 C:\\Users\\...\\transcript_full.jsonl" /></div>
@@ -426,14 +442,14 @@ function renderHtmlPage(
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="adoptConfirm" type="checkbox" /> 我已审阅上述确切原文并签发哈希绑定人类授权凭证（human_authority）
       </label>
-      <button onclick="runUiAction('adoptOut', doAdopt)">提交收编 (Adopt)</button>
+      <button onclick="runUiAction('adoptOut', doAdopt)">导入对话</button>
     </div>
     <pre id="adoptOut"></pre>
   </section>
 
   <section id="panel-reconcile" class="card panel">
     <h3>批量收编并一键出合并包 (Batch Pack)</h3>
-    <p style="color:#94a3b8;font-size:12px;margin:4px 0;">一次拖入多份 AI 回复 / .md 文件，自动按文件名推 source_label（可改），先全量校验再提交，任一来源解析失败零写入。</p>
+    <p style="color:var(--muted);font-size:12px;margin:4px 0;">一次拖入多份 AI 回复 / .md 文件，自动按文件名推 source_label（可改），先全量校验再提交，任一来源解析失败零写入。</p>
     <div class="row">
       <div style="flex:2; min-width:220px;"><label>批量文件（多选）</label><input id="bpFiles" type="file" multiple onchange="bpSyncLabels()" /></div>
       <div style="flex:2; min-width:200px;"><label>本轮合并目标（可选）</label><input id="bpGoal" type="text" /></div>
@@ -442,9 +458,9 @@ function renderHtmlPage(
     <div class="row" style="margin-top:8px;gap:12px;">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);"><input id="bpWriteAtt" type="checkbox" /> 落盘完整 .md</label>
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);"><input id="bpWriteParts" type="checkbox" /> 落盘分片 .md</label>
-      <button onclick="runUiAction('recOut', doBatchPack)">校验并一键收编+合并打包</button>
+      <button onclick="runUiAction('recOut', doBatchPack)">批量导入并打包</button>
     </div>
-    <hr style="border-color:#334155;margin:16px 0;" />
+    <hr class="divider" />
     <h3>显式多源合并（选择要纳入 Main 的会话流）</h3>
     <div id="streamsChecklist" class="streams-grid"></div>
     <div class="row">
@@ -459,9 +475,9 @@ function renderHtmlPage(
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="recWriteParts" type="checkbox" /> 落盘分片 .md
       </label>
-      <button onclick="runUiAction('recOut', packReconcile)">生成 Reconcile 合并信封 & 分片</button>
-      <button class="sec" onclick="downloadBundleFull('reconcile')">导出完整 .md</button>
-      <button class="sec" onclick="downloadBundleParts('reconcile')">导出全部分片 .md</button>
+      <button onclick="runUiAction('recOut', packReconcile)">生成合并包</button>
+      <button class="sec" onclick="downloadBundleFull('reconcile')">下载完整 .md</button>
+      <button class="sec" onclick="downloadBundleParts('reconcile')">下载分片 .md</button>
     </div>
     <div id="recParts"></div>
     <div class="row" style="justify-content:space-between; margin-top:12px;">
@@ -496,12 +512,12 @@ function renderHtmlPage(
     </div>
     <div class="row" style="margin-top:8px;">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
-        <input id="recConfirm" type="checkbox" /> 人工审阅确认合并裁决并绑定内容哈希
+        <input id="recConfirm" type="checkbox" checked /> 人工审阅确认合并裁决并绑定内容哈希（必选）
       </label>
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="recNoConfirmConflicts" type="checkbox" /> 授权回执但不确认任何冲突
       </label>
-      <button onclick="runUiAction('recOut', commitReconcile)">落盘 Reconciliation & 更新 Main</button>
+      <button onclick="runUiAction('recOut', commitReconcile)">保存合并结果</button>
     </div>
     <pre id="recOut"></pre>
   </section>
@@ -512,7 +528,7 @@ function renderHtmlPage(
       <div style="flex:1;"><label>Stream ID（留空默认 Main）</label><input id="ckptStream" type="text" list="streamIdsList" placeholder="例如 main 或 sub_a" /></div>
       <div style="flex:1;"><label>Base Anchor ID（防过期提交校验，可选）</label><input id="ckptBaseAnchor" type="text" placeholder="anc_xxx（点击右侧按钮自动填入）" /></div>
       <div style="flex:1;"><label>工作区目录（可选）</label><input id="ckptWorkspace" type="text" placeholder="例如 C:\\Projects\\ThreadPass" /></div>
-      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('hoOut', () => copyCheckpointPrompt(this))">复制已纳管流备份 Prompt</button></div>
+      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('hoOut', () => copyCheckpointPrompt(this))">复制备份提示词</button></div>
     </div>
     <div class="row" style="justify-content:space-between; margin-top:8px;">
       <label style="margin:0;">粘贴 AI 返回的检查点 JSON（支持多选/拖放多份分片 .md 或对话原文）</label>
@@ -545,10 +561,10 @@ function renderHtmlPage(
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="ckptConfirm" type="checkbox" /> 我已审阅原文并签发哈希绑定授权凭证
       </label>
-      <button onclick="runUiAction('hoOut', doIngest)">提交备份存档 (Ingest)</button>
+      <button onclick="runUiAction('hoOut', doIngest)">保存检查点</button>
     </div>
 
-    <hr style="border-color:#334155;margin:16px 0;" />
+    <hr class="divider" />
     <h3>B. 跨宿主续聊 (Handoff Pack)</h3>
     <div class="row">
       <div style="flex:1; min-width:160px;"><label>Target Stream ID（留空默认 Main）</label><input id="hoStream" type="text" list="streamIdsList" /></div>
@@ -563,9 +579,9 @@ function renderHtmlPage(
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="hoWriteParts" type="checkbox" /> 落盘分片 .md
       </label>
-      <button onclick="runUiAction('hoOut', unifiedHandoff)">续聊交棒（留空窗口 ID=打包，填写=迁移）</button>
-      <button class="sec" onclick="downloadBundleFull('handoff')">导出完整 .md</button>
-      <button class="sec" onclick="downloadBundleParts('handoff')">导出全部分片 .md</button>
+      <button onclick="runUiAction('hoOut', unifiedHandoff)">生成续聊包 / 迁移</button>
+      <button class="sec" onclick="downloadBundleFull('handoff')">下载完整 .md</button>
+      <button class="sec" onclick="downloadBundleParts('handoff')">下载分片 .md</button>
     </div>
     <div class="row" style="margin-top:8px; gap:12px;">
       <div style="flex:1; min-width:180px;"><label>迁移到的宿主会话 ID（Host Session ID）</label><input id="hoMigrateHost" type="text" placeholder="目标窗口的 host_session_id" /></div>
@@ -576,7 +592,7 @@ function renderHtmlPage(
     </div>
     <div id="hoParts"></div>
 
-    <hr style="border-color:#334155;margin:16px 0;" />
+    <hr class="divider" />
     <h3>C. 派生独立 Subagent 子流 (Atomic Fork)</h3>
     <div class="row">
       <div style="flex:1;"><label>Origin Stream（留空默认 Main）</label><input id="forkOrigin" type="text" list="streamIdsList" /></div>
@@ -587,9 +603,9 @@ function renderHtmlPage(
     <div class="row" style="margin-top:8px;">
       <div style="flex:2; min-width:220px;"><label>派生子流任务描述 (Fork Task Brief)</label><input id="forkTask" type="text" placeholder="Implement sub-module X" /></div>
       <div style="width:130px;"><label>单次上限 (chars)</label><input id="forkLimit" type="text" value="24000" /></div>
-      <div style="align-self:flex-end;"><button onclick="runUiAction('hoOut', doFork)">原子派发 Fork</button></div>
-      <div style="align-self:flex-end;"><button class="sec" onclick="downloadBundleFull('fork')">导出完整 .md</button></div>
-      <div style="align-self:flex-end;"><button class="sec" onclick="downloadBundleParts('fork')">导出全部分片 .md</button></div>
+      <div style="align-self:flex-end;"><button onclick="runUiAction('hoOut', doFork)">派发子任务</button></div>
+      <div style="align-self:flex-end;"><button class="sec" onclick="downloadBundleFull('fork')">下载完整 .md</button></div>
+      <div style="align-self:flex-end;"><button class="sec" onclick="downloadBundleParts('fork')">下载分片 .md</button></div>
     </div>
     <div class="row" style="margin-top:6px; gap:16px;">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
@@ -628,7 +644,7 @@ function renderHtmlPage(
     </details>
     <div id="forkPromptBox"></div>
 
-    <hr style="border-color:#334155;margin:16px 0;" />
+    <hr class="divider" />
     <h3>D. 跨流异步发信 (Mailbox Send)</h3>
     <div class="row">
       <div style="flex:1;"><label>From Stream ID</label><input id="mbFrom" type="text" list="streamIdsList" placeholder="sub_a" /></div>
@@ -642,13 +658,13 @@ function renderHtmlPage(
       </label>
     </div>
 
-    <hr style="border-color:#334155;margin:16px 0;" />
+    <hr class="divider" />
     <h3>E. 定位本机会话文件 (Locate Transcript)</h3>
-    <p style="color:#94a3b8;font-size:13px;">在本机已知的转录目录中搜索该流的定位标记（Checkpoint / Handoff Prompt 里的 <code>thp-loc-…</code>），命中的文件登记为 operator_verified，并记录 session_file_id，换机器或换路径后仍可识别为同一会话文件。</p>
+    <p style="color:var(--muted);font-size:13px;">在本机已知的转录目录中搜索该流的定位标记（Checkpoint / Handoff Prompt 里的 <code>thp-loc-…</code>），命中的文件登记为 operator_verified，并记录 session_file_id，换机器或换路径后仍可识别为同一会话文件。</p>
     <div class="row">
       <div style="flex:1;"><label>Stream ID（留空为 Main）</label><input id="locStream" type="text" list="streamIdsList" placeholder="main" /></div>
       <div style="flex:2;"><label>搜索目录（每行一个，留空使用默认目录）</label><textarea id="locRoots" rows="2" placeholder="~/.claude/projects 等默认目录"></textarea></div>
-      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('hoOut', doLocate)">定位并登记</button></div>
+      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('hoOut', doLocate)">查找并关联</button></div>
     </div>
     <div class="row" style="margin-top:6px;">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
@@ -662,20 +678,20 @@ function renderHtmlPage(
   <section id="panel-fsck" class="card panel">
     <h3>A. Lineage 状态、四步 fsck 核验重建与 Blob 回收 (GC)</h3>
     <div class="row">
-      <button onclick="runUiAction('fsckOut', () => runFsck(false))">运行 4 步 thp fsck</button>
-      <button class="sec" onclick="runUiAction('fsckOut', () => runFsck(true))">删除 SQLite 并重建 (fsck --rebuild)</button>
+      <button onclick="runUiAction('fsckOut', () => runFsck(false))">完整性检查</button>
+      <button class="sec" onclick="runUiAction('fsckOut', () => runFsck(true))">重建本地索引</button>
       <div style="width:160px;"><label>GC 宽限期 (gracePeriodMs)</label><input id="gcGraceMs" type="text" value="0" /></div>
-      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('fsckOut', runGc)">清理孤儿与过期暂存 (GC)</button></div>
+      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('fsckOut', runGc)">清理缓存与无用文件</button></div>
     </div>
 
-    <hr style="border-color:#334155;margin:16px 0;" />
+    <hr class="divider" />
     <h3>B. 只读流明细查阅 (Peek)</h3>
     <div class="row">
       <div style="flex:1;"><label>Stream ID</label><input id="peekStream" type="text" list="streamIdsList" placeholder="选择或输入 stream_id" /></div>
-      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('fsckOut', doPeek)">查看流明细 (Peek)</button></div>
+      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('fsckOut', doPeek)">查看详情</button></div>
     </div>
 
-    <hr style="border-color:#334155;margin:16px 0;" />
+    <hr class="divider" />
     <h3>C. 子流派发授权管理 (Escrow Grants)</h3>
     <div class="row">
       <div style="flex:1;"><label>Grantee Stream ID</label><input id="grantGrantee" type="text" list="streamIdsList" placeholder="sub_a" /></div>
@@ -688,46 +704,46 @@ function renderHtmlPage(
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="grantCanRedelegate" type="checkbox" /> 允许受控再委派 (canRedelegate)
       </label>
-      <button onclick="runUiAction('fsckOut', doGrantIssue)">签发子流授权 (Grant Issue)</button>
+      <button onclick="runUiAction('fsckOut', doGrantIssue)">授予子任务权限</button>
     </div>
     <div class="row" style="margin-top:10px;">
       <div style="flex:1;"><label>Grant ID（撤销目标）</label><input id="revokeGrantId" type="text" placeholder="gr_xxx" /></div>
       <div style="flex:2;"><label>撤销原因（可选）</label><input id="revokeReason" type="text" placeholder="Task completed / policy change" /></div>
-      <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('fsckOut', doGrantRevoke)">永久撤销授权 (Grant Revoke)</button></div>
+      <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('fsckOut', doGrantRevoke)">撤销授权</button></div>
     </div>
 
-    <hr style="border-color:#334155;margin:16px 0;" />
+    <hr class="divider" />
     <h3>D. 多设备信任密钥管理 (Trusted Devices)</h3>
     <div class="row">
-      <button class="sec" onclick="runUiAction('fsckOut', doDeviceShow)">查看本机与信任设备 (Device Show)</button>
+      <button class="sec" onclick="runUiAction('fsckOut', doDeviceShow)">查看信任设备</button>
     </div>
     <div class="row" style="margin-top:8px;">
       <div style="flex:1;"><label>Peer Device ID</label><input id="devPinId" type="text" placeholder="dev_xxx" /></div>
       <div style="flex:2;"><label>Public Key SPKI Base64</label><input id="devPinPubkey" type="text" placeholder="MCowBQYDK2VwAyEA..." /></div>
       <div style="flex:1;"><label>Thread Scope（可选）</label><input id="devPinThread" type="text" placeholder="留空为 project 级" /></div>
-      <div style="align-self:flex-end;"><button onclick="runUiAction('fsckOut', doDevicePin)">钉入设备公钥 (Device Pin)</button></div>
+      <div style="align-self:flex-end;"><button onclick="runUiAction('fsckOut', doDevicePin)">信任此设备</button></div>
     </div>
     <div class="row" style="margin-top:8px;">
       <div style="flex:1;"><label>目标 Device ID</label><input id="devRevId" type="text" placeholder="dev_xxx" /></div>
       <div style="width:160px;">
         <label>目标状态</label>
-        <select id="devRevStatus" style="width:100%;box-sizing:border-box;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:6px;padding:8px 10px;">
+        <select id="devRevStatus" >
           <option value="revoked">revoked (吊销)</option>
           <option value="retired">retired (正常轮换)</option>
         </select>
       </div>
       <div style="flex:2;"><label>历史钉死 txn ids（逗号分隔，可选）</label><input id="devRevPinnedTxns" type="text" placeholder="txn_...,txn_..." /></div>
-      <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('fsckOut', doDeviceRevoke)">更新设备状态 (Revoke / Retire)</button></div>
+      <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('fsckOut', doDeviceRevoke)">停用 / 移除设备</button></div>
     </div>
 
-    <hr style="border-color:#334155;margin:16px 0;" />
+    <hr class="divider" />
     <h3>E. Passkey / WebAuthn 凭证生命周期</h3>
     <div class="row">
-      <button class="sec" onclick="runUiAction('fsckOut', doWebAuthnCredentialList)">列出已注册 Passkey</button>
+      <button class="sec" onclick="runUiAction('fsckOut', doWebAuthnCredentialList)">查看 Passkey</button>
       <div style="flex:2;"><label>吊销 Credential ID</label><input id="waCredRevokeId" type="text" placeholder="credential id" /></div>
-      <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('fsckOut', doWebAuthnCredentialRevoke)">吊销 Passkey</button></div>
+      <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('fsckOut', doWebAuthnCredentialRevoke)">移除 Passkey</button></div>
     </div>
-    <p style="color:#94a3b8;font-size:12px;margin:6px 0 0;">轮换流程：先注册新 Passkey，再吊销旧 Credential ID。吊销最后一把 Passkey 后，本 shell 会要求重新进行首次注册。</p>
+    <p style="color:var(--muted);font-size:12px;margin:6px 0 0;">轮换流程：先注册新 Passkey，再吊销旧 Credential ID。吊销最后一把 Passkey 后，本 shell 会要求重新进行首次注册。</p>
 
     <pre id="fsckOut" style="margin-top:12px;"></pre>
   </section>
@@ -745,13 +761,13 @@ function renderHtmlPage(
       <label>来源 Source <input id="lcSource" placeholder="operator" /></label>
       <label>证据 JSON（可选）<input id="lcEvidence" placeholder='{"note":"..."}' /></label>
       <div style="align-self:flex-end;display:flex;gap:8px;">
-        <button onclick="runUiAction('lcOut', doLifecycleObserve)">记录观测</button>
-        <button onclick="runUiAction('lcOut', doLifecycleStatus)">查询状态</button>
+        <button onclick="runUiAction('lcOut', doLifecycleObserve)">记录状态</button>
+        <button onclick="runUiAction('lcOut', doLifecycleStatus)">查看状态</button>
       </div>
     </div>
 
     <h3 style="margin-top:18px;">B. 恢复失联流 (Recover Stream)</h3>
-    <p style="color:#94a3b8;font-size:12px;margin:4px 0;">恢复只新增 recovery 谱系，永不改动原分支。</p>
+    <p style="color:var(--muted);font-size:12px;margin:4px 0;">恢复只新增 recovery 谱系，永不改动原分支。</p>
     <div class="grid">
       <label>失联 Stream ID <input id="recStream" placeholder="strm_worker1" /></label>
       <label>新恢复流 ID（可选，留空自动生成）<input id="recRecoveryStream" placeholder="rec_xxxxxx" /></label>
@@ -772,7 +788,7 @@ function renderHtmlPage(
       </select></label>
       <label>扫描根目录（可选，冒号/分号分隔）<input id="hvRoots" /></label>
       <label>最大事件数 <input id="hvMaxEvents" type="number" value="1" min="1" /></label>
-      <div style="align-self:flex-end;"><button onclick="runUiAction('lcOut', doHarvest)">执行采集</button></div>
+      <div style="align-self:flex-end;"><button onclick="runUiAction('lcOut', doHarvest)">拉取宿主记录</button></div>
     </div>
 
     <h3 style="margin-top:18px;">D. 宿主描述符诊断 (Host List / Probe / Route)</h3>
@@ -785,9 +801,9 @@ function renderHtmlPage(
         <option value="grok">grok</option>
       </select></label>
       <div style="align-self:flex-end;display:flex;gap:8px;">
-        <button onclick="runUiAction('lcOut', doHostList)">List</button>
-        <button onclick="runUiAction('lcOut', doHostProbe)">Probe</button>
-        <button onclick="runUiAction('lcOut', doHostRoute)">Route</button>
+        <button onclick="runUiAction('lcOut', doHostList)">列出宿主</button>
+        <button onclick="runUiAction('lcOut', doHostProbe)">检测环境</button>
+        <button onclick="runUiAction('lcOut', doHostRoute)">测试路由</button>
       </div>
     </div>
 
@@ -801,8 +817,8 @@ function renderHtmlPage(
     </div>
     <label style="display:block;margin-top:8px;">写入内容<textarea id="nrWriteText" rows="4" style="width:100%;"></textarea></label>
     <div style="display:flex;gap:8px;margin-top:8px;">
-      <button onclick="runUiAction('lcOut', doNativeResumePlan)">生成计划</button>
-      <button class="danger" onclick="runUiAction('lcOut', doNativeResumeWrite)">执行写回（需真人确认）</button>
+      <button onclick="runUiAction('lcOut', doNativeResumePlan)">预览写回计划</button>
+      <button class="danger" onclick="runUiAction('lcOut', doNativeResumeWrite)">写回宿主</button>
     </div>
 
     <pre id="lcOut" style="margin-top:12px;"></pre>
@@ -812,37 +828,37 @@ function renderHtmlPage(
     <h3>A. 部署 Profile 配置与镜像 (Profile List / Status / Set / Mirror)</h3>
     <p style="color:#fbbf24;font-size:12px;margin:4px 0 10px;"><strong>诚实边界：</strong>online-consensus 与 shared-log-cloud-object 目前是 <strong>process-local in-memory simulation mirror</strong>，不是生产级分布式后端；Local-Offline 仍是持久权威。任何镜像失败都必须显式处理，不能把模拟后端误当真实云端/网络共识。</p>
     <div class="row">
-      <div style="width:250px;"><label>Profile</label><select id="profileKind" style="width:100%;box-sizing:border-box;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:6px;padding:8px 10px;">
+      <div style="width:250px;"><label>Profile</label><select id="profileKind" >
         <option value="local-offline">local-offline (默认持久权威)</option>
         <option value="online-consensus">online-consensus (内存 quorum simulation)</option>
         <option value="shared-log-cloud-object">shared-log-cloud-object (内存 object/log simulation)</option>
       </select></div>
       <div style="align-self:flex-end;display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="sec" onclick="runUiAction('deployOut', doProfileList)">List</button>
-        <button class="sec" onclick="runUiAction('deployOut', doProfileStatus)">Status</button>
-        <button onclick="runUiAction('deployOut', doProfileSet)">Set Profile</button>
-        <button class="sec" onclick="runUiAction('deployOut', doProfileMirror)">Run Mirror</button>
+        <button class="sec" onclick="runUiAction('deployOut', doProfileList)">查看模式</button>
+        <button class="sec" onclick="runUiAction('deployOut', doProfileStatus)">当前状态</button>
+        <button onclick="runUiAction('deployOut', doProfileSet)">应用配置</button>
+        <button class="sec" onclick="runUiAction('deployOut', doProfileMirror)">执行镜像同步</button>
       </div>
     </div>
     <div id="profileSummary" class="part-box" style="display:none;margin-top:8px;"></div>
 
-    <hr style="border-color:#334155;margin:16px 0;" />
+    <hr class="divider" />
     <h3>B. 离线同步包 (Sync Export / Import)</h3>
-    <p style="color:#94a3b8;font-size:12px;margin:4px 0 10px;">Export/Import 只移动 canonical artifacts 与显式信任证据；不会复制 SQLite、私钥或 nonce DB。Import 若携带 trust evidence/root pin，必须通过 Web 真人确认挑战。</p>
+    <p style="color:var(--muted);font-size:12px;margin:4px 0 10px;">Export/Import 只移动 canonical artifacts 与显式信任证据；不会复制 SQLite、私钥或 nonce DB。Import 若携带 trust evidence/root pin，必须通过 Web 真人确认挑战。</p>
     <div class="row">
       <div style="flex:2;min-width:260px;"><label>Export 输出目录</label><input id="syncOutDir" type="text" placeholder="/tmp/threadpass-sync-package" /></div>
-      <div style="align-self:flex-end;"><button onclick="runUiAction('deployOut', doSyncExport)">导出 Sync Package</button></div>
+      <div style="align-self:flex-end;"><button onclick="runUiAction('deployOut', doSyncExport)">导出同步包</button></div>
     </div>
     <div class="row" style="margin-top:8px;">
       <div style="flex:2;min-width:260px;"><label>Import Package 目录</label><input id="syncPackageDir" type="text" placeholder="/path/to/sync-package" /></div>
       <div style="flex:2;min-width:260px;"><label>Trusted root authorization refs（逗号分隔，可选）</label><input id="syncTrustRefs" type="text" placeholder="auth_hash_1,auth_hash_2" /></div>
-      <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('deployOut', doSyncImport)">确认并导入</button></div>
+      <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('deployOut', doSyncImport)">导入同步包</button></div>
     </div>
 
-    <hr style="border-color:#334155;margin:16px 0;" />
+    <hr class="divider" />
     <h3>C. 灾备证据与恢复演练 (Disaster Verify / Status / Drill)</h3>
     <div class="row">
-      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('deployOut', doDisasterStatus)">查询结构化灾备状态</button></div>
+      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('deployOut', doDisasterStatus)">查看灾备状态</button></div>
     </div>
     <div id="disasterSummary" class="part-box" style="display:none;margin-top:8px;"></div>
     <div class="row" style="margin-top:8px;">
@@ -851,21 +867,21 @@ function renderHtmlPage(
       <div style="flex:1;min-width:160px;"><label>Replica Channel</label><input id="disReplicaChannel" type="text" placeholder="usb / ssh / shared-folder" /></div>
     </div>
     <div class="row" style="margin-top:8px;">
-      <button onclick="runUiAction('deployOut', doDisasterVerify)">验证并提交证据 (Verify)</button>
-      <button class="sec" onclick="runUiAction('deployOut', doDisasterDrill)">只演练不提交证据 (Drill)</button>
+      <button onclick="runUiAction('deployOut', doDisasterVerify)">验证并存档</button>
+      <button class="sec" onclick="runUiAction('deployOut', doDisasterDrill)">仅演练</button>
     </div>
-    <p style="color:#94a3b8;font-size:12px;margin:6px 0 0;">Verify/Drill 在干净 THREADPASS_HOME 中独立导入并 fsck rebuild；不会复制 state.sqlite、私钥或 nonce DB。只有证据推导为 disaster_redundant 才能解除 fork 的灾备门禁。</p>
+    <p style="color:var(--muted);font-size:12px;margin:6px 0 0;">Verify/Drill 在干净 THREADPASS_HOME 中独立导入并 fsck rebuild；不会复制 state.sqlite、私钥或 nonce DB。只有证据推导为 disaster_redundant 才能解除 fork 的灾备门禁。</p>
 
-    <hr style="border-color:#334155;margin:16px 0;" />
+    <hr class="divider" />
     <h3>D. Profile 迁移往返演练 (Migrate Consensus / Shared-Log)</h3>
-    <p style="color:#94a3b8;font-size:12px;margin:4px 0 10px;">迁移演练验证 artifact migration semantics：Local-Offline export → simulated Profile import/activate → re-export → byte-for-byte roundtrip；它不是 live authority switching。</p>
+    <p style="color:var(--muted);font-size:12px;margin:4px 0 10px;">迁移演练验证 artifact migration semantics：Local-Offline export → simulated Profile import/activate → re-export → byte-for-byte roundtrip；它不是 live authority switching。</p>
     <div class="row">
-      <div style="width:220px;"><label>目标 Profile</label><select id="migrateKind" style="width:100%;box-sizing:border-box;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:6px;padding:8px 10px;">
+      <div style="width:220px;"><label>目标 Profile</label><select id="migrateKind" >
         <option value="consensus">consensus</option>
         <option value="shared-log">shared-log</option>
       </select></div>
       <div style="flex:2;min-width:260px;"><label>迁移输出目录（必须为空或不存在）</label><input id="migrateOutDir" type="text" placeholder="/tmp/threadpass-migration-drill" /></div>
-      <div style="align-self:flex-end;"><button onclick="runUiAction('deployOut', doMigrationDrill)">运行迁移演练</button></div>
+      <div style="align-self:flex-end;"><button onclick="runUiAction('deployOut', doMigrationDrill)">测试迁移</button></div>
     </div>
 
     <pre id="deployOut" style="margin-top:12px;"></pre>
@@ -1325,7 +1341,7 @@ function renderParts(containerId, parts, baseName) {
     row.style.marginBottom = '6px';
     const btn = document.createElement('button');
     btn.className = 'sec';
-    btn.textContent = '一键复制 Part ' + p.part_index + '/' + p.total_parts;
+    btn.textContent = '复制 Part ' + p.part_index + '/' + p.total_parts;
     btn.onclick = () => copyTextWithFeedback(p.text, btn);
     const dlBtn = document.createElement('button');
     dlBtn.className = 'sec';
@@ -1691,7 +1707,7 @@ async function doDevicePin() {
     operationConfirmContentSha256: operationChallenge.confirmContentSha256,
   });
   document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
-  showAlert('已钉入设备公钥 ' + deviceId, 'ok');
+  showAlert('已信任设备 ' + deviceId, 'ok');
 }
 
 async function doDeviceRevoke() {
@@ -2271,7 +2287,7 @@ async function shutdownServer() {
   const msg = document.createElement('div');
   msg.style.padding = '40px';
   msg.style.fontFamily = 'sans-serif';
-  msg.style.color = '#e2e8f0';
+  msg.style.color = 'var(--fg)';
   msg.textContent = 'thp web 已安全退出（无后台常驻进程）。';
   document.body.appendChild(msg);
 }
