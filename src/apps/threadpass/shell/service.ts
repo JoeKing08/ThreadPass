@@ -4907,7 +4907,7 @@ export class ThreadPassService {
       } catch (err) {
         if (err instanceof ForkAttachmentPhaseError) throw err;
         throw new ForkAttachmentPhaseError(
-          `fork commit succeeded as ${res.txn_id} (worker stream ${workerStreamId}, anchor ${workerAnchorId}) but the derived attachment export failed: ${String(err)}. The worker stream is durable and activatable — do not treat the fork as unwritten or retry it as new; re-run the attachment export only.`,
+          `fork commit succeeded as ${res.txn_id} (worker stream ${workerStreamId}, anchor ${workerAnchorId}) but the derived attachment export failed: ${String(err)}. The worker stream is durable and activatable — do not treat the fork as unwritten or retry it as new; the worker prompt is canonically durable in the stream genesis capsule — retrieve it any time via thp prompt checkpoint / peek or the prompt API and write the convenience export manually; there is no separate re-export operation because the prompt is a point-in-time rendering of the fixed source anchor.`,
           workerStreamId,
           workerAnchorId,
           res.txn_id,
@@ -5044,7 +5044,7 @@ export class ThreadPassService {
       });
     } catch (err) {
       throw new ForkBatchAttachmentPhaseError(
-        `fork batch commit succeeded as ${batchTxn.txn_id} (${capturedWorkers.length} workers), but the post-commit attachment phase failed: ${(err as Error).message}; worker prompts are canonical and the batch must not be retried as uncommitted`,
+        `fork batch commit succeeded as ${batchTxn.txn_id} (${capturedWorkers.length} workers), but the post-commit attachment phase failed: ${(err as Error).message}; worker prompts are canonically durable in each worker stream's genesis capsule (retrievable via thp prompt checkpoint / peek or the prompt API), the convenience export files can be written manually from that canonical content, and the batch must not be retried as uncommitted`,
         batchTxn.txn_id,
         capturedWorkers.map((worker) => ({ workerStreamId: worker.worker_stream_id, workerAnchorId: worker.worker_anchor_id })),
         err,
@@ -5449,7 +5449,7 @@ export class ThreadPassService {
       if (err instanceof ForkBatchAttachmentPhaseError) {
         throw new RelayFanoutPhaseError(
           'fanout',
-          `relay merge committed as reconciliation ${reconciliation.reconciliation_id} (txn ${reconciliation.txn_id}) AND the fan-out workers already committed (txn ${err.txnId}, workers: ${err.committedWorkers.map((w) => w.workerStreamId).join(', ')}); only the attachment export failed: ${(err as Error).message}; do NOT retry the merge OR the dispatch — retry only the attachment export`,
+          `relay merge committed as reconciliation ${reconciliation.reconciliation_id} (txn ${reconciliation.txn_id}) AND the fan-out workers already committed (txn ${err.txnId}, workers: ${err.committedWorkers.map((w) => w.workerStreamId).join(', ')}); only the attachment export failed: ${(err as Error).message}; do NOT retry the merge OR the dispatch — the worker prompts are canonically durable in each worker stream's genesis capsule; retrieve them via thp prompt checkpoint / peek or the prompt API and write the convenience export files manually (there is no separate re-export operation)`,
           String(reconciliation.reconciliation_id),
           String(reconciliation.txn_id),
           err,
