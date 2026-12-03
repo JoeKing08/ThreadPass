@@ -367,3 +367,30 @@ test('matrix: recovery branch and original branch reconcile as parallel inputs w
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('reconcile pack rejects the main/coordinator lineage as a merge source (causality category error)', () => {
+  const home = makeTempHome('main-src-reject');
+  const svc = new ThreadPassService({ homeDir: home });
+  try {
+    const init = svc.initThread({ projectId: 'proj_msr', threadId: 'thr_msr', mainStreamId: 'strm_main' });
+    const a = svc.adoptExternal({
+      projectId: 'proj_msr',
+      threadId: 'thr_msr',
+      sourceLabel: 'ai_a',
+      rawText: 'alpha findings',
+      streamId: 'strm_a',
+    });
+    assert.throws(
+      () => svc.packReconcile({ projectId: 'proj_msr', threadId: 'thr_msr', sourceStreamIds: [init.main_stream_id, a.stream_id] }),
+      /main\/coordinator lineage|category error/,
+      'main lineage must be rejected as a reconcile source',
+    );
+    assert.throws(
+      () => svc.relayPrepare({ projectId: 'proj_msr', threadId: 'thr_msr', sourceStreamIds: [init.main_stream_id, a.stream_id], briefs: [] }),
+      /main\/coordinator lineage|category error/,
+      'relay existing-streams path inherits the same rejection',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

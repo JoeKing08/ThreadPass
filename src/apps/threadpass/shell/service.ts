@@ -2547,10 +2547,30 @@ export class ThreadPassService {
     // If it fails, the error must honestly expose that adoption/continuation already committed.
     let pack: Record<string, unknown>;
     try {
+      const batchStore = this.engine.openExistingStore(params.projectId, params.threadId);
+      let batchMainLineageId: string;
+      try {
+        const row = batchStore.getSpace(params.threadId);
+        if (!row) throw new Error(`Thread ${params.threadId} not found`);
+        batchMainLineageId = row.coordinator_lineage_id;
+      } finally {
+        batchStore.close();
+      }
+      // Continuations that landed directly on the main/coordinator lineage are already
+      // canonical content — they must not be merge *sources* (merging main into itself is a
+      // causality category error). Only evidence on non-main streams participates in the union.
+      const mergeSourceIds = committed
+        .map((c) => c.stream_id)
+        .filter((sid) => sid !== batchMainLineageId);
+      if (mergeSourceIds.length === 0) {
+        throw new Error(
+          'batch items all continued the main lineage directly; there is no foreign evidence to merge — reconcile packing is meaningless for this batch',
+        );
+      }
       pack = this.packReconcile({
         projectId: params.projectId,
         threadId: params.threadId,
-        sourceStreamIds: committed.map((c) => c.stream_id),
+        sourceStreamIds: mergeSourceIds,
         mainGoal: params.mainGoal,
         workspaceDir: params.workspaceDir,
         budget: params.budget,
@@ -3010,6 +3030,11 @@ export class ThreadPassService {
 
       sources = [];
       for (const sid of selectedIds) {
+        if (sid === threadRow!.coordinator_lineage_id) {
+          throw new Error(
+            `Source stream ${sid} is the thread main/coordinator lineage; merging the main line into itself is a causality category error — reconcile sources must be non-main streams`,
+          );
+        }
         const sRow = store.getLineage(sid);
         if (!sRow) {
           throw new Error(`Source stream ${sid} not found`);
