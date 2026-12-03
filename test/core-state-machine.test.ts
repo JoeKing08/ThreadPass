@@ -575,3 +575,35 @@ test('projectJournalState deduplicates identical journal_event_id and blocks dup
   assert.equal(collideProj.has_blocking_conflict, true);
   assert.ok(collideProj.conflicts.some((c) => c.kind === 'grant_scope_expanded'));
 });
+
+test('Mailbox double-ack of an already-committed message is rejected as stale bookkeeping (xaudit r12)', () => {
+  const targetReceipts: NotifyReceiptRecord[] = [
+    {
+      receipt_type: 'offered',
+      batch_id: 'batch_x',
+      target_lineage_id: 'strm_target',
+      target_base_anchor_id: 'anc_1',
+      message_ids: ['msg_1', 'msg_2'],
+      recorded_at: '2026-11-26T10:00:00Z',
+    },
+    {
+      receipt_type: 'committed_receipt',
+      batch_id: 'batch_x',
+      target_lineage_id: 'strm_target',
+      target_base_anchor_id: 'anc_2',
+      message_ids: ['msg_1'],
+      recorded_at: '2026-11-26T10:01:00Z',
+    },
+  ];
+  // re-acking msg_1 (already committed) must fail closed
+  const stale = verifyMailboxReceiptAck('strm_target', 'batch_x', ['msg_1'], targetReceipts);
+  assert.equal(stale.valid, false);
+  assert.match(stale.reason ?? '', /already acknowledged/);
+  // mixed stale+fresh also fails closed
+  const mixed = verifyMailboxReceiptAck('strm_target', 'batch_x', ['msg_1', 'msg_2'], targetReceipts);
+  assert.equal(mixed.valid, false);
+  // acking only the still-offered msg_2 remains valid
+  const fresh = verifyMailboxReceiptAck('strm_target', 'batch_x', ['msg_2'], targetReceipts);
+  assert.equal(fresh.valid, true);
+  assert.deepEqual(fresh.acceptedMessageIds, ['msg_2']);
+});

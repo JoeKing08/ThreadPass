@@ -481,7 +481,7 @@ export function verifyMailboxReceiptAck(
   ackedMessageIds: readonly string[],
   targetReceipts: readonly NotifyReceiptRecord[],
 ): { valid: boolean; acceptedMessageIds: string[]; reason?: string } {
-  const { validOfferedBatches } = projectMailboxState(
+  const { messages, validOfferedBatches } = projectMailboxState(
     targetLineageId,
     ackedMessageIds,
     targetReceipts,
@@ -492,6 +492,14 @@ export function verifyMailboxReceiptAck(
       valid: false,
       acceptedMessageIds: [],
       reason: `Batch ${batchId} was never offered to target lineage ${targetLineageId}`,
+    };
+  }
+  const stale = ackedMessageIds.filter((id) => messages.get(id)?.status === 'committed_receipt');
+  if (stale.length > 0) {
+    return {
+      valid: false,
+      acceptedMessageIds: [],
+      reason: `message_ids ${stale.join(', ')} were already acknowledged by a prior committed receipt — re-acknowledging them is stale bookkeeping, not fresh evidence of receipt`,
     };
   }
   const accepted = ackedMessageIds.filter((id) => offeredSet.has(id));
