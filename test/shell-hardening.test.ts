@@ -1419,3 +1419,45 @@ test('harvestIncremental cursor never advances past an unparseable host record',
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test('CLI reconcile commit ceremony uses accept_import: certified classic reconcile completes end-to-end through a real pty (xaudit3 r5 regression)', () => {
+  const home = makeTempHome('recon-purpose');
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-recon-work-'));
+  fs.writeFileSync(path.join(work, 'a.txt'), 'assistant: AAA evidence');
+  fs.writeFileSync(path.join(work, 'b.txt'), 'assistant: BBB evidence');
+  assert.equal(runCli(home, ['init', '--project', 'p', '--thread', 't', '--main', 'main']).status, 0);
+  assert.equal(runCli(home, ['save', '--project', 'p', '--thread', 't', '--source', 'a', '--file', path.join(work, 'a.txt')]).status, 0);
+  assert.equal(runCli(home, ['save', '--project', 'p', '--thread', 't', '--source', 'b', '--file', path.join(work, 'b.txt')]).status, 0);
+  const status = JSON.parse(runCli(home, ['status', '--project', 'p', '--thread', 't']).stdout) as {
+    streams?: Array<{ stream_id: string }>;
+  };
+  const streams = (status.streams ?? [])
+    .map((l) => l.stream_id)
+    .filter((s) => s.startsWith('adopt_'))
+    .sort();
+  assert.equal(streams.length, 2, 'two adopted source streams must exist');
+  const pack = runCli(home, ['reconcile', 'pack', '--project', 'p', '--thread', 't', '--sources', streams.join(',')]);
+  assert.equal(pack.status, 0, pack.stderr);
+  const packOut = JSON.parse(pack.stdout) as { envelope_id: string; full_markdown: string };
+  fs.writeFileSync(path.join(work, 'receipt.txt'), packOut.full_markdown);
+
+  // The authorization ceremony demands a TTY; drive one through util-linux `script`.
+  const inner = [
+    process.execPath,
+    cliPath,
+    'reconcile', 'commit',
+    '--project', 'p', '--thread', 't',
+    '--pack', packOut.envelope_id,
+    '--file', path.join(work, 'receipt.txt'),
+    '--sources', streams.join(','),
+    '--authorize',
+  ].map((a) => `'${a.replace(/'/g, `'\\''`)}'`).join(' ');
+  const committed = spawnSync('script', ['-qec', inner, '/dev/null'], {
+    env: { ...process.env, THREADPASS_HOME: home },
+    encoding: 'utf8',
+    input: 'yes\n',
+  });
+  assert.equal(committed.status, 0, `certified reconcile commit must complete via CLI ceremony; stderr: ${committed.stderr}\nstdout: ${committed.stdout}`);
+  assert.match(committed.stdout, /reconciliation_id/);
+});

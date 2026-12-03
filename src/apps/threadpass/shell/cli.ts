@@ -583,6 +583,7 @@ async function main(): Promise<void> {
       svc,
       flags,
       reconcileAuthorizationContent(rawText, confirmTopicsForAuth, confirmAllForAuth),
+      'accept_import',
     );
     const tOpts = readTranscriptOptions(flags);
     const sourcesStr = strFlag(flags, 'sources');
