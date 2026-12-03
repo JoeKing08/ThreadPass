@@ -1461,3 +1461,48 @@ test('CLI reconcile commit ceremony uses accept_import: certified classic reconc
   assert.equal(committed.status, 0, `certified reconcile commit must complete via CLI ceremony; stderr: ${committed.stderr}\nstdout: ${committed.stdout}`);
   assert.match(committed.stdout, /reconciliation_id/);
 });
+
+
+test('CLI accept-side ceremonies route accept_import end-to-end through a real pty: save/adopt/ingest all land human_authority (xaudit3 r9 blind-zone closure)', () => {
+  const home = makeTempHome('accept-pty');
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-accept-work-'));
+  fs.writeFileSync(path.join(work, 'a.txt'), 'assistant: adopt evidence body');
+  assert.equal(runCli(home, ['init', '--project', 'p', '--thread', 't', '--main', 'main']).status, 0);
+
+  const pty = (args: string[]) =>
+    spawnSync('script', ['-qec', [process.execPath, cliPath, ...args].map((a) => `'${a.replace(/'/g, `'\\''`)}'`).join(' '), '/dev/null'], {
+      env: { ...process.env, THREADPASS_HOME: home },
+      encoding: 'utf8',
+      input: 'yes\n',
+    });
+
+  // adopt with --authorize: the ceremony must bind accept_import and land human_authority
+  const adopt = pty(['adopt', '--project', 'p', '--thread', 't', '--source', 'ext', '--file', path.join(work, 'a.txt'), '--authorize']);
+  assert.equal(adopt.status, 0, `adopt ceremony must complete; stderr: ${adopt.stderr}\nstdout: ${adopt.stdout}`);
+  assert.match(adopt.stdout + adopt.stderr, /accept_import/);
+  assert.match(adopt.stdout, /"trust_tier":\s*"human_authority"/, 'adopted evidence must land human_authority when the ceremony completes');
+
+  // save (unmanaged external) with --authorize
+  fs.writeFileSync(path.join(work, 'b.txt'), 'assistant: save evidence body');
+  const save = pty(['save', '--project', 'p', '--thread', 't', '--source', 'ext2', '--file', path.join(work, 'b.txt'), '--authorize']);
+  assert.equal(save.status, 0, `save ceremony must complete; stderr: ${save.stderr}\nstdout: ${save.stdout}`);
+  assert.match(save.stdout + save.stderr, /accept_import/);
+  assert.match(save.stdout, /human_authority/, 'saved evidence must land human_authority');
+
+  // ingest continuation with --authorize onto the adopted stream
+  const status = JSON.parse(runCli(home, ['status', '--project', 'p', '--thread', 't']).stdout) as {
+    streams?: Array<{ stream_id: string }>;
+  };
+  const adoptStream = (status.streams ?? []).map((s) => s.stream_id).find((s) => s.startsWith('adopt_ext'));
+  assert.ok(adoptStream, 'adopted stream must exist');
+  fs.writeFileSync(path.join(work, 'c.txt'), 'assistant: continuation reply');
+  const ingest = pty(['ingest', '--project', 'p', '--thread', 't', '--stream', adoptStream!, '--file', path.join(work, 'c.txt'), '--authorize']);
+  assert.equal(ingest.status, 0, `ingest ceremony must complete; stderr: ${ingest.stderr}\nstdout: ${ingest.stdout}`);
+  assert.match(ingest.stdout + ingest.stderr, /accept_import/);
+  assert.match(ingest.stdout, /human_authority/, 'ingested continuation must land human_authority');
+
+  // non-TTY invocations must refuse the ceremony rather than degrade silently
+  const noTty = runCli(home, ['save', '--project', 'p', '--thread', 't', '--source', 'ext3', '--file', path.join(work, 'b.txt'), '--authorize']);
+  assert.notEqual(noTty.status, 0);
+  assert.match(noTty.stderr + noTty.stdout, /interactive terminal|TTY/);
+});
