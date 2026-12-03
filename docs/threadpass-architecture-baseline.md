@@ -142,7 +142,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 
 #### 0.1.2.4 参考应用映射（验收靶标）
 
-- **ThreadPass：** 会话事件大多为 `monotonic`；`coordinator_designated` 与冲突裁决为 `certified`（`HumanArbiter`）；默认 `Local-Offline Profile`。
+- **ThreadPass：** 会话事件大多为 `monotonic`；`coordinator_designated` 为 `certified`（`owner_lease`——初始协调者指定是空间所有者的创世行为，单 owner 本地存储中按 §4.3 退化形式验证）；合并/裁决类事实（`reconciliation_committed`、`result_accepted` 等）为 `certified`（`HumanArbiter`——必须以绑定操作内容的人工确认凭证为证书证据）；默认 `Local-Offline Profile`。
 - **WaveVM：** manifest、成员、页 / vCPU 所有权 epoch、迁移与故障切换走 `certified`（`OwnerLeaseArbiter` / `QuorumArbiter`）；热路径走 0.1.2.2 的证明摊销。
 - **PASM：** Authority Cell 的 Primary + Epoch + Lease 对应 `OwnerLeaseArbiter`；Persistent Chunk 条件写入对应 `certified`（CAS）；跨 Cell 普通交互对应带唯一事件 ID 的 `monotonic` / `provisional`；永久资产与所有权转移对应 `certified` + Durable 确认；多 Chunk 地形修改对应可恢复 Saga（`provisional` → 证书或补偿）；实时物理与弹道走证明摊销。
 
