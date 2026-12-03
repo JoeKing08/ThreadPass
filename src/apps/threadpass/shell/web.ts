@@ -1897,6 +1897,14 @@ async function doOut() {
   const hostSessionId = valOrUndef('outHostSess');
   const sources = (valOrUndef('outSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
   const confirmBriefs = Boolean(document.getElementById('outConfirmBriefs').checked);
+  // reject impossible shape combinations BEFORE any ceremony — an operator must never
+  // sign per-brief challenges for briefs the compound gesture will refuse to execute
+  const preSources = (valOrUndef('outSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
+  const preBriefCount = collectBriefRows().length;
+  const preMechanical = Boolean(document.getElementById('outMechanical').checked);
+  if (preSources.length > 0 && (preMechanical || preBriefCount > 0) && confirmBriefs) {
+    throw new Error('复合手势的任务书不逐份签发——人证在确认仪式统一绑定合并回执+派发计划；请去掉「逐份审阅签发」勾选');
+  }
   const briefs = [];
   const topWs = valOrUndef('outWorkspace');
   for (const b of collectBriefRows()) {
@@ -2001,6 +2009,9 @@ async function doSave() {
 
   // 合并回执路由：粘贴的回执文本直接走 reconcile commit（多到单 智力合成的收尾）。仪式不省略。
   if (isReceipt) {
+    if (files.length > 0) throw new Error('回执模式与文件输入互斥——回执必须粘贴全文到文本框；请清空文件选择或取消回执勾选');
+    if (independent) throw new Error('回执模式与多收编模式互斥——两者只能勾选一个');
+    if (valOrUndef('saveStream') || valOrUndef('saveSource') || valOrUndef('saveHostSess') || valOrUndef('saveBaseAnchor') || document.getElementById('saveForeignCanonical').checked) throw new Error('回执模式下 Stream/Source/Host/Base-Anchor 字段无意义且会被静默忽略——形状参数不得静默吞没，请清空这些字段');
     const receiptText = document.getElementById('saveText').value;
     if (!receiptText.trim()) throw new Error('回执模式：请把合并回执全文粘贴到文本框');
     const packEnvelopeId = valOrUndef('saveReceiptPack');
@@ -2026,6 +2037,8 @@ async function doSave() {
   // 多收编路由：每个文件作为独立来源逐份收编（入N）
   if (independent) {
     if (files.length === 0) throw new Error('多收编模式：请至少选择一个文件');
+    if (document.getElementById('saveText').value.trim()) throw new Error('多收编模式与粘贴文本互斥——每文件独立收编，文本框内容会被静默忽略；请清空文本框');
+    if (valOrUndef('saveStream') || valOrUndef('saveSource') || valOrUndef('saveHostSess') || valOrUndef('saveBaseAnchor') || valOrUndef('saveReceiptPack') || valOrUndef('saveReceiptSources') || document.getElementById('saveForeignCanonical').checked) throw new Error('多收编模式下 Stream/Source/Host/Base-Anchor/信封字段无意义且会被静默忽略——形状参数不得静默吞没，请清空这些字段');
     const indConfirm = document.getElementById('saveConfirm').checked;
     const results = [];
     for (const f of files) {
