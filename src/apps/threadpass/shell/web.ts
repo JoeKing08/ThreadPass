@@ -47,6 +47,7 @@ export interface WebBriefRowValues {
   taskBrief: string;
   workspaceDir?: string;
   permissionBoundary?: string;
+  permissionBoundaryEmpty?: boolean;
   expectedArtifacts?: string;
   grantId?: string;
 }
@@ -94,7 +95,12 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
     } = { taskBrief: text };
     if (ws) brief.workspaceDir = ws;
     const permissionBoundary = splitList(pb, '权限边界');
-    if (permissionBoundary) brief.permissionBoundary = permissionBoundary;
+    if (row.permissionBoundaryEmpty === true) {
+      if (permissionBoundary) {
+        throw new Error(`第 ${i + 1} 份任务书同时填写了权限边界条目并勾选零权限边界，二者互斥；零权限意味着显式空集合，不是默认边界`);
+      }
+      brief.permissionBoundary = [];
+    } else if (permissionBoundary) brief.permissionBoundary = permissionBoundary;
     const expectedArtifacts = splitList(ea, '预期产物');
     if (expectedArtifacts) brief.expectedArtifacts = expectedArtifacts;
     if (gr) brief.grantId = gr;
@@ -1815,7 +1821,15 @@ function addBriefRow(prefill) {
     if (spec[2]) inp.value = Array.isArray(spec[2]) ? spec[2].join(',') : spec[2];
     fields.appendChild(inp);
   }
+  const emptyLbl = document.createElement('label');
+  emptyLbl.style.cssText = 'display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;color:var(--muted);';
+  const emptyCb = document.createElement('input');
+  emptyCb.type = 'checkbox';
+  emptyCb.className = 'brief-pb-empty';
+  emptyLbl.appendChild(emptyCb);
+  emptyLbl.appendChild(document.createTextNode('零权限边界（显式空集合；不勾选且留空则使用默认边界）'));
   row.appendChild(fields);
+  row.appendChild(emptyLbl);
   box.appendChild(row);
 }
 ${briefsFromRowValues.toString()}
@@ -1827,6 +1841,7 @@ function collectBriefRows() {
       taskBrief: row.querySelector('.brief-text').value,
       workspaceDir: row.querySelector('.brief-ws').value,
       permissionBoundary: row.querySelector('.brief-pb').value,
+      permissionBoundaryEmpty: row.querySelector('.brief-pb-empty').checked,
       expectedArtifacts: row.querySelector('.brief-ea').value,
       grantId: row.querySelector('.brief-grant').value,
     });
@@ -3166,6 +3181,9 @@ export async function startThreadPassWeb(
                 };
                 if (rec.actAsMain !== undefined && typeof rec.actAsMain !== 'boolean') {
                   throw new Error('briefs.actAsMain must be a boolean');
+                }
+                if (rec.actAsMain === true) {
+                  throw new Error('batch actAsMain briefs are a service-internal capability: each requires its own epoch-offset-bound operation proof ceremony that cannot compress into one batch gesture; use the single-fork actAsMain path instead');
                 }
                 const workerStreamId = optionalStringField('workerStreamId');
                 const workspaceDir = optionalStringField('workspaceDir');

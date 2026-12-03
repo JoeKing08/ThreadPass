@@ -3316,6 +3316,12 @@ export class ThreadPassService {
       );
     }
 
+    if (!proofAccepted || reconcileTrustTier !== 'human_authority') {
+      throw new Error(
+        'commitReconcile requires a valid human_authority ConfirmationProof binding the exact receipt content and conflict confirmations (certified fail-closed); sign via CLI --authorize or the web confirmation ceremony',
+      );
+    }
+
     const sanitizedConflicts = parsed.conflicts.map((c) => {
       const topic = this.engine.redactor.sanitizeText(c.topic).sanitized;
       const confirmedByHuman =

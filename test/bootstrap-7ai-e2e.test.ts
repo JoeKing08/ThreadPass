@@ -190,7 +190,7 @@ test('End-to-end 7-AI merge bootstrap drill + dedup + redaction + chunking + han
       next_actions: ['Start Pure Core tests', 'Run Local-Offline fault suite'],
     });
     const confirmProof = svc.issueConfirmationProofForTrustedChannel(
-      receiptText,
+      reconcileAuthorizationContent(receiptText, undefined, undefined),
       'authorize_instruction',
       'local_cli',
     );
@@ -447,14 +447,19 @@ test('commitReconcile rejects mismatched confirmationProof hash and wrong purpos
       'accept_import',
       'local_cli',
     );
-    svc.commitReconcile({
-      projectId: 'proj_rp',
-      threadId: 'thr_rp',
-      sourceStreamIds: [a1.stream_id],
-      packEnvelopeId: pack1.envelope_id,
-      receiptRawText: receiptText,
-      confirmationProof: wrongPurposeProof,
-    });
+    assert.throws(
+      () =>
+        svc.commitReconcile({
+          projectId: 'proj_rp',
+          threadId: 'thr_rp',
+          sourceStreamIds: [a1.stream_id],
+          packEnvelopeId: pack1.envelope_id,
+          receiptRawText: receiptText,
+          confirmationProof: wrongPurposeProof,
+        }),
+      /requires a valid human_authority ConfirmationProof/,
+      'wrong-purpose proof must hard-fail certified reconcile commit',
+    );
 
     // 2) Wrong content hash: tampered confirmationProof must NOT grant human_authority
     const pack2 = svc.packReconcile({
@@ -467,23 +472,25 @@ test('commitReconcile rejects mismatched confirmationProof hash and wrong purpos
       'authorize_instruction',
       'local_cli',
     );
-    svc.commitReconcile({
-      projectId: 'proj_rp',
-      threadId: 'thr_rp',
-      sourceStreamIds: [a1.stream_id],
-      packEnvelopeId: pack2.envelope_id,
-      receiptRawText: receiptText,
-      confirmationProof: tamperedHashProof,
-    });
+    assert.throws(
+      () =>
+        svc.commitReconcile({
+          projectId: 'proj_rp',
+          threadId: 'thr_rp',
+          sourceStreamIds: [a1.stream_id],
+          packEnvelopeId: pack2.envelope_id,
+          receiptRawText: receiptText,
+          confirmationProof: tamperedHashProof,
+        }),
+      /requires a valid human_authority ConfirmationProof/,
+      'tampered-hash proof must hard-fail certified reconcile commit',
+    );
 
     const lines = svc.peekStream('proj_rp', 'thr_rp', init.main_stream_id);
     const injectEvents = lines.filter(
       (l) => l.kind === 'event' && l.payload.type === 'threadpass:coordinator_inject',
     );
-    assert.equal(injectEvents.length, 2);
-    for (const ev of injectEvents) {
-      assert.equal(ev.kind === 'event' ? ev.trust_tier : '', 'untrusted_peer');
-    }
+    assert.equal(injectEvents.length, 0, 'rejected reconcile commits must record zero canonical inject events');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -554,7 +561,7 @@ test('Full 3-phase user drill via thp web API: 7-AI merge -> Main checkpoint -> 
       sourceStreamIds: sourceStreams,
       packEnvelopeId: pack1.envelope_id,
       receiptRawText: rec1Text,
-      ...(await prepConfirm(rec1Text)),
+      ...(await prepConfirm(reconcileAuthorizationContent(rec1Text, undefined, undefined))),
     });
 
     // Phase 2: Work on Main, send cross-stream message from source 1 -> Main, test handoff lease reuse,
@@ -682,7 +689,7 @@ test('Full 3-phase user drill via thp web API: 7-AI merge -> Main checkpoint -> 
       sourceStreamIds: ['sub_a', 'sub_b'],
       packEnvelopeId: pack2.envelope_id,
       receiptRawText: rec2Text,
-      ...(await prepConfirm(rec2Text)),
+      ...(await prepConfirm(reconcileAuthorizationContent(rec2Text, undefined, undefined))),
     });
 
     const finalFsck = await post<{ ok: boolean; stream_health: Record<string, string> }>('/api/fsck', {
@@ -803,7 +810,7 @@ test('Security regressions: unsafe identifiers blocked (XSS/traversal), Web UI a
     assert.notEqual(cliRun.status, 0);
     assert.match(cliRun.stderr, /authorize_instruction requires an interactive terminal/);
 
-    // Non-TTY CLI commit WITHOUT --authorize succeeds with non-human_authority trust tier
+    // Non-TTY CLI commit WITHOUT --authorize now hard-fails certified enforcement (no degraded-tier recording)
     const cliNonAuth = spawnSync(
       process.execPath,
       [
@@ -826,7 +833,8 @@ test('Security regressions: unsafe identifiers blocked (XSS/traversal), Web UI a
         encoding: 'utf8',
       },
     );
-    assert.equal(cliNonAuth.status, 0, cliNonAuth.stderr);
+    assert.notEqual(cliNonAuth.status, 0, 'proofless CLI reconcile commit must hard-fail certified enforcement');
+    assert.match(cliNonAuth.stderr, /requires a valid human_authority ConfirmationProof/);
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -947,7 +955,7 @@ test('Real-world LLM regressions: structured state survival, placeholder host_se
     assert.equal(parsedRec.next_actions[0], 'Execute real 2-AI session migration');
 
     const recConfirm = svc.issueConfirmationProofForTrustedChannel(
-      rawReceipt,
+      reconcileAuthorizationContent(rawReceipt, undefined, undefined),
       'authorize_instruction',
       'local_cli',
     );
@@ -1404,18 +1412,24 @@ test('HostTranscriptLocator: local machine path, other-machine, cloud-only (part
       threadId: 'thr_loc',
       sourceStreamIds: ['strm_local', 'strm_cloud', upJson.stream_id],
     });
+    const locReceipt = JSON.stringify({
+      reconciliation_receipt: true,
+      adopted_items: ['strm_local', 'strm_cloud'],
+      conflicts: [],
+      synthesis_summary: 'Merged local + cloud + web transcript streams.',
+      next_actions: ['Verify handoff reachability'],
+    });
     svc.commitReconcile({
       projectId: 'proj_loc',
       threadId: 'thr_loc',
       sourceStreamIds: ['strm_local', 'strm_cloud', upJson.stream_id],
       packEnvelopeId: recPackSubset.envelope_id,
-      receiptRawText: JSON.stringify({
-        reconciliation_receipt: true,
-        adopted_items: ['strm_local', 'strm_cloud'],
-        conflicts: [],
-        synthesis_summary: 'Merged local + cloud + web transcript streams.',
-        next_actions: ['Verify handoff reachability'],
-      }),
+      receiptRawText: locReceipt,
+      confirmationProof: svc.issueConfirmationProofForTrustedChannel(
+        reconcileAuthorizationContent(locReceipt, undefined, undefined),
+        'authorize_instruction',
+        'local_cli',
+      ),
     });
 
     const ho = svc.packHandoff({ projectId: 'proj_loc', threadId: 'thr_loc', streamId: init.main_stream_id });
@@ -1599,6 +1613,11 @@ test('Multipart model output assembly: out-of-order adopt, open-ended ingest, re
       sourceStreamIds: ['strm_mp_adopt'],
       packEnvelopeId: recPack.envelope_id,
       receiptRawText: `${recP1}\n\n${recP2}`,
+      confirmationProof: svc.issueConfirmationProofForTrustedChannel(
+        reconcileAuthorizationContent(`${recP1}\n\n${recP2}`, undefined, undefined),
+        'authorize_instruction',
+        'local_cli',
+      ),
     });
     assert.deepEqual(recRes.assembled_parts, { group_id: 'grp_rec_1', total_parts: 2 });
     assert.equal(recRes.conflicts_count, 1);
@@ -1922,18 +1941,24 @@ test('H1 & H2 audit fixes: Reconcile Pack snapshot binding and Checkpoint base_a
     const ckptPrompt = svc.getCheckpointPrompt('proj_h12', 'thr_h12', init.main_stream_id);
 
     // Advance Main first via valid reconcile commit
+    const h12Receipt = JSON.stringify({
+      reconciliation_receipt: true,
+      pack_envelope_id: packFresh.envelope_id,
+      adopted_items: ['strm_a', 'strm_b'],
+      conflicts: [],
+      synthesis_summary: 'Merged A v2 + B v1 cleanly.',
+    });
     const committed = svc.commitReconcile({
       projectId: 'proj_h12',
       threadId: 'thr_h12',
       sourceStreamIds: ['strm_a', 'strm_b'],
       packEnvelopeId: packFresh.envelope_id,
-      receiptRawText: JSON.stringify({
-        reconciliation_receipt: true,
-        pack_envelope_id: packFresh.envelope_id,
-        adopted_items: ['strm_a', 'strm_b'],
-        conflicts: [],
-        synthesis_summary: 'Merged A v2 + B v1 cleanly.',
-      }),
+      receiptRawText: h12Receipt,
+      confirmationProof: svc.issueConfirmationProofForTrustedChannel(
+        reconcileAuthorizationContent(h12Receipt, undefined, undefined),
+        'authorize_instruction',
+        'local_cli',
+      ),
     });
 
     // H2: old window submits checkpoint citing stale base_anchor_id -> rejected with StaleCheckpointBaselineError
@@ -2141,13 +2166,18 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
       ],
       synthesis_summary: 'Model claimed human_confirmed without proof.',
     });
-    svc.commitReconcile({
-      projectId: 'proj_h34',
-      threadId: 'thr_h34',
-      sourceStreamIds: ['strm_signed_1'],
-      packEnvelopeId: recPack1.envelope_id,
-      receiptRawText: receiptUnconfirmed,
-    });
+    assert.throws(
+      () =>
+        svc.commitReconcile({
+          projectId: 'proj_h34',
+          threadId: 'thr_h34',
+          sourceStreamIds: ['strm_signed_1'],
+          packEnvelopeId: recPack1.envelope_id,
+          receiptRawText: receiptUnconfirmed,
+        }),
+      /requires a valid human_authority ConfirmationProof/,
+      'proofless reconcile commit must hard-fail certified enforcement',
+    );
 
     // H4: With valid ConfirmationProof + confirmedConflictTopics, system sets human_confirmed selectively + binds nonce
     const recPack2 = svc.packReconcile({
@@ -2201,13 +2231,12 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
           : null,
       )
       .filter((r): r is NonNullable<typeof r> => Boolean(r));
-    assert.equal(recRecords.length, 2);
-    assert.equal(recRecords[0].conflicts[0].human_confirmed, false);
-    assert.equal(recRecords[1].conflicts[0].topic, 'Auth Mode');
-    assert.equal(recRecords[1].conflicts[0].human_confirmed, true);
-    assert.equal(recRecords[1].conflicts[0].confirmation_proof_nonce, recProof.nonce);
-    assert.equal(recRecords[1].conflicts[1].topic, 'Logging Level');
-    assert.equal(recRecords[1].conflicts[1].human_confirmed, false);
+    assert.equal(recRecords.length, 1, 'rejected proofless commit leaves zero records; only the certified commit persists');
+    assert.equal(recRecords[0].conflicts[0].topic, 'Auth Mode');
+    assert.equal(recRecords[0].conflicts[0].human_confirmed, true);
+    assert.equal(recRecords[0].conflicts[0].confirmation_proof_nonce, recProof.nonce);
+    assert.equal(recRecords[0].conflicts[1].topic, 'Logging Level');
+    assert.equal(recRecords[0].conflicts[1].human_confirmed, false);
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -3805,6 +3834,21 @@ test('Split .md attachment export, multi-.md import, and full Web/CLI parity', a
     });
 
     // Commit reconcile via Web so Main has rich history for Handoff & Fork split tests
+    const parityReceipt = JSON.stringify({
+      reconciliation_receipt: true,
+      pack_envelope_id: cliRecOut.envelope_id,
+      adopted_items: [`${adoptCliOut.stream_id}: MD part assembly`, `${webAdoptJson.stream_id}: web adopt`],
+      conflicts: [],
+      synthesis_summary: `Unified synthesis: ${longDetail}`,
+      next_actions: [`Handoff & Fork split test: ${longDetail}`],
+    });
+    const parityPrep = (await (
+      await fetch(`http://127.0.0.1:${web.port}/api/confirm/prepare`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ contentText: reconcileAuthorizationContent(parityReceipt, undefined, undefined), purpose: 'authorize_instruction' }),
+      })
+    ).json()) as { challenge_id: string; content_sha256: string };
     const commitRes = await fetch(`http://127.0.0.1:${web.port}/api/reconcile/commit`, {
       method: 'POST',
       headers: hdrs,
@@ -3813,14 +3857,9 @@ test('Split .md attachment export, multi-.md import, and full Web/CLI parity', a
         threadId: 'thr_parity',
         sourceStreamIds: [adoptCliOut.stream_id, webAdoptJson.stream_id],
         packEnvelopeId: cliRecOut.envelope_id,
-        receiptRawText: JSON.stringify({
-          reconciliation_receipt: true,
-          pack_envelope_id: cliRecOut.envelope_id,
-          adopted_items: [`${adoptCliOut.stream_id}: MD part assembly`, `${webAdoptJson.stream_id}: web adopt`],
-          conflicts: [],
-          synthesis_summary: `Unified synthesis: ${longDetail}`,
-          next_actions: [`Handoff & Fork split test: ${longDetail}`],
-        }),
+        receiptRawText: parityReceipt,
+        confirmChallengeId: parityPrep.challenge_id,
+        confirmContentSha256: parityPrep.content_sha256,
       }),
     });
     assert.equal(commitRes.status, 200);
