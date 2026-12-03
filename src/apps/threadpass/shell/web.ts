@@ -2005,13 +2005,14 @@ async function doSave() {
   const { projectId, threadId } = getIds();
   const files = Array.from(document.getElementById('saveFiles').files || []);
   let rawText = document.getElementById('saveText').value;
-  if (files.length > 0) {
-    const parts = [];
-    for (const f of files) parts.push(await f.text());
-    rawText = parts.join('\\n\\n');
-  }
   const isReceipt = Boolean(document.getElementById('saveIsReceipt').checked);
   const independent = Boolean(document.getElementById('saveIndependent').checked);
+  if (files.length > 0 && !isReceipt && !independent) {
+    if (rawText.trim()) throw new Error('粘贴文本与文件输入互斥——同时提供时文本会被静默丢弃；请清空文本框或文件选择');
+    if (files.length > 1) throw new Error('默认存入是单来源形状——一次只能选一个文件；多文件请勾选「每个文件作为独立来源」（多收编）');
+    rawText = await files[0].text();
+  }
+
 
   // 合并回执路由：粘贴的回执文本直接走 reconcile commit（多到单 智力合成的收尾）。仪式不省略。
   if (isReceipt) {
