@@ -226,6 +226,22 @@ test('Web /api/relay rejects actAsMain and unsupported brief fields without sile
     });
     assert.notEqual(mixedInputs.status, 200);
     assert.match(JSON.stringify(mixedInputs.body), /either file items or existing sourceStreamIds|not both/);
+
+    // xaudit4 r18: top-level allowlist — unknown/misplaced fields fail closed, not silently dropped
+    const topLevelJunk = await post('/api/relay/prepare', {
+      projectId: 'p_relay', threadId: 't_relay', items,
+      briefs: [{ taskBrief: 'x' }],
+      receiptRawText: 'not a prepare field',
+    });
+    assert.notEqual(topLevelJunk.status, 200);
+    assert.match(JSON.stringify(topLevelJunk.body), /silently meaningless/);
+
+    const commitItems = await post('/api/relay/commit', {
+      projectId: 'p_relay', threadId: 't_relay', items,
+      packEnvelopeId: 'env_x', sourceStreamIds: [], receiptRawText: 'x', briefs: [],
+    });
+    assert.notEqual(commitItems.status, 200);
+    assert.match(JSON.stringify(commitItems.body), /silently meaningless/);
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });

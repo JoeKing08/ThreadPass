@@ -3548,6 +3548,13 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/relay/prepare' || reqUrl.pathname === '/api/relay/commit') {
+          const relayPrepareKeys = new Set(['projectId', 'threadId', 'items', 'briefs', 'sourceStreamIds', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']);
+          const relayCommitKeys = new Set(['projectId', 'threadId', 'briefs', 'sourceStreamIds', 'packEnvelopeId', 'receiptRawText', 'mainGoal', 'requireDisasterRedundant', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256', 'confirmedConflictTopics', 'confirmAllConflicts']);
+          const relayAllowed = reqUrl.pathname === '/api/relay/prepare' ? relayPrepareKeys : relayCommitKeys;
+          const relayExtras = Object.keys(body).filter((k) => !relayAllowed.has(k) && body[k] !== undefined && body[k] !== null && body[k] !== '');
+          if (relayExtras.length > 0) {
+            throw new Error(reqUrl.pathname + ': field(s) ' + relayExtras.join(', ') + ' are silently meaningless in this shape (consumed: ' + [...relayAllowed].filter((k) => k !== 'confirmedConflictTopics' && k !== 'confirmAllConflicts').join(', ') + ') — refusing to swallow shape parameters');
+          }
           const relayItemsRaw = Array.isArray(body.items) ? body.items : [];
           const relayItems = relayItemsRaw.map((item) => {
             if (!item || typeof item !== 'object') throw new Error('relay items must be objects');
