@@ -653,6 +653,16 @@ async function main(): Promise<void> {
   if (cmd === 'save') {
     const tOpts = readTranscriptOptions(flags);
     if (flags['from-host'] === true) {
+      let stdinPayload = '';
+      if (!process.stdin.isTTY) {
+        try { stdinPayload = fs.readFileSync(0, 'utf8'); } catch { stdinPayload = ''; }
+      }
+      if (parsed.files.length > 0 || strFlag(flags, 'text') !== undefined || stdinPayload.trim() !== '') {
+        throw new Error('thp save --from-host harvests from the host transcript store — --file/--text/stdin inputs are silently meaningless in this shape; drop them or run a plain thp save');
+      }
+      if (strFlag(flags, 'source') !== undefined || strFlag(flags, 'base-anchor') !== undefined || strFlag(flags, 'host-session-id') !== undefined || flags['foreign-canonical'] === true) {
+        throw new Error('thp save --from-host: --source/--base-anchor/--host-session-id/--foreign-canonical are silently meaningless in the harvest shape — refusing to swallow shape parameters');
+      }
       const hostProduct = strFlag(flags, 'host');
       if (hostProduct) {
         const adapter = bundledHostAdapters().find(
