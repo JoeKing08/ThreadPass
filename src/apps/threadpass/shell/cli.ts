@@ -76,7 +76,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
     ...PACK_FLAGS,
   ],
   out: ['project', 'thread', 'stream', 'migrate-to-host-session-id', 'target-harvested', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', ...PACK_FLAGS],
-  'fork batch': ['project', 'thread', 'origin', 'source-anchor', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', ...PACK_FLAGS],
+  'fork batch': ['project', 'thread', 'origin', 'source-anchor', 'brief', 'brief-file', 'brief-json', 'authorize', 'act-as-main', 'require-disaster-redundant', ...PACK_FLAGS],
   'reconcile pack': ['project', 'thread', 'sources', 'goal', ...PACK_FLAGS],
   'reconcile commit': [
     'project',
@@ -891,7 +891,7 @@ async function main(): Promise<void> {
 
   if (cmd === 'fork' && sub === 'batch') {
     if (flags['act-as-main'] === true) {
-      throw new Error('thp fork batch explicitly rejects --act-as-main: each actAsMain dispatch requires its own one-to-one operation ceremony and cannot embed in a batch gesture; use thp fork --act-as-main per position instead — the flag was previously silently ignored');
+      throw new Error('thp fork batch explicitly rejects --act-as-main: each actAsMain dispatch requires its own one-to-one operation ceremony and cannot embed in a batch gesture; use thp fork --act-as-main per position instead');
     }
     const briefSpecs = collectCliBriefSpecs(parsed);
     if (briefSpecs.length === 0) throw new Error('thp fork batch requires at least one --brief, --brief-file, or --brief-json');

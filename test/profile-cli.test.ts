@@ -79,3 +79,14 @@ test('handoff pack --target-harvested without --migrate-to-host-session-id fails
     );
   } finally { fs.rmSync(h, { recursive: true, force: true }); }
 });
+
+test('fork batch --act-as-main fails closed with guided rejection, not silent swallow (xaudit4 r14)', () => {
+  const h = home();
+  try {
+    init(h);
+    assert.throws(
+      () => run(h, ['fork', 'batch', '--project', 'pcli', '--thread', 'tcli', '--act-as-main', '--brief', 'x']),
+      /explicitly rejects --act-as-main/,
+    );
+  } finally { fs.rmSync(h, { recursive: true, force: true }); }
+});
