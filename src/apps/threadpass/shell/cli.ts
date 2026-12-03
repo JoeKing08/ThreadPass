@@ -636,6 +636,9 @@ async function main(): Promise<void> {
       console.log(JSON.stringify(migrated, null, 2));
       return;
     }
+    if (flags['target-harvested'] === true) {
+      throw new Error('handoff pack --target-harvested is a migration-handoff safety attestation and is meaningless without --migrate-to-host-session-id; it would be silently ignored. Add --migrate-to-host-session-id or drop the flag.');
+    }
     const out = svc.packHandoff({
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),

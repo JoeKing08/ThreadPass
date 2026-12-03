@@ -68,3 +68,14 @@ test('migrate shared-log CLI runs lossless round-trip drill with explicit simula
     assert.equal(report.lossless_roundtrip, true);
   } finally { fs.rmSync(h, { recursive: true, force: true }); }
 });
+
+test('handoff pack --target-harvested without --migrate-to-host-session-id fails closed instead of silent swallow (xaudit4 r12)', () => {
+  const h = home();
+  try {
+    init(h);
+    assert.throws(
+      () => run(h, ['handoff', 'pack', '--project', 'pcli', '--thread', 'tcli', '--target-harvested']),
+      /meaningless without --migrate-to-host-session-id/,
+    );
+  } finally { fs.rmSync(h, { recursive: true, force: true }); }
+});
