@@ -56,7 +56,7 @@ export interface OperationPolicy {
 
 - **分区期维度（`P → C/A`）**：
   - `monotonic`：满足 CALM / `I-Confluence` 的单调事实，分区期可无协调写入，恢复后按集合并合自动汇合。
-  - `certified`（偏 C）：必须附带对应资源当前 epoch 的 `ArbitrationCertificate`；分区期无法联络仲裁者时按 `fail-closed` 拒写。声明 `policy: 'certified'` 即自动强制提交期证书校验，`requires_certificate` 不是独立可选项而是对该语义的重申；任何声明 `certified` 却未在提交时验证证书的实现均属契约违规。事务引擎必须以 `policy === 'certified'` 作为调用证书验证器的充分条件。
+  - `certified`（偏 C）：必须在提交期完成与该类型仲裁者（`arbiter`）相对应的证书验证——`owner_lease` 类型在单 owner 本地存储中可按 §4.3 退化形式验证，其余仲裁者必须有类型专属验证器验证显式证书证据；分区期无法联络仲裁者时按 `fail-closed` 拒写。声明 `policy: 'certified'` 即自动强制提交期证书校验，`requires_certificate` 不是独立可选项而是对该语义的重申；任何声明 `certified` 却未在提交时验证证书的实现均属契约违规。事务引擎必须以 `policy === 'certified'` 作为调用证书验证器的充分条件。
   - `provisional`（偏 A）：允许离线写入并诚实标注待定态，恢复后补发证书或生成 `ConflictReceipt`；仅适用于不产生不可补偿外部副作用的操作。
   - `escrow`：在预切有界额度内离线推进，超出额度自动转为 `certified`。
 - **正常连通期维度（`E → L/C`）**：
@@ -195,7 +195,7 @@ export interface ArbiterPort<Evidence = unknown> {
 - 目标资源必须实际校验 fencing epoch；不能接受 fencing 的介质不得声称硬隔离；
 - lease 只在同一可信时钟域内本地有效，不是跨离线设备的全局锁；
 
-**单 owner 退化形式（隐式证书路径）**：当类型声明 `arbiter: owner_lease` 且 `latency: sync`、运行于单 owner 本地权威存储时，仲裁者与事务执行者是同一主体——此时 OwnerLease 证书以退化形式实现：事务自身的 commit intent 签名、fencing-epoch CAS 与 resource epoch claims 一致性校验共同构成该类型的证书验证内容，事务引擎在提交期执行这些校验即视为完成 certified 证书验证，不要求存在一份独立的 ArbitrationCertificate 记录。该退化形式仅在单 owner 本地时钟域内有效；跨设备/多主体场景必须改用显式证书路径（`requires_certificate` 或类型专属验证器），不得把单 owner 退化语义冒充为跨主体仲裁。
+**单 owner 退化形式（隐式证书路径）**：仅当类型声明 `arbiter: owner_lease` 且 `latency: sync`、运行于单 owner 本地权威存储时，仲裁者与事务执行者是同一主体——此时 OwnerLease 证书以退化形式实现：事务自身的 commit intent 签名、fencing-epoch CAS 与 resource epoch claims 一致性校验共同构成该类型的证书验证内容，事务引擎在提交期执行这些校验即视为完成 certified 证书验证，不要求存在一份独立的 ArbitrationCertificate 记录。该退化形式仅在单 owner 本地时钟域内有效；跨设备/多主体场景必须改用显式证书路径（`requires_certificate` 或类型专属验证器），不得把单 owner 退化语义冒充为跨主体仲裁。声明 `arbiter: human`、`arbiter: quorum` 或 `arbiter: deterministic_rule` 的 certified 类型不得走该隐式路径：它们必须在注册时携带类型专属验证器，由验证器校验与该仲裁者相匹配的证书证据——human 仲裁的证书证据是绑定操作内容的有效人工确认凭证（ConfirmationProof），其密码学验证由提交期凭证机制完成，验证器至少强制凭证在场；无任何验证器的非 owner_lease certified 类型写入必须被拒。
 - owner 更换必须形成可审计的 epoch 链；旧 owner 用旧 epoch 签发的证书在新 epoch 无效。
 
 ### 4.4 `QuorumArbiter`

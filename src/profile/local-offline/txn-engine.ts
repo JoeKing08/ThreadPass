@@ -584,9 +584,13 @@ function assertSpecCertificateContracts(registry: RecordTypeRegistry, spec: Tran
     // and explicit certificate-carrying types must register their own verifier.
     if (def.policy.policy !== 'certified' && !def.policy.requires_certificate) return;
     if (!def.verifyCertificate) {
-      if (def.policy.requires_certificate || def.policy.latency !== 'sync') {
+      if (
+        def.policy.requires_certificate ||
+        def.policy.latency !== 'sync' ||
+        def.policy.arbiter !== 'owner_lease'
+      ) {
         throw new UndeclaredOperationPolicyError(
-          `${domain} ${type} requires a certificate but registers no verifier`,
+          `${domain} ${type} requires a certificate but registers no verifier; the implicit owner-lease certification path is only valid for sync owner_lease types`,
         );
       }
       if (

@@ -3459,6 +3459,9 @@ export class ThreadPassService {
         output_anchor_id: newAnchorId,
         input_sources: inputSources,
         conflicts_count: sanitizedConflicts.length,
+        ...(proofAccepted && params.confirmationProof
+          ? { operation_confirmation_proof: params.confirmationProof }
+          : {}),
       },
     };
 

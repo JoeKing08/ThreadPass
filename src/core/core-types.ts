@@ -50,6 +50,21 @@ export function coreRecordTypes(): RecordTypeDefinition[] {
         contract_version: 'core.record.1',
         policy: JOURNAL_EVENT_POLICIES[type],
         evidence: operationConfirmationEvidence,
+        ...(JOURNAL_EVENT_POLICIES[type].arbiter === 'human'
+          ? {
+              verifyCertificate: (payload: { operation_confirmation_proof?: ConfirmationProof }) => {
+                // Human-arbitrated certification: the certificate evidence is the human's
+                // operation confirmation proof; cryptographic verification (signature, nonce,
+                // content binding) is performed by the commit-time proof machinery on the
+                // extracted evidence. The verifier enforces that the evidence is present.
+                if (!payload?.operation_confirmation_proof) {
+                  throw new CommitConflictError(
+                    `${type} is human-arbitrated certified but carries no operation_confirmation_proof`,
+                  );
+                }
+              },
+            }
+          : {}),
       }),
     ),
     ...CORE_CONTROL_TYPES.map(

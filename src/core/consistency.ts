@@ -14,7 +14,7 @@ const ownerCertified: OperationPolicy = { policy: 'certified', latency: 'sync', 
  * `Record<CoreJournalEventType, …>` keeps the table exhaustive at compile time.
  */
 export const JOURNAL_EVENT_POLICIES: Readonly<Record<CoreJournalEventType, OperationPolicy>> = {
-  'core:coordinator_designated': { policy: 'certified', latency: 'sync', arbiter: 'deterministic_rule' },
+  'core:coordinator_designated': { policy: 'certified', latency: 'sync', arbiter: 'owner_lease' },
   'core:dispatch_committed': { policy: 'escrow', latency: 'sync', arbiter: 'owner_lease' },
   'core:grant_issued': ownerCertified,
   'core:grant_revoked': monotonic,
