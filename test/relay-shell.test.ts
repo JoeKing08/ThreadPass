@@ -41,10 +41,12 @@ test('Web /api/relay compound gesture: prepare then ceremony commit fans out wor
     };
 
     const html = await (await fetch(`http://127.0.0.1:${web.port}/?token=${web.token}`)).text();
-    assert.ok(html.includes('id="relayBriefRows"'), 'relay panel brief rows container present');
-    assert.ok(html.includes('id="relayDraft"'), 'relay draft review area present');
-    assert.ok(html.includes('doRelayPrepare'), 'relay prepare handler present');
-    assert.ok(html.includes('doRelayCommit'), 'relay commit handler present');
+    // two-card UI: relay folded into the 出 card — brief rows + readonly draft + two-step handlers
+    assert.ok(html.includes('id="briefRows"'), 'out card brief rows container present');
+    assert.ok(html.includes('id="outDraft"'), 'out card mechanical-merge draft review area present');
+    assert.ok(html.includes('id="outMechanical"'), 'out card direct mechanical merge checkbox present');
+    assert.ok(html.includes('doOutCommit'), 'out card commit-step handler present');
+    assert.ok(!html.includes('id="relayDraft"'), 'standalone relay panel removed');
     assert.ok(html.includes('actAsMain 在复合手势中显式拒绝'), 'actAsMain rejection guidance present');
 
     const items = [
