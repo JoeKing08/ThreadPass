@@ -127,6 +127,33 @@ export class RecordTypeRegistry {
         `Record type ${def.type} is qualified as ${qualified.namespace} but registered under ${def.namespace}`,
       );
     }
+    RecordTypeRegistry.assertValidPolicyCombination(def);
+  }
+
+  /**
+   * Spec §latency/policy orthogonality: the two axes are not a free cartesian product.
+   * These combinations are contract violations and must fail closed at registration time,
+   * not at some later write path where the exposure already happened.
+   */
+  private static assertValidPolicyCombination(def: RecordTypeDefinition): void {
+    const policy = def.policy;
+    if (!policy) return;
+    if (policy.latency !== 'async_bounded') return;
+    if (policy.policy === 'certified') {
+      throw new UndeclaredOperationPolicyError(
+        `Record type ${def.type} declares certified + async_bounded: certificate-before-activation is a hard contract — the type must either fail closed as sync or explicitly redesign as compensable provisional; async must never weaken certified semantics`,
+      );
+    }
+    if (policy.requires_certificate === true) {
+      throw new UndeclaredOperationPolicyError(
+        `Record type ${def.type} declares requires_certificate + async_bounded: certificate precedence forbids pre-certificate active state; async_bounded must not weaken that constraint`,
+      );
+    }
+    if (policy.policy === 'monotonic' && !policy.compensation_evidence?.trim()) {
+      throw new UndeclaredOperationPolicyError(
+        `Record type ${def.type} declares monotonic + async_bounded without a compensation_evidence declaration: the type must declare what evidence compensates the pre-confirmation exposure`,
+      );
+    }
   }
 
   register(def: RecordTypeDefinition): this {

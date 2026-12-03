@@ -231,3 +231,28 @@ test('heterogeneous ThreadPass/WaveVM/PASM-style records coexist through the sam
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('registry rejects invalid policy/latency combinations at registration time (spec orthogonality, xaudit r8)', () => {
+  const base = { domain: 'event' as const, namespace: 'wavevm', contract_version: 'test.1', type: 'wavevm:combo' };
+  // certified + async_bounded: certificate-before-activation is a hard contract
+  assert.throws(
+    () => new RecordTypeRegistry([{ ...base, policy: { policy: 'certified' as const, latency: 'async_bounded' as const } }]),
+    /certified \+ async_bounded/,
+  );
+  // requires_certificate + async_bounded: certificate precedence must not be weakened
+  assert.throws(
+    () => new RecordTypeRegistry([{ ...base, policy: { policy: 'monotonic' as const, latency: 'async_bounded' as const, requires_certificate: true, compensation_evidence: 'x' } }]),
+    /requires_certificate \+ async_bounded/,
+  );
+  // monotonic + async_bounded without compensation declaration
+  assert.throws(
+    () => new RecordTypeRegistry([{ ...base, policy: { policy: 'monotonic' as const, latency: 'async_bounded' as const } }]),
+    /without a compensation_evidence declaration/,
+  );
+  // monotonic + async_bounded WITH compensation declaration registers fine
+  const ok = new RecordTypeRegistry([{ ...base, policy: { policy: 'monotonic' as const, latency: 'async_bounded' as const, compensation_evidence: 'batch_proof_blob' } }]);
+  assert.equal(ok.get('event', 'wavevm:combo').policy.compensation_evidence, 'batch_proof_blob');
+  // sync latency combinations are all unaffected
+  const sync = new RecordTypeRegistry([{ ...base, type: 'wavevm:combo_sync', policy: { policy: 'certified' as const, latency: 'sync' as const, arbiter: 'human' as const } }]);
+  assert.equal(sync.get('event', 'wavevm:combo_sync').policy.policy, 'certified');
+});

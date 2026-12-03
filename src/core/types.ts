@@ -296,6 +296,12 @@ export interface OperationPolicy {
   arbiter?: ArbiterKind;
   /** The payload must carry an `ArbitrationCertificate` matching its epoch. */
   requires_certificate?: boolean;
+  /**
+   * For `async_bounded` types: declares what evidence compensates the pre-confirmation
+   * exposure (e.g. a batch proof blob). Required by the Registry for monotonic async types;
+   * never sufficient for certified types, which must fail closed as sync instead.
+   */
+  compensation_evidence?: string;
 }
 
 export interface ArbitrationCertificate {

@@ -246,7 +246,7 @@ export const wavevmHotPathCheckpointType = {
   type: 'wavevm:hot_path_checkpoint',
   namespace: 'wavevm',
   contract_version: 'wavevm.fixture.1',
-  policy: { policy: 'monotonic' as const, latency: 'async_bounded' as const },
+  policy: { policy: 'monotonic' as const, latency: 'async_bounded' as const, compensation_evidence: 'batch_proof_blob' },
   validate(payload: { batch_id?: unknown; start_tick?: unknown; end_tick?: unknown; state_root_sha256?: unknown }) {
     if (typeof payload.batch_id !== 'string' || !payload.batch_id) throw new Error('batch_id required');
     if (typeof payload.start_tick !== 'number' || !Number.isInteger(payload.start_tick) || payload.start_tick < 0) throw new Error('start_tick required');
