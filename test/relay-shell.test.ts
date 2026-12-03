@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 import { reconcileAuthorizationContent } from '../src/apps/threadpass/shell/trust.js';
@@ -95,6 +95,78 @@ test('Web /api/relay compound gesture: prepare then ceremony commit fans out wor
   }
 });
 
+test('Web /api/relay matrix: merge-only zero-briefs shape and sourceStreamIds mechanical union', async () => {
+  const home = homeOf('web-matrix');
+  const { svc } = initSvc(home);
+  const a = svc.adoptExternal({ projectId: 'p_relay', threadId: 't_relay', sourceLabel: 'ma', rawText: 'assistant: MA' });
+  const b = svc.adoptExternal({ projectId: 'p_relay', threadId: 't_relay', sourceLabel: 'mb', rawText: 'assistant: MB' });
+  const web = await startThreadPassWeb({ service: svc, initialProjectId: 'p_relay', initialThreadId: 't_relay', confirmationMode: 'legacy_test' });
+  try {
+    const hdrs = {
+      'Content-Type': 'application/json',
+      'X-ThreadPass-Token': web.token,
+      Origin: `http://127.0.0.1:${web.port}`,
+    };
+    const post = async (endpoint: string, payload: Record<string, unknown>) => {
+      const r = await fetch(`http://127.0.0.1:${web.port}${endpoint}`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify(payload),
+      });
+      return { status: r.status, body: (await r.json()) as Record<string, unknown> };
+    };
+
+    // many-to-one merge-only over existing in-thread streams: zero briefs, no items
+    const prepare = await post('/api/relay/prepare', {
+      projectId: 'p_relay', threadId: 't_relay',
+      sourceStreamIds: [a.stream_id, b.stream_id],
+      briefs: [],
+      mainGoal: 'matrix merge',
+    });
+    assert.equal(prepare.status, 200, JSON.stringify(prepare.body));
+    assert.ok(!String(prepare.body.receipt_draft).includes('[threadpass-relay-dispatch-plan]'), 'merge-only draft carries no dispatch plan');
+
+    const prep = await post('/api/confirm/prepare', { contentText: prepare.body.receipt_draft, purpose: 'accept_import' });
+    assert.equal(prep.status, 200);
+    const commit = await post('/api/relay/commit', {
+      projectId: 'p_relay', threadId: 't_relay',
+      packEnvelopeId: (prepare.body.pack as { envelope_id?: string }).envelope_id,
+      sourceStreamIds: prepare.body.source_stream_ids,
+      receiptRawText: prepare.body.receipt_draft,
+      mainGoal: 'matrix merge',
+      briefs: [],
+      confirmChallengeId: prep.body.challenge_id,
+      confirmContentSha256: prep.body.content_sha256,
+    });
+    assert.equal(commit.status, 200, JSON.stringify(commit.body));
+    assert.ok(commit.body.reconciliation, 'merge committed');
+    assert.equal(commit.body.fanout, undefined, 'merge-only shape has no fanout phase — merge is terminal');
+
+    // strict equality: even a whitespace edit of the receipt must fail closed
+    const prepare2 = await post('/api/relay/prepare', {
+      projectId: 'p_relay', threadId: 't_relay',
+      sourceStreamIds: [a.stream_id, b.stream_id],
+      briefs: [],
+    });
+    assert.equal(prepare2.status, 200);
+    const editedAuth = String(prepare2.body.receipt_draft) + '\noperator edit';
+    const prep2 = await post('/api/confirm/prepare', { contentText: editedAuth, purpose: 'accept_import' });
+    const tampered = await post('/api/relay/commit', {
+      projectId: 'p_relay', threadId: 't_relay',
+      packEnvelopeId: (prepare2.body.pack as { envelope_id?: string }).envelope_id,
+      sourceStreamIds: prepare2.body.source_stream_ids,
+      receiptRawText: editedAuth,
+      briefs: [],
+      confirmChallengeId: prep2.body.challenge_id,
+      confirmContentSha256: prep2.body.content_sha256,
+    });
+    assert.notEqual(tampered.status, 200, 'edited receipt must fail closed — editing banned');
+  } finally {
+    await web.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('Web /api/relay rejects actAsMain and unsupported brief fields without silent drops', async () => {
   const home = homeOf('web-reject');
   const { svc } = initSvc(home);
@@ -128,71 +200,96 @@ test('Web /api/relay rejects actAsMain and unsupported brief fields without sile
     assert.notEqual(unknownField.status, 200);
     assert.match(JSON.stringify(unknownField.body), /unsupported field/);
 
-    const emptyBriefs = await post('/api/relay/prepare', {
-      projectId: 'p_relay', threadId: 't_relay', items, briefs: [],
+    const mixedInputs = await post('/api/relay/prepare', {
+      projectId: 'p_relay', threadId: 't_relay', items, sourceStreamIds: ['main'], briefs: [{ taskBrief: 'x' }],
     });
-    assert.notEqual(emptyBriefs.status, 200);
-    assert.match(JSON.stringify(emptyBriefs.body), /briefs/);
+    assert.notEqual(mixedInputs.status, 200);
+    assert.match(JSON.stringify(mixedInputs.body), /either file items or existing sourceStreamIds|not both/);
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
-test('CLI thp relay: prepare-only is write-light, actAsMain and missing pieces rejected', () => {
+test('CLI thp relay two-phase: prepare emits pack id, commit re-derives draft, actAsMain and bad shapes rejected', () => {
   const home = homeOf('cli');
   try {
     initSvc(home);
     const cli = path.resolve('dist/src/apps/threadpass/shell/cli.js');
     const run = (args: string[]) => {
-      try {
-        return { status: 0, stdout: execFileSync(process.execPath, [cli, ...args], { env: { ...process.env, THREADPASS_HOME: home }, encoding: 'utf8' }), stderr: '' };
-      } catch (err) {
-        const e = err as { status?: number; stdout?: string; stderr?: string };
-        return { status: e.status ?? 1, stdout: e.stdout ?? '', stderr: e.stderr ?? '' };
-      }
+      const r = spawnSync(process.execPath, [cli, ...args], { env: { ...process.env, THREADPASS_HOME: home }, encoding: 'utf8' });
+      return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
     };
     const itemFile = path.join(home, 'evidence_a.md');
     fs.writeFileSync(itemFile, 'assistant: relay cli evidence A');
     const itemFile2 = path.join(home, 'evidence_b.md');
     fs.writeFileSync(itemFile2, 'assistant: relay cli evidence B');
-    const baseArgs = [
-      'relay', '--project', 'p_relay', '--thread', 't_relay',
+    const prepArgs = [
+      'relay', 'prepare', '--project', 'p_relay', '--thread', 't_relay',
       '--item', `ra=${itemFile}`, '--item', `rb=${itemFile2}`,
     ];
 
-    const noBriefs = run([...baseArgs, '--prepare-only']);
-    assert.notEqual(noBriefs.status, 0);
-    assert.match(noBriefs.stderr + noBriefs.stdout, /requires at least one --brief/);
+    const bareRelay = run(['relay', '--project', 'p_relay', '--thread', 't_relay']);
+    assert.notEqual(bareRelay.status, 0);
+    assert.match(bareRelay.stderr + bareRelay.stdout, /two-phase gesture/);
 
-    const actAsMain = run([...baseArgs, '--brief', 'x', '--act-as-main', '--prepare-only']);
+    const noInputs = run(['relay', 'prepare', '--project', 'p_relay', '--thread', 't_relay']);
+    assert.notEqual(noInputs.status, 0);
+    assert.match(noInputs.stderr + noInputs.stdout, /--item|--source/);
+
+    const mixedInputs = run([...prepArgs, '--source', 'main']);
+    assert.notEqual(mixedInputs.status, 0);
+    assert.match(mixedInputs.stderr + mixedInputs.stdout, /not both|either --item|either file items/);
+
+    const actAsMain = run([...prepArgs, '--brief', 'x', '--act-as-main']);
     assert.notEqual(actAsMain.status, 0);
-    assert.match(actAsMain.stderr + actAsMain.stdout, /rejects actAsMain.*single fork|thp fork --act-as-main/);
+    assert.match(actAsMain.stderr + actAsMain.stdout, /rejects actAsMain|thp fork --act-as-main/);
 
-    const prepareOnly = run([...baseArgs, '--brief', 'cli relay worker', '--prepare-only']);
-    assert.equal(prepareOnly.status, 0, prepareOnly.stderr);
-    const prepareJson = JSON.parse(prepareOnly.stdout) as {
+    // prepare phase succeeds and emits the pack envelope id for direct commit entry
+    const prepare = run([...prepArgs, '--brief', 'cli relay worker']);
+    assert.equal(prepare.status, 0, prepare.stderr);
+    const prepareJson = JSON.parse(prepare.stdout) as {
       receipt_draft?: string;
       signing_content?: string;
-      commit_txn_id?: string;
       source_stream_ids?: string[];
+      pack?: { envelope_id?: string };
     };
-    assert.ok(prepareJson.receipt_draft, 'prepare-only must emit the mechanical union draft');
-    assert.ok(prepareJson.signing_content);
-    assert.ok((prepareJson.source_stream_ids ?? []).length >= 2);
+    assert.ok(prepareJson.receipt_draft, 'prepare must emit the mechanical union draft');
+    assert.ok(prepareJson.receipt_draft?.includes('[threadpass-relay-dispatch-plan]'), 'multi-brief draft embeds the dispatch plan');
+    const packId = prepareJson.pack?.envelope_id;
+    assert.ok(packId, 'prepare must emit the pack envelope id');
+    assert.match(prepare.stderr, /relay commit --project/);
 
-    const noAuthFile = path.join(home, 'evidence_c.md');
-    fs.writeFileSync(noAuthFile, 'assistant: relay cli evidence C');
-    const noAuth = run([
-      'relay', '--project', 'p_relay', '--thread', 't_relay',
-      '--item', `rc=${noAuthFile}`,
-      '--brief-json', JSON.stringify({ taskBrief: 'cli relay worker 2', workerStreamId: 'relay_cli_w2' }),
-    ]);
+    // interrupted-ceremony retry: commit without --authorize fails AFTER draft rebuild but merge NOT committed;
+    // re-running commit does not hit re-adoption because the pack carries the sources
+    const commitBase = ['relay', 'commit', '--project', 'p_relay', '--thread', 't_relay', '--pack', String(packId), '--brief', 'cli relay worker'];
+    const noAuth = run(commitBase);
     assert.notEqual(noAuth.status, 0);
     assert.match(noAuth.stderr + noAuth.stdout, /requires --authorize|interactive terminal/);
+    const noAuthRetry = run(commitBase);
+    assert.notEqual(noAuthRetry.status, 0);
+    assert.match(noAuthRetry.stderr + noAuthRetry.stdout, /requires --authorize|interactive terminal/);
 
-    const unknownField = run([...baseArgs, '--brief-json', '{"taskBrief":"x","actAsMain":true}', '--prepare-only']);
-    assert.notEqual(unknownField.status, 0);
-    assert.match(unknownField.stderr + unknownField.stdout, /unsupported field/);
+    const missingPack = run(['relay', 'commit', '--project', 'p_relay', '--thread', 't_relay', '--pack', 'pack_nonexistent', '--brief', 'x']);
+    assert.notEqual(missingPack.status, 0);
+    assert.match(missingPack.stderr + missingPack.stdout, /not found|run thp relay prepare first/);
+
+    const commitActAsMain = run([...commitBase, '--act-as-main']);
+    assert.notEqual(commitActAsMain.status, 0);
+    assert.match(commitActAsMain.stderr + commitActAsMain.stdout, /rejects actAsMain|thp fork --act-as-main/);
+
+    // merge-only shape: zero briefs prepare draft carries no dispatch plan section
+    const itemFile3 = path.join(home, 'evidence_c.md');
+    fs.writeFileSync(itemFile3, 'assistant: relay cli evidence C');
+    const itemFile4 = path.join(home, 'evidence_d.md');
+    fs.writeFileSync(itemFile4, 'assistant: relay cli evidence D');
+    const mergeOnly = run([
+      'relay', 'prepare', '--project', 'p_relay', '--thread', 't_relay',
+      '--item', `rc=${itemFile3}`, '--item', `rd=${itemFile4}`,
+    ]);
+    assert.equal(mergeOnly.status, 0, mergeOnly.stderr);
+    const mergeJson = JSON.parse(mergeOnly.stdout) as { receipt_draft?: string };
+    assert.ok(!mergeJson.receipt_draft?.includes('[threadpass-relay-dispatch-plan]'), 'merge-only draft carries no dispatch plan');
+    assert.match(mergeOnly.stderr, /many-to-one merge-only/);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });

@@ -6,7 +6,7 @@ import { sha256Hex } from '../../../core/canonical.js';
 import { loadTrustedDeviceKeys } from '../../../profile/local-offline/crypto-keys.js';
 import { splitRootList } from './locate.js';
 import { DEFAULT_HOST_BUDGET, type HostBudgetSpec } from './budget.js';
-import { serializeShellError, ThreadPassService, type TranscriptInputOptions } from './service.js';
+import { buildMechanicalUnionReceiptDraft, serializeShellError, ThreadPassService, type TranscriptInputOptions } from './service.js';
 import { canonicalDispatchBriefText } from './operation-auth.js';
 import { normalizeConfirmationText, reconcileAuthorizationContent } from './trust.js';
 import { startThreadPassWeb } from './web.js';
@@ -39,7 +39,6 @@ const BOOLEAN_FLAGS = new Set([
   'no-confirm-conflicts',
   'dry-run',
   'target-harvested',
-  'prepare-only',
 ]);
 
 const TRANSCRIPT_FLAGS = [
@@ -62,20 +61,17 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   adopt: ['project', 'thread', 'source', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
   save: ['project', 'thread', 'source', 'stream', 'from-host', 'roots', 'host', 'max-events', 'host-session-id', 'base-anchor', 'ack-batch', 'ack-msgs', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
   'reconcile batch-pack': ['project', 'thread', 'item', 'goal', ...PACK_FLAGS],
-  relay: [
+  'relay prepare': ['project', 'thread', 'item', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'act-as-main', ...PACK_FLAGS],
+  'relay commit': [
     'project',
     'thread',
-    'item',
+    'pack',
     'goal',
     'brief',
     'brief-file',
     'brief-json',
     'authorize',
-    'prepare-only',
     'act-as-main',
-    'confirm-topics',
-    'confirm-all',
-    'no-confirm-conflicts',
     'require-disaster-redundant',
     ...PACK_FLAGS,
   ],
@@ -450,8 +446,9 @@ Usage:
   thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>... | --brief-json <json>...]
   thp fork batch --project <id> --thread <id> (--brief <text> | --brief-file <path> | --brief-json <json>) [...repeat per brief]
   --brief-json schema (repeatable): {"taskBrief":"...","workspaceDir":"...","permissionBoundary":["..."],"expectedArtifacts":["..."],"grantId":"...","workerStreamId":"..."}; --workspace is the batch fallback when a brief omits workspaceDir.
-  thp relay --project <id> --thread <id> --item <label>=<file_or_dir>... (--brief <text> | --brief-file <path> | --brief-json <json>) [...repeat per brief] --authorize [--goal <text>] [--confirm-topics <t1,t2> | --confirm-all | --no-confirm-conflicts] [--prepare-only] [--require-disaster-redundant] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
-    Compound gesture: batch 入N → mechanical-union merge draft → human ceremony → reconcile commit → fan-out 出N. actAsMain is explicitly rejected (use thp fork --act-as-main). Use --prepare-only first to inspect the draft and conflict topics, then re-run with --confirm-topics/--confirm-all as needed.
+  thp relay prepare --project <id> --thread <id> (--item <label>=<file_or_dir>... | --source s1,s2,...) [briefs...] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
+  thp relay commit --project <id> --thread <id> --pack <envelope_id> [briefs...] --authorize [--goal <text>] [--require-disaster-redundant] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
+    Two-phase compound gesture: prepare validates + batch 入N (or selects existing streams) + emits the deterministic mechanical-union draft; commit rebuilds the draft byte-exact (editing banned), runs the human ceremony (never skipped), merges, then fans out. Zero briefs = many-to-one merge-only shape. actAsMain is explicitly rejected (use thp fork --act-as-main). If prepare already adopted your items, re-run only the commit phase with the same briefs/goal.
   thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate] [--authorize]
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>] [--authorize]
@@ -715,17 +712,23 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === 'relay') {
+  if (cmd === 'relay' && sub === 'prepare') {
     if (flags['act-as-main'] === true) {
       throw new Error(
         'relay compound gesture explicitly rejects actAsMain: per-position coordinator epoch ceremonies cannot embed in a single gesture; use thp fork --act-as-main for a single fork instead',
       );
     }
-    const items = collectBatchItems(parsed);
-    const briefSpecs = collectCliBriefSpecs(parsed);
-    if (briefSpecs.length === 0) {
-      throw new Error('thp relay requires at least one --brief, --brief-file, or --brief-json for the fan-out half of the compound gesture');
+    const sourceCsv = strFlag(flags, 'source');
+    const sourceStreamIds = sourceCsv ? sourceCsv.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+    const hasItemArgs = parsed.items.length > 0;
+    if (hasItemArgs && sourceStreamIds) {
+      throw new Error('thp relay prepare accepts either --item file inputs or --source existing streams, not both; the shapes must not be silently merged');
     }
+    if (!hasItemArgs && !sourceStreamIds) {
+      throw new Error('thp relay prepare requires either repeatable --item <label>=<file> (入N) or --source s1,s2 (existing in-thread streams, many-to-one mechanical union)');
+    }
+    const items = hasItemArgs ? collectBatchItems(parsed) : undefined;
+    const briefSpecs = collectCliBriefSpecs(parsed);
     const relayWorkspace = strFlag(flags, 'workspace');
     const briefs = briefSpecs.map((spec) => ({
       ...(relayWorkspace ? { workspaceDir: relayWorkspace } : {}),
@@ -734,7 +737,8 @@ async function main(): Promise<void> {
     const prepare = svc.relayPrepare({
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),
-      items,
+      ...(items ? { items } : {}),
+      ...(sourceStreamIds ? { sourceStreamIds } : {}),
       briefs,
       mainGoal: strFlag(flags, 'goal'),
       workspaceDir: relayWorkspace,
@@ -742,46 +746,67 @@ async function main(): Promise<void> {
       writeAttachment: flags.attachment === true,
       writePartAttachments: flags['attachment-parts'] === true,
     });
-    if (flags['prepare-only'] === true) {
-      console.log(JSON.stringify(prepare, null, 2));
-      return;
-    }
+    const packEnvelopeId = typeof prepare.pack?.envelope_id === 'string' ? prepare.pack.envelope_id : '';
     process.stderr.write(
-      `\n[ThreadPass Relay Draft Review — mechanical union draft with embedded dispatch plan, full text below]\n` +
-        `${prepare.signing_content}\n` +
-        `[end of relay signing document]\n` +
-        `[conflicts, if any, are embedded in the draft above; zero conflicts still requires the one-key ceremony — it is never skipped]\n`,
+      `\n[ThreadPass Relay Prepare — phase 1 complete]\n` +
+        `  pack envelope: ${packEnvelopeId || '(missing!)'}\n` +
+        `  sources      : ${prepare.source_stream_ids.join(', ')}\n` +
+        `  shape        : ${briefs.length > 0 ? `many-to-many (merge + fan-out of ${briefs.length} briefs)` : 'many-to-one merge-only (terminal merge, no fan-out)'}\n` +
+        `  next         : thp relay commit --project <id> --thread <id> --pack ${packEnvelopeId} --authorize (re-supply the SAME briefs/goal; the draft is deterministically rebuilt and byte-compared — editing is banned)\n`,
     );
-    const confirmTopicsForAuth = strFlag(flags, 'confirm-topics')
-      ?.split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const confirmAllForAuth =
-      flags['confirm-all'] === true ? true : flags['no-confirm-conflicts'] === true ? false : undefined;
-    const proof = await maybeIssueCliConfirmationProof(
-      svc,
-      flags,
-      reconcileAuthorizationContent(prepare.receipt_draft, confirmTopicsForAuth, confirmAllForAuth),
-    );
-    if (!proof) {
+    console.log(JSON.stringify(prepare, null, 2));
+    return;
+  }
+
+  if (cmd === 'relay' && sub === 'commit') {
+    if (flags['act-as-main'] === true) {
       throw new Error(
-        'relay compound gesture requires --authorize interactive human review of the exact draft; the ceremony degrades to one-key confirm with zero conflicts but is never skipped',
+        'relay compound gesture explicitly rejects actAsMain: per-position coordinator epoch ceremonies cannot embed in a single gesture; use thp fork --act-as-main for a single fork instead',
       );
     }
-    const packEnvelopeId = typeof prepare.pack?.envelope_id === 'string' ? prepare.pack.envelope_id : '';
-    if (!packEnvelopeId) {
-      throw new Error('relay prepare did not return a pack envelope id; cannot proceed to commit');
+    const packEnvelopeId = reqFlag(flags, 'pack');
+    const briefSpecs = collectCliBriefSpecs(parsed);
+    const relayWorkspace = strFlag(flags, 'workspace');
+    const briefs = briefSpecs.map((spec) => ({
+      ...(relayWorkspace ? { workspaceDir: relayWorkspace } : {}),
+      ...spec,
+    }));
+    const projectId = reqFlag(flags, 'project');
+    const threadId = reqFlag(flags, 'thread');
+    const layout = svc.engine.getLayout(projectId, threadId);
+    const packPath = path.join(layout.reconcilePacksDir, `${packEnvelopeId}.pack.json`);
+    if (!fs.existsSync(packPath)) {
+      throw new Error(`relay commit: reconcile pack ${packEnvelopeId} not found at ${packPath}; run thp relay prepare first`);
+    }
+    const manifest = JSON.parse(fs.readFileSync(packPath, 'utf8')) as { sources?: Array<{ lineage_id: string }> };
+    const packSources = (manifest.sources ?? []).map((s) => s.lineage_id);
+    const mainGoal = strFlag(flags, 'goal');
+    const receiptDraft = buildMechanicalUnionReceiptDraft(
+      manifest as Parameters<typeof buildMechanicalUnionReceiptDraft>[0],
+      mainGoal,
+      briefs,
+    );
+    process.stderr.write(
+      `\n[ThreadPass Relay Signing Document — deterministic mechanical union, editing banned, full text below]\n` +
+        `${receiptDraft}\n` +
+        `[end of relay signing document]\n` +
+        `[this document is byte-rebuilt from the pack and your briefs; the service re-computes and byte-compares it fail-closed. The ceremony is never skipped, zero conflicts included]\n`,
+    );
+    const proof = await maybeIssueCliConfirmationProof(svc, flags, receiptDraft, 'accept_import');
+    if (!proof) {
+      throw new Error(
+        'relay commit requires --authorize interactive human review of the exact deterministic signing document; the ceremony degrades to one-key confirm with zero conflicts but is never skipped',
+      );
     }
     const out = svc.relayCommit({
-      projectId: reqFlag(flags, 'project'),
-      threadId: reqFlag(flags, 'thread'),
+      projectId,
+      threadId,
       packEnvelopeId,
-      sourceStreamIds: prepare.source_stream_ids,
-      receiptRawText: prepare.receipt_draft,
+      sourceStreamIds: packSources,
+      receiptRawText: receiptDraft,
       confirmationProof: proof,
-      confirmedConflictTopics: confirmTopicsForAuth,
-      confirmAllConflicts: confirmAllForAuth,
       briefs,
+      mainGoal,
       requireDisasterRedundant: flags['require-disaster-redundant'] === true,
       budget: readBudgetOption(flags),
       workspaceDir: relayWorkspace,
@@ -790,6 +815,10 @@ async function main(): Promise<void> {
     });
     console.log(JSON.stringify(out, null, 2));
     return;
+  }
+
+  if (cmd === 'relay') {
+    throw new Error('thp relay is a two-phase gesture: use thp relay prepare (validate + batch 入N + deterministic draft) then thp relay commit --pack <envelope_id> --authorize (ceremony + merge + fan-out); if prepare already adopted your items, re-run only the commit phase — re-adoption is not needed');
   }
 
   if (cmd === 'handoff' && sub === 'migrate') {

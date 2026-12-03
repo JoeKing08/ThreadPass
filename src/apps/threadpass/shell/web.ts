@@ -405,12 +405,13 @@ function renderHtmlPage(
   <section class="card" style="margin-bottom:12px;">
     <h3 style="margin-top:0;">复合手势 (Relay)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 入N → 机械并集合成的草稿 → 人证仪式 → 合并落账 → 出N fan-out，一键编排但仪式从不跳过</span></h3>
     <div class="row">
-      <div style="flex:2; min-width:220px;"><label>批量来源文件（入N，多选）</label><input id="relayFiles" type="file" multiple onchange="relaySyncLabels()" /></div>
+      <div style="flex:2; min-width:220px;"><label>批量来源文件（入N，多选；与已有流二选一）</label><input id="relayFiles" type="file" multiple onchange="relaySyncLabels()" /></div>
+      <div style="flex:2; min-width:200px;"><label>或：已有来源流（逗号分隔，≥2，多→单/多→多 机械并集）</label><input id="relaySources" type="text" placeholder="strm_a, strm_b" /></div>
       <div style="flex:1; min-width:160px;"><label>合并目标（可选）</label><input id="relayGoal" type="text" /></div>
     </div>
     <div id="relayLabelRows"></div>
     <div style="margin-top:8px;">
-      <label style="display:block;">fan-out 任务书（出N，每份独立配置；actAsMain 在复合手势中显式拒绝，请用单 fork）</label>
+      <label style="display:block;">fan-out 任务书（出N，每份独立配置；<strong>留空即多→单 纯合并形状</strong>，merge 为终态不派发；actAsMain 在复合手势中显式拒绝，请用单 fork）</label>
       <div id="relayBriefRows"></div>
       <button type="button" class="sec" style="font-size:12px;padding:5px 10px;" onclick="addBriefRow(null, 'relayBriefRows')">＋ 添加任务</button>
     </div>
@@ -432,14 +433,10 @@ function renderHtmlPage(
       <label style="display:block;">合并草稿全文（机械并集，只读——审阅后完成人证仪式）</label>
       <textarea id="relayDraft" rows="10" style="width:100%;" readonly></textarea>
       <div id="relayConflicts" style="margin-top:4px;font-size:12px;"></div>
-      <div class="row" style="margin-top:8px;">
-        <div style="flex:1; min-width:180px;"><label>确认冲突主题（逗号分隔，可选）</label><input id="relayConfirmTopics" type="text" /></div>
-        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);align-self:flex-end;"><input id="relayConfirmAll" type="checkbox" /> 确认全部冲突</label>
-        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);align-self:flex-end;"><input id="relayNoConfirm" type="checkbox" /> 均不确认</label>
-      </div>
+      <div id="relayShape" style="margin-top:4px;font-size:12px;color:var(--muted);"></div>
       <div class="row" style="margin-top:8px;">
         <button onclick="runUiAction('relayOut', doRelayCommit)">② 人证仪式 + 合并落账 + fan-out</button>
-        <span style="font-size:12px;color:var(--muted);align-self:center;">零冲突退化为一键确认，WebAuthn 仪式从不跳过；fan-out 段失败会结构化明示"合并已落账、仅分裂失败，勿重试合并"</span>
+        <span style="font-size:12px;color:var(--muted);align-self:center;">草稿禁止改写（确认段逐字重算比对，偏差即拒绝）；仪式从不跳过；fan-out 段失败会结构化明示"合并已落账"并按 worker 是否落账区分可否重试</span>
       </div>
     </div>
     <pre id="relayOut" style="margin-top:8px;"></pre>
@@ -1326,7 +1323,7 @@ function reviewAuthorizationContent(rawText, challenge) {
   });
 }
 
-async function prepareWebAuthChallenge(rawText) {
+async function prepareWebAuthChallenge(rawText, purpose) {
   let ch = await api('/api/confirm/prepare', { contentText: rawText, purpose: purpose || 'authorize_instruction' });
   const ok = await reviewAuthorizationContent(rawText, ch);
   if (!ok) throw new Error('Operator declined human authorization review.');
@@ -2078,7 +2075,7 @@ function relaySyncLabels() {
 }
 
 async function relayCollectItems() {
-  if (relayFileCache.length === 0) throw new Error('请先选择批量来源文件（入N）');
+  if (relayFileCache.length === 0) return [];
   const items = [];
   for (let i = 0; i < relayFileCache.length; i++) {
     items.push({
@@ -2091,7 +2088,6 @@ async function relayCollectItems() {
 
 function relayCollectBriefs() {
   const briefs = collectBriefRows('relayBriefRows');
-  if (briefs.length === 0) throw new Error('复合手势需要至少一份 fan-out 任务书（出N）');
   const topWs = valOrUndef('relayWorkspace');
   return briefs.map((b) => {
     const brief = b;
@@ -2103,11 +2099,16 @@ function relayCollectBriefs() {
 async function doRelayPrepare() {
   const { projectId, threadId } = getIds();
   const items = await relayCollectItems();
+  const sourcesRaw = (valOrUndef('relaySources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
+  if (items.length > 0 && sourcesRaw.length > 0) throw new Error('文件来源与已有流来源二选一，不可混用（形状不得静默合并）');
+  if (items.length === 0 && sourcesRaw.length === 0) throw new Error('请选择批量来源文件（入N）或填写已有来源流（多→单/多→多 机械并集）');
   const briefs = relayCollectBriefs();
   relayPrepared = null;
   document.getElementById('relayDraftArea').style.display = 'none';
   const res = await api('/api/relay/prepare', {
-    projectId, threadId, items, briefs,
+    projectId, threadId, briefs,
+    ...(items.length > 0 ? { items } : {}),
+    ...(sourcesRaw.length > 0 ? { sourceStreamIds: sourcesRaw } : {}),
     mainGoal: valOrUndef('relayGoal'),
     workspaceDir: valOrUndef('relayWorkspace'),
     perTurnLimit: Number(document.getElementById('relayLimit').value) || undefined,
@@ -2141,7 +2142,9 @@ async function doRelayPrepare() {
     source_stream_ids: res.source_stream_ids,
     signing_content_sha256: res.signing_content_sha256,
   }, null, 2);
-  showAlert('草稿已生成（机械并集）——请审阅全文后执行人证仪式', 'ok');
+  const shapeHint = briefs.length > 0 ? ('多→多：合并 + fan-out ' + briefs.length + ' 份任务书') : '多→单 纯合并：merge 即终态，无 fan-out';
+  document.getElementById('relayShape').textContent = '形状：' + shapeHint + '；草稿确定性生成、禁止改写，确认段逐字重算比对';
+  showAlert('草稿已生成（机械并集，' + shapeHint + '）——请审阅全文后执行人证仪式', 'ok');
 }
 
 async function doRelayCommit() {
@@ -2149,18 +2152,13 @@ async function doRelayCommit() {
   if (!relayPrepared) throw new Error('请先执行 ① 生成草稿');
   const res0 = relayPrepared.res;
   const receiptRawText = res0.receipt_draft;
-  const noConfirm = document.getElementById('relayNoConfirm').checked;
-  const confirmAllChecked = !noConfirm && document.getElementById('relayConfirmAll').checked;
-  const topicsRaw = (noConfirm || confirmAllChecked) ? '' : document.getElementById('relayConfirmTopics').value.trim();
-  const confirmedConflictTopics = topicsRaw ? topicsRaw.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
-  const confirmAllConflicts = noConfirm ? false : confirmAllChecked ? true : undefined;
-  const authFields = await prepareWebAuthChallenge(reconcileAuthorizationContentClient(receiptRawText, confirmedConflictTopics, confirmAllConflicts), 'accept_import');
+  const authFields = await prepareWebAuthChallenge(receiptRawText, 'accept_import');
   const res = await api('/api/relay/commit', {
     projectId, threadId,
     packEnvelopeId: res0.pack && res0.pack.envelope_id,
     sourceStreamIds: res0.source_stream_ids,
     receiptRawText: receiptRawText,
-    confirmedConflictTopics, confirmAllConflicts,
+    mainGoal: valOrUndef('relayGoal'),
     briefs: relayPrepared.briefs,
     requireDisasterRedundant: Boolean(document.getElementById('relayRequireDR').checked),
     workspaceDir: valOrUndef('relayWorkspace'),
@@ -2174,7 +2172,7 @@ async function doRelayCommit() {
   document.getElementById('relayOut').textContent = JSON.stringify(res, null, 2).slice(0, 6000);
   const fanout = res.fanout || {};
   const workers = fanout.workers || [];
-  showAlert('复合手势完成：合并落账 + fan-out ' + workers.length + ' 个 worker', 'ok');
+  showAlert(res.fanout ? ('复合手势完成：合并落账 + fan-out ' + workers.length + ' 个 worker') : '复合手势完成：多→单 纯合并已落账（merge 终态，无 fan-out）', 'ok');
   await refreshStatus();
 }
 
@@ -3503,10 +3501,8 @@ export async function startThreadPassWeb(
               raw_text: typeof rec.raw_text === 'string' ? rec.raw_text : '',
             };
           });
-          if (!Array.isArray(body.briefs) || body.briefs.length === 0) {
-            throw new Error('relay compound gesture requires a non-empty briefs array for the fan-out half');
-          }
-          const relayBriefs = body.briefs.map((b, idx) => {
+          const relayBriefsRaw = Array.isArray(body.briefs) ? body.briefs : [];
+          const relayBriefs = relayBriefsRaw.map((b, idx) => {
             if (!b || typeof b !== 'object') throw new Error('relay briefs must be objects');
             const rec = b as Record<string, unknown>;
             if (rec.actAsMain !== undefined) {
@@ -3547,10 +3543,14 @@ export async function startThreadPassWeb(
             };
           });
           if (reqUrl.pathname === '/api/relay/prepare') {
+            const relaySources = Array.isArray(body.sourceStreamIds)
+              ? body.sourceStreamIds.map((x) => String(x).trim()).filter(Boolean)
+              : undefined;
             sendJson(res, 200, svc.relayPrepare({
               projectId: reqBodyStr(body, 'projectId'),
               threadId: reqBodyStr(body, 'threadId'),
-              items: relayItems,
+              ...(relayItems.length > 0 ? { items: relayItems } : {}),
+              ...(relaySources && relaySources.length > 0 ? { sourceStreamIds: relaySources } : {}),
               briefs: relayBriefs,
               mainGoal: trimStr(body.mainGoal),
               workspaceDir: trimStr(body.workspaceDir),
