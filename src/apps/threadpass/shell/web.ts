@@ -3045,7 +3045,14 @@ export async function startThreadPassWeb(
           );
           return;
         }
+          const rejectUnknownShapeKeys = (endpoint: string, allowed: ReadonlySet<string>) => {
+            const extras = Object.keys(body).filter((k) => !allowed.has(k) && body[k] !== undefined && body[k] !== null && body[k] !== '');
+            if (extras.length > 0) {
+              throw new Error(endpoint + ': field(s) ' + extras.join(', ') + ' are silently meaningless in this shape (consumed: ' + [...allowed].join(', ') + ') — refusing to swallow shape parameters');
+            }
+          };
         if (reqUrl.pathname === '/api/reconcile/commit') {
+          rejectUnknownShapeKeys('/api/reconcile/commit', new Set(['projectId', 'threadId', 'sourceStreamIds', 'receiptRawText', 'packEnvelopeId', 'confirmedConflictTopics', 'confirmAllConflicts', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']));
           const receiptRawText = String(body.receiptRawText ?? '');
           const commitTopics = Array.isArray(body.confirmedConflictTopics)
             ? body.confirmedConflictTopics.map(String)
@@ -3388,6 +3395,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/out') {
+          rejectUnknownShapeKeys('/api/out', new Set(['projectId', 'threadId', 'streamId', 'sourceStreamIds', 'briefs', 'migrateToHostSessionId', 'goal', 'targetHarvested', 'requireDisasterRedundant', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize']));
           const sources = Array.isArray(body.sourceStreamIds)
             ? body.sourceStreamIds.map((x) => String(x).trim()).filter(Boolean)
             : undefined;
