@@ -1966,7 +1966,7 @@ async function doOut() {
       writeAttachment: Boolean(document.getElementById('outWriteAtt').checked),
       writePartAttachments: Boolean(document.getElementById('outWriteParts').checked),
     });
-    outPrepared = { res: prep, briefs: briefs, mainGoal: goal, options: {
+    outPrepared = { res: prep, briefs: briefs, mainGoal: goal, projectId: projectId, threadId: threadId, options: {
       requireDisasterRedundant: Boolean(document.getElementById('outRequireDR').checked),
       workspaceDir: valOrUndef('outWorkspace'),
       perTurnLimit: Number(document.getElementById('outLimit').value) || undefined,
@@ -2164,6 +2164,9 @@ let outPrepared = null;
 async function doOutCommit() {
   const { projectId, threadId } = getIds();
   if (!outPrepared) throw new Error('请先点击 ① 生成合并草稿');
+  if (projectId !== outPrepared.projectId || threadId !== outPrepared.threadId) {
+    throw new Error('项目/线程在生成草稿后被切换——草稿属于 ' + outPrepared.projectId + '/' + outPrepared.threadId + '；请切回或重新生成草稿');
+  }
   // stale-input guard: the draft and the ceremony bind the briefs/sources/goal frozen at
   // prepare time. if the operator edited any of them afterwards, committing would silently
   // execute the OLD plan while the screen shows the NEW one — fail closed and demand re-prepare.
