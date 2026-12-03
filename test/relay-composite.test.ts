@@ -129,6 +129,11 @@ test('relay commit rejects actAsMain and missing/tampered proofs; adoption hones
       /does not equal the deterministic mechanical-union draft/,
       'edited drafts must fail closed at strict equality before proof evaluation',
     );
+    assert.throws(
+      () => svc.relayCommit({ ...base, briefs: twoBriefs(), originStreamId: 'main', confirmationProof: signDraft(svc, prep.signing_content) }),
+      /rejects originStreamId.*post-merge main head/,
+      'origin override must be rejected even pointing at main: the fan-out causal anchor is structural, not a parameter',
+    );
     assert.equal(mainHasReconciliation(svc), false, 'no merge may land without a valid proof');
     assert.equal(streamIds(svc).length, 3, 'adopted inputs honestly survive the aborted ceremony; no workers forked');
   } finally { fs.rmSync(home, { recursive: true, force: true }); }

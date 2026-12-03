@@ -5330,6 +5330,11 @@ export class ThreadPassService {
   } {
     assertSafeIdentifier('project_id', params.projectId);
     assertSafeIdentifier('thread_id', params.threadId);
+    if (params.originStreamId !== undefined) {
+      throw new Error(
+        'relay commit rejects originStreamId: the compound gesture fan-out must be causally anchored on the post-merge main head (spec §4.0.7) — an origin override would detach workers from the merged content; use the standalone fork path for non-main origins',
+      );
+    }
     const briefs = params.briefs ?? [];
     for (const item of briefs) {
       if (item.actAsMain) {
