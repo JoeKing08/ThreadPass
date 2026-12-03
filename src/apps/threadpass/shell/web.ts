@@ -402,6 +402,50 @@ function renderHtmlPage(
     <div id="outParts"></div>
   </section>
 
+  <section class="card" style="margin-bottom:12px;">
+    <h3 style="margin-top:0;">复合手势 (Relay)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 入N → 机械并集合成的草稿 → 人证仪式 → 合并落账 → 出N fan-out，一键编排但仪式从不跳过</span></h3>
+    <div class="row">
+      <div style="flex:2; min-width:220px;"><label>批量来源文件（入N，多选）</label><input id="relayFiles" type="file" multiple onchange="relaySyncLabels()" /></div>
+      <div style="flex:1; min-width:160px;"><label>合并目标（可选）</label><input id="relayGoal" type="text" /></div>
+    </div>
+    <div id="relayLabelRows"></div>
+    <div style="margin-top:8px;">
+      <label style="display:block;">fan-out 任务书（出N，每份独立配置；actAsMain 在复合手势中显式拒绝，请用单 fork）</label>
+      <div id="relayBriefRows"></div>
+      <button type="button" class="sec" style="font-size:12px;padding:5px 10px;" onclick="addBriefRow(null, 'relayBriefRows')">＋ 添加任务</button>
+    </div>
+    <details class="adv" style="margin-top:8px;">
+      <summary>高级参数（预算 / 附件 / 工作区 / 灾备冗余）</summary>
+      <div class="row" style="margin-top:8px;">
+        <div style="flex:1; min-width:130px;"><label>每轮字符预算</label><input id="relayLimit" type="number" value="24000" /></div>
+        <div style="flex:1; min-width:170px;"><label>Workspace 目录（可选）</label><input id="relayWorkspace" type="text" /></div>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);align-self:flex-end;"><input id="relayWriteAtt" type="checkbox" checked /> 写信封附件</label>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);align-self:flex-end;"><input id="relayWriteParts" type="checkbox" /> 写分片附件</label>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);align-self:flex-end;"><input id="relayRequireDR" type="checkbox" /> 分裂要求灾备冗余</label>
+      </div>
+    </details>
+    <div class="row" style="margin-top:8px;">
+      <button onclick="runUiAction('relayOut', doRelayPrepare)">① 预校验+批量入+生成草稿</button>
+      <span style="font-size:12px;color:var(--muted);align-self:center;">预校验失败零写入；草稿为机械并集，诚实标注未做智力合成</span>
+    </div>
+    <div id="relayDraftArea" style="display:none;margin-top:8px;">
+      <label style="display:block;">合并草稿全文（机械并集，只读——审阅后完成人证仪式）</label>
+      <textarea id="relayDraft" rows="10" style="width:100%;" readonly></textarea>
+      <div id="relayConflicts" style="margin-top:4px;font-size:12px;"></div>
+      <div class="row" style="margin-top:8px;">
+        <div style="flex:1; min-width:180px;"><label>确认冲突主题（逗号分隔，可选）</label><input id="relayConfirmTopics" type="text" /></div>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);align-self:flex-end;"><input id="relayConfirmAll" type="checkbox" /> 确认全部冲突</label>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);align-self:flex-end;"><input id="relayNoConfirm" type="checkbox" /> 均不确认</label>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button onclick="runUiAction('relayOut', doRelayCommit)">② 人证仪式 + 合并落账 + fan-out</button>
+        <span style="font-size:12px;color:var(--muted);align-self:center;">零冲突退化为一键确认，WebAuthn 仪式从不跳过；fan-out 段失败会结构化明示"合并已落账、仅分裂失败，勿重试合并"</span>
+      </div>
+    </div>
+    <pre id="relayOut" style="margin-top:8px;"></pre>
+    <div id="relayParts"></div>
+  </section>
+
   <section id="panel-adopt" class="card panel">
     <h3>收编外部 AI 会话（支持结构化 JSON 或直接粘贴原始对话兜底）</h3>
     <div class="row">
@@ -1806,8 +1850,8 @@ function canonicalBriefAuthText(brief) {
     grant_id: brief.grantId || ''
   });
 }
-function addBriefRow(prefill) {
-  const box = document.getElementById('briefRows');
+function addBriefRow(prefill, containerId) {
+  const box = document.getElementById(containerId || 'briefRows');
   const row = document.createElement('div');
   row.className = 'brief-row';
   const del = document.createElement('button');
@@ -1849,8 +1893,8 @@ function addBriefRow(prefill) {
   box.appendChild(row);
 }
 ${briefsFromRowValues.toString()}
-function collectBriefRows() {
-  const rows = Array.from(document.querySelectorAll('#briefRows .brief-row'));
+function collectBriefRows(containerId) {
+  const rows = Array.from(document.querySelectorAll('#' + (containerId || 'briefRows') + ' .brief-row'));
   const values = [];
   for (const row of rows) {
     values.push({
@@ -2008,6 +2052,129 @@ async function doBatchPack() {
     parts: (res.pack.parts || []).length,
   }, null, 2);
   showAlert('批量收编 ' + res.items.length + ' 个来源并生成合并信封', 'ok');
+  await refreshStatus();
+}
+
+let relayFileCache = [];
+let relayPrepared = null;
+function relaySyncLabels() {
+  relayFileCache = Array.from(document.getElementById('relayFiles').files || []);
+  const rows = document.getElementById('relayLabelRows');
+  rows.textContent = '';
+  relayFileCache.forEach((f, i) => {
+    const div = document.createElement('div');
+    div.className = 'row';
+    div.style.marginTop = '4px';
+    const label = document.createElement('label');
+    label.textContent = '来源 ' + (i + 1) + ' (' + f.name + ') 的 source_label';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.id = 'relayLabel' + i;
+    input.value = f.name.replace(/\.(md|json|txt)$/i, '').replace(/[^a-z0-9_]/gi, '_').slice(0, 40) || ('ai_' + (i + 1));
+    div.appendChild(label);
+    div.appendChild(input);
+    rows.appendChild(div);
+  });
+}
+
+async function relayCollectItems() {
+  if (relayFileCache.length === 0) throw new Error('请先选择批量来源文件（入N）');
+  const items = [];
+  for (let i = 0; i < relayFileCache.length; i++) {
+    items.push({
+      source_label: document.getElementById('relayLabel' + i).value.trim(),
+      raw_text: await relayFileCache[i].text(),
+    });
+  }
+  return items;
+}
+
+function relayCollectBriefs() {
+  const briefs = collectBriefRows('relayBriefRows');
+  if (briefs.length === 0) throw new Error('复合手势需要至少一份 fan-out 任务书（出N）');
+  const topWs = valOrUndef('relayWorkspace');
+  return briefs.map((b) => {
+    const brief = b;
+    if (!brief.workspaceDir && topWs) brief.workspaceDir = topWs;
+    return brief;
+  });
+}
+
+async function doRelayPrepare() {
+  const { projectId, threadId } = getIds();
+  const items = await relayCollectItems();
+  const briefs = relayCollectBriefs();
+  relayPrepared = null;
+  document.getElementById('relayDraftArea').style.display = 'none';
+  const res = await api('/api/relay/prepare', {
+    projectId, threadId, items, briefs,
+    mainGoal: valOrUndef('relayGoal'),
+    workspaceDir: valOrUndef('relayWorkspace'),
+    perTurnLimit: Number(document.getElementById('relayLimit').value) || undefined,
+    writeAttachment: Boolean(document.getElementById('relayWriteAtt').checked),
+    writePartAttachments: Boolean(document.getElementById('relayWriteParts').checked),
+  });
+  relayPrepared = { res: res, briefs: briefs };
+  document.getElementById('relayDraft').value = res.receipt_draft || '';
+  const conflicts = Array.isArray(res.conflicts) ? res.conflicts : [];
+  const cdiv = document.getElementById('relayConflicts');
+  cdiv.textContent = '';
+  if (conflicts.length > 0) {
+    const strong = document.createElement('strong');
+    strong.textContent = '冲突 ' + conflicts.length + ' 项：';
+    const pre = document.createElement('pre');
+    pre.style.marginTop = '4px';
+    pre.textContent = JSON.stringify(conflicts, null, 2);
+    cdiv.appendChild(strong);
+    cdiv.appendChild(pre);
+  } else {
+    const span = document.createElement('span');
+    span.style.color = 'var(--muted)';
+    span.textContent = '零冲突——仪式退化为一键确认，但不会跳过';
+    cdiv.appendChild(span);
+  }
+  document.getElementById('relayDraftArea').style.display = 'block';
+  document.getElementById('relayOut').textContent = JSON.stringify({
+    items: res.items,
+    commit_txn_id: res.commit_txn_id,
+    envelope_id: res.pack && res.pack.envelope_id,
+    source_stream_ids: res.source_stream_ids,
+    signing_content_sha256: res.signing_content_sha256,
+  }, null, 2);
+  showAlert('草稿已生成（机械并集）——请审阅全文后执行人证仪式', 'ok');
+}
+
+async function doRelayCommit() {
+  const { projectId, threadId } = getIds();
+  if (!relayPrepared) throw new Error('请先执行 ① 生成草稿');
+  const res0 = relayPrepared.res;
+  const receiptRawText = res0.receipt_draft;
+  const noConfirm = document.getElementById('relayNoConfirm').checked;
+  const confirmAllChecked = !noConfirm && document.getElementById('relayConfirmAll').checked;
+  const topicsRaw = (noConfirm || confirmAllChecked) ? '' : document.getElementById('relayConfirmTopics').value.trim();
+  const confirmedConflictTopics = topicsRaw ? topicsRaw.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  const confirmAllConflicts = noConfirm ? false : confirmAllChecked ? true : undefined;
+  const authFields = await prepareWebAuthChallenge(reconcileAuthorizationContentClient(receiptRawText, confirmedConflictTopics, confirmAllConflicts));
+  const res = await api('/api/relay/commit', {
+    projectId, threadId,
+    packEnvelopeId: res0.pack && res0.pack.envelope_id,
+    sourceStreamIds: res0.source_stream_ids,
+    receiptRawText: receiptRawText,
+    confirmedConflictTopics, confirmAllConflicts,
+    briefs: relayPrepared.briefs,
+    requireDisasterRedundant: Boolean(document.getElementById('relayRequireDR').checked),
+    workspaceDir: valOrUndef('relayWorkspace'),
+    perTurnLimit: Number(document.getElementById('relayLimit').value) || undefined,
+    writeAttachment: Boolean(document.getElementById('relayWriteAtt').checked),
+    writePartAttachments: Boolean(document.getElementById('relayWriteParts').checked),
+    ...authFields,
+  });
+  relayPrepared = null;
+  document.getElementById('relayDraftArea').style.display = 'none';
+  document.getElementById('relayOut').textContent = JSON.stringify(res, null, 2).slice(0, 6000);
+  const fanout = res.fanout || {};
+  const workers = fanout.workers || [];
+  showAlert('复合手势完成：合并落账 + fan-out ' + workers.length + ' 个 worker', 'ok');
   await refreshStatus();
 }
 
@@ -3319,6 +3486,109 @@ export async function startThreadPassWeb(
             mainGoal: trimStr(body.mainGoal),
             workspaceDir: trimStr(body.workspaceDir),
             budget: parseWebBudget(body),
+            writeAttachment: Boolean(body.writeAttachment),
+            writePartAttachments: Boolean(body.writePartAttachments),
+          }));
+          return;
+        }
+        if (reqUrl.pathname === '/api/relay/prepare' || reqUrl.pathname === '/api/relay/commit') {
+          const relayItemsRaw = Array.isArray(body.items) ? body.items : [];
+          const relayItems = relayItemsRaw.map((item) => {
+            if (!item || typeof item !== 'object') throw new Error('relay items must be objects');
+            const rec = item as Record<string, unknown>;
+            return {
+              source_label: typeof rec.source_label === 'string' ? rec.source_label.trim() : '',
+              raw_text: typeof rec.raw_text === 'string' ? rec.raw_text : '',
+            };
+          });
+          if (!Array.isArray(body.briefs) || body.briefs.length === 0) {
+            throw new Error('relay compound gesture requires a non-empty briefs array for the fan-out half');
+          }
+          const relayBriefs = body.briefs.map((b, idx) => {
+            if (!b || typeof b !== 'object') throw new Error('relay briefs must be objects');
+            const rec = b as Record<string, unknown>;
+            if (rec.actAsMain !== undefined) {
+              throw new Error('relay compound gesture explicitly rejects actAsMain: per-position coordinator epoch ceremonies cannot embed in a single gesture; use the single-fork actAsMain path instead');
+            }
+            const allowedKeys = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts']);
+            const unknownKeys = Object.keys(rec).filter((k) => !allowedKeys.has(k));
+            if (unknownKeys.length > 0) {
+              throw new Error(`relay brief #${idx + 1} has unsupported field(s) ${unknownKeys.join(', ')}; shape parameters must not be silently dropped — supported: ${[...allowedKeys].join(', ')}`);
+            }
+            const taskBrief = typeof rec.taskBrief === 'string' ? rec.taskBrief : '';
+            const stringArrayField = (name: string): string[] | undefined => {
+              const value = rec[name];
+              if (value === undefined) return undefined;
+              if (!Array.isArray(value) || value.some((x) => typeof x !== 'string' || !x.trim())) {
+                throw new Error(`relay briefs.${name} must be an array of non-empty strings`);
+              }
+              return value.map((x) => String(x).trim());
+            };
+            const optionalStringField = (name: string): string | undefined => {
+              const value = rec[name];
+              if (value === undefined) return undefined;
+              if (typeof value !== 'string' || !value.trim()) throw new Error(`relay briefs.${name} must be a non-empty string`);
+              return value.trim();
+            };
+            const workerStreamId = optionalStringField('workerStreamId');
+            const workspaceDir = optionalStringField('workspaceDir');
+            const grantId = optionalStringField('grantId');
+            const permissionBoundary = stringArrayField('permissionBoundary');
+            const expectedArtifacts = stringArrayField('expectedArtifacts');
+            return {
+              taskBrief,
+              ...(workerStreamId ? { workerStreamId } : {}),
+              ...(workspaceDir ? { workspaceDir } : {}),
+              ...(grantId ? { grantId } : {}),
+              ...(permissionBoundary ? { permissionBoundary } : {}),
+              ...(expectedArtifacts ? { expectedArtifacts } : {}),
+            };
+          });
+          if (reqUrl.pathname === '/api/relay/prepare') {
+            sendJson(res, 200, svc.relayPrepare({
+              projectId: reqBodyStr(body, 'projectId'),
+              threadId: reqBodyStr(body, 'threadId'),
+              items: relayItems,
+              briefs: relayBriefs,
+              mainGoal: trimStr(body.mainGoal),
+              workspaceDir: trimStr(body.workspaceDir),
+              budget: parseWebBudget(body),
+              writeAttachment: Boolean(body.writeAttachment),
+              writePartAttachments: Boolean(body.writePartAttachments),
+            }));
+            return;
+          }
+          const relayReceipt = String(body.receiptRawText ?? '');
+          const relayTopics = Array.isArray(body.confirmedConflictTopics)
+            ? body.confirmedConflictTopics.map(String)
+            : undefined;
+          const relayConfirmAll =
+            typeof body.confirmAllConflicts === 'boolean' ? body.confirmAllConflicts : undefined;
+          const relayProof = consumeWebChallengeProof(
+            svc,
+            body,
+            reconcileAuthorizationContent(relayReceipt, relayTopics, relayConfirmAll),
+          );
+          if (!relayProof) {
+            throw new Error('relay commit requires a verified human confirmation challenge binding the exact signing document; the ceremony degrades to one-key confirm with zero conflicts but is never skipped');
+          }
+          const relayPackEnvelopeId = trimStr(body.packEnvelopeId);
+          if (!relayPackEnvelopeId) {
+            throw new Error('relay commit requires packEnvelopeId from relay prepare');
+          }
+          sendJson(res, 200, svc.relayCommit({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            packEnvelopeId: relayPackEnvelopeId,
+            sourceStreamIds: Array.isArray(body.sourceStreamIds) ? body.sourceStreamIds.map(String) : [],
+            receiptRawText: relayReceipt,
+            confirmationProof: relayProof,
+            confirmedConflictTopics: relayTopics,
+            confirmAllConflicts: relayConfirmAll,
+            briefs: relayBriefs,
+            requireDisasterRedundant: body.requireDisasterRedundant === true,
+            budget: parseWebBudget(body),
+            workspaceDir: trimStr(body.workspaceDir),
             writeAttachment: Boolean(body.writeAttachment),
             writePartAttachments: Boolean(body.writePartAttachments),
           }));

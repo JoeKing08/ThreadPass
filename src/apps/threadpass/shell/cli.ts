@@ -39,6 +39,7 @@ const BOOLEAN_FLAGS = new Set([
   'no-confirm-conflicts',
   'dry-run',
   'target-harvested',
+  'prepare-only',
 ]);
 
 const TRANSCRIPT_FLAGS = [
@@ -61,6 +62,23 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   adopt: ['project', 'thread', 'source', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
   save: ['project', 'thread', 'source', 'stream', 'from-host', 'roots', 'host', 'max-events', 'host-session-id', 'base-anchor', 'ack-batch', 'ack-msgs', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
   'reconcile batch-pack': ['project', 'thread', 'item', 'goal', ...PACK_FLAGS],
+  relay: [
+    'project',
+    'thread',
+    'item',
+    'goal',
+    'brief',
+    'brief-file',
+    'brief-json',
+    'authorize',
+    'prepare-only',
+    'act-as-main',
+    'confirm-topics',
+    'confirm-all',
+    'no-confirm-conflicts',
+    'require-disaster-redundant',
+    ...PACK_FLAGS,
+  ],
   out: ['project', 'thread', 'stream', 'migrate-to-host-session-id', 'target-harvested', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', ...PACK_FLAGS],
   'fork batch': ['project', 'thread', 'origin', 'source-anchor', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', ...PACK_FLAGS],
   'reconcile pack': ['project', 'thread', 'sources', 'goal', ...PACK_FLAGS],
@@ -388,6 +406,23 @@ function collectCliBriefSpecs(parsed: ParsedArgs): CliBriefSpec[] {
   ];
 }
 
+function collectBatchItems(parsed: ParsedArgs): Array<{ source_label: string; raw_text: string }> {
+  const itemsRaw = parsed.items;
+  if (itemsRaw.length === 0) throw new Error('requires at least one repeatable --item <label>=<file>');
+  return itemsRaw.map((entry) => {
+    const eq = String(entry).indexOf('=');
+    if (eq <= 0) throw new Error(`--item must be <label>=<file_or_dir>, got ${entry}`);
+    const label = String(entry).slice(0, eq).trim();
+    const filePath = String(entry).slice(eq + 1).trim();
+    if (!fs.existsSync(filePath)) throw new Error(`batch item ${label}: file not found ${filePath}`);
+    const stat = fs.statSync(filePath);
+    const rawText = stat.isDirectory()
+      ? fs.readdirSync(filePath).sort().filter((f) => f.endsWith('.md') || f.endsWith('.json') || f.endsWith('.txt')).map((f) => fs.readFileSync(path.join(filePath, f), 'utf8')).join('\n\n')
+      : fs.readFileSync(filePath, 'utf8');
+    return { source_label: label, raw_text: rawText };
+  });
+}
+
 function readBudgetOption(flags: Record<string, string | boolean>): HostBudgetSpec | undefined {
   const limit = intFlag(flags, 'limit', 700);
   if (limit === undefined) return undefined;
@@ -414,6 +449,8 @@ Usage:
   thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>... | --brief-json <json>...]
   thp fork batch --project <id> --thread <id> (--brief <text> | --brief-file <path> | --brief-json <json>) [...repeat per brief]
   --brief-json schema (repeatable): {"taskBrief":"...","workspaceDir":"...","permissionBoundary":["..."],"expectedArtifacts":["..."],"grantId":"...","workerStreamId":"..."}; --workspace is the batch fallback when a brief omits workspaceDir.
+  thp relay --project <id> --thread <id> --item <label>=<file_or_dir>... (--brief <text> | --brief-file <path> | --brief-json <json>) [...repeat per brief] --authorize [--goal <text>] [--confirm-topics <t1,t2> | --confirm-all | --no-confirm-conflicts] [--prepare-only] [--require-disaster-redundant] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
+    Compound gesture: batch 入N → mechanical-union merge draft → human ceremony → reconcile commit → fan-out 出N. actAsMain is explicitly rejected (use thp fork --act-as-main). Use --prepare-only first to inspect the draft and conflict topics, then re-run with --confirm-topics/--confirm-all as needed.
   thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate] [--authorize]
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>] [--authorize]
@@ -662,20 +699,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'reconcile' && sub === 'batch-pack') {
-    const itemsRaw = parsed.items;
-    if (itemsRaw.length === 0) throw new Error('reconcile batch-pack requires at least one repeatable --item <label>=<file>');
-    const items = itemsRaw.map((entry) => {
-      const eq = String(entry).indexOf('=');
-      if (eq <= 0) throw new Error(`--item must be <label>=<file_or_dir>, got ${entry}`);
-      const label = String(entry).slice(0, eq).trim();
-      const filePath = String(entry).slice(eq + 1).trim();
-      if (!fs.existsSync(filePath)) throw new Error(`batch item ${label}: file not found ${filePath}`);
-      const stat = fs.statSync(filePath);
-      const rawText = stat.isDirectory()
-        ? fs.readdirSync(filePath).sort().filter((f) => f.endsWith('.md') || f.endsWith('.json') || f.endsWith('.txt')).map((f) => fs.readFileSync(path.join(filePath, f), 'utf8')).join('\n\n')
-        : fs.readFileSync(filePath, 'utf8');
-      return { source_label: label, raw_text: rawText };
-    });
+    const items = collectBatchItems(parsed);
     const out = svc.reconcileBatchPack({
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),
@@ -683,6 +707,83 @@ async function main(): Promise<void> {
       mainGoal: strFlag(flags, 'goal'),
       workspaceDir: strFlag(flags, 'workspace'),
       budget: readBudgetOption(flags),
+      writeAttachment: flags.attachment === true,
+      writePartAttachments: flags['attachment-parts'] === true,
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'relay') {
+    if (flags['act-as-main'] === true) {
+      throw new Error(
+        'relay compound gesture explicitly rejects actAsMain: per-position coordinator epoch ceremonies cannot embed in a single gesture; use thp fork --act-as-main for a single fork instead',
+      );
+    }
+    const items = collectBatchItems(parsed);
+    const briefSpecs = collectCliBriefSpecs(parsed);
+    if (briefSpecs.length === 0) {
+      throw new Error('thp relay requires at least one --brief, --brief-file, or --brief-json for the fan-out half of the compound gesture');
+    }
+    const relayWorkspace = strFlag(flags, 'workspace');
+    const briefs = briefSpecs.map((spec) => ({
+      ...(relayWorkspace ? { workspaceDir: relayWorkspace } : {}),
+      ...spec,
+    }));
+    const prepare = svc.relayPrepare({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      items,
+      briefs,
+      mainGoal: strFlag(flags, 'goal'),
+      workspaceDir: relayWorkspace,
+      budget: readBudgetOption(flags),
+      writeAttachment: flags.attachment === true,
+      writePartAttachments: flags['attachment-parts'] === true,
+    });
+    if (flags['prepare-only'] === true) {
+      console.log(JSON.stringify(prepare, null, 2));
+      return;
+    }
+    process.stderr.write(
+      `\n[ThreadPass Relay Draft Review — mechanical union draft with embedded dispatch plan, full text below]\n` +
+        `${prepare.signing_content}\n` +
+        `[end of relay signing document]\n` +
+        `[conflicts, if any, are embedded in the draft above; zero conflicts still requires the one-key ceremony — it is never skipped]\n`,
+    );
+    const confirmTopicsForAuth = strFlag(flags, 'confirm-topics')
+      ?.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const confirmAllForAuth =
+      flags['confirm-all'] === true ? true : flags['no-confirm-conflicts'] === true ? false : undefined;
+    const proof = await maybeIssueCliConfirmationProof(
+      svc,
+      flags,
+      reconcileAuthorizationContent(prepare.receipt_draft, confirmTopicsForAuth, confirmAllForAuth),
+    );
+    if (!proof) {
+      throw new Error(
+        'relay compound gesture requires --authorize interactive human review of the exact draft; the ceremony degrades to one-key confirm with zero conflicts but is never skipped',
+      );
+    }
+    const packEnvelopeId = typeof prepare.pack?.envelope_id === 'string' ? prepare.pack.envelope_id : '';
+    if (!packEnvelopeId) {
+      throw new Error('relay prepare did not return a pack envelope id; cannot proceed to commit');
+    }
+    const out = svc.relayCommit({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      packEnvelopeId,
+      sourceStreamIds: prepare.source_stream_ids,
+      receiptRawText: prepare.receipt_draft,
+      confirmationProof: proof,
+      confirmedConflictTopics: confirmTopicsForAuth,
+      confirmAllConflicts: confirmAllForAuth,
+      briefs,
+      requireDisasterRedundant: flags['require-disaster-redundant'] === true,
+      budget: readBudgetOption(flags),
+      workspaceDir: relayWorkspace,
       writeAttachment: flags.attachment === true,
       writePartAttachments: flags['attachment-parts'] === true,
     });
