@@ -175,8 +175,10 @@ export class RelayFanoutPhaseError extends Error {
 interface ForkBriefShape {
   taskBrief: string;
   workerStreamId?: string;
+  workspaceDir?: string;
   permissionBoundary?: string[];
   expectedArtifacts?: string[];
+  grantId?: string;
   confirmationProof?: ConfirmationProof;
   operationProof?: ConfirmationProof;
 }
@@ -212,10 +214,22 @@ function validateForkBriefsShape(briefs: readonly ForkBriefShape[], label: strin
   }
 }
 
+/** Canonical dispatch-plan section embedded in relay signing documents (spec §4.0.7):
+ * every brief's canonical encoding joins the signed document so the single ceremony
+ * binds merge draft AND fan-out semantics (text/workspace/boundary/artifacts/grant). */
+export function canonicalRelayDispatchPlanSection(briefs: readonly ForkBriefShape[]): string {
+  const lines = briefs.map((b) => canonicalDispatchBriefText(b));
+  return [
+    '[threadpass-relay-dispatch-plan]',
+    ...lines,
+    '[/threadpass-relay-dispatch-plan]',
+  ].join('\n');
+}
+
 /** Deterministic mechanical-union reconciliation receipt draft (spec §4.0.7): a pure
- * function of the immutable pack manifest, honestly labelled as a mechanical union with
- * no intellectual synthesis or conflict adjudication. */
-export function buildMechanicalUnionReceiptDraft(pack: ReconcilePackManifest, mainGoal?: string): string {
+ * function of the immutable pack manifest and the fan-out briefs, honestly labelled as
+ * a mechanical union with no intellectual synthesis or conflict adjudication. */
+export function buildMechanicalUnionReceiptDraft(pack: ReconcilePackManifest, mainGoal?: string, briefs?: readonly ForkBriefShape[]): string {
   const sources = [...pack.sources].sort((a, b) => a.lineage_id.localeCompare(b.lineage_id));
   const receipt = {
     reconciliation_receipt: true,
@@ -233,7 +247,9 @@ export function buildMechanicalUnionReceiptDraft(pack: ReconcilePackManifest, ma
       (mainGoal ? `主线目标：${mainGoal}` : ''),
     next_actions: [],
   };
-  return `\`\`\`json\n${JSON.stringify(receipt, null, 2)}\n\`\`\``;
+  const jsonBlock = `\`\`\`json\n${JSON.stringify(receipt, null, 2)}\n\`\`\``;
+  if (!briefs || briefs.length === 0) return jsonBlock;
+  return `${jsonBlock}\n\n${canonicalRelayDispatchPlanSection(briefs)}`;
 }
 
 export class ReconcilePackAttachmentPhaseError extends Error {
@@ -5208,7 +5224,7 @@ export class ThreadPassService {
     if (!envelopeId) throw new Error('relay prepare: reconcile pack did not return an envelope_id');
     const packPath = path.join(layout.reconcilePacksDir, `${envelopeId}.pack.json`);
     const manifest = JSON.parse(fs.readFileSync(packPath, 'utf8')) as ReconcilePackManifest;
-    const draft = buildMechanicalUnionReceiptDraft(manifest, params.mainGoal);
+    const draft = buildMechanicalUnionReceiptDraft(manifest, params.mainGoal, params.briefs);
     // No conflicts exist in a mechanical union, so the authorization content degenerates
     // to the raw receipt text (reconcileAuthorizationContent semantics).
     const signingContent = reconcileAuthorizationContent(draft, undefined, undefined);
@@ -5311,7 +5327,17 @@ export class ThreadPassService {
     if (canonicalSha256(unsignedManifest) !== manifestHash) {
       throw new ReconcileDriftError(`relay commit: reconcile pack manifest ${params.packEnvelopeId} integrity hash mismatch`);
     }
-    const redrafted = buildMechanicalUnionReceiptDraft(manifest, undefined);
+    const redrafted = buildMechanicalUnionReceiptDraft(manifest, undefined, params.briefs);
+
+    // Dispatch-plan binding (spec §4.0.7): the briefs actually executed must exactly
+    // match the canonical plan embedded in the human-signed receipt — otherwise the
+    // ceremony's coverage of fan-out semantics (permission boundaries et al.) is void.
+    const expectedPlan = canonicalRelayDispatchPlanSection(params.briefs);
+    if (!params.receiptRawText.includes(expectedPlan)) {
+      throw new Error(
+        'relay commit: the fan-out briefs do not match the canonical dispatch plan embedded in the signed receipt; the human ceremony binds exactly one dispatch plan — re-sign the updated document or execute the signed briefs',
+      );
+    }
 
     const reconciliation = this.commitReconcile({
       projectId: params.projectId,

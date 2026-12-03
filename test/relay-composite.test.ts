@@ -199,6 +199,8 @@ test('relay fanout failure after merge commit surfaces structured stage error wi
     );
     assert.equal(mainHasReconciliation(svc), false, 'collision pre-flight must not strand a committed merge');
     // ...but failures inside the fanout transaction itself surface as structured stage errors.
+    // (prepare used twoBriefs(), so commit must carry the same briefs — the signed
+    // document binds them.)
     const proof = signDraft(svc, prep.signing_content);
     let caught: unknown;
     try {
@@ -208,7 +210,7 @@ test('relay fanout failure after merge commit surfaces structured stage error wi
         sourceStreamIds: prep.source_stream_ids,
         receiptRawText: prep.receipt_draft,
         confirmationProof: proof,
-        briefs: [{ taskBrief: 'fine task' }],
+        briefs: twoBriefs(),
         faultHooks: {
           afterPrepareBeforeCommitIntent: () => { throw new Error('injected fanout txn failure'); },
         },
@@ -268,5 +270,48 @@ test('relay commit revalidates brief shapes before merge commit', () => {
       /non-empty/,
     );
     assert.equal(mainHasReconciliation(svc), false, 'brief pre-validation failure must not strand a committed merge');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('relay commit rejects briefs that diverge from the signed dispatch plan', () => {
+  const home = homeOf('plan-binding');
+  try {
+    const svc = initSvc(home);
+    const prep = svc.relayPrepare({ ...P, items: twoItems(), briefs: twoBriefs() });
+    assert.ok(prep.receipt_draft.includes('[threadpass-relay-dispatch-plan]'), 'draft must embed the canonical dispatch plan');
+    assert.ok(prep.receipt_draft.includes('worker task one'));
+    const proof = signDraft(svc, prep.signing_content);
+    // Swapping in a wider-permission or different brief after signing must fail closed.
+    assert.throws(
+      () => svc.relayCommit({
+        ...P,
+        packEnvelopeId: prep.pack.envelope_id as string,
+        sourceStreamIds: prep.source_stream_ids,
+        receiptRawText: prep.receipt_draft,
+        confirmationProof: proof,
+        briefs: [{ taskBrief: 'worker task one' }, { taskBrief: 'EVIL swapped task' }],
+      }),
+      /do not match the canonical dispatch plan/,
+    );
+    // Dropping a permission boundary after signing equally fails.
+    const prepBound = svc.relayPrepare({
+      projectId: 'p_relay', threadId: 't_relay',
+      items: [{ source_label: 'ai_gamma', raw_text: 'assistant: gamma' }],
+      briefs: [{ taskBrief: 'bounded task', permissionBoundary: ['fs:read'] }],
+    });
+    const proofBound = signDraft(svc, prepBound.signing_content);
+    assert.throws(
+      () => svc.relayCommit({
+        ...P,
+        packEnvelopeId: prepBound.pack.envelope_id as string,
+        sourceStreamIds: prepBound.source_stream_ids,
+        receiptRawText: prepBound.receipt_draft,
+        confirmationProof: proofBound,
+        briefs: [{ taskBrief: 'bounded task' }],
+      }),
+      /do not match the canonical dispatch plan/,
+      'stripping a permission boundary after signing must not execute',
+    );
+    assert.equal(mainHasReconciliation(svc), false);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
