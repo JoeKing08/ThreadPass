@@ -1905,6 +1905,15 @@ async function doOut() {
   if (preSources.length > 0 && (preMechanical || preBriefCount > 0) && confirmBriefs) {
     throw new Error('复合手势的任务书不逐份签发——人证在确认仪式统一绑定合并回执+派发计划；请去掉「逐份审阅签发」勾选');
   }
+  if (preMechanical && preSources.length === 0) {
+    throw new Error('「直接机械合并」需要填写合并来源流——无来源时该勾选静默无效；请填来源或去掉勾选');
+  }
+  if (confirmBriefs && preBriefCount === 0) {
+    throw new Error('「逐份审阅签发」勾选时没有任务书可签——该勾选静默无效；请添加任务或去掉勾选');
+  }
+  if (preMechanical && preBriefCount > 0) {
+    throw new Error('填写下游任务时形状必为复合手势（机械并集+派发），「直接机械合并」勾选静默无效——请去掉该勾选');
+  }
   const briefs = [];
   const topWs = valOrUndef('outWorkspace');
   for (const b of collectBriefRows()) {
