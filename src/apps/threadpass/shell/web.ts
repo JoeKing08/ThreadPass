@@ -1957,7 +1957,13 @@ async function doOut() {
       writeAttachment: Boolean(document.getElementById('outWriteAtt').checked),
       writePartAttachments: Boolean(document.getElementById('outWriteParts').checked),
     });
-    outPrepared = { res: prep, briefs: briefs, mainGoal: goal };
+    outPrepared = { res: prep, briefs: briefs, mainGoal: goal, options: {
+      requireDisasterRedundant: Boolean(document.getElementById('outRequireDR').checked),
+      workspaceDir: valOrUndef('outWorkspace'),
+      perTurnLimit: Number(document.getElementById('outLimit').value) || undefined,
+      writeAttachment: Boolean(document.getElementById('outWriteAtt').checked),
+      writePartAttachments: Boolean(document.getElementById('outWriteParts').checked),
+    } };
     document.getElementById('outDraft').value = prep.receipt_draft || '';
     const cdiv = document.getElementById('outMergeConflicts');
     cdiv.textContent = '';
@@ -2166,6 +2172,16 @@ async function doOutCommit() {
   if (JSON.stringify(nowBriefs.map(stripWs)) !== JSON.stringify((outPrepared.briefs || []).map(stripWs))) {
     throw new Error('任务书在生成草稿后被修改——确认将执行旧草稿而非屏幕上的新内容；请重新点击 ① 生成合并草稿');
   }
+  const nowOptions = {
+    requireDisasterRedundant: Boolean(document.getElementById('outRequireDR').checked),
+    workspaceDir: valOrUndef('outWorkspace'),
+    perTurnLimit: Number(document.getElementById('outLimit').value) || undefined,
+    writeAttachment: Boolean(document.getElementById('outWriteAtt').checked),
+    writePartAttachments: Boolean(document.getElementById('outWriteParts').checked),
+  };
+  if (JSON.stringify(nowOptions) !== JSON.stringify(outPrepared.options)) {
+    throw new Error('执行选项（灾备开关/Workspace/预算/附件）在生成草稿后被修改——确认将按旧草稿执行而非屏幕上的新选项；请重新点击 ① 生成合并草稿');
+  }
   const res0 = outPrepared.res;
   const receiptRawText = res0.receipt_draft;
   const authFields = await prepareWebAuthChallenge(receiptRawText, 'accept_import');
@@ -2176,11 +2192,11 @@ async function doOutCommit() {
     receiptRawText: receiptRawText,
     mainGoal: outPrepared.mainGoal,
     briefs: outPrepared.briefs,
-    requireDisasterRedundant: Boolean(document.getElementById('outRequireDR').checked),
-    workspaceDir: valOrUndef('outWorkspace'),
-    perTurnLimit: Number(document.getElementById('outLimit').value) || undefined,
-    writeAttachment: Boolean(document.getElementById('outWriteAtt').checked),
-    writePartAttachments: Boolean(document.getElementById('outWriteParts').checked),
+    requireDisasterRedundant: outPrepared.options.requireDisasterRedundant,
+    workspaceDir: outPrepared.options.workspaceDir,
+    perTurnLimit: outPrepared.options.perTurnLimit,
+    writeAttachment: outPrepared.options.writeAttachment,
+    writePartAttachments: outPrepared.options.writePartAttachments,
     ...authFields,
   });
   outPrepared = null;
