@@ -3404,6 +3404,31 @@ export class ThreadPassService {
       store.close();
     }
 
+    // Exact-duplicate merge guard: a reconciliation whose input source anchors are all
+    // identical to an already-committed one re-adopts the same evidence as if it were new
+    // (double-counting). Incremental merges are fine because at least one source anchor
+    // advanced; divergence-healing commits without external sources are exempt.
+    if (inputSources.length > 0) {
+      const key = (list: Array<{ lineage_id: string; anchor_id: string }>) =>
+        list.map((x) => `${x.lineage_id}@${x.anchor_id}`).sort().join('|');
+      const wantKey = key(inputSources);
+      const priorLines = this.engine.readCommittedLineageLines(
+        params.projectId,
+        params.threadId,
+        threadRow!.coordinator_lineage_id,
+      ) as Array<{ kind: string; payload?: { type?: string; record?: { input_sources?: Array<{ lineage_id: string; anchor_id: string }> } } }>;
+      for (const line of priorLines) {
+        if (line.kind !== 'control' || line.payload?.type !== 'core:reconciliation_record') continue;
+        const priorSources = line.payload.record?.input_sources;
+        if (!Array.isArray(priorSources) || priorSources.length === 0) continue;
+        if (key(priorSources) === wantKey) {
+          throw new Error(
+            'reconcile commit rejected: an identical merge over exactly these source anchors is already committed on the main lineage — re-merging the same unchanged evidence double-counts it; if a source produced new content, re-run packReconcile so its anchor advances',
+          );
+        }
+      }
+    }
+
     const nowIso = this.engine.clock.wallIso();
     const reconciliationId = newId('rec', 8);
     const newAnchorId = newId('anc', 8);

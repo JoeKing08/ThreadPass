@@ -394,3 +394,38 @@ test('reconcile pack rejects the main/coordinator lineage as a merge source (cau
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('exact-duplicate merge over unchanged source anchors is rejected; incremental merge allowed (xaudit r6)', () => {
+  const home = makeTempHome('dup-merge');
+  const svc = new ThreadPassService({ homeDir: home });
+  try {
+    const init = svc.initThread({ projectId: 'proj_dm', threadId: 'thr_dm', mainStreamId: 'strm_main' });
+    const a = svc.adoptExternal({ projectId: 'proj_dm', threadId: 'thr_dm', sourceLabel: 'ai_a', rawText: 'alpha', streamId: 'strm_a' });
+    const b = svc.adoptExternal({ projectId: 'proj_dm', threadId: 'thr_dm', sourceLabel: 'ai_b', rawText: 'beta', streamId: 'strm_b' });
+    const commitOnce = () => {
+      const pack = svc.packReconcile({ projectId: 'proj_dm', threadId: 'thr_dm', sourceStreamIds: ['strm_a', 'strm_b'] });
+      const receipt = makeReceipt({ pack_envelope_id: pack.envelope_id });
+      const proof = svc.issueConfirmationProofForTrustedChannel(
+        reconcileAuthorizationContent(receipt, undefined, undefined),
+        'accept_import',
+        'local_cli',
+      );
+      return svc.commitReconcile({
+        projectId: 'proj_dm', threadId: 'thr_dm',
+        sourceStreamIds: ['strm_a', 'strm_b'],
+        packEnvelopeId: pack.envelope_id,
+        receiptRawText: receipt,
+        confirmationProof: proof,
+      });
+    };
+    commitOnce();
+    // re-pack + re-commit over the same unchanged sources must fail closed
+    assert.throws(() => commitOnce(), /identical merge|double-counts/, 'exact-duplicate merge must be rejected');
+    // advancing one source makes the merge incremental and legal again
+    svc.ingestReply({ projectId: 'proj_dm', threadId: 'thr_dm', streamId: 'strm_a', rawText: 'alpha round two' });
+    const second = commitOnce();
+    assert.ok(second.reconciliation_id, 'incremental merge committed');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
