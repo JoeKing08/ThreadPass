@@ -3478,6 +3478,12 @@ export async function startThreadPassWeb(
         }
         if (reqUrl.pathname === '/api/save') {
           if (body.fromHost === true) {
+            if (typeof body.rawText === 'string' && body.rawText.trim()) {
+              throw new Error('/api/save fromHost harvests from the host transcript store — rawText is silently meaningless in this shape; drop it or use the plain save shape');
+            }
+            if (trimStr(body.sourceLabel) || trimStr(body.expectedBaseAnchorId) || body.allowForeignCanonical === true || trimStr(body.confirmChallengeId)) {
+              throw new Error('/api/save fromHost: sourceLabel/expectedBaseAnchorId/allowForeignCanonical/confirmChallengeId are silently meaningless in the harvest shape — refusing to swallow shape parameters');
+            }
             const hostProduct = trimStr(body.host);
             if (hostProduct) {
               const adapter = bundledHostAdapters().find(
