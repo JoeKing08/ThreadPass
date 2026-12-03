@@ -156,6 +156,86 @@ export class BatchPackPhaseError extends Error {
   }
 }
 
+/** Composite relay gesture: the reconcile commit already landed on the canonical
+ * lineage but the fan-out phase failed. Callers must not retry the merge — only the
+ * dispatch. */
+export class RelayFanoutPhaseError extends Error {
+  constructor(
+    public readonly stage: 'fanout',
+    message: string,
+    public readonly reconciliationId: string,
+    public readonly mergeTxnId: string,
+    public readonly cause?: unknown,
+  ) {
+    super(message);
+    this.name = 'RelayFanoutPhaseError';
+  }
+}
+
+interface ForkBriefShape {
+  taskBrief: string;
+  workerStreamId?: string;
+  permissionBoundary?: string[];
+  expectedArtifacts?: string[];
+  confirmationProof?: ConfirmationProof;
+  operationProof?: ConfirmationProof;
+}
+
+/** Shape validation shared by forkBatch and the relay composite gesture: must run
+ * entirely before any write so invalid briefs can never strand a half-committed batch. */
+function validateForkBriefsShape(briefs: readonly ForkBriefShape[], label: string): void {
+  const seenNonces = new Set<string>();
+  for (const item of briefs) {
+    for (const proof of [item.confirmationProof, item.operationProof]) {
+      if (!proof) continue;
+      if (seenNonces.has(proof.nonce)) {
+        throw new Error(`reusing confirmation proof nonce in ${label} ${proof.nonce}: one proof may authorize exactly one brief; issue a separate proof per brief`);
+      }
+      seenNonces.add(proof.nonce);
+    }
+  }
+  const seen = new Set<string>();
+  for (const item of briefs) {
+    if (typeof item.taskBrief !== 'string' || !item.taskBrief.trim()) throw new Error(`${label} task briefs must be non-empty strings`);
+    for (const [name, value] of [
+      ['permissionBoundary', item.permissionBoundary],
+      ['expectedArtifacts', item.expectedArtifacts],
+    ] as const) {
+      if (value !== undefined && (!Array.isArray(value) || value.some((x) => typeof x !== 'string' || !x.trim()))) {
+        throw new Error(`${label} ${name} must be an array of non-empty strings`);
+      }
+    }
+    if (item.workerStreamId) {
+      if (seen.has(item.workerStreamId)) throw new Error(`${label} duplicate worker stream ${item.workerStreamId}`);
+      seen.add(item.workerStreamId);
+    }
+  }
+}
+
+/** Deterministic mechanical-union reconciliation receipt draft (spec §4.0.7): a pure
+ * function of the immutable pack manifest, honestly labelled as a mechanical union with
+ * no intellectual synthesis or conflict adjudication. */
+export function buildMechanicalUnionReceiptDraft(pack: ReconcilePackManifest, mainGoal?: string): string {
+  const sources = [...pack.sources].sort((a, b) => a.lineage_id.localeCompare(b.lineage_id));
+  const receipt = {
+    reconciliation_receipt: true,
+    pack_envelope_id: pack.envelope_id,
+    adopted_items: sources.map(
+      (s) => `${s.lineage_id}: 完整并入（机械并集，锚点 ${s.anchor_id}）`,
+    ),
+    partial_items: [],
+    excluded_items: [],
+    provenance_only_refs: [],
+    conflicts: [],
+    synthesis_summary:
+      `机械并集：${sources.length} 个来源流全部完整并入主线，未做智力合成、语义冲突检测或条目裁决` +
+      `（机械合并不具备语义判断能力，冲突检测需智力合成，本回执未执行；下游任务书负责消费并集内容）。` +
+      (mainGoal ? `主线目标：${mainGoal}` : ''),
+    next_actions: [],
+  };
+  return `\`\`\`json\n${JSON.stringify(receipt, null, 2)}\n\`\`\``;
+}
+
 export class ReconcilePackAttachmentPhaseError extends Error {
   constructor(
     message: string,
@@ -4838,32 +4918,7 @@ export class ThreadPassService {
     if (!Array.isArray(params.briefs) || params.briefs.length === 0) {
       throw new Error('fork batch requires at least one task brief');
     }
-    const seenNonces = new Set<string>();
-    for (const item of params.briefs) {
-      for (const proof of [item.confirmationProof, item.operationProof]) {
-        if (!proof) continue;
-        if (seenNonces.has(proof.nonce)) {
-          throw new Error(`reusing confirmation proof nonce in fork batch ${proof.nonce}: one proof may authorize exactly one brief; issue a separate proof per brief`);
-        }
-        seenNonces.add(proof.nonce);
-      }
-    }
-    const seen = new Set<string>();
-    for (const item of params.briefs) {
-      if (typeof item.taskBrief !== 'string' || !item.taskBrief.trim()) throw new Error('fork batch task briefs must be non-empty strings');
-      for (const [name, value] of [
-        ['permissionBoundary', item.permissionBoundary],
-        ['expectedArtifacts', item.expectedArtifacts],
-      ] as const) {
-        if (value !== undefined && (!Array.isArray(value) || value.some((x) => typeof x !== 'string' || !x.trim()))) {
-          throw new Error(`fork batch ${name} must be an array of non-empty strings`);
-        }
-      }
-      if (item.workerStreamId) {
-        if (seen.has(item.workerStreamId)) throw new Error(`fork batch duplicate worker stream ${item.workerStreamId}`);
-        seen.add(item.workerStreamId);
-      }
-    }
+    validateForkBriefsShape(params.briefs, 'fork batch');
     const durabilityState = this.getDisasterStatus(params.projectId, params.threadId).state;
     if (params.requireDisasterRedundant && durabilityState !== 'disaster_redundant') {
       throw new Error(
@@ -5083,6 +5138,216 @@ export class ThreadPassService {
       throw new Error('confirmationProof/targetHarvested/requireDisasterRedundant have no meaning in non-migration handoff 出 shape and would be silently ignored. Use migration handoff for targetHarvested/confirmationProof, dispatch fan-out for requireDisasterRedundant, or remove them.');
     }
     return { shape: 'handoff', ...this.packHandoff(common) };
+  }
+
+  /**
+   * Composite relay gesture, prepare phase (spec §4.0.7): validates every input AND every
+   * brief before any write, batch-adopts the inputs atomically, packs the reconcile
+   * envelope, and renders the deterministic mechanical-union receipt draft the operator
+   * reviews and signs. Adoption committed here is itself the honest 入 half of the
+   * gesture — abandoning the ceremony afterwards is not an inconsistent state.
+   */
+  relayPrepare(params: {
+    projectId: string;
+    threadId: string;
+    items: Array<{ source_label: string; raw_text: string }>;
+    briefs: Array<{
+      taskBrief: string;
+      workerStreamId?: string;
+      workspaceDir?: string;
+      permissionBoundary?: string[];
+      expectedArtifacts?: string[];
+      actAsMain?: boolean;
+      grantId?: string;
+      confirmationProof?: ConfirmationProof;
+      operationProof?: ConfirmationProof;
+    } & TranscriptInputOptions>;
+    mainGoal?: string;
+    workspaceDir?: string;
+    budget?: HostBudgetSpec;
+    writeAttachment?: boolean;
+    writePartAttachments?: boolean;
+  }): {
+    items: Array<{ source_label: string; route: string; stream_id: string }>;
+    commit_txn_id: string;
+    pack: Record<string, unknown>;
+    source_stream_ids: string[];
+    receipt_draft: string;
+    signing_content: string;
+    signing_content_sha256: string;
+  } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    if (!Array.isArray(params.briefs) || params.briefs.length === 0) {
+      throw new Error('relay requires at least one task brief for the fan-out phase');
+    }
+    // actAsMain is rejected unconditionally in relay: each actAsMain brief needs its own
+    // per-brief coordinator-epoch-offset operation ceremony, which a single compressed
+    // gesture can never carry — same boundary as batch fan-out entries, but here it
+    // applies to programmatic callers too because the ceremony is structurally absent.
+    for (const item of params.briefs) {
+      if (item.actAsMain) {
+        throw new Error('relay fan-out cannot carry actAsMain briefs: each actAsMain dispatch requires its own one-to-one operation ceremony; use the single fork path instead');
+      }
+    }
+    // Global pre-validation: brief shape failures must abort before the first adoption write.
+    validateForkBriefsShape(params.briefs, 'relay');
+
+    const batch = this.reconcileBatchPack({
+      projectId: params.projectId,
+      threadId: params.threadId,
+      items: params.items,
+      mainGoal: params.mainGoal,
+      workspaceDir: params.workspaceDir,
+      budget: params.budget,
+      writeAttachment: params.writeAttachment,
+      writePartAttachments: params.writePartAttachments,
+    });
+    const layout = this.engine.getLayout(params.projectId, params.threadId);
+    const envelopeId = (batch.pack as { envelope_id?: string }).envelope_id;
+    if (!envelopeId) throw new Error('relay prepare: reconcile pack did not return an envelope_id');
+    const packPath = path.join(layout.reconcilePacksDir, `${envelopeId}.pack.json`);
+    const manifest = JSON.parse(fs.readFileSync(packPath, 'utf8')) as ReconcilePackManifest;
+    const draft = buildMechanicalUnionReceiptDraft(manifest, params.mainGoal);
+    // No conflicts exist in a mechanical union, so the authorization content degenerates
+    // to the raw receipt text (reconcileAuthorizationContent semantics).
+    const signingContent = reconcileAuthorizationContent(draft, undefined, undefined);
+    return {
+      items: batch.items,
+      commit_txn_id: batch.commit_txn_id,
+      pack: batch.pack,
+      source_stream_ids: batch.items.map((i) => i.stream_id),
+      receipt_draft: draft,
+      signing_content: signingContent,
+      signing_content_sha256: sha256Hex(normalizeConfirmationText(signingContent)),
+    };
+  }
+
+  /**
+   * Composite relay gesture, commit phase: re-validates every brief and pre-flights the
+   * Release Gate BEFORE the merge commit (so common failures cannot strand a committed
+   * merge), then commits the human-signed reconciliation and fans out. The fan-out's
+   * causal parent anchor is automatically the post-merge main head. If the fan-out phase
+   * fails after the merge landed, the error honestly carries the committed merge locators.
+   */
+  relayCommit(params: {
+    projectId: string;
+    threadId: string;
+    packEnvelopeId: string;
+    sourceStreamIds: string[];
+    receiptRawText: string;
+    confirmationProof: ConfirmationProof;
+    confirmedConflictTopics?: string[];
+    confirmAllConflicts?: boolean;
+    briefs: Array<{
+      taskBrief: string;
+      workerStreamId?: string;
+      workspaceDir?: string;
+      permissionBoundary?: string[];
+      expectedArtifacts?: string[];
+      actAsMain?: boolean;
+      grantId?: string;
+      confirmationProof?: ConfirmationProof;
+      operationProof?: ConfirmationProof;
+    } & TranscriptInputOptions>;
+    originStreamId?: string;
+    requireDisasterRedundant?: boolean;
+    budget?: HostBudgetSpec;
+    workspaceDir?: string;
+    writeAttachment?: boolean;
+    writePartAttachments?: boolean;
+    faultHooks?: TxnFaultHooks;
+  }): {
+    reconciliation: Record<string, unknown>;
+    fanout: Record<string, unknown>;
+    redrafted_receipt: string;
+  } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    if (!Array.isArray(params.briefs) || params.briefs.length === 0) {
+      throw new Error('relay commit requires at least one task brief for the fan-out phase');
+    }
+    for (const item of params.briefs) {
+      if (item.actAsMain) {
+        throw new Error('relay fan-out cannot carry actAsMain briefs: each actAsMain dispatch requires its own one-to-one operation ceremony; use the single fork path instead');
+      }
+    }
+    // Pre-validate everything that could fail in the fan-out phase BEFORE the merge commit.
+    validateForkBriefsShape(params.briefs, 'relay');
+    {
+      // Worker stream-id collisions with existing streams are deterministically knowable
+      // pre-merge; catching them here keeps the merge from stranding when the operator
+      // can simply pick a fresh id.
+      const preStore = this.engine.openExistingStore(params.projectId, params.threadId);
+      try {
+        for (const item of params.briefs) {
+          if (item.workerStreamId && preStore.getLineage(item.workerStreamId)) {
+            throw new Error(`relay fan-out pre-flight: worker stream ${item.workerStreamId} already exists in thread ${params.threadId}; choose a fresh id — the merge was NOT committed`);
+          }
+        }
+      } finally {
+        preStore.close();
+      }
+    }
+    if (params.requireDisasterRedundant) {
+      const durabilityState = this.getDisasterStatus(params.projectId, params.threadId).state;
+      if (durabilityState !== 'disaster_redundant') {
+        throw new Error(
+          `Release Gate closed for relay fan-out (pre-flight): durability state is ${durabilityState}, not disaster_redundant — verify a disaster replica first; the merge was NOT committed`,
+        );
+      }
+    }
+    // Draft determinism / drift cross-check (spec §4.0.7): reload the immutable pack,
+    // verify its integrity hash, and recompute the draft. Tampering with the pack file is
+    // caught here; source/main drift after packing is caught by commitReconcile's own
+    // drift guards; any edit of the receipt itself is bound by the confirmation proof hash.
+    const layout = this.engine.getLayout(params.projectId, params.threadId);
+    const packPath = path.join(layout.reconcilePacksDir, `${params.packEnvelopeId}.pack.json`);
+    if (!fs.existsSync(packPath)) {
+      throw new ReconcileDriftError(`relay commit: reconcile pack manifest ${params.packEnvelopeId} not found; re-run relay prepare`);
+    }
+    const manifest = JSON.parse(fs.readFileSync(packPath, 'utf8')) as ReconcilePackManifest;
+    const { pack_manifest_hash: manifestHash, ...unsignedManifest } = manifest;
+    if (canonicalSha256(unsignedManifest) !== manifestHash) {
+      throw new ReconcileDriftError(`relay commit: reconcile pack manifest ${params.packEnvelopeId} integrity hash mismatch`);
+    }
+    const redrafted = buildMechanicalUnionReceiptDraft(manifest, undefined);
+
+    const reconciliation = this.commitReconcile({
+      projectId: params.projectId,
+      threadId: params.threadId,
+      sourceStreamIds: params.sourceStreamIds,
+      receiptRawText: params.receiptRawText,
+      packEnvelopeId: params.packEnvelopeId,
+      confirmedConflictTopics: params.confirmedConflictTopics,
+      confirmAllConflicts: params.confirmAllConflicts,
+      confirmationProof: params.confirmationProof,
+      workspaceDir: params.workspaceDir,
+    }) as unknown as Record<string, unknown>;
+
+    let fanout: Record<string, unknown>;
+    try {
+      fanout = this.forkBatch({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        originStreamId: params.originStreamId,
+        briefs: params.briefs,
+        requireDisasterRedundant: params.requireDisasterRedundant,
+        budget: params.budget,
+        writeAttachment: params.writeAttachment,
+        writePartAttachments: params.writePartAttachments,
+        faultHooks: params.faultHooks,
+      }) as unknown as Record<string, unknown>;
+    } catch (err) {
+      throw new RelayFanoutPhaseError(
+        'fanout',
+        `relay merge committed as reconciliation ${reconciliation.reconciliation_id} (txn ${reconciliation.txn_id}), but the fan-out phase failed: ${(err as Error).message}; do NOT retry the merge — retry only the dispatch over the already-merged main stream`,
+        String(reconciliation.reconciliation_id),
+        String(reconciliation.txn_id),
+        err,
+      );
+    }
+    return { reconciliation, fanout, redrafted_receipt: redrafted };
   }
 
   /**
