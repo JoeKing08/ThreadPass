@@ -1523,11 +1523,17 @@ export class ThreadPassService {
     let duplicates = 0;
 
     const committedLines = this.engine.readCommittedLineageLines(params.projectId, params.threadId, params.streamId);
-    const alreadyCommitted = new Set<string>();
+    // Dedupe is multiplicity-aware (a multiset, not a set): the dedupe hash intentionally
+    // excludes line numbers so that rotation re-scans can recognize already-committed content,
+    // but real conversations legitimately repeat identical turns ("yes", templated replies).
+    // A plain set would silently drop every legitimate repeat after the first — canonical data
+    // loss. Counting committed occurrences preserves rotation safety (re-scanned content is
+    // skipped count-wise) while every occurrence beyond the committed multiplicity is new evidence.
+    const committedMultiplicity = new Map<string, number>();
     for (const line of committedLines) {
       if (line.kind === 'event') {
         const hash = (line.payload as { harvest_dedupe_sha256?: unknown }).harvest_dedupe_sha256;
-        if (typeof hash === 'string') alreadyCommitted.add(hash);
+        if (typeof hash === 'string') committedMultiplicity.set(hash, (committedMultiplicity.get(hash) ?? 0) + 1);
       }
     }
 
@@ -1588,16 +1594,25 @@ export class ThreadPassService {
       if (result.rotation_detected) {
         auditNotes.push(`rotation detected for ${match.file_path}; re-scanned from start, dedupe hashes prevent duplicates`);
       }
+      // Dedupe may only suppress content that was RE-SCANNED — rotation/rewrite restart or a
+      // lost cursor starting from zero. In pure incremental continuation (live cursor, boundary
+      // intact) every line the cursor yields is definitionally new: identical repeated turns are
+      // legitimate conversation and must each be committed. Suppressing them deduplicates real
+      // evidence out of the canonical record.
+      const dedupeActive = result.rotation_detected || cursor === undefined || (cursor.line_offset ?? 0) === 0;
       for (const turn of result.turns) {
         if (turn.text.includes(marker)) {
           auditNotes.push(`skipped locate-marker line ${turn.line_no}: ThreadPass marker is not conversation content`);
           continue;
         }
-        if (alreadyCommitted.has(turn.dedupe_sha256)) {
-          duplicates += 1;
-          continue;
+        if (dedupeActive) {
+          const remaining = committedMultiplicity.get(turn.dedupe_sha256) ?? 0;
+          if (remaining > 0) {
+            committedMultiplicity.set(turn.dedupe_sha256, remaining - 1);
+            duplicates += 1;
+            continue;
+          }
         }
-        alreadyCommitted.add(turn.dedupe_sha256);
         pending.push({ turn, session_file_id: match.session_file_id });
       }
       cursors[match.session_file_id] = {

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { BatchPackPhaseError, ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { transcriptLocateMarker } from '../src/apps/threadpass/shell/locate.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 
 const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
@@ -179,6 +180,51 @@ test('save --from-host runs locate once then harvests incrementally via CLI', ()
     assert.equal(second.status, 0, second.stderr);
     const secondJson = JSON.parse(second.stdout) as { locate_run: boolean; harvest_result: { new_events: number } };
     assert.equal(secondJson.locate_run, false, 'second run must skip locate once a verified locator exists');
+    fs.rmSync(tDir, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('harvest: repeated identical turns are legitimate evidence — multiplicity-aware dedupe commits every occurrence (xaudit3 r11)', () => {
+  const home = makeTempHome('harvest-multiset');
+  const svc = new ThreadPassService({ homeDir: home });
+  try {
+    svc.initThread({ projectId: 'proj_hm', threadId: 'thr_hm', mainStreamId: 'strm_main' });
+    const tDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-hm-roots-'));
+    const marker = transcriptLocateMarker('proj_hm', 'thr_hm', 'strm_main');
+    const fp = path.join(tDir, 'host.jsonl');
+    const L = (role: string, text: string) => JSON.stringify({ role, text });
+    fs.writeFileSync(fp, [
+      L('user', 'bootstrap ' + marker),
+      L('user', 'yes'),
+      L('assistant', 'ok, doing it'),
+      L('user', 'yes'),
+      L('assistant', 'ok, doing it'),
+    ].join('\n'));
+    const harvest = () => svc.harvestTranscript({ projectId: 'proj_hm', threadId: 'thr_hm', streamId: 'strm_main', roots: [tDir], maxEvents: 50 });
+
+    const first = harvest();
+    assert.equal(first.new_events, 4, 'every repeated identical turn in the initial scan must be committed — real conversations repeat themselves');
+
+    // incremental continuation: an identical line appended later is NEW evidence, not a duplicate
+    fs.appendFileSync(fp, '\n' + L('user', 'yes'));
+    const second = harvest();
+    assert.equal(second.new_events, 1, 'identical content appended later must commit as a new turn');
+    assert.equal(second.duplicates_skipped, 0);
+
+    // rotation safety net still holds: rescan of already-committed content must not double-commit
+    fs.writeFileSync(fp, [
+      L('user', 'bootstrap ' + marker),
+      L('user', 'yes'),
+      L('assistant', 'ok, doing it'),
+      L('user', 'yes'),
+      L('assistant', 'ok, doing it'),
+      L('user', 'yes'),
+      L('assistant', 'post-rotation genuinely new'),
+    ].join('\n'));
+    const third = harvest();
+    assert.equal(third.new_events, 1, 'after rotation only genuinely new content commits');
     fs.rmSync(tDir, { recursive: true, force: true });
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
