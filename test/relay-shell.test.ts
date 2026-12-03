@@ -161,6 +161,25 @@ test('Web /api/relay matrix: merge-only zero-briefs shape and sourceStreamIds me
       confirmContentSha256: prep2.body.content_sha256,
     });
     assert.notEqual(tampered.status, 200, 'edited receipt must fail closed — editing banned');
+
+    // dead shape parameters: conflict confirmations are structurally meaningless in relay
+    const prepare3 = await post('/api/relay/prepare', {
+      projectId: 'p_relay', threadId: 't_relay',
+      sourceStreamIds: [a.stream_id, b.stream_id],
+      briefs: [],
+    });
+    assert.equal(prepare3.status, 200);
+    const deadTopics = await post('/api/relay/commit', {
+      projectId: 'p_relay', threadId: 't_relay',
+      packEnvelopeId: (prepare3.body.pack as { envelope_id?: string }).envelope_id,
+      sourceStreamIds: prepare3.body.source_stream_ids,
+      receiptRawText: prepare3.body.receipt_draft,
+      briefs: [],
+      confirmedConflictTopics: ['some_topic'],
+    });
+    assert.notEqual(deadTopics.status, 200);
+    assert.match(JSON.stringify(deadTopics.body), /zero conflicts|nothing to confirm/);
+
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -273,6 +292,11 @@ test('CLI thp relay two-phase: prepare emits pack id, commit re-derives draft, a
     const missingPack = run(['relay', 'commit', '--project', 'p_relay', '--thread', 't_relay', '--pack', 'pack_nonexistent', '--brief', 'x']);
     assert.notEqual(missingPack.status, 0);
     assert.match(missingPack.stderr + missingPack.stdout, /not found|run thp relay prepare first/);
+
+    // pack envelope id hardening: traversal-shaped ids rejected before any filesystem resolution
+    const traversal = run(['relay', 'commit', '--project', 'p_relay', '--thread', 't_relay', '--pack', '../../../etc/passwd', '--brief', 'x']);
+    assert.notEqual(traversal.status, 0);
+    assert.match(traversal.stderr + traversal.stdout, /pack_envelope_id|plain identifiers/);
 
     const commitActAsMain = run([...commitBase, '--act-as-main']);
     assert.notEqual(commitActAsMain.status, 0);

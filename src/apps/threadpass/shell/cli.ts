@@ -774,6 +774,9 @@ async function main(): Promise<void> {
     const projectId = reqFlag(flags, 'project');
     const threadId = reqFlag(flags, 'thread');
     const layout = svc.engine.getLayout(projectId, threadId);
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(packEnvelopeId) || packEnvelopeId.includes('..')) {
+      throw new Error(`invalid pack_envelope_id '${packEnvelopeId}': envelope ids are plain identifiers, not paths — refusing to resolve outside the reconcile-packs store`);
+    }
     const packPath = path.join(layout.reconcilePacksDir, `${packEnvelopeId}.pack.json`);
     if (!fs.existsSync(packPath)) {
       throw new Error(`relay commit: reconcile pack ${packEnvelopeId} not found at ${packPath}; run thp relay prepare first`);

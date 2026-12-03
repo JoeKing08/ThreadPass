@@ -3556,15 +3556,13 @@ export async function startThreadPassWeb(
             return;
           }
           const relayReceipt = String(body.receiptRawText ?? '');
-          const relayTopics = Array.isArray(body.confirmedConflictTopics)
-            ? body.confirmedConflictTopics.map(String)
-            : undefined;
-          const relayConfirmAll =
-            typeof body.confirmAllConflicts === 'boolean' ? body.confirmAllConflicts : undefined;
+          if (body.confirmedConflictTopics !== undefined || body.confirmAllConflicts !== undefined) {
+            throw new Error('relay commit rejects conflict-confirmation parameters: the mechanical-union draft structurally carries zero conflicts, so there is nothing to confirm — shape parameters must not be silently meaningless');
+          }
           const relayProof = consumeWebChallengeProof(
             svc,
             body,
-            reconcileAuthorizationContent(relayReceipt, relayTopics, relayConfirmAll),
+            reconcileAuthorizationContent(relayReceipt, undefined, undefined),
           );
           if (!relayProof) {
             throw new Error('relay commit requires a verified human confirmation challenge binding the exact signing document; the ceremony degrades to one-key confirm with zero conflicts but is never skipped');
@@ -3581,8 +3579,6 @@ export async function startThreadPassWeb(
             receiptRawText: relayReceipt,
             confirmationProof: relayProof,
             mainGoal: trimStr(body.mainGoal),
-            confirmedConflictTopics: relayTopics,
-            confirmAllConflicts: relayConfirmAll,
             briefs: relayBriefs,
             requireDisasterRedundant: body.requireDisasterRedundant === true,
             budget: parseWebBudget(body),

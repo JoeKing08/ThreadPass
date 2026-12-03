@@ -5366,6 +5366,7 @@ export class ThreadPassService {
         throw new Error('relay fan-out cannot carry actAsMain briefs: each actAsMain dispatch requires its own one-to-one operation ceremony; use the single fork path instead');
       }
     }
+    assertSafeIdentifier('pack_envelope_id', params.packEnvelopeId);
     // Pre-validate everything that could fail in the fan-out phase BEFORE the merge commit.
     validateForkBriefsShape(briefs, 'relay');
     if (briefs.length > 0) {
