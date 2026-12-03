@@ -1327,7 +1327,7 @@ function reviewAuthorizationContent(rawText, challenge) {
 }
 
 async function prepareWebAuthChallenge(rawText) {
-  let ch = await api('/api/confirm/prepare', { contentText: rawText, purpose: 'authorize_instruction' });
+  let ch = await api('/api/confirm/prepare', { contentText: rawText, purpose: purpose || 'authorize_instruction' });
   const ok = await reviewAuthorizationContent(rawText, ch);
   if (!ok) throw new Error('Operator declined human authorization review.');
   if (!WEBAUTHN_REQUIRED) {
@@ -1335,7 +1335,7 @@ async function prepareWebAuthChallenge(rawText) {
   }
   if (ch.requires_registration) {
     await registerWebAuthnPasskey();
-    ch = await api('/api/confirm/prepare', { contentText: rawText, purpose: 'authorize_instruction' });
+    ch = await api('/api/confirm/prepare', { contentText: rawText, purpose: purpose || 'authorize_instruction' });
   }
   if (!ch.webauthn_options) {
     throw new Error('Server did not issue a WebAuthn authentication challenge.');
@@ -1354,7 +1354,7 @@ async function doAdopt() {
   const rawText = document.getElementById('adoptText').value;
   const sourceLabel = valOrUndef('adoptSource') || 'external_ai_1';
   const confirm = document.getElementById('adoptConfirm').checked;
-  const authFields = confirm ? await prepareWebAuthChallenge(rawText) : {};
+  const authFields = confirm ? await prepareWebAuthChallenge(rawText, 'accept_import') : {};
   const workspaceDir = valOrUndef('adoptWorkspace');
   const transcriptFilePath = valOrUndef('adoptTranscriptPath');
   const cloudProvider = valOrUndef('adoptCloudHost');
@@ -1458,7 +1458,7 @@ async function commitReconcile() {
   const confirmAuthorize = document.getElementById('recConfirm').checked;
   const confirmAllConflicts = noConfirmConflicts ? false : confirmAllChecked ? true : undefined;
   const authFields = confirmAuthorize
-    ? await prepareWebAuthChallenge(reconcileAuthorizationContentClient(receiptRawText, confirmedConflictTopics, confirmAllConflicts))
+    ? await prepareWebAuthChallenge(reconcileAuthorizationContentClient(receiptRawText, confirmedConflictTopics, confirmAllConflicts), 'accept_import')
     : {};
   const workspaceDir = valOrUndef('recCommitWorkspace') || valOrUndef('recWorkspace');
   const transcriptFilePath = valOrUndef('recTranscriptPath');
@@ -1505,7 +1505,7 @@ async function doIngest() {
   const ackMsgsRaw = valOrUndef('ckptAckMsgs');
   const ackMessageIds = ackMsgsRaw ? ackMsgsRaw.split(',').map(s => s.trim()).filter(Boolean) : undefined;
   const confirmAuthorize = document.getElementById('ckptConfirm').checked;
-  const authFields = confirmAuthorize ? await prepareWebAuthChallenge(rawText) : {};
+  const authFields = confirmAuthorize ? await prepareWebAuthChallenge(rawText, 'accept_import') : {};
   const transcriptFilePath = valOrUndef('ckptTranscriptPath');
   const cloudProvider = valOrUndef('ckptCloudHost');
   const hostSessionId = valOrUndef('ckptHostSess');
@@ -1972,7 +1972,7 @@ async function doSave() {
   }
   if (!rawText.trim()) throw new Error('请选择文件或粘贴文本');
   const confirmSave = document.getElementById('saveConfirm').checked;
-  const authFields = confirmSave ? await prepareWebAuthChallenge(rawText) : {};
+  const authFields = confirmSave ? await prepareWebAuthChallenge(rawText, 'accept_import') : {};
   const res = await api('/api/save', {
     projectId, threadId, rawText,
     streamId: valOrUndef('saveStream'),
@@ -2154,7 +2154,7 @@ async function doRelayCommit() {
   const topicsRaw = (noConfirm || confirmAllChecked) ? '' : document.getElementById('relayConfirmTopics').value.trim();
   const confirmedConflictTopics = topicsRaw ? topicsRaw.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
   const confirmAllConflicts = noConfirm ? false : confirmAllChecked ? true : undefined;
-  const authFields = await prepareWebAuthChallenge(reconcileAuthorizationContentClient(receiptRawText, confirmedConflictTopics, confirmAllConflicts));
+  const authFields = await prepareWebAuthChallenge(reconcileAuthorizationContentClient(receiptRawText, confirmedConflictTopics, confirmAllConflicts), 'accept_import');
   const res = await api('/api/relay/commit', {
     projectId, threadId,
     packEnvelopeId: res0.pack && res0.pack.envelope_id,
@@ -2485,7 +2485,7 @@ export async function startThreadPassWeb(
     string,
     {
       content_sha256: string;
-      purpose: 'authorize_instruction';
+      purpose: 'authorize_instruction' | 'accept_import';
       expires_at: number;
       webauthn_challenge?: string;
       webauthn_verified?: boolean;
@@ -2814,11 +2814,13 @@ export async function startThreadPassWeb(
             throw new Error('confirm/prepare requires non-empty contentText');
           }
           const purpose =
-            body.purpose === 'authorize_instruction' || body.purpose === undefined
-              ? 'authorize_instruction'
-              : null;
+            body.purpose === 'authorize_instruction' || body.purpose === 'accept_import'
+              ? body.purpose
+              : body.purpose === undefined
+                ? 'authorize_instruction'
+                : null;
           if (!purpose) {
-            throw new Error('confirm/prepare only supports purpose=authorize_instruction');
+            throw new Error('confirm/prepare only supports purpose authorize_instruction or accept_import');
           }
           const now = Date.now();
           for (const [k, v] of pendingChallenges.entries()) {
@@ -3583,6 +3585,7 @@ export async function startThreadPassWeb(
             sourceStreamIds: Array.isArray(body.sourceStreamIds) ? body.sourceStreamIds.map(String) : [],
             receiptRawText: relayReceipt,
             confirmationProof: relayProof,
+            mainGoal: trimStr(body.mainGoal),
             confirmedConflictTopics: relayTopics,
             confirmAllConflicts: relayConfirmAll,
             briefs: relayBriefs,

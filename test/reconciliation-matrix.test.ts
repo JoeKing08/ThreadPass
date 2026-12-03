@@ -64,7 +64,7 @@ test('matrix: drift on source head, main head, or tampered pack all fail closed'
       source: 'matrix-test',
     });
     const receipt1 = makeReceipt();
-    const proof1 = svc.issueConfirmationProofForTrustedChannel(receipt1, 'authorize_instruction', 'local_cli');
+    const proof1 = svc.issueConfirmationProofForTrustedChannel(receipt1, 'accept_import', 'local_cli');
     assert.throws(
       () =>
         svc.commitReconcile({
@@ -93,7 +93,7 @@ test('matrix: drift on source head, main head, or tampered pack all fail closed'
       state: 'active',
       source: 'matrix-test',
     });
-    const proof2 = svc.issueConfirmationProofForTrustedChannel(receipt1, 'authorize_instruction', 'local_cli');
+    const proof2 = svc.issueConfirmationProofForTrustedChannel(receipt1, 'accept_import', 'local_cli');
     assert.throws(
       () =>
         svc.commitReconcile({
@@ -120,7 +120,7 @@ test('matrix: drift on source head, main head, or tampered pack all fail closed'
     const packJson = JSON.parse(fs.readFileSync(packPath, 'utf8')) as { sources: Array<{ anchor_sha256: string }> };
     packJson.sources[0].anchor_sha256 = 'tampered';
     fs.writeFileSync(packPath, JSON.stringify(packJson));
-    const proof3 = svc.issueConfirmationProofForTrustedChannel(receipt1, 'authorize_instruction', 'local_cli');
+    const proof3 = svc.issueConfirmationProofForTrustedChannel(receipt1, 'accept_import', 'local_cli');
     assert.throws(
       () =>
         svc.commitReconcile({
@@ -151,7 +151,7 @@ test('matrix: duplicate inputs fold idempotently and wild adoption keeps no fake
       mainGoal: 'g',
     });
     const receipt = makeReceipt();
-    const proof = svc.issueConfirmationProofForTrustedChannel(receipt, 'authorize_instruction', 'local_cli');
+    const proof = svc.issueConfirmationProofForTrustedChannel(receipt, 'accept_import', 'local_cli');
     const commit = svc.commitReconcile({
       projectId: 'proj_mx',
       threadId: 'thr_mx',
@@ -222,7 +222,7 @@ test('matrix: model self-claimed human_confirmed is never elevated without human
     // self-claimed elevation is still stripped.
     const proof = svc.issueConfirmationProofForTrustedChannel(
       reconcileAuthorizationContent(receipt, undefined, undefined),
-      'authorize_instruction',
+      'accept_import',
       'local_cli',
     );
     svc.commitReconcile({
@@ -280,7 +280,7 @@ test('matrix: conflict confirmation is bound per-topic, not a blanket approval',
     });
     const proof = svc.issueConfirmationProofForTrustedChannel(
       reconcileAuthorizationContent(receipt, ['TopicAlpha'], undefined),
-      'authorize_instruction',
+      'accept_import',
       'local_cli',
     );
     svc.commitReconcile({
@@ -338,7 +338,7 @@ test('matrix: recovery branch and original branch reconcile as parallel inputs w
     const receipt = makeReceipt({
       synthesis_summary: 'merged original and recovery outputs; both histories preserved',
     });
-    const proof = svc.issueConfirmationProofForTrustedChannel(receipt, 'authorize_instruction', 'local_cli');
+    const proof = svc.issueConfirmationProofForTrustedChannel(receipt, 'accept_import', 'local_cli');
     const commit = svc.commitReconcile({
       projectId: 'proj_mx',
       threadId: 'thr_mx',

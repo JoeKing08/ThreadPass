@@ -762,7 +762,7 @@ test('runFsck detects offline divergent heads on same stream_id without silent w
       receiptRawText: divReceipt,
       confirmationProof: svcA.issueConfirmationProofForTrustedChannel(
         reconcileAuthorizationContent(divReceipt, undefined, undefined),
-        'authorize_instruction',
+        'accept_import',
         'local_cli',
       ),
     });
@@ -1731,7 +1731,7 @@ test('runFsck detects offline Coordinator Journal divergence across synced devic
       receiptRawText: jdReceipt,
       confirmationProof: svcA.issueConfirmationProofForTrustedChannel(
         reconcileAuthorizationContent(jdReceipt, undefined, undefined),
-        'authorize_instruction',
+        'accept_import',
         'local_cli',
       ),
     });
@@ -1958,7 +1958,7 @@ test('commitIntentTransaction atomically blocks duplicate confirmation_proof non
     );
 
     // Stream strm_nonce_2 lease must also be cleanly released after CommitConflictError so immediate retry works
-    const freshProof = svc.issueConfirmationProofForTrustedChannel(text, 'authorize_instruction', 'local_cli');
+    const freshProof = svc.issueConfirmationProofForTrustedChannel(text, 'accept_import', 'local_cli');
     const retryAdopt = svc.adoptExternal({
       projectId: 'proj_nonce',
       threadId: 'thr_nonce',
@@ -2310,7 +2310,7 @@ test('GPT P2-B fix: confirmation_proof nonce is globally single-use across threa
     svc.initThread({ projectId: 'proj_b', threadId: 'thr_3', mainStreamId: 'strm_main' });
 
     const text = 'assistant: Authorize this exact instruction once globally';
-    const proof = svc.issueConfirmationProofForTrustedChannel(text, 'authorize_instruction', 'local_cli');
+    const proof = svc.issueConfirmationProofForTrustedChannel(text, 'accept_import', 'local_cli');
 
     // 1. Consume in proj_a / thr_1
     const first = svc.adoptExternal({

@@ -39,6 +39,7 @@ export function computeTrustTier(
   provenance: ProvenanceChain,
   expectedExactContentSha256?: string,
   verifier?: ConfirmationVerifier | string,
+  requiredPurpose: ConfirmationPurpose = 'authorize_instruction',
 ): TrustTier {
   const { verification_method, confirmation_proof } = provenance;
 
@@ -53,12 +54,12 @@ export function computeTrustTier(
   if (verification_method === 'unverified_text_import') {
     if (
       confirmation_proof &&
-      confirmation_proof.purpose === 'authorize_instruction' &&
+      confirmation_proof.purpose === requiredPurpose &&
       expectedExactContentSha256 &&
       verifyConfirmationProof(
         confirmation_proof,
         expectedExactContentSha256,
-        'authorize_instruction',
+        requiredPurpose,
         verifier,
       )
     ) {
@@ -70,12 +71,12 @@ export function computeTrustTier(
   if (verification_method === 'model_reported') {
     if (
       confirmation_proof &&
-      confirmation_proof.purpose === 'authorize_instruction' &&
+      confirmation_proof.purpose === requiredPurpose &&
       expectedExactContentSha256 &&
       verifyConfirmationProof(
         confirmation_proof,
         expectedExactContentSha256,
-        'authorize_instruction',
+        requiredPurpose,
         verifier,
       )
     ) {

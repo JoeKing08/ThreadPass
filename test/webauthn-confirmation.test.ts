@@ -30,7 +30,7 @@ test('web confirmation defaults to WebAuthn: passkey registration is required an
     const rawText = 'assistant: requires real passkey verification';
     const firstPrep = await post('/api/confirm/prepare', {
       contentText: rawText,
-      purpose: 'authorize_instruction',
+      purpose: 'accept_import',
     });
     assert.equal(firstPrep.status, 200);
     assert.equal(firstPrep.json.requires_registration, true);
@@ -80,7 +80,7 @@ test('web confirmation defaults to WebAuthn: passkey registration is required an
     );
     const prepared = await post('/api/confirm/prepare', {
       contentText: rawText,
-      purpose: 'authorize_instruction',
+      purpose: 'accept_import',
     });
     assert.equal(prepared.status, 200);
     assert.equal(prepared.json.requires_registration, undefined);

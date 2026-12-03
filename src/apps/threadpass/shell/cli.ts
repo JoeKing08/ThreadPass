@@ -278,6 +278,7 @@ async function maybeIssueCliConfirmationProof(
   svc: ThreadPassService,
   flags: Record<string, string | boolean>,
   rawText: string,
+  purpose: 'authorize_instruction' | 'accept_import' = 'authorize_instruction',
 ) {
   if (flags.authorize !== true) {
     return undefined;
@@ -293,7 +294,7 @@ async function maybeIssueCliConfirmationProof(
   const preview = normalized.length > 240 ? `${normalized.slice(0, 240)}...` : normalized;
   process.stderr.write(
     `\n[ThreadPass Human Authorization Review]\n` +
-      `  purpose: authorize_instruction (grants Ed25519 signed human_authority)\n` +
+      `  purpose: ${purpose} (grants Ed25519 signed human_authority)\n` +
       `  sha256 : ${contentHash}\n` +
       `  code   : ${shortCode}\n` +
       `  bytes  : ${Buffer.byteLength(normalized, 'utf8')}\n` +
@@ -312,7 +313,7 @@ async function maybeIssueCliConfirmationProof(
   } finally {
     rl.close();
   }
-  return svc.issueConfirmationProofForTrustedChannel(normalized, 'authorize_instruction', 'local_cli');
+  return svc.issueConfirmationProofForTrustedChannel(normalized, purpose, 'local_cli');
 }
 
 function readTranscriptOptions(
@@ -541,7 +542,7 @@ async function main(): Promise<void> {
 
   if (cmd === 'adopt') {
     const rawText = readInputText(parsed);
-    const proof = await maybeIssueCliConfirmationProof(svc, flags, rawText);
+    const proof = await maybeIssueCliConfirmationProof(svc, flags, rawText, 'accept_import');
     const tOpts = readTranscriptOptions(flags);
     const out = svc.adoptExternal({
       projectId: reqFlag(flags, 'project'),
@@ -680,7 +681,7 @@ async function main(): Promise<void> {
       return;
     }
     const rawText = readInputText(parsed);
-    const proof = await maybeIssueCliConfirmationProof(svc, flags, rawText);
+    const proof = await maybeIssueCliConfirmationProof(svc, flags, rawText, 'accept_import');
     const out = svc.saveUnified({
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),
@@ -821,7 +822,7 @@ async function main(): Promise<void> {
 
   if (cmd === 'ingest') {
     const rawText = readInputText(parsed);
-    const proof = await maybeIssueCliConfirmationProof(svc, flags, rawText);
+    const proof = await maybeIssueCliConfirmationProof(svc, flags, rawText, 'accept_import');
     const ackBatch = strFlag(flags, 'ack-batch');
     const ackMsgs = strFlag(flags, 'ack-msgs');
     const tOpts = readTranscriptOptions(flags);

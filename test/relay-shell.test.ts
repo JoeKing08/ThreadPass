@@ -73,7 +73,7 @@ test('Web /api/relay compound gesture: prepare then ceremony commit fans out wor
     assert.notEqual(noProof.status, 200, 'ceremony is never skipped, zero-conflict included');
 
     const authText = reconcileAuthorizationContent(String(prepare.body.receipt_draft), undefined, undefined);
-    const prep = await post('/api/confirm/prepare', { contentText: authText, purpose: 'authorize_instruction' });
+    const prep = await post('/api/confirm/prepare', { contentText: authText, purpose: 'accept_import' });
     assert.equal(prep.status, 200);
     const commit = await post('/api/relay/commit', {
       projectId: 'p_relay', threadId: 't_relay',
@@ -81,6 +81,7 @@ test('Web /api/relay compound gesture: prepare then ceremony commit fans out wor
       sourceStreamIds: prepare.body.source_stream_ids,
       receiptRawText: prepare.body.receipt_draft,
       briefs,
+      mainGoal: 'relay merge',
       confirmChallengeId: prep.body.challenge_id,
       confirmContentSha256: prep.body.content_sha256,
     });

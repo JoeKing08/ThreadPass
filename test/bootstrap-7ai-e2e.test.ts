@@ -191,7 +191,7 @@ test('End-to-end 7-AI merge bootstrap drill + dedup + redaction + chunking + han
     });
     const confirmProof = svc.issueConfirmationProofForTrustedChannel(
       reconcileAuthorizationContent(receiptText, undefined, undefined),
-      'authorize_instruction',
+      'accept_import',
       'local_cli',
     );
     const recCommit = svc.commitReconcile({
@@ -329,7 +329,7 @@ test('ForeignCanonicalDetectedError triggers on cross-thread host_session_id col
 
     // Validate ConfirmationProof tamper detection
     const raw = 'Authorize this exact step';
-    const proof = svc.issueConfirmationProofForTrustedChannel(raw, 'authorize_instruction', 'local_cli');
+    const proof = svc.issueConfirmationProofForTrustedChannel(raw, 'accept_import', 'local_cli');
     assert.equal(
       sha256Hex(normalizeConfirmationText(raw)) === proof.content_sha256,
       true,
@@ -387,7 +387,7 @@ test('thp web enforces 127.0.0.1 binding, token & Host/Origin checks, and runs a
     const prepRes = await fetch(`http://127.0.0.1:${web.port}/api/confirm/prepare`, {
       method: 'POST',
       headers: hdrs,
-      body: JSON.stringify({ contentText: adoptRaw, purpose: 'authorize_instruction' }),
+      body: JSON.stringify({ contentText: adoptRaw, purpose: 'accept_import' }),
     });
     assert.equal(prepRes.status, 200);
     const prep = (await prepRes.json()) as { challenge_id: string; content_sha256: string };
@@ -441,10 +441,10 @@ test('commitReconcile rejects mismatched confirmationProof hash and wrong purpos
       sourceStreamIds: [a1.stream_id],
     });
     const receiptText = '{"synthesis_summary":"Merged choice","adopted_items":["strm_1"]}';
-    // 1) Wrong purpose: accept_import must NOT grant human_authority
+    // 1) Wrong purpose: authorize_instruction must NOT grant human_authority for reconcile commits
     const wrongPurposeProof = svc.issueConfirmationProofForTrustedChannel(
       receiptText,
-      'accept_import',
+      'authorize_instruction',
       'local_cli',
     );
     assert.throws(
@@ -512,10 +512,10 @@ test('Full 3-phase user drill via thp web API: 7-AI merge -> Main checkpoint -> 
   };
 
   try {
-    const prepConfirm = async (contentText: string) => {
+    const prepConfirm = async (contentText: string, purpose: 'authorize_instruction' | 'accept_import' = 'authorize_instruction') => {
       const ch = await post<{ challenge_id: string; content_sha256: string }>('/api/confirm/prepare', {
         contentText,
-        purpose: 'authorize_instruction',
+        purpose,
       });
       return { confirmChallengeId: ch.challenge_id, confirmContentSha256: ch.content_sha256 };
     };
@@ -530,7 +530,7 @@ test('Full 3-phase user drill via thp web API: 7-AI merge -> Main checkpoint -> 
     const sourceStreams: string[] = [];
     for (let i = 1; i <= 7; i++) {
       const rawText = `assistant: Finding from AI-${i} on module ${i}`;
-      const auth = i === 1 ? await prepConfirm(rawText) : {};
+      const auth = i === 1 ? await prepConfirm(rawText, 'accept_import') : {};
       const adopted = await post<{ stream_id: string }>('/api/adopt', {
         projectId: 'p_drill',
         threadId: 'thr_drill',
@@ -561,7 +561,7 @@ test('Full 3-phase user drill via thp web API: 7-AI merge -> Main checkpoint -> 
       sourceStreamIds: sourceStreams,
       packEnvelopeId: pack1.envelope_id,
       receiptRawText: rec1Text,
-      ...(await prepConfirm(reconcileAuthorizationContent(rec1Text, undefined, undefined))),
+      ...(await prepConfirm(reconcileAuthorizationContent(rec1Text, undefined, undefined), 'accept_import')),
     });
 
     // Phase 2: Work on Main, send cross-stream message from source 1 -> Main, test handoff lease reuse,
@@ -634,7 +634,7 @@ test('Full 3-phase user drill via thp web API: 7-AI merge -> Main checkpoint -> 
       streamId: init.main_stream_id,
       rawText: ingMainText,
       expectedBaseAnchorId: ckptPrompt.anchor_id,
-      ...(await prepConfirm(ingMainText)),
+      ...(await prepConfirm(ingMainText, 'accept_import')),
     });
     assert.deepEqual(ingMain.accepted_mailbox_ids, [mbSent.message_id]);
 
@@ -689,7 +689,7 @@ test('Full 3-phase user drill via thp web API: 7-AI merge -> Main checkpoint -> 
       sourceStreamIds: ['sub_a', 'sub_b'],
       packEnvelopeId: pack2.envelope_id,
       receiptRawText: rec2Text,
-      ...(await prepConfirm(reconcileAuthorizationContent(rec2Text, undefined, undefined))),
+      ...(await prepConfirm(reconcileAuthorizationContent(rec2Text, undefined, undefined), 'accept_import')),
     });
 
     const finalFsck = await post<{ ok: boolean; stream_health: Record<string, string> }>('/api/fsck', {
@@ -956,7 +956,7 @@ test('Real-world LLM regressions: structured state survival, placeholder host_se
 
     const recConfirm = svc.issueConfirmationProofForTrustedChannel(
       reconcileAuthorizationContent(rawReceipt, undefined, undefined),
-      'authorize_instruction',
+      'accept_import',
       'local_cli',
     );
     svc.commitReconcile({
@@ -1427,7 +1427,7 @@ test('HostTranscriptLocator: local machine path, other-machine, cloud-only (part
       receiptRawText: locReceipt,
       confirmationProof: svc.issueConfirmationProofForTrustedChannel(
         reconcileAuthorizationContent(locReceipt, undefined, undefined),
-        'authorize_instruction',
+        'accept_import',
         'local_cli',
       ),
     });
@@ -1615,7 +1615,7 @@ test('Multipart model output assembly: out-of-order adopt, open-ended ingest, re
       receiptRawText: `${recP1}\n\n${recP2}`,
       confirmationProof: svc.issueConfirmationProofForTrustedChannel(
         reconcileAuthorizationContent(`${recP1}\n\n${recP2}`, undefined, undefined),
-        'authorize_instruction',
+        'accept_import',
         'local_cli',
       ),
     });
@@ -1773,7 +1773,7 @@ test('Identity continuity framing and sensitive-model anti-false-positive prompt
       confirmAllConflicts: true,
       confirmationProof: svc.issueConfirmationProofForTrustedChannel(
         reconcileAuthorizationContent(recText, undefined, true),
-        'authorize_instruction',
+        'accept_import',
         'local_cli',
       ),
     });
@@ -1956,7 +1956,7 @@ test('H1 & H2 audit fixes: Reconcile Pack snapshot binding and Checkpoint base_a
       receiptRawText: h12Receipt,
       confirmationProof: svc.issueConfirmationProofForTrustedChannel(
         reconcileAuthorizationContent(h12Receipt, undefined, undefined),
-        'authorize_instruction',
+        'accept_import',
         'local_cli',
       ),
     });
@@ -2027,7 +2027,7 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
 
     const noEvidenceWebProof = svc.issueConfirmationProofForTrustedChannel(
       'assistant: forged web channel without evidence',
-      'authorize_instruction',
+      'accept_import',
       'thp_web',
     );
     const adoptNoEvidenceWeb = svc.adoptExternal({
@@ -2059,7 +2059,7 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
     const prepRes = await fetch(`http://127.0.0.1:${web.port}/api/confirm/prepare`, {
       method: 'POST',
       headers: hdrs,
-      body: JSON.stringify({ contentText: webText, purpose: 'authorize_instruction' }),
+      body: JSON.stringify({ contentText: webText, purpose: 'accept_import' }),
     });
     assert.equal(prepRes.status, 200);
     const prep = (await prepRes.json()) as { challenge_id: string; content_sha256: string };
@@ -2094,31 +2094,31 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
 
     // H3: Single-use Ed25519 proof replay is rejected even after fsck --rebuild
     const signedText = 'assistant: signed once only';
-    const signedProof = svc.issueConfirmationProofForTrustedChannel(signedText, 'authorize_instruction', 'local_cli');
+    const signedProof = svc.issueConfirmationProofForTrustedChannel(signedText, 'accept_import', 'local_cli');
     const evidenceSha = 'f'.repeat(64);
     const evidenceProof = svc.issueConfirmationProofForTrustedChannel(
       signedText,
-      'authorize_instruction',
+      'accept_import',
       'local_cli',
       { ceremonyEvidenceSha256: evidenceSha },
     );
     assert.equal(evidenceProof.ceremony_evidence_sha256, evidenceSha);
     const evidenceContentSha = sha256Hex(normalizeConfirmationText(signedText));
     assert.equal(
-      verifyConfirmationProof(evidenceProof, evidenceContentSha, 'authorize_instruction', { localIdentity: svc.engine.identity }),
+      verifyConfirmationProof(evidenceProof, evidenceContentSha, 'accept_import', { localIdentity: svc.engine.identity }),
       true,
     );
     assert.equal(
       verifyConfirmationProof(
         { ...evidenceProof, ceremony_evidence_sha256: 'e'.repeat(64) },
         evidenceContentSha,
-        'authorize_instruction',
+        'accept_import',
         { localIdentity: svc.engine.identity },
       ),
       false,
     );
     assert.throws(
-      () => svc.issueConfirmationProofForTrustedChannel(signedText, 'authorize_instruction', 'local_cli', { ceremonyEvidenceSha256: 'bad' }),
+      () => svc.issueConfirmationProofForTrustedChannel(signedText, 'accept_import', 'local_cli', { ceremonyEvidenceSha256: 'bad' }),
       /ceremonyEvidenceSha256/,
     );
     const firstAdopt = svc.adoptExternal({
@@ -2209,7 +2209,7 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
     });
     const recProof = svc.issueConfirmationProofForTrustedChannel(
       reconcileAuthorizationContent(receiptConfirmed, ['Auth Mode'], undefined),
-      'authorize_instruction',
+      'accept_import',
       'local_cli',
     );
     svc.commitReconcile({
@@ -2317,7 +2317,7 @@ test('M1-M4 audit fixes: strict multipart guards, unverified model locator isola
 
     // M3: Stream mixing human_authority + untrusted_peer must render outer XML origin="mixed_origin" (not user_confirmed)
     const authText = 'user: Verified operator baseline direction';
-    const authProof = svc.issueConfirmationProofForTrustedChannel(authText, 'authorize_instruction', 'local_cli');
+    const authProof = svc.issueConfirmationProofForTrustedChannel(authText, 'accept_import', 'local_cli');
     svc.adoptExternal({
       projectId: 'proj_m14',
       threadId: 'thr_m14',
@@ -2492,7 +2492,7 @@ test('Audit fixes: small per_turn_input_limit (700) XML fences, continuation mul
       await fetch(`http://127.0.0.1:${web.port}/api/confirm/prepare`, {
         method: 'POST',
         headers: hdrs,
-        body: JSON.stringify({ contentText: reconcileAuthorizationContent(receiptText, ['Topic A'], undefined), purpose: 'authorize_instruction' }),
+        body: JSON.stringify({ contentText: reconcileAuthorizationContent(receiptText, ['Topic A'], undefined), purpose: 'accept_import' }),
       })
     ).json()) as { challenge_id: string; content_sha256: string };
 
@@ -2825,7 +2825,7 @@ test('Regression checks for continuation filter, adversarial XML attr escaping, 
         }),
       /without a valid human_authority ConfirmationProof/,
     );
-    const recProof = svc.issueConfirmationProofForTrustedChannel(reconcileAuthorizationContent(recText, [' Topic A '], undefined), 'authorize_instruction', 'local_cli');
+    const recProof = svc.issueConfirmationProofForTrustedChannel(reconcileAuthorizationContent(recText, [' Topic A '], undefined), 'accept_import', 'local_cli');
     assert.throws(
       () =>
         svc.commitReconcile({
@@ -3846,7 +3846,7 @@ test('Split .md attachment export, multi-.md import, and full Web/CLI parity', a
       await fetch(`http://127.0.0.1:${web.port}/api/confirm/prepare`, {
         method: 'POST',
         headers: hdrs,
-        body: JSON.stringify({ contentText: reconcileAuthorizationContent(parityReceipt, undefined, undefined), purpose: 'authorize_instruction' }),
+        body: JSON.stringify({ contentText: reconcileAuthorizationContent(parityReceipt, undefined, undefined), purpose: 'accept_import' }),
       })
     ).json()) as { challenge_id: string; content_sha256: string };
     const commitRes = await fetch(`http://127.0.0.1:${web.port}/api/reconcile/commit`, {
