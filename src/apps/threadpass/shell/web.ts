@@ -3481,8 +3481,10 @@ export async function startThreadPassWeb(
             if (typeof body.rawText === 'string' && body.rawText.trim()) {
               throw new Error('/api/save fromHost harvests from the host transcript store — rawText is silently meaningless in this shape; drop it or use the plain save shape');
             }
-            if (trimStr(body.sourceLabel) || trimStr(body.expectedBaseAnchorId) || body.allowForeignCanonical === true || trimStr(body.confirmChallengeId) || trimStr(body.confirmContentSha256) || trimStr(body.ackBatchId) || (Array.isArray(body.ackMessageIds) && body.ackMessageIds.length > 0) || trimStr(body.hostSessionId) || trimStr(body.workspaceDir)) {
-              throw new Error('/api/save fromHost: sourceLabel/expectedBaseAnchorId/allowForeignCanonical/confirmChallengeId/confirmContentSha256/ackBatchId/ackMessageIds/hostSessionId/workspaceDir are silently meaningless in the harvest shape — refusing to swallow shape parameters');
+            const harvestAllowedKeys = new Set(['projectId', 'threadId', 'streamId', 'roots', 'maxEvents', 'host', 'fromHost']);
+            const harvestExtras = Object.keys(body).filter((k) => !harvestAllowedKeys.has(k) && body[k] !== undefined && body[k] !== null && body[k] !== '');
+            if (harvestExtras.length > 0) {
+              throw new Error('/api/save fromHost harvests from the host transcript store — field(s) ' + harvestExtras.join(', ') + ' are silently meaningless in this shape (consumed: ' + [...harvestAllowedKeys].join(', ') + '); refusing to swallow shape parameters');
             }
             const hostProduct = trimStr(body.host);
             if (hostProduct) {
