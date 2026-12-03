@@ -890,6 +890,9 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'fork' && sub === 'batch') {
+    if (flags['act-as-main'] === true) {
+      throw new Error('thp fork batch explicitly rejects --act-as-main: each actAsMain dispatch requires its own one-to-one operation ceremony and cannot embed in a batch gesture; use thp fork --act-as-main per position instead — the flag was previously silently ignored');
+    }
     const briefSpecs = collectCliBriefSpecs(parsed);
     if (briefSpecs.length === 0) throw new Error('thp fork batch requires at least one --brief, --brief-file, or --brief-json');
     const topWorkspace = strFlag(flags, 'workspace');
