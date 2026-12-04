@@ -2459,6 +2459,47 @@ test('device key pinning cannot overwrite key material or reactivate revoked key
   }
 });
 
+test('journal predecessor cycles rejected at write time — self-loop and mutual pair (xaudit6 r29)', () => {
+  const home = makeTempHome('journal-cycles');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_jcyc', threadId: 'thr_jcyc' });
+    const mkJournal = (id: string, preds: string[]) => ({
+      schema_version: SCHEMA_VERSION,
+      journal_event_id: id,
+      space_id: 'thr_jcyc',
+      coordinator_lineage_id: init.main_stream_id,
+      event_type: 'core:coordinator_designated' as const,
+      actor_lineage_id: init.main_stream_id,
+      causal_predecessors: preds,
+      commit_txn_id: 'pending',
+      coordinator_epoch: 2,
+      created_at: new Date().toISOString(),
+      data: { coordinator_lineage_id: init.main_stream_id },
+    });
+    assert.throws(
+      () => svc.engine.executeTransaction('proj_jcyc', {
+        space_id: 'thr_jcyc',
+        affected_lineages: [],
+        journal_events: [mkJournal('je_selfX', ['je_selfX'])],
+      }),
+      /causal predecessor cycle/,
+      'self-loop journal event must be rejected at write time',
+    );
+    assert.throws(
+      () => svc.engine.executeTransaction('proj_jcyc', {
+        space_id: 'thr_jcyc',
+        affected_lineages: [],
+        journal_events: [mkJournal('je_mutA', ['je_mutB']), mkJournal('je_mutB', ['je_mutA'])],
+      }),
+      /causal predecessor cycle/,
+      'mutual journal predecessor pair must be rejected at write time',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('anchor reference cycles: write path rejects self/mutual loops; injected signed cycles quarantined by fsck and excluded from reads/sync (xaudit6-cycle)', () => {
   const home = makeTempHome('anchor-cycles');
   try {
