@@ -2708,7 +2708,15 @@ export async function startThreadPassWeb(
         const body = await readJsonBody(req);
         const svc = options.service;
 
+          const rejectUnknownShapeKeys = (endpoint: string, allowed: ReadonlySet<string>) => {
+            const extras = Object.keys(body).filter((k) => !allowed.has(k) && body[k] !== undefined && body[k] !== null && body[k] !== '');
+            if (extras.length > 0) {
+              throw new Error(endpoint + ': field(s) ' + extras.join(', ') + ' are silently meaningless in this shape (consumed: ' + [...allowed].join(', ') + ') — refusing to swallow shape parameters');
+            }
+          };
+
         if (reqUrl.pathname === '/api/init') {
+          rejectUnknownShapeKeys('/api/init', new Set(['projectId', 'threadId', 'mainStreamId', 'summary', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']));
           const summary = trimStr(body.summary);
           const summaryText = summary ?? 'Initialize ThreadPass Main coordination stream.';
           const proof = consumeWebChallengeProof(svc, body, summaryText);
@@ -2958,6 +2966,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/ingest') {
+          rejectUnknownShapeKeys('/api/ingest', new Set(['projectId', 'threadId', 'streamId', 'rawText', 'expectedBaseAnchorId', 'hostWindowEpoch', 'ackBatchId', 'ackMessageIds', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']));
           const rawText = String(body.rawText ?? '');
           const proof = consumeWebChallengeProof(svc, body, rawText);
           sendJson(
@@ -2982,6 +2991,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/mailbox/send') {
+          rejectUnknownShapeKeys('/api/mailbox/send', new Set(['projectId', 'threadId', 'fromStreamId', 'targetStreamId', 'text', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize']));
           const text = String(body.text ?? '');
           const proof = consumeWebChallengeProof(svc, body, text);
           sendJson(
@@ -3014,6 +3024,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/adopt') {
+          rejectUnknownShapeKeys('/api/adopt', new Set(['projectId', 'threadId', 'rawText', 'sourceLabel', 'allowForeignCanonical', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']));
           const rawText = String(body.rawText ?? '');
           const proof = consumeWebChallengeProof(svc, body, rawText);
           sendJson(
@@ -3051,12 +3062,6 @@ export async function startThreadPassWeb(
           );
           return;
         }
-          const rejectUnknownShapeKeys = (endpoint: string, allowed: ReadonlySet<string>) => {
-            const extras = Object.keys(body).filter((k) => !allowed.has(k) && body[k] !== undefined && body[k] !== null && body[k] !== '');
-            if (extras.length > 0) {
-              throw new Error(endpoint + ': field(s) ' + extras.join(', ') + ' are silently meaningless in this shape (consumed: ' + [...allowed].join(', ') + ') — refusing to swallow shape parameters');
-            }
-          };
         if (reqUrl.pathname === '/api/reconcile/commit') {
           rejectUnknownShapeKeys('/api/reconcile/commit', new Set(['projectId', 'threadId', 'sourceStreamIds', 'receiptRawText', 'packEnvelopeId', 'confirmedConflictTopics', 'confirmAllConflicts', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']));
           const receiptRawText = String(body.receiptRawText ?? '');
@@ -3091,6 +3096,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/handoff/pack') {
+          rejectUnknownShapeKeys('/api/handoff/pack', new Set(['projectId', 'threadId', 'streamId', 'goalOverride', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']));
           sendJson(
             res,
             200,
@@ -3158,6 +3164,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/fork') {
+          rejectUnknownShapeKeys('/api/fork', new Set(['projectId', 'threadId', 'taskBrief', 'originStreamId', 'sourceAnchorId', 'workerStreamId', 'workspaceDir', 'actAsMain', 'requireDisasterRedundant', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'permissionBoundary', 'expectedArtifacts', 'grantId', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'operationConfirmChallengeId', 'operationConfirmContentSha256', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']));
           const taskBrief = reqBodyStr(body, 'taskBrief');
           const strictOptionalString = (name: string): string | undefined => {
             const value = body[name];
@@ -3238,6 +3245,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/fsck') {
+          rejectUnknownShapeKeys('/api/fsck', new Set(['projectId', 'threadId', 'rebuildSqlite']));
           sendJson(
             res,
             200,
@@ -3254,6 +3262,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/grant/describe-issue' || reqUrl.pathname === '/api/grant/issue') {
+          rejectUnknownShapeKeys('/api/grant/issue', new Set(['projectId', 'threadId', 'issuerStreamId', 'granteeStreamId', 'parentGrantId', 'maxTotalSpawns', 'maxDepth', 'canRedelegate', 'operationConfirmChallengeId', 'operationConfirmContentSha256', 'confirmAuthorize']));
           if (
             typeof body.maxTotalSpawns !== 'number' ||
             !Number.isInteger(body.maxTotalSpawns) ||
@@ -3307,6 +3316,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/grant/describe-revoke' || reqUrl.pathname === '/api/grant/revoke') {
+          rejectUnknownShapeKeys('/api/grant/revoke', new Set(['projectId', 'threadId', 'grantId', 'reason', 'operationConfirmChallengeId', 'operationConfirmContentSha256', 'confirmAuthorize']));
           const revokeParams = {
             projectId: reqBodyStr(body, 'projectId'),
             threadId: reqBodyStr(body, 'threadId'),
@@ -3336,6 +3346,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/gc') {
+          rejectUnknownShapeKeys('/api/gc', new Set(['projectId', 'threadId', 'gracePeriodMs']));
           let gracePeriodMs = 0;
           if (body.gracePeriodMs !== undefined) {
             if (
@@ -3369,6 +3380,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/device/describe-pin' || reqUrl.pathname === '/api/device/pin') {
+          rejectUnknownShapeKeys('/api/device/pin', new Set(['projectId', 'deviceId', 'publicKeySpkiB64', 'threadId', 'operationConfirmChallengeId', 'operationConfirmContentSha256', 'confirmAuthorize']));
           const pinParams = {
             projectId: reqBodyStr(body, 'projectId'),
             deviceId: reqBodyStr(body, 'deviceId'),
@@ -3385,6 +3397,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/device/describe-revoke' || reqUrl.pathname === '/api/device/revoke') {
+          rejectUnknownShapeKeys('/api/device/revoke', new Set(['projectId', 'deviceId', 'status', 'pinnedTxnIds', 'threadId', 'operationConfirmChallengeId', 'operationConfirmContentSha256', 'confirmAuthorize']));
           const status = body.status === undefined ? 'revoked' : String(body.status);
           if (status !== 'revoked' && status !== 'retired') {
             throw new Error("device status must be 'revoked' or 'retired'");
@@ -3672,6 +3685,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/lifecycle/observe') {
+          rejectUnknownShapeKeys('/api/lifecycle/observe', new Set(['projectId', 'threadId', 'streamId', 'state', 'source', 'evidence']));
           sendJson(res, 200, svc.observeLifecycle({
             projectId: reqBodyStr(body, 'projectId'),
             threadId: reqBodyStr(body, 'threadId'),
@@ -3685,6 +3699,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/lifecycle/status') {
+          rejectUnknownShapeKeys('/api/lifecycle/status', new Set(['projectId', 'threadId', 'streamId']));
           sendJson(res, 200, svc.getLifecycleStatus(reqBodyStr(body, 'projectId'), reqBodyStr(body, 'threadId'), reqBodyStr(body, 'streamId')));
           return;
         }
