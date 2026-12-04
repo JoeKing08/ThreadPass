@@ -2864,6 +2864,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/webauthn/register/prepare') {
+          rejectUnknownShapeKeys('/api/webauthn/register/prepare', new Set(['operationConfirmChallengeId', 'operationConfirmContentSha256']));
           pruneExpiredChallenges();
           if (loadWebAuthnCredentials(svc.engine.homeDir).length > 0) {
             const authorizationText = renderOperationAuthorization({
@@ -2897,6 +2898,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/webauthn/register/verify') {
+          rejectUnknownShapeKeys('/api/webauthn/register/verify', new Set(['registrationId', 'response']));
           pruneExpiredChallenges();
           const registrationId = reqBodyStr(body, 'registrationId');
           const entry = pendingWebAuthnRegistrations.get(registrationId);
@@ -2937,6 +2939,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/webauthn/credentials/revoke') {
+          rejectUnknownShapeKeys('/api/webauthn/credentials/revoke', new Set(['credentialId', 'operationConfirmChallengeId', 'operationConfirmContentSha256']));
           const credentialId = reqBodyStr(body, 'credentialId');
           const authorizationText = renderOperationAuthorization({
             operation: 'webauthn_credential_revoke',
@@ -2957,6 +2960,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/confirm/prepare') {
+          rejectUnknownShapeKeys('/api/confirm/prepare', new Set(['contentText', 'purpose']));
           pruneExpiredChallenges();
           const contentText = String(body.contentText ?? '');
           if (!contentText.trim()) {
@@ -3029,6 +3033,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/confirm/verify') {
+          rejectUnknownShapeKeys('/api/confirm/verify', new Set(['challengeId', 'response']));
           pruneExpiredChallenges();
           if (confirmationMode !== 'webauthn') {
             throw new Error('confirm/verify is unavailable in legacy_test confirmation mode');
@@ -3952,6 +3957,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/profile/mirror') {
+          rejectUnknownShapeKeys('/api/profile/mirror', new Set(['projectId', 'threadId']));
           sendJson(res, 200, svc.mirrorDeploymentProfile(reqBodyStr(body, 'projectId'), reqBodyStr(body, 'threadId')));
           return;
         }
