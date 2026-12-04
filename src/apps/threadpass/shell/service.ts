@@ -3032,6 +3032,8 @@ export class ThreadPassService {
     projectId: string;
     threadId: string;
     sourceStreamIds?: string[];
+    targetStreamId?: string;
+    newTargetStreamId?: string;
     allowSingleSourceAbsorb?: boolean;
     mainGoal?: string;
     workspaceDir?: string;
@@ -3048,6 +3050,8 @@ export class ThreadPassService {
     const store = this.engine.openExistingStore(params.projectId, params.threadId);
     let threadRow: ReturnType<typeof store.getSpace>;
     let mainBaseAnchorId: string | null = null;
+    let targetStreamId = '';
+    let isGenesisTarget = false;
     let sources: ReconcileSourceInput[];
     let sourceSnapshots: ReconcilePackSourceSnapshot[] = [];
     let commonAncestors: string[] = [];
@@ -3058,19 +3062,37 @@ export class ThreadPassService {
       if (!threadRow) {
         throw new Error(`Thread ${params.threadId} not found`);
       }
-      const mainStreamRow = store.getLineage(threadRow.coordinator_lineage_id);
-      if (mainStreamRow?.health === 'quarantined') {
-        throw new Error(
-          `Main stream ${threadRow.coordinator_lineage_id} has health=quarantined; resolve fsck before packing reconcile`,
-        );
+      if (params.targetStreamId !== undefined && params.newTargetStreamId !== undefined) {
+        throw new Error('targetStreamId and newTargetStreamId are mutually exclusive — merge into an existing stream or create a new one, not both (spec §2.5)');
       }
-      mainBaseAnchorId = mainStreamRow?.head_anchor_id ?? null;
+      isGenesisTarget = params.newTargetStreamId !== undefined;
+      targetStreamId = isGenesisTarget ? params.newTargetStreamId! : (params.targetStreamId ?? threadRow.coordinator_lineage_id);
+      let targetStreamRow: ReturnType<typeof store.getLineage> = null;
+      if (isGenesisTarget) {
+        assertSafeIdentifier('new_target_stream_id', targetStreamId);
+        if (store.getLineage(targetStreamId)) {
+          throw new Error(`new-target stream ${targetStreamId} already exists in this thread — genesis merge requires a stream id that does not exist yet; use targetStreamId to merge into the existing stream (spec §2.5)`);
+        }
+        mainBaseAnchorId = null;
+      } else {
+        assertSafeIdentifier('target_stream_id', targetStreamId);
+        targetStreamRow = store.getLineage(targetStreamId);
+        if (!targetStreamRow) {
+          throw new Error(`Target stream ${targetStreamId} not found in thread ${params.threadId}`);
+        }
+        if (targetStreamRow.health === 'quarantined') {
+          throw new Error(
+            `Target stream ${targetStreamId} has health=quarantined; resolve fsck before packing reconcile (target health gate is target-generic per spec §2.5)`,
+          );
+        }
+        mainBaseAnchorId = targetStreamRow.head_anchor_id ?? null;
+      }
       const allStreams = store.listLineages(params.threadId);
       const selectedIds =
         params.sourceStreamIds && params.sourceStreamIds.length > 0
           ? params.sourceStreamIds
           : allStreams
-              .filter((s) => s.lineage_id !== threadRow!.coordinator_lineage_id)
+              .filter((s) => s.lineage_id !== targetStreamId)
               .map((s) => s.lineage_id);
 
       if (selectedIds.length === 0) {
@@ -3112,9 +3134,9 @@ export class ThreadPassService {
 
       sources = [];
       for (const sid of selectedIds) {
-        if (sid === threadRow!.coordinator_lineage_id) {
+        if (sid === targetStreamId) {
           throw new Error(
-            `Source stream ${sid} is the thread main/coordinator lineage; merging the main line into itself is a causality category error — reconcile sources must be non-main streams`,
+            `Source stream ${sid} is the merge target itself; merging a stream into itself is a causality category error — sources must not contain the target (spec §2.5 target-generalized form of the main-self-merge ban)`,
           );
         }
         const sRow = store.getLineage(sid);
@@ -3163,6 +3185,49 @@ export class ThreadPassService {
         });
       }
 
+      if (!isGenesisTarget) {
+        // Vacuous-merge guard (spec §2.5 constraint 2, corrected form): if a source head anchor
+        // is already inside the causal ancestry of the target head — transitive closure over
+        // anchor parents, which carries prior reconciliation input dependencies as causal
+        // parents — then that source's evidence has already been fully absorbed into the
+        // target, and re-merging it is zero-increment work masquerading as progress.
+        if (mainBaseAnchorId) {
+          const ancestry = new Set<string>();
+          const stack = [mainBaseAnchorId];
+          while (stack.length > 0) {
+            const cur = stack.pop()!;
+            if (ancestry.has(cur)) continue;
+            ancestry.add(cur);
+            const parents = store.getAnchor(cur)?.parents ?? [];
+            for (const p of parents) stack.push(p);
+          }
+          // spec §2.5 closure is parents ∪ prior reconciliation input dependencies: scan the
+          // target lineage's committed reconciliation records — each names the exact source
+          // anchors absorbed at that merge — and union them into the ancestry set.
+          try {
+            const lines = this.engine.readCommittedLineageLines(params.projectId, params.threadId, targetStreamId) as Array<{
+              kind: string;
+              payload?: { type?: string; record?: { input_sources?: Array<{ anchor_id?: string }> } };
+            }>;
+            for (const line of lines) {
+              if (line.kind !== 'control' || line.payload?.type !== 'core:reconciliation_record') continue;
+              for (const src of line.payload.record?.input_sources ?? []) {
+                if (src.anchor_id) ancestry.add(src.anchor_id);
+              }
+            }
+          } catch {
+            // read failure must not silently weaken the guard — but the lineage always exists here
+            // (non-genesis target), so a failure means the store is broken; surface it.
+            throw new Error('vacuous-merge guard: failed to read target lineage reconciliation history');
+          }
+          const absorbed = sources.filter((s) => ancestry.has(s.anchor.anchor_id));
+          if (absorbed.length === sources.length) {
+            throw new Error(
+              `vacuous merge rejected: every source head anchor is already fully absorbed into target stream ${targetStreamId} (all lie in the target head causal ancestry) — the merge would be zero-increment work masquerading as progress; if a source produced new content, let its head advance first (spec §2.5 constraint 2 — the ban bites when the whole merge is empty, partially absorbed sources in an incremental merge remain legal)`,
+            );
+          }
+        }
+      }
       const preAnalysis = analyzeCommonAncestors(
         sources.map((s) => s.anchor.anchor_id),
         (id) => store.getAnchor(id)?.parents ?? null,
@@ -3177,12 +3242,12 @@ export class ThreadPassService {
     const lineageDag = this.getLineageDagInput(
       params.projectId,
       params.threadId,
-      threadRow.coordinator_lineage_id,
-      [threadRow.coordinator_lineage_id, ...sources.map((s) => s.streamId)],
+      targetStreamId,
+      [targetStreamId, ...sources.map((s) => s.streamId)],
     );
     const packed = packReconcileEnvelope({
       threadId: params.threadId,
-      mainStreamId: threadRow.coordinator_lineage_id,
+      mainStreamId: targetStreamId,
       sources,
       mainGoal:
         params.mainGoal ??
@@ -3206,7 +3271,7 @@ export class ThreadPassService {
       envelope_id: packed.envelope_id,
       namespace_id: params.projectId,
       space_id: params.threadId,
-      coordinator_lineage_id: threadRow.coordinator_lineage_id,
+      coordinator_lineage_id: targetStreamId,
       coordinator_base_anchor_id: mainBaseAnchorId,
       sources: sourceSnapshots,
       payload_manifest_hash: packed.manifest_hash,
@@ -3266,6 +3331,8 @@ export class ThreadPassService {
     projectId: string;
     threadId: string;
     sourceStreamIds: string[];
+    targetStreamId?: string;
+    newTargetStreamId?: string;
     receiptRawText: string;
     packEnvelopeId?: string;
     confirmedConflictTopics?: string[];
@@ -3340,6 +3407,8 @@ export class ThreadPassService {
     let depItems: InputDependencyManifest['items'] = [];
     let journalCausalPreds: string[] = [];
     let mainAnchorParents: string[] = [];
+    let targetStreamId = '';
+    let isGenesisTarget = false;
     let reconcileTrustTier: TrustTier;
     let proofAccepted = false;
 
@@ -3354,15 +3423,38 @@ export class ThreadPassService {
     try {
       threadRow = store.getSpace(params.threadId);
       if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
-      mainRow = store.getLineage(threadRow.coordinator_lineage_id);
-      if (!mainRow) throw new Error(`Main stream ${threadRow.coordinator_lineage_id} not found`);
-      if (mainRow.health === 'quarantined') {
+      // Target resolution (spec §2.5): the pack manifest carries the merge target in the
+      // coordinator_lineage_id wire field (semantic redefined, name unchanged); explicit
+      // params may declare the same target but must not contradict the pack.
+      if (params.targetStreamId !== undefined && params.newTargetStreamId !== undefined) {
+        throw new Error('targetStreamId and newTargetStreamId are mutually exclusive (spec §2.5)');
+      }
+      const declaredTarget = params.newTargetStreamId ?? params.targetStreamId;
+      const packTarget = loadedPack ? loadedPack.coordinator_lineage_id : undefined;
+      if (declaredTarget !== undefined && packTarget !== undefined && declaredTarget !== packTarget) {
+        throw new ReconcileDriftError(
+          `declared merge target ${declaredTarget} contradicts pack ${loadedPack!.envelope_id} target ${packTarget} — re-run packReconcile for the intended target (spec §2.5)`,
+        );
+      }
+      targetStreamId = packTarget ?? declaredTarget ?? threadRow.coordinator_lineage_id;
+      isGenesisTarget = !store.getLineage(targetStreamId);
+      if (isGenesisTarget && params.newTargetStreamId === undefined && packTarget === undefined) {
+        throw new Error(`target stream ${targetStreamId} does not exist; use newTargetStreamId to declare genesis merge deliberately (spec §2.5)`);
+      }
+      mainRow = store.getLineage(targetStreamId);
+      if (!mainRow && !isGenesisTarget) throw new Error(`Target stream ${targetStreamId} not found`);
+      if (mainRow?.health === 'quarantined') {
         throw new Error(
-          `Main stream ${mainRow.lineage_id} has health=quarantined; resolve fsck before reconciling`,
+          `Target stream ${mainRow.lineage_id} has health=quarantined; resolve fsck before reconciling (spec §2.5 target-generic health gate)`,
         );
       }
 
-      if (mainRow.health === 'divergent_heads') {
+      if (isGenesisTarget) {
+        // Genesis merge (spec §2.5 constraint 7): baseline anchor is explicitly null; the
+        // genesis anchor's causal parents are all source anchors (wired after they are
+        // resolved below — mainAnchorParents stays empty here and is overwritten post-resolution).
+        mainAnchorParents = [];
+      } else if (mainRow!.health === 'divergent_heads') {
         const mainAnchors = store
           .listAnchors(params.threadId)
           .filter((a) => a.lineage_id === mainRow!.lineage_id);
@@ -3374,12 +3466,12 @@ export class ThreadPassService {
           .filter((ma) => !mainPredIds.has(ma.anchor_id))
           .map((ma) => ma.anchor_id)
           .sort();
-      } else if (mainRow.head_anchor_id) {
-        mainAnchorParents = [mainRow.head_anchor_id];
+      } else if (mainRow!.head_anchor_id) {
+        mainAnchorParents = [mainRow!.head_anchor_id];
       }
 
       const isDivergentRecovery =
-        mainRow.health === 'divergent_heads' || threadRow.journal_head_id === null;
+        !isGenesisTarget && (mainRow!.health === 'divergent_heads' || threadRow.journal_head_id === null);
 
       if (threadRow.journal_head_id) {
         journalCausalPreds = [threadRow.journal_head_id];
@@ -3397,17 +3489,23 @@ export class ThreadPassService {
       }
 
       if (loadedPack) {
-        if (loadedPack.coordinator_lineage_id !== threadRow.coordinator_lineage_id) {
+        if (loadedPack.coordinator_lineage_id !== targetStreamId) {
           throw new ReconcileDriftError(
-            `Reconcile pack ${loadedPack.envelope_id} targets main=${loadedPack.coordinator_lineage_id}, current=${threadRow.coordinator_lineage_id}`,
+            `Reconcile pack ${loadedPack.envelope_id} targets stream=${loadedPack.coordinator_lineage_id}, resolved target=${targetStreamId} (spec §2.5 target-generic binding)`,
           );
         }
         if (
-          mainRow.health !== 'divergent_heads' &&
-          !headDiffersOnlyByLocatorAnchors(store, mainRow.head_anchor_id, loadedPack.coordinator_base_anchor_id)
+          !isGenesisTarget &&
+          mainRow!.health !== 'divergent_heads' &&
+          !headDiffersOnlyByLocatorAnchors(store, mainRow!.head_anchor_id, loadedPack.coordinator_base_anchor_id)
         ) {
           throw new ReconcileDriftError(
-            `Main stream ${mainRow.lineage_id} advanced from ${loadedPack.coordinator_base_anchor_id ?? 'none'} to ${mainRow.head_anchor_id ?? 'none'} since pack ${loadedPack.envelope_id}; re-run packReconcile`,
+            `Target stream ${mainRow!.lineage_id} advanced from ${loadedPack.coordinator_base_anchor_id ?? 'none'} to ${mainRow!.head_anchor_id ?? 'none'} since pack ${loadedPack.envelope_id}; re-run packReconcile (spec §2.5 target-generic drift check)`,
+          );
+        }
+        if (isGenesisTarget && loadedPack.coordinator_base_anchor_id !== null) {
+          throw new ReconcileDriftError(
+            `genesis merge pack ${loadedPack.envelope_id} must carry null baseline anchor, got ${loadedPack.coordinator_base_anchor_id} (spec §2.5 constraint 7)`,
           );
         }
         if (params.sourceStreamIds.length > 0) {
@@ -3497,7 +3595,7 @@ export class ThreadPassService {
       const priorLines = this.engine.readCommittedLineageLines(
         params.projectId,
         params.threadId,
-        threadRow!.coordinator_lineage_id,
+        targetStreamId,
       ) as Array<{ kind: string; payload?: { type?: string; record?: { input_sources?: Array<{ lineage_id: string; anchor_id: string }> } } }>;
       for (const line of priorLines) {
         if (line.kind !== 'control' || line.payload?.type !== 'core:reconciliation_record') continue;
@@ -3505,7 +3603,7 @@ export class ThreadPassService {
         if (!Array.isArray(priorSources) || priorSources.length === 0) continue;
         if (key(priorSources) === wantKey) {
           throw new Error(
-            'reconcile commit rejected: an identical merge over exactly these source anchors is already committed on the main lineage — re-merging the same unchanged evidence double-counts it; if a source produced new content, re-run packReconcile so its anchor advances',
+            'reconcile commit rejected: an identical merge over exactly these source anchors is already committed on the target lineage (spec §2.5 per-target duplicate accounting) — re-merging the same unchanged evidence double-counts it; if a source produced new content, re-run packReconcile so its anchor advances',
           );
         }
       }
@@ -3584,7 +3682,7 @@ export class ThreadPassService {
         verify: () => ({ accepted: true }),
       }).arbitrate(
         {
-          resource_id: `reconcile:${threadRow.coordinator_lineage_id}`,
+          resource_id: `reconcile:${targetStreamId}`,
           epoch: 0,
           fact_ids: confirmedTopics,
           outcome: 'conflicts_confirmed',
@@ -3599,7 +3697,7 @@ export class ThreadPassService {
     const recRecord: ReconciliationRecord = {
       reconciliation_id: reconciliationId,
       space_id: params.threadId,
-      output_lineage_id: threadRow.coordinator_lineage_id,
+      output_lineage_id: targetStreamId,
       output_anchor_id: newAnchorId,
       input_sources: inputSources,
       adopted_items: sanitizedAdopted,
@@ -3622,11 +3720,15 @@ export class ThreadPassService {
       created_at: nowIso,
     };
 
-    const nextSeq = mainRow.last_seq + 1;
+    const nextSeq = (mainRow?.last_seq ?? 0) + 1;
     const injectEventId = deterministicEventId(
-      threadRow.coordinator_lineage_id,
+      targetStreamId,
       `reconcile|${reconciliationId}`,
     );
+    if (isGenesisTarget) {
+      // Genesis causal parents: all source anchors (spec §2.5 constraint 7)
+      mainAnchorParents = inputSources.map((s) => s.anchor_id).sort();
+    }
 
     const reconcileProvenance: ProvenanceChain = {
       capture_origin: 'thp_reconcile_commit',
@@ -3640,7 +3742,7 @@ export class ThreadPassService {
       schema_version: SCHEMA_VERSION,
       kind: 'event',
       event_id: injectEventId,
-      lineage_id: threadRow.coordinator_lineage_id,
+      lineage_id: targetStreamId,
       seq: nextSeq,
       commit_txn_id: 'pending',
       trust_tier: reconcileTrustTier,
@@ -3659,7 +3761,7 @@ export class ThreadPassService {
     const anchor: LineageAnchor = {
       anchor_id: newAnchorId,
       space_id: params.threadId,
-      lineage_id: threadRow.coordinator_lineage_id,
+      lineage_id: targetStreamId,
       parents: mainAnchorParents,
       workspace_manifest: ws,
       reconciliation_record_ref: reconciliationId,
@@ -3674,7 +3776,7 @@ export class ThreadPassService {
       schema_version: SCHEMA_VERSION,
       kind: 'control',
       control_id: newId('ctrl', 8),
-      lineage_id: threadRow.coordinator_lineage_id,
+      lineage_id: targetStreamId,
       commit_txn_id: 'pending',
       created_at: nowIso,
       payload: { type: 'core:reconciliation_record', record: recRecord },
@@ -3684,9 +3786,9 @@ export class ThreadPassService {
       schema_version: SCHEMA_VERSION,
       journal_event_id: newId('je', 8),
       space_id: params.threadId,
-      coordinator_lineage_id: threadRow.coordinator_lineage_id,
+      coordinator_lineage_id: targetStreamId,
       event_type: 'core:reconciliation_committed',
-      actor_lineage_id: threadRow.coordinator_lineage_id,
+      actor_lineage_id: targetStreamId,
       causal_predecessors: journalCausalPreds,
       commit_txn_id: 'pending',
       coordinator_epoch: threadRow.coordinator_epoch + 1,
@@ -3703,9 +3805,9 @@ export class ThreadPassService {
     };
 
     const transcriptArtifacts = this.prepareTranscriptArtifacts({
-      streamId: threadRow.coordinator_lineage_id,
+      streamId: targetStreamId,
       anchorId: newAnchorId,
-      sourceLabel: threadRow.coordinator_lineage_id,
+      sourceLabel: targetStreamId,
       nowIso,
       operatorOptions: params,
       requirePlaceholderIfEmpty: false,
@@ -3716,8 +3818,8 @@ export class ThreadPassService {
       expected_journal_head: threadRow.journal_head_id,
       affected_lineages: [
         {
-          lineage_id: threadRow.coordinator_lineage_id,
-          expected_parent_head: mainRow.head_anchor_id,
+          lineage_id: targetStreamId,
+          expected_parent_head: isGenesisTarget ? null : mainRow!.head_anchor_id,
           anchor: anchor as ThreadPassAnchor,
           events: [injectEvent],
           controls: [recControl, ...transcriptArtifacts.controls],
@@ -3731,7 +3833,7 @@ export class ThreadPassService {
 
     return {
       reconciliation_id: reconciliationId,
-      main_stream_id: threadRow.coordinator_lineage_id,
+      main_stream_id: targetStreamId,
       anchor_id: newAnchorId,
       txn_id: res.txn_id,
       conflicts_count: sanitizedConflicts.length,
@@ -5310,6 +5412,8 @@ export class ThreadPassService {
     threadId: string;
     items?: Array<{ source_label: string; raw_text: string }>;
     sourceStreamIds?: string[];
+    targetStreamId?: string;
+    newTargetStreamId?: string;
     briefs?: Array<{
       taskBrief: string;
       workerStreamId?: string;
@@ -5397,6 +5501,8 @@ export class ThreadPassService {
         projectId: params.projectId,
         threadId: params.threadId,
         sourceStreamIds,
+        targetStreamId: params.targetStreamId,
+        newTargetStreamId: params.newTargetStreamId,
         mainGoal: params.mainGoal,
         workspaceDir: params.workspaceDir,
         budget: params.budget,
@@ -5437,6 +5543,8 @@ export class ThreadPassService {
     threadId: string;
     packEnvelopeId: string;
     sourceStreamIds: string[];
+    targetStreamId?: string;
+    newTargetStreamId?: string;
     receiptRawText: string;
     confirmationProof: ConfirmationProof;
     confirmedConflictTopics?: string[];

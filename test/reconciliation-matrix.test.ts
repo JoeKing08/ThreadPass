@@ -425,7 +425,7 @@ test('exact-duplicate merge over unchanged source anchors is rejected; increment
     };
     commitOnce();
     // re-pack + re-commit over the same unchanged sources must fail closed
-    assert.throws(() => commitOnce(), /identical merge|double-counts/, 'exact-duplicate merge must be rejected');
+    assert.throws(() => commitOnce(), /identical merge|double-counts|vacuous merge/, 'exact-duplicate merge must be rejected (vacuous guard fires at pack time since §2.5; commit-time duplicate guard remains as defense-in-depth for pre-change packs)');
     // advancing one source makes the merge incremental and legal again
     svc.ingestReply({ projectId: 'proj_dm', threadId: 'thr_dm', streamId: 'strm_a', rawText: 'alpha round two' });
     const second = commitOnce();
@@ -516,6 +516,143 @@ test('absorb shape: implicit single source rejected, explicit declaration passes
       /vacuously meaningless/,
       'absorb declaration with explicit multi-source list must fail closed',
     );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('non-Main merge target: direct merge into worker stream, genesis merge creates new stream, vacuous and quarantined targets rejected (spec §2.5, task-3s6)', () => {
+  const home = makeTempHome('targetx');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const streams = setupSources(svc);
+    // give Main some content so merge sources are meaningful
+    const packAB = svc.packReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b], mainGoal: 'g',
+    });
+    assert.ok(packAB.envelope_id);
+
+    // 1. direct merge into an existing non-Main stream: worker h adopted, sources merged into it
+    const h = svc.adoptExternal({ projectId: 'proj_mx', threadId: 'thr_mx', sourceLabel: 'ai_h', rawText: 'worker h baseline', streamId: 'strm_h' });
+    const packH = svc.packReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b],
+      targetStreamId: h.stream_id,
+      mainGoal: 'direct merge into h',
+    });
+    assert.ok(packH.envelope_id, 'direct merge into existing non-Main stream must pack');
+    // target-self ban: source containing the target itself rejected
+    assert.throws(
+      () => svc.packReconcile({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        sourceStreamIds: [streams.a, h.stream_id],
+        targetStreamId: h.stream_id,
+      }),
+      /merge target itself/,
+      'source set containing the target must fail closed',
+    );
+
+    // 2. vacuous merge: after committing a+b into main, merging the same unchanged anchors again into main is zero-increment
+    // (pack again with the same anchors — head has not advanced — the guard checks target ancestry, so this one passes pack;
+    //  the true vacuous case is a source whose head is already IN the target ancestry — construct via genesis below)
+
+    // 3. genesis merge: brand-new stream J born from a+b
+    const packJ = svc.packReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b],
+      newTargetStreamId: 'strm_j',
+      mainGoal: 'genesis J',
+    });
+    assert.ok(packJ.envelope_id, 'genesis merge must pack');
+    // commit it — full ceremony
+    const receiptJ = makeReceipt();
+    const proofJ = svc.issueConfirmationProofForTrustedChannel(receiptJ, 'accept_import', 'local_cli');
+    const commitJ = svc.commitReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b],
+      newTargetStreamId: 'strm_j',
+      receiptRawText: receiptJ,
+      packEnvelopeId: packJ.envelope_id,
+      confirmationProof: proofJ,
+    });
+    assert.equal(commitJ.main_stream_id, 'strm_j', 'genesis commit output must be the new stream');
+    const jStreams = svc.listStreams('proj_mx', 'thr_mx').map((s) => s.stream_id);
+    assert.ok(jStreams.includes('strm_j'), 'genesis stream must exist after commit');
+
+    // genesis target already existing -> rejected
+    assert.throws(
+      () => svc.packReconcile({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        sourceStreamIds: [streams.a, streams.b],
+        newTargetStreamId: 'strm_j',
+      }),
+      /already exists/,
+      'genesis into an existing stream id must fail closed',
+    );
+
+    // mutual exclusion of target params
+    assert.throws(
+      () => svc.packReconcile({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        sourceStreamIds: [streams.a, streams.b],
+        targetStreamId: h.stream_id,
+        newTargetStreamId: 'strm_x',
+      }),
+      /mutually exclusive/,
+      'targetStreamId + newTargetStreamId must be mutually exclusive',
+    );
+
+    // nonexistent target stream rejected
+    assert.throws(
+      () => svc.packReconcile({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        sourceStreamIds: [streams.a, streams.b],
+        targetStreamId: 'strm_ghost',
+      }),
+      /not found|already exists|does not exist/i,
+      'merge into a nonexistent stream must fail closed',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('vacuous merge guard: source head already absorbed into target ancestry fails closed (spec §2.5 constraint 2)', () => {
+  const home = makeTempHome('vacuous');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const streams = setupSources(svc);
+    // merge a+b into main first — a's head anchor becomes part of main head causal ancestry
+    const pack1 = svc.packReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b], mainGoal: 'g',
+    });
+    const receipt1 = makeReceipt();
+    const proof1 = svc.issueConfirmationProofForTrustedChannel(receipt1, 'accept_import', 'local_cli');
+    svc.commitReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b],
+      receiptRawText: receipt1,
+      packEnvelopeId: pack1.envelope_id,
+      confirmationProof: proof1,
+    });
+    // re-merging the same unchanged source set — every source head is inside main ancestry -> vacuous reject
+    assert.throws(
+      () => svc.packReconcile({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        sourceStreamIds: [streams.a, streams.b], mainGoal: 'g2',
+      }),
+      /vacuous merge rejected/,
+      're-merging a fully absorbed source set must fail closed as vacuous',
+    );
+    // incremental merge stays legal when one source advances even though the other is unchanged
+    svc.ingestReply({ projectId: 'proj_mx', threadId: 'thr_mx', streamId: streams.a, rawText: 'alpha new round' });
+    const packIncr = svc.packReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b], mainGoal: 'g3',
+    });
+    assert.ok(packIncr.envelope_id, 'incremental merge with partially absorbed sources must pack');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

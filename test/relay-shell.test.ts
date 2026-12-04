@@ -144,7 +144,9 @@ test('Web /api/relay matrix: merge-only zero-briefs shape and sourceStreamIds me
     assert.ok(commit.body.reconciliation, 'merge committed');
     assert.equal(commit.body.fanout, undefined, 'merge-only shape has no fanout phase — merge is terminal');
 
-    // strict equality: even a whitespace edit of the receipt must fail closed
+    // strict equality: even a whitespace edit of the receipt must fail closed.
+    // advance one source — re-packing the fully absorbed unchanged sources is vacuous under spec §2.5
+    svc.ingestReply({ projectId: 'p_relay', threadId: 't_relay', streamId: a.stream_id, rawText: 'assistant: MA interim round' });
     const prepare2 = await post('/api/relay/prepare', {
       projectId: 'p_relay', threadId: 't_relay',
       sourceStreamIds: [a.stream_id, b.stream_id],
@@ -164,7 +166,11 @@ test('Web /api/relay matrix: merge-only zero-briefs shape and sourceStreamIds me
     });
     assert.notEqual(tampered.status, 200, 'edited receipt must fail closed — editing banned');
 
-    // dead shape parameters: conflict confirmations are structurally meaningless in relay
+    // dead shape parameters: conflict confirmations are structurally meaningless in relay.
+    // advance one source so the re-pack is incremental — a re-pack over the fully absorbed
+    // unchanged sources would be vacuous and fail closed under spec §2.5 before the
+    // dead-parameter path is even reached.
+    svc.ingestReply({ projectId: 'p_relay', threadId: 't_relay', streamId: a.stream_id, rawText: 'assistant: MA round two' });
     const prepare3 = await post('/api/relay/prepare', {
       projectId: 'p_relay', threadId: 't_relay',
       sourceStreamIds: [a.stream_id, b.stream_id],

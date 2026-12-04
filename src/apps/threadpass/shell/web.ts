@@ -3220,7 +3220,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/reconcile/pack') {
-          rejectUnknownShapeKeys('/api/reconcile/pack', new Set(['projectId', 'threadId', 'sourceStreamIds', 'allowSingleSourceAbsorb', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']));
+          rejectUnknownShapeKeys('/api/reconcile/pack', new Set(['projectId', 'threadId', 'sourceStreamIds', 'targetStreamId', 'newTargetStreamId', 'allowSingleSourceAbsorb', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']));
           sendJson(
             res,
             200,
@@ -3231,6 +3231,8 @@ export async function startThreadPassWeb(
                 ? body.sourceStreamIds.map(String)
                 : undefined,
               allowSingleSourceAbsorb: body.allowSingleSourceAbsorb === true ? true : undefined,
+              targetStreamId: trimStr(body.targetStreamId),
+              newTargetStreamId: trimStr(body.newTargetStreamId),
               mainGoal: trimStr(body.mainGoal),
               workspaceDir: trimStr(body.workspaceDir),
               budget: parseWebBudget(body),
@@ -3241,7 +3243,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/reconcile/commit') {
-          rejectUnknownShapeKeys('/api/reconcile/commit', new Set(['projectId', 'threadId', 'sourceStreamIds', 'receiptRawText', 'packEnvelopeId', 'confirmedConflictTopics', 'confirmAllConflicts', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']));
+          rejectUnknownShapeKeys('/api/reconcile/commit', new Set(['projectId', 'threadId', 'sourceStreamIds', 'targetStreamId', 'newTargetStreamId', 'receiptRawText', 'packEnvelopeId', 'confirmedConflictTopics', 'confirmAllConflicts', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']));
           const receiptRawText = String(body.receiptRawText ?? '');
           const commitTopics = Array.isArray(body.confirmedConflictTopics)
             ? body.confirmedConflictTopics.map(String)
@@ -3259,6 +3261,8 @@ export async function startThreadPassWeb(
             svc.commitReconcile({
               projectId: reqBodyStr(body, 'projectId'),
               threadId: reqBodyStr(body, 'threadId'),
+              targetStreamId: trimStr(body.targetStreamId),
+              newTargetStreamId: trimStr(body.newTargetStreamId),
               sourceStreamIds: Array.isArray(body.sourceStreamIds)
                 ? body.sourceStreamIds.map(String)
                 : [],
@@ -3774,8 +3778,8 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/relay/prepare' || reqUrl.pathname === '/api/relay/commit') {
-          const relayPrepareKeys = new Set(['projectId', 'threadId', 'items', 'briefs', 'sourceStreamIds', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']);
-          const relayCommitKeys = new Set(['projectId', 'threadId', 'briefs', 'sourceStreamIds', 'packEnvelopeId', 'receiptRawText', 'mainGoal', 'requireDisasterRedundant', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256', 'confirmedConflictTopics', 'confirmAllConflicts']);
+          const relayPrepareKeys = new Set(['projectId', 'threadId', 'items', 'briefs', 'sourceStreamIds', 'targetStreamId', 'newTargetStreamId', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']);
+          const relayCommitKeys = new Set(['projectId', 'threadId', 'briefs', 'sourceStreamIds', 'targetStreamId', 'newTargetStreamId', 'packEnvelopeId', 'receiptRawText', 'mainGoal', 'requireDisasterRedundant', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256', 'confirmedConflictTopics', 'confirmAllConflicts']);
           const relayAllowed = reqUrl.pathname === '/api/relay/prepare' ? relayPrepareKeys : relayCommitKeys;
           const relayExtras = Object.keys(body).filter((k) => !relayAllowed.has(k) && body[k] !== undefined && body[k] !== null && body[k] !== '');
           if (relayExtras.length > 0) {
@@ -3838,6 +3842,8 @@ export async function startThreadPassWeb(
             sendJson(res, 200, svc.relayPrepare({
               projectId: reqBodyStr(body, 'projectId'),
               threadId: reqBodyStr(body, 'threadId'),
+              targetStreamId: trimStr(body.targetStreamId),
+              newTargetStreamId: trimStr(body.newTargetStreamId),
               ...(relayItems.length > 0 ? { items: relayItems } : {}),
               ...(relaySources && relaySources.length > 0 ? { sourceStreamIds: relaySources } : {}),
               briefs: relayBriefs,
@@ -3870,6 +3876,8 @@ export async function startThreadPassWeb(
             threadId: reqBodyStr(body, 'threadId'),
             packEnvelopeId: relayPackEnvelopeId,
             sourceStreamIds: Array.isArray(body.sourceStreamIds) ? body.sourceStreamIds.map(String) : [],
+            targetStreamId: trimStr(body.targetStreamId),
+            newTargetStreamId: trimStr(body.newTargetStreamId),
             receiptRawText: relayReceipt,
             confirmationProof: relayProof,
             mainGoal: trimStr(body.mainGoal),
