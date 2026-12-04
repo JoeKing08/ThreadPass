@@ -353,6 +353,8 @@ function renderHtmlPage(
     <div class="row" id="saveReceiptRow" style="margin-top:8px;">
       <div style="flex:1; min-width:170px;"><label>合并信封 ID（回执模式必填）</label><input id="saveReceiptPack" type="text" placeholder="env_..." /></div>
       <div style="flex:2; min-width:200px;"><label>合并来源流（回执模式必填，逗号分隔）</label><input id="saveReceiptSources" type="text" placeholder="strm_a, strm_b" /></div>
+      <div style="flex:2; min-width:200px;"><label>确认的冲突主题（回执模式可选，逗号分隔）</label><input id="saveReceiptTopics" type="text" placeholder="留空=无冲突确认" /></div>
+      <div style="flex:1; min-width:130px; display:flex; align-items:flex-end;"><label style="display:flex; gap:4px; align-items:center;"><input id="saveReceiptConfirmAll" type="checkbox" />确认全部冲突</label></div>
     </div>
     <details class="adv" style="margin-top:8px;">
       <summary>从本机应用日志拉取</summary>
@@ -2111,14 +2113,21 @@ async function doSave() {
     if (!packEnvelopeId) throw new Error('回执模式：必须填写合并信封 ID（env_...）——漂移核验以信封为准');
     const receiptSources = (valOrUndef('saveReceiptSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
     if (receiptSources.length === 0) throw new Error('回执模式：必须填写合并来源流（与信封来源一致）');
+    const receiptTopicsRaw = (valOrUndef('saveReceiptTopics') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
+    const receiptConfirmAll = document.getElementById('saveReceiptConfirmAll').checked;
+    if (receiptTopicsRaw.length > 0 && receiptConfirmAll) throw new Error('确认的冲突主题与「确认全部冲突」互斥——二选一');
+    const receiptTopics = receiptTopicsRaw.length > 0 ? receiptTopicsRaw : undefined;
+    const receiptAllConflicts = receiptConfirmAll ? true : undefined;
     const receiptAuth = document.getElementById('saveConfirm').checked
-      ? await prepareWebAuthChallenge(reconcileAuthorizationContentClient(receiptText, undefined, undefined), 'accept_import')
+      ? await prepareWebAuthChallenge(reconcileAuthorizationContentClient(receiptText, receiptTopics, receiptAllConflicts), 'accept_import')
       : {};
     const rres = await api('/api/reconcile/commit', {
       projectId, threadId,
       packEnvelopeId,
       sourceStreamIds: receiptSources,
       receiptRawText: receiptText,
+      confirmedConflictTopics: receiptTopics,
+      confirmAllConflicts: receiptAllConflicts,
       ...receiptAuth,
     });
     document.getElementById('saveOut').textContent = JSON.stringify(rres, null, 2).slice(0, 6000);
@@ -2131,7 +2140,7 @@ async function doSave() {
   if (independent) {
     if (files.length === 0) throw new Error('多收编模式：请至少选择一个文件');
     if (document.getElementById('saveText').value.trim()) throw new Error('多收编模式与粘贴文本互斥——每文件独立收编，文本框内容会被静默忽略；请清空文本框');
-    if (valOrUndef('saveStream') || valOrUndef('saveSource') || valOrUndef('saveHostSess') || valOrUndef('saveBaseAnchor') || valOrUndef('saveReceiptPack') || valOrUndef('saveReceiptSources') || document.getElementById('saveForeignCanonical').checked) throw new Error('多收编模式下 Stream/Source/Host/Base-Anchor/信封字段无意义且会被静默忽略——形状参数不得静默吞没，请清空这些字段');
+    if (valOrUndef('saveStream') || valOrUndef('saveSource') || valOrUndef('saveHostSess') || valOrUndef('saveBaseAnchor') || valOrUndef('saveReceiptPack') || valOrUndef('saveReceiptSources') || valOrUndef('saveReceiptTopics') || document.getElementById('saveReceiptConfirmAll').checked || document.getElementById('saveForeignCanonical').checked) throw new Error('多收编模式下 Stream/Source/Host/Base-Anchor/信封字段无意义且会被静默忽略——形状参数不得静默吞没，请清空这些字段');
     const indConfirm = document.getElementById('saveConfirm').checked;
     const results = [];
     for (const f of files) {
@@ -2154,7 +2163,7 @@ async function doSave() {
 
   // 默认路由的回执字段守卫：信封/来源流输入只在回执模式被读取，未勾选回执时填写它们
   // 会被静默吞没（且回执文本会被误存为普通流——错误形状执行）（xaudit5 r10）
-  if (valOrUndef('saveReceiptPack') || valOrUndef('saveReceiptSources')) throw new Error('合并信封 ID/来源流字段仅在勾选「这是合并回执」后才有意义——当前模式下它们会被静默忽略；请勾选回执模式或清空这两个字段');
+  if (valOrUndef('saveReceiptPack') || valOrUndef('saveReceiptSources') || valOrUndef('saveReceiptTopics') || document.getElementById('saveReceiptConfirmAll').checked) throw new Error('合并信封 ID/来源流字段仅在勾选「这是合并回执」后才有意义——当前模式下它们会被静默忽略；请勾选回执模式或清空这两个字段');
   if (!rawText.trim()) throw new Error('请选择文件或粘贴文本');
   const confirmSave = document.getElementById('saveConfirm').checked;
   const authFields = confirmSave ? await prepareWebAuthChallenge(rawText, 'accept_import') : {};
