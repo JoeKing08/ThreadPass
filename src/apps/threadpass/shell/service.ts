@@ -5703,6 +5703,8 @@ export class ThreadPassService {
       projectId: params.projectId,
       threadId: params.threadId,
       sourceStreamIds: params.sourceStreamIds,
+      targetStreamId: params.targetStreamId,
+      newTargetStreamId: params.newTargetStreamId,
       receiptRawText: params.receiptRawText,
       packEnvelopeId: params.packEnvelopeId,
       confirmedConflictTopics: params.confirmedConflictTopics,

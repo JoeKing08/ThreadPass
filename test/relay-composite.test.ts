@@ -601,3 +601,53 @@ test('vacuous-merge guard is not defeated by locator-only head advances (xaudit6
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('relay commit target declaration contradicting the pack fails closed — no silent swallow (xaudit6 r18)', () => {
+  const home = homeOf('relay-target-contradiction');
+  try {
+    const svc = initSvc(home);
+    const target = svc.adoptExternal({ ...P, sourceLabel: 'tgt', rawText: 'assistant: target base' });
+    const a = svc.adoptExternal({ ...P, sourceLabel: 'x1', rawText: 'assistant: src one' });
+    const b = svc.adoptExternal({ ...P, sourceLabel: 'x2', rawText: 'assistant: src two' });
+    const prep = svc.relayPrepare({
+      ...P,
+      sourceStreamIds: [a.stream_id, b.stream_id],
+      targetStreamId: target.stream_id,
+      briefs: [],
+    });
+    const proof = signDraft(svc, prep.signing_content);
+    // contradiction: pack targets `target`, declaration says main — must fail closed,
+    // and nothing may be written (the pre-fix behavior silently dropped the declaration)
+    assert.throws(
+      () => svc.relayCommit({
+        ...P,
+        packEnvelopeId: prep.pack.envelope_id as string,
+        sourceStreamIds: prep.source_stream_ids,
+        targetStreamId: 'main',
+        receiptRawText: prep.receipt_draft,
+        confirmationProof: proof,
+        briefs: [],
+      }),
+      /contradicts pack/,
+      'declared target contradicting the pack target must fail closed',
+    );
+    assert.equal(mainHasReconciliation(svc), false, 'main must not receive any merge after rejection');
+    const targetLines = svc.engine.readCommittedLineageLines(P.projectId, P.threadId, target.stream_id);
+    assert.ok(
+      !targetLines.some((l) => l.kind === 'control' && (l.payload as { type?: string }).type === 'core:reconciliation_record'),
+      'target must not receive any merge after rejection',
+    );
+    // positive control: declaration consistent with the pack commits fine
+    const proof2 = signDraft(svc, prep.signing_content);
+    const out = svc.relayCommit({
+      ...P,
+      packEnvelopeId: prep.pack.envelope_id as string,
+      sourceStreamIds: prep.source_stream_ids,
+      targetStreamId: target.stream_id,
+      receiptRawText: prep.receipt_draft,
+      confirmationProof: proof2,
+      briefs: [],
+    });
+    assert.ok(out.reconciliation, 'consistent target declaration must commit');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
