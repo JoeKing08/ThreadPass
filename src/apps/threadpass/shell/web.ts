@@ -3886,6 +3886,12 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/native-resume/describe' || reqUrl.pathname === '/api/native-resume/write') {
+          rejectUnknownShapeKeys(
+            reqUrl.pathname,
+            reqUrl.pathname === '/api/native-resume/describe'
+              ? new Set(['projectId', 'threadId', 'streamId', 'anchorId', 'targetPath', 'writeText', 'hostVersionFingerprint'])
+              : new Set(['projectId', 'threadId', 'streamId', 'anchorId', 'targetPath', 'writeText', 'hostVersionFingerprint', 'operationConfirmChallengeId', 'operationConfirmContentSha256']),
+          );
           const planInput = {
             projectId: reqBodyStr(body, 'projectId'),
             threadId: reqBodyStr(body, 'threadId'),
