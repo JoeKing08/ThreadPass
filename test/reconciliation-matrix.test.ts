@@ -501,6 +501,21 @@ test('absorb shape: implicit single source rejected, explicit declaration passes
       allowSingleSourceAbsorb: true,
     });
     assert.equal(outAbsorb.shape, 'merge', 'declared absorb must route to the merge shape');
+
+    // xaudit5 r2: absorb declaration with an explicitly listed multi-source set is vacuously
+    // meaningless — the declaration would be silently ignored, so it fails closed
+    assert.throws(
+      () =>
+        svc.packReconcile({
+          projectId: 'proj_mx',
+          threadId: 'thr_mx',
+          sourceStreamIds: [streams.a, streams.b],
+          allowSingleSourceAbsorb: true,
+          mainGoal: 'g',
+        }),
+      /vacuously meaningless/,
+      'absorb declaration with explicit multi-source list must fail closed',
+    );
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

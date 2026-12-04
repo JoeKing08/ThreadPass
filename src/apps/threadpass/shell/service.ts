@@ -2586,7 +2586,10 @@ export class ThreadPassService {
         projectId: params.projectId,
         threadId: params.threadId,
         sourceStreamIds: mergeSourceIds,
-        allowSingleSourceAbsorb: true,
+        // machine-derived source lists cannot suffer the hand-enumeration typo the absorb guard
+        // exists to catch — but the declaration is only truthful when the derived list is in fact
+        // single-source; declaring it over a multi-source batch would be vacuous (xaudit5 r2)
+        ...(mergeSourceIds.length === 1 ? { allowSingleSourceAbsorb: true } : {}),
         mainGoal: params.mainGoal,
         workspaceDir: params.workspaceDir,
         budget: params.budget,
@@ -3034,6 +3037,15 @@ export class ThreadPassService {
 
       if (selectedIds.length === 0) {
         throw new Error('No source streams available to reconcile');
+      }
+      if (
+        params.allowSingleSourceAbsorb === true &&
+        params.sourceStreamIds !== undefined &&
+        params.sourceStreamIds.length > 1
+      ) {
+        throw new Error(
+          'allowSingleSourceAbsorb is a single-source shape declaration and is vacuously meaningless with an explicitly listed multi-source set — the declaration would be silently ignored. Drop the flag for a genuine multi-source merge, or trim the source list to the one stream you deliberately mean to absorb (xaudit5 r2)',
+        );
       }
       if (
         selectedIds.length === 1 &&

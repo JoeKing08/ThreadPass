@@ -2008,6 +2008,9 @@ async function doOut() {
     const absorb = Boolean(document.getElementById('outAbsorb').checked);
     if (shape === 'merge') {
       const mechanical = Boolean(document.getElementById('outMechanical').checked);
+      if (mechanical && absorb) {
+        throw new Error('机械合并不读取 absorb 声明——机械并集强制 ≥2 来源，单源吸收请走外部合成路（不勾机械合并）；两个勾选同时生效时 absorb 会被静默吞没，请去掉其一');
+      }
       if (!mechanical) {
         // external-synthesis merge pack — single shot via /api/out
         if (sources.length < 2 && !absorb) throw new Error('合并至少需要 2 个来源流；单源吸收请勾选 absorb 显式声明');
