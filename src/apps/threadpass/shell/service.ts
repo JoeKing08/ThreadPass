@@ -2586,6 +2586,7 @@ export class ThreadPassService {
         projectId: params.projectId,
         threadId: params.threadId,
         sourceStreamIds: mergeSourceIds,
+        allowSingleSourceAbsorb: true,
         mainGoal: params.mainGoal,
         workspaceDir: params.workspaceDir,
         budget: params.budget,
@@ -2990,6 +2991,7 @@ export class ThreadPassService {
     projectId: string;
     threadId: string;
     sourceStreamIds?: string[];
+    allowSingleSourceAbsorb?: boolean;
     mainGoal?: string;
     workspaceDir?: string;
     budget?: HostBudgetSpec;
@@ -3032,6 +3034,16 @@ export class ThreadPassService {
 
       if (selectedIds.length === 0) {
         throw new Error('No source streams available to reconcile');
+      }
+      if (
+        selectedIds.length === 1 &&
+        params.sourceStreamIds !== undefined &&
+        params.sourceStreamIds.length > 0 &&
+        params.allowSingleSourceAbsorb !== true
+      ) {
+        throw new Error(
+          'single-source reconcile is the absorb shape, not merge: an explicitly listed source set of exactly one stream is a likely typo accident (a missing second source) — pass allowSingleSourceAbsorb to declare the absorb shape deliberately, or add the missing source (spec §reconciliation-scenario-matrix absorb clause)',
+        );
       }
       const seenSelected = new Set<string>();
       for (const sid of selectedIds) {
@@ -5100,6 +5112,7 @@ export class ThreadPassService {
     streamId?: string;
     migrateToHostSessionId?: string;
     sourceStreamIds?: string[];
+    allowSingleSourceAbsorb?: boolean;
     goal?: string;
     briefs?: Array<{
       taskBrief: string;
@@ -5149,8 +5162,8 @@ export class ThreadPassService {
       if (params.confirmationProof !== undefined) {
         throw new Error('Merge 出 shape only packs the reconcile envelope; confirmationProof has no underlying security ceremony here and would be silently ignored. Use it on migration handoff or on the later reconcile commit path as applicable.');
       }
-      if ((params.sourceStreamIds ?? []).length < 2) {
-        throw new Error('Ambiguous 出 shape: merge requires at least two source streams; remove --source for continuation handoff or provide task briefs for dispatch fan-out.');
+      if ((params.sourceStreamIds ?? []).length < 2 && params.allowSingleSourceAbsorb !== true) {
+        throw new Error('Ambiguous 出 shape: merge requires at least two source streams; remove --source for continuation handoff, provide task briefs for dispatch fan-out, or pass the explicit absorb declaration if you deliberately mean single-source absorption');
       }
       if (params.targetHarvested !== undefined || params.requireDisasterRedundant !== undefined) {
         throw new Error('targetHarvested/requireDisasterRedundant have no meaning in merge 出 shape and would be silently ignored; targetHarvested belongs to migration handoff, requireDisasterRedundant belongs to dispatch fan-out. Remove them for merge.');
@@ -5161,6 +5174,7 @@ export class ThreadPassService {
           projectId: params.projectId,
           threadId: params.threadId,
           sourceStreamIds: params.sourceStreamIds,
+          allowSingleSourceAbsorb: params.allowSingleSourceAbsorb,
           mainGoal: params.goal,
           workspaceDir: params.workspaceDir,
           budget: params.budget,

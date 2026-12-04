@@ -54,6 +54,7 @@ test('matrix: drift on source head, main head, or tampered pack all fail closed'
       projectId: 'proj_mx',
       threadId: 'thr_mx',
       sourceStreamIds: [streams.a],
+      allowSingleSourceAbsorb: true,
       mainGoal: 'g',
     });
     svc.observeLifecycle({
@@ -84,6 +85,7 @@ test('matrix: drift on source head, main head, or tampered pack all fail closed'
       projectId: 'proj_mx',
       threadId: 'thr_mx',
       sourceStreamIds: [streams.a],
+      allowSingleSourceAbsorb: true,
       mainGoal: 'g',
     });
     svc.observeLifecycle({
@@ -113,6 +115,7 @@ test('matrix: drift on source head, main head, or tampered pack all fail closed'
       projectId: 'proj_mx',
       threadId: 'thr_mx',
       sourceStreamIds: [streams.a],
+      allowSingleSourceAbsorb: true,
       mainGoal: 'g',
     });
     const layout = svc.engine.getLayout('proj_mx', 'thr_mx');
@@ -190,6 +193,7 @@ test('matrix: model self-claimed human_confirmed is never elevated without human
       projectId: 'proj_mx',
       threadId: 'thr_mx',
       sourceStreamIds: [streams.a],
+      allowSingleSourceAbsorb: true,
       mainGoal: 'g',
     });
     const receipt = makeReceipt({
@@ -270,6 +274,7 @@ test('matrix: conflict confirmation is bound per-topic, not a blanket approval',
       projectId: 'proj_mx',
       threadId: 'thr_mx',
       sourceStreamIds: [streams.a],
+      allowSingleSourceAbsorb: true,
       mainGoal: 'g',
     });
     const receipt = makeReceipt({
@@ -425,6 +430,77 @@ test('exact-duplicate merge over unchanged source anchors is rejected; increment
     svc.ingestReply({ projectId: 'proj_dm', threadId: 'thr_dm', streamId: 'strm_a', rawText: 'alpha round two' });
     const second = commitOnce();
     assert.ok(second.reconciliation_id, 'incremental merge committed');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('absorb shape: implicit single source rejected, explicit declaration passes, default-all-foreign single legal (task3)', () => {
+  const home = makeTempHome('absorb');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const streams = setupSources(svc);
+
+    // implicit single: explicitly listed one stream without the declaration -> fail closed
+    assert.throws(
+      () =>
+        svc.packReconcile({
+          projectId: 'proj_mx',
+          threadId: 'thr_mx',
+          sourceStreamIds: [streams.a],
+          mainGoal: 'g',
+        }),
+      /absorb shape/,
+      'explicitly listed single source without declaration must fail closed',
+    );
+
+    // explicit absorb declaration -> packs fine
+    const packAbsorb = svc.packReconcile({
+      projectId: 'proj_mx',
+      threadId: 'thr_mx',
+      sourceStreamIds: [streams.a],
+      allowSingleSourceAbsorb: true,
+      mainGoal: 'g',
+    });
+    assert.ok(packAbsorb.envelope_id, 'declared absorb must pack');
+
+    // default all-foreign with exactly one foreign stream -> legal without declaration
+    // (no hand-enumeration typo possible in a machine-derived "all" set)
+    const home2 = makeTempHome('absorb-default');
+    try {
+      const svc2 = new ThreadPassService({ homeDir: home2 });
+      svc2.initThread({ projectId: 'proj_mx', threadId: 'thr_mx', mainStreamId: 'strm_main' });
+      svc2.adoptExternal({
+        projectId: 'proj_mx',
+        threadId: 'thr_mx',
+        sourceLabel: 'only_foreign',
+        rawText: 'sole foreign evidence',
+        streamId: 'strm_only',
+      });
+      const packDefault = svc2.packReconcile({ projectId: 'proj_mx', threadId: 'thr_mx' });
+      assert.ok(packDefault.envelope_id, 'default-all-foreign single resolution must be legal absorb');
+    } finally {
+      fs.rmSync(home2, { recursive: true, force: true });
+    }
+
+    // outUnified merge shape: single source without declaration fails closed with absorb guidance
+    assert.throws(
+      () =>
+        svc.outUnified({
+          projectId: 'proj_mx',
+          threadId: 'thr_mx',
+          sourceStreamIds: [streams.a],
+        }),
+      /absorb/,
+      'outUnified single-source merge must fail closed with absorb guidance',
+    );
+    const outAbsorb = svc.outUnified({
+      projectId: 'proj_mx',
+      threadId: 'thr_mx',
+      sourceStreamIds: [streams.a],
+      allowSingleSourceAbsorb: true,
+    });
+    assert.equal(outAbsorb.shape, 'merge', 'declared absorb must route to the merge shape');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

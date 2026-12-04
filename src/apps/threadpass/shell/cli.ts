@@ -75,9 +75,9 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
     'require-disaster-redundant',
     ...PACK_FLAGS,
   ],
-  out: ['project', 'thread', 'stream', 'migrate-to-host-session-id', 'target-harvested', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', ...PACK_FLAGS],
+  out: ['project', 'thread', 'stream', 'migrate-to-host-session-id', 'target-harvested', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', 'absorb', ...PACK_FLAGS],
   'fork batch': ['project', 'thread', 'origin', 'source-anchor', 'brief', 'brief-file', 'brief-json', 'authorize', 'act-as-main', 'require-disaster-redundant', ...PACK_FLAGS],
-  'reconcile pack': ['project', 'thread', 'sources', 'goal', ...PACK_FLAGS],
+  'reconcile pack': ['project', 'thread', 'sources', 'goal', 'absorb', ...PACK_FLAGS],
   'reconcile commit': [
     'project',
     'thread',
@@ -560,6 +560,7 @@ async function main(): Promise<void> {
     const out = svc.packReconcile({
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),
+      allowSingleSourceAbsorb: flags.absorb === true,
       sourceStreamIds: sourcesCsv ? sourcesCsv.split(',').filter(Boolean) : undefined,
       mainGoal: strFlag(flags, 'goal'),
       workspaceDir: strFlag(flags, 'workspace'),
@@ -954,6 +955,7 @@ async function main(): Promise<void> {
       streamId: strFlag(flags, 'stream'),
       migrateToHostSessionId: strFlag(flags, 'migrate-to-host-session-id'),
       sourceStreamIds,
+      allowSingleSourceAbsorb: flags.absorb === true,
       goal: strFlag(flags, 'goal'),
       briefs: briefs.length > 0 ? briefs : undefined,
       confirmationProof: proof,

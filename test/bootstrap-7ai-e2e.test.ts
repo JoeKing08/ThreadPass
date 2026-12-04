@@ -439,6 +439,7 @@ test('commitReconcile rejects mismatched confirmationProof hash and wrong purpos
       projectId: 'proj_rp',
       threadId: 'thr_rp',
       sourceStreamIds: [a1.stream_id],
+      allowSingleSourceAbsorb: true,
     });
     const receiptText = '{"synthesis_summary":"Merged choice","adopted_items":["strm_1"]}';
     // 1) Wrong purpose: authorize_instruction must NOT grant human_authority for reconcile commits
@@ -466,6 +467,7 @@ test('commitReconcile rejects mismatched confirmationProof hash and wrong purpos
       projectId: 'proj_rp',
       threadId: 'thr_rp',
       sourceStreamIds: [a1.stream_id],
+      allowSingleSourceAbsorb: true,
     });
     const tamperedHashProof = svc.issueConfirmationProofForTrustedChannel(
       'totally different text',
@@ -775,6 +777,7 @@ test('Security regressions: unsafe identifiers blocked (XSS/traversal), Web UI a
       projectId: 'proj_sec',
       threadId: 'thr_sec',
       sourceStreamIds: [adopted.stream_id],
+      allowSingleSourceAbsorb: true,
     });
     const receiptJson = JSON.stringify({
       reconciliation_receipt: true,
@@ -1606,6 +1609,7 @@ test('Multipart model output assembly: out-of-order adopt, open-ended ingest, re
       projectId: 'proj_mp',
       threadId: 'thr_mp',
       sourceStreamIds: ['strm_mp_adopt'],
+      allowSingleSourceAbsorb: true,
     });
     const recRes = svc.commitReconcile({
       projectId: 'proj_mp',
@@ -2150,6 +2154,7 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
       projectId: 'proj_h34',
       threadId: 'thr_h34',
       sourceStreamIds: ['strm_signed_1'],
+      allowSingleSourceAbsorb: true,
     });
     const receiptUnconfirmed = JSON.stringify({
       reconciliation_receipt: true,
@@ -2184,6 +2189,7 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
       projectId: 'proj_h34',
       threadId: 'thr_h34',
       sourceStreamIds: ['strm_signed_1'],
+      allowSingleSourceAbsorb: true,
     });
     const receiptConfirmed = JSON.stringify({
       reconciliation_receipt: true,
@@ -2476,6 +2482,7 @@ test('Audit fixes: small per_turn_input_limit (700) XML fences, continuation mul
       projectId: 'proj_b',
       threadId: 'thr_b',
       sourceStreamIds: ['strm_long_label'],
+      allowSingleSourceAbsorb: true,
     });
     const receiptText = JSON.stringify({
       reconciliation_receipt: true,
@@ -2628,6 +2635,7 @@ test('Regression checks for continuation filter, adversarial XML attr escaping, 
       projectId: 'proj_topics_guard',
       threadId: 'thr_topics_guard',
       sourceStreamIds: [strm.stream_id],
+      allowSingleSourceAbsorb: true,
     });
     const recText = JSON.stringify({
       reconciliation_receipt: true,

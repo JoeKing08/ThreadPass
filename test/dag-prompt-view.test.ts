@@ -180,7 +180,8 @@ test('service reconcile and handoff envelopes include the compressed DAG section
       rawText: JSON.stringify({ threadpass_handoff: true, handoff_mode: 'model_authored', source_label: 'ai_one', summary_text: 'adopted summary', recent_turns: [], pending_tasks: [] }),
       streamId: 'strm_ai_one',
     });
-    const rec = svc.packReconcile({ projectId: 'proj_dag', threadId: 'thr_dag', sourceStreamIds: ['strm_ai_one'] });
+    const rec = svc.packReconcile({ projectId: 'proj_dag', threadId: 'thr_dag', sourceStreamIds: ['strm_ai_one'],
+      allowSingleSourceAbsorb: true });
     assert.match(rec.full_markdown, /Compressed Lineage DAG & Transcript Reachability/);
     assert.match(rec.full_markdown, /strm_ai_one:anc_/);
     assert.match(rec.full_markdown, /locate_marker=`thp-loc-/);

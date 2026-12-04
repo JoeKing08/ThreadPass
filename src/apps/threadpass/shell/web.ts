@@ -386,6 +386,12 @@ function renderHtmlPage(
       </label>
       <span style="font-size:12px;color:var(--muted);align-self:center;">填来源且不勾选：打包交给外部 AI 做智力合成；勾选或同时填任务：走机械并集复合手势</span>
     </div>
+    <div class="row" style="margin-top:6px;">
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
+        <input id="outAbsorb" type="checkbox" /> 单源吸收 absorb（显式声明：只有一个来源流是刻意而非笔误）
+      </label>
+      <span style="font-size:12px;color:var(--muted);align-self:center;">仅当来源恰为一条时需要；多源合并勿勾</span>
+    </div>
     <div class="row" style="margin-top:8px;">
       <div style="flex:1; min-width:200px;"><label>合并目标（可选）</label><input id="outGoal" type="text" /></div>
     </div>
@@ -3395,7 +3401,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/out') {
-          rejectUnknownShapeKeys('/api/out', new Set(['projectId', 'threadId', 'streamId', 'sourceStreamIds', 'briefs', 'migrateToHostSessionId', 'goal', 'targetHarvested', 'requireDisasterRedundant', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize']));
+          rejectUnknownShapeKeys('/api/out', new Set(['projectId', 'threadId', 'streamId', 'sourceStreamIds', 'briefs', 'migrateToHostSessionId', 'goal', 'targetHarvested', 'requireDisasterRedundant', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'allowSingleSourceAbsorb']));
           const sources = Array.isArray(body.sourceStreamIds)
             ? body.sourceStreamIds.map((x) => String(x).trim()).filter(Boolean)
             : undefined;
@@ -3473,6 +3479,7 @@ export async function startThreadPassWeb(
             ...(migrateTarget ? { migrateToHostSessionId: migrateTarget } : {}),
             ...(sources && sources.length ? { sourceStreamIds: sources } : {}),
             ...(trimStr(body.goal) ? { goal: trimStr(body.goal) } : {}),
+            ...(body.allowSingleSourceAbsorb === true ? { allowSingleSourceAbsorb: true } : {}),
             ...(briefs && briefs.length ? { briefs } : {}),
             ...(confirmationProof ? { confirmationProof } : {}),
             ...(body.targetHarvested === true ? { targetHarvested: true } : {}),
