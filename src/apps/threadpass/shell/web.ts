@@ -3509,9 +3509,17 @@ export async function startThreadPassWeb(
             ? body.sourceStreamIds.map((x) => String(x).trim()).filter(Boolean)
             : undefined;
           const briefs = Array.isArray(body.briefs)
-            ? body.briefs.map((b) => {
+            ? body.briefs.map((b, briefIdx) => {
                 if (!b || typeof b !== 'object') throw new Error('briefs must be objects');
                 const rec = b as Record<string, unknown>;
+                // per-brief unknown fields must fail closed — the relay endpoint validates its
+                // briefs this way while /api/out silently dropped them, an asymmetric swallow
+                // of shape parameters (xaudit5 r8)
+                const briefAllowedKeys = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'actAsMain', 'confirmChallengeId', 'confirmContentSha256']);
+                const briefUnknownKeys = Object.keys(rec).filter((k) => !briefAllowedKeys.has(k) && rec[k] !== undefined && rec[k] !== null && rec[k] !== '');
+                if (briefUnknownKeys.length > 0) {
+                  throw new Error(`briefs #${briefIdx + 1} has unsupported field(s) ${briefUnknownKeys.join(', ')}; shape parameters must not be silently dropped — supported: ${[...briefAllowedKeys].join(', ')}`);
+                }
                 const taskBrief = typeof rec.taskBrief === 'string' ? rec.taskBrief : '';
                 const stringArrayField = (name: string): string[] | undefined => {
                   const value = rec[name];

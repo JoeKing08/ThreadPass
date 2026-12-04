@@ -242,6 +242,14 @@ test('Web /api/relay rejects actAsMain and unsupported brief fields without sile
     });
     assert.notEqual(commitItems.status, 200);
     assert.match(JSON.stringify(commitItems.body), /silently meaningless/);
+
+    // xaudit5 r8: /api/out briefs unknown fields fail closed — parity with relay brief validation
+    const outJunkBrief = await post('/api/out', {
+      projectId: 'p_relay', threadId: 't_relay',
+      briefs: [{ taskBrief: 'x', junkField: 'swallow-me' }],
+    });
+    assert.notEqual(outJunkBrief.status, 200);
+    assert.match(JSON.stringify(outJunkBrief.body), /unsupported field/);
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });
