@@ -92,8 +92,8 @@
 ## 5. 显式重协调（Reconciliation）
 
 多分支合流通过显式 `reconciliation_record` 控制记录与 `reconciliation_committed` Journal 事件完成：
-- `ReconcilePackManifest` 固化打包时刻的 `namespace_id`、`space_id`、`coordinator_lineage_id`、主线基线锚点 `coordinator_base_anchor_id` 与每个输入源的 `(lineage_id, anchor_id, anchor_sha256, completeness)` 快照。
-- 提交重协调回执时强制核对主线及输入源未发生漂移，记录 `adopted_items`、`partial_items`、`excluded_items`、`provenance_only_refs`、`conflicts` 及可选的人类确认凭证与仲裁证书。
+- `ReconcilePackManifest` 固化打包时刻的 `namespace_id`、`space_id`、目标流 `coordinator_lineage_id`（字段名为历史兼容保留，语义为目标流而非限定主线）、目标流基线锚点 `coordinator_base_anchor_id`（创世式合并显式为 `null`）与每个输入源的 `(lineage_id, anchor_id, anchor_sha256, completeness)` 快照。目标流可以是同线程内任意流，不限于 coordinator——见 `reconciliation-scenario-matrix.md` §2.5 的目标流泛化约束（同线程边界、因果无环、创世式合并、逐目标守卫）。
+- 提交重协调回执时强制核对目标流及输入源未发生漂移，记录 `adopted_items`、`partial_items`、`excluded_items`、`provenance_only_refs`、`conflicts` 及可选的人类确认凭证与仲裁证书。
 
 ## 6. 三态异步信箱协议
 
