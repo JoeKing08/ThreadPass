@@ -2994,7 +2994,9 @@ test('input dependency graph: write-time causal existence covers all six ref typ
   try {
     const svc = new ThreadPassService({ homeDir: home });
     const init = svc.initThread({ projectId: 'proj_dwt', threadId: 'thr_dwt' });
-    const head = svc.engine.openStore('proj_dwt', 'thr_dwt').getLineage(init.main_stream_id)!.head_anchor_id!;
+    const store_head = svc.engine.openStore('proj_dwt', 'thr_dwt');
+    const head = store_head.getLineage(init.main_stream_id)!.head_anchor_id!;
+    store_head.close();
     const mkSpec = (depItem: Record<string, unknown>) => ({
       space_id: 'thr_dwt',
       affected_lineages: [
@@ -3047,7 +3049,9 @@ test('input dependency cycle across transactions: injected mutual dependency qua
   try {
     const svc = new ThreadPassService({ homeDir: home });
     const init = svc.initThread({ projectId: 'proj_dcyc', threadId: 'thr_dcyc' });
-    const head0 = svc.engine.openStore('proj_dcyc', 'thr_dcyc').getLineage(init.main_stream_id)!.head_anchor_id!;
+    const store_head0 = svc.engine.openStore('proj_dcyc', 'thr_dcyc');
+    const head0 = store_head0.getLineage(init.main_stream_id)!.head_anchor_id!;
+    store_head0.close();
     const mkTxn = (anchorId: string, parents: string[], depTargetAnchor?: string) =>
       svc.engine.executeTransaction('proj_dcyc', {
         space_id: 'thr_dcyc',
@@ -3183,7 +3187,9 @@ test('cross-space snapshot dependency references activate — closure validation
   try {
     const svc = new ThreadPassService({ homeDir: home });
     const init = svc.initThread({ projectId: 'proj_xs', threadId: 'thr_xs' });
-    const head = svc.engine.openStore('proj_xs', 'thr_xs').getLineage(init.main_stream_id)!.head_anchor_id!;
+    const store_head = svc.engine.openStore('proj_xs', 'thr_xs');
+    const head = store_head.getLineage(init.main_stream_id)!.head_anchor_id!;
+    store_head.close();
     const txn = svc.engine.executeTransaction('proj_xs', {
       space_id: 'thr_xs',
       affected_lineages: [
@@ -3235,7 +3241,9 @@ test('intra-transaction dependency cycles are causality inversion and rejected a
   try {
     const svc = new ThreadPassService({ homeDir: home });
     const init = svc.initThread({ projectId: 'proj_intra', threadId: 'thr_intra' });
-    const head = svc.engine.openStore('proj_intra', 'thr_intra').getLineage(init.main_stream_id)!.head_anchor_id!;
+    const store_head = svc.engine.openStore('proj_intra', 'thr_intra');
+    const head = store_head.getLineage(init.main_stream_id)!.head_anchor_id!;
+    store_head.close();
     // self-dependency: an anchor depending on itself is circular by construction — the unified
     // write-time graph must reject it. (Batch-linearized forward dependencies point backwards in
     // linearization order and remain perfectly legal; cycles are what is banned.)
@@ -3285,7 +3293,9 @@ test('cross-type identity collisions are rejected at write time and quarantined 
   try {
     const svc = new ThreadPassService({ homeDir: home });
     const init = svc.initThread({ projectId: 'proj_xtc', threadId: 'thr_xtc' });
-    const head = svc.engine.openStore('proj_xtc', 'thr_xtc').getLineage(init.main_stream_id)!.head_anchor_id!;
+    const store_head = svc.engine.openStore('proj_xtc', 'thr_xtc');
+    const head = store_head.getLineage(init.main_stream_id)!.head_anchor_id!;
+    store_head.close();
     svc.engine.executeTransaction('proj_xtc', {
       space_id: 'thr_xtc',
       affected_lineages: [
