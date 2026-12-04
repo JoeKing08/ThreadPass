@@ -3690,6 +3690,23 @@ export class ThreadPassService {
       );
     }
 
+    if (normalizedConfirmTopics && normalizedConfirmTopics.length > 0) {
+      // Vacuous-confirmation guard (xaudit6 r25): a confirmed topic matching no conflict in
+      // the receipt is a declaration the ceremony binds into the signed text yet the commit
+      // silently applies to nothing — the operator believes they confirmed something they did
+      // not. fail closed and name the unmatched topics.
+      const knownTopics = new Set<string>();
+      for (const c of parsed.conflicts) {
+        knownTopics.add(c.topic);
+        knownTopics.add(this.engine.redactor.sanitizeText(c.topic).sanitized);
+      }
+      const unmatched = normalizedConfirmTopics.filter((t) => !knownTopics.has(t));
+      if (unmatched.length > 0) {
+        throw new Error(
+          `confirmedConflictTopics [${unmatched.join(', ')}] match no conflict in this receipt — the confirmation would be silently vacuous; check the exact topic names in the receipt draft`,
+        );
+      }
+    }
     const sanitizedConflicts = parsed.conflicts.map((c) => {
       const topic = this.engine.redactor.sanitizeText(c.topic).sanitized;
       const confirmedByHuman =
