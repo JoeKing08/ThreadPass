@@ -3473,6 +3473,13 @@ export class ThreadPassService {
       if (isGenesisTarget && params.newTargetStreamId === undefined && packTarget === undefined) {
         throw new Error(`target stream ${targetStreamId} does not exist; use newTargetStreamId to declare genesis merge deliberately (spec §2.5)`);
       }
+      if (!isGenesisTarget && params.newTargetStreamId !== undefined) {
+        // Symmetric to the packReconcile guard: a genesis declaration contradicted by
+        // reality must fail closed — silently reinterpreting it as a regular merge would
+        // produce a causal-parent shape (target head) entirely different from what the
+        // operator's ceremony declared (all source anchors).
+        throw new Error(`new-target stream ${params.newTargetStreamId} already exists in this thread — genesis merge requires a stream id that does not exist yet; use targetStreamId to merge into the existing stream (spec §2.5)`);
+      }
       mainRow = store.getLineage(targetStreamId);
       if (!mainRow && !isGenesisTarget) throw new Error(`Target stream ${targetStreamId} not found`);
       if (mainRow?.health === 'quarantined') {

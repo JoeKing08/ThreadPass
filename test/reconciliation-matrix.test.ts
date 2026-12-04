@@ -657,3 +657,70 @@ test('vacuous merge guard: source head already absorbed into target ancestry fai
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('commitReconcile: genesis declaration naming an existing stream fails closed — no silent reinterpretation as regular merge (xaudit6 r20)', () => {
+  const home = makeTempHome('genesis-exists');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const streams = setupSources(svc);
+    // third stream as the existing (non-source) target the operator mistakenly names as genesis
+    const h = svc.adoptExternal({ projectId: 'proj_mx', threadId: 'thr_mx', sourceLabel: 'ai_h', rawText: 'existing stream baseline', streamId: 'strm_h' });
+    // pack an ordinary merge into existing stream h
+    const packH = svc.packReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b],
+      targetStreamId: h.stream_id,
+      mainGoal: 'merge into h',
+    });
+    const receipt = makeReceipt();
+    const proof = svc.issueConfirmationProofForTrustedChannel(receipt, 'accept_import', 'local_cli');
+    // at commit the operator declares GENESIS intent (newTargetStreamId) over the same stream id —
+    // the declaration is consistent with the pack target so no contradiction fires, yet the stream
+    // EXISTS: pre-fix this silently committed a regular merge (causal-parent shape entirely different
+    // from the declared genesis); must now fail closed with zero writes
+    assert.throws(
+      () => svc.commitReconcile({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        sourceStreamIds: [streams.a, streams.b],
+        newTargetStreamId: h.stream_id,
+        receiptRawText: receipt,
+        packEnvelopeId: packH.envelope_id,
+        confirmationProof: proof,
+      }),
+      /already exists/,
+      'genesis declaration contradicted by an existing stream must fail closed at commit',
+    );
+    const store = svc.engine.openExistingStore('proj_mx', 'thr_mx');
+    try {
+      const aLines = svc.engine.readCommittedLineageLines('proj_mx', 'thr_mx', h.stream_id);
+      assert.ok(
+        !aLines.some((l) => l.kind === 'control' && (l.payload as { type?: string }).type === 'core:reconciliation_record'),
+        'no reconciliation may be written after the rejection',
+      );
+    } finally { store.close(); }
+    // positive control: fresh genesis id commits, genesis anchor parents = all source anchors
+    const packNew = svc.packReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b],
+      newTargetStreamId: 'strm_brand_new',
+      mainGoal: 'genesis',
+    });
+    const receipt2 = makeReceipt();
+    const proof2 = svc.issueConfirmationProofForTrustedChannel(receipt2, 'accept_import', 'local_cli');
+    const commit = svc.commitReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b],
+      newTargetStreamId: 'strm_brand_new',
+      receiptRawText: receipt2,
+      packEnvelopeId: packNew.envelope_id,
+      confirmationProof: proof2,
+    });
+    assert.equal(commit.main_stream_id, 'strm_brand_new');
+    const store2 = svc.engine.openExistingStore('proj_mx', 'thr_mx');
+    try {
+      const head = store2.getLineage('strm_brand_new')?.head_anchor_id;
+      const anchor = head ? store2.getAnchor(head) : null;
+      assert.ok(anchor && anchor.parents.length === 2, 'genesis anchor causal parents must be all source anchors');
+    } finally { store2.close(); }
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
