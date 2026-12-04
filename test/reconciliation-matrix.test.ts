@@ -618,6 +618,104 @@ test('non-Main merge target: direct merge into worker stream, genesis merge crea
   }
 });
 
+test('coordinator abdication: epoch-incremented succession is causally legal, incumbent redesignation vacuous (spec kernel 禅让)', () => {
+  const home = makeTempHome('abdication');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const streams = setupSources(svc);
+    // missing proof fails closed
+    assert.throws(
+      () => svc.abdicateCoordinator({
+        projectId: 'proj_mx', threadId: 'thr_mx', successorStreamId: streams.a,
+      }),
+      /Proof|proof/,
+    );
+    // abdicating to the incumbent is vacuous
+    const probeStore = svc.engine.openExistingStore('proj_mx', 'thr_mx');
+    const incumbent = probeStore.getSpace('thr_mx')!.coordinator_lineage_id;
+    probeStore.close();
+    assert.throws(
+      () => svc.abdicateCoordinator({
+        projectId: 'proj_mx', threadId: 'thr_mx', successorStreamId: incumbent,
+        confirmationProof: svc.issueConfirmationProofForTrustedChannel('x', 'authorize_instruction', 'local_cli'),
+      }),
+      /vacuous/,
+    );
+    // legal succession: strm_main -> streams.a
+    const store2 = svc.engine.openExistingStore('proj_mx', 'thr_mx');
+    const row = store2.getSpace('thr_mx')!;
+    const authText = `coordinator-abdication:thr_mx:${row.coordinator_lineage_id}:${streams.a}:${row.coordinator_epoch + 1}:${row.journal_head_id ?? 'null'}`;
+    store2.close();
+    const proof = svc.issueConfirmationProofForTrustedChannel(authText, 'authorize_instruction', 'local_cli');
+    const res = svc.abdicateCoordinator({
+      projectId: 'proj_mx', threadId: 'thr_mx', successorStreamId: streams.a,
+      reason: 'a carried the real work',
+      confirmationProof: proof,
+    });
+    assert.equal(res.successor_lineage_id, streams.a);
+    // projection reflects the succession: the space coordinator is now streams.a, no conflict
+    const store3 = svc.engine.openExistingStore('proj_mx', 'thr_mx');
+    const after = store3.getSpace('thr_mx')!;
+    assert.equal(after.coordinator_lineage_id, streams.a, 'causally-later redesignation must supersede the genesis designation');
+    store3.close();
+    const fsck = svc.runFsck('proj_mx', 'thr_mx', { rebuildSqlite: true });
+    assert.equal(fsck.ok, true, 'ordered succession must NOT surface as a coordinator_designation_conflict');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('branch lifecycle decisions: abandon/accept/reject write humanCertified journal events and gate merges (spec kernel decision events, s9 structural)', () => {
+  const home = makeTempHome('lifecycle-gate');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const streams = setupSources(svc);
+    // missing proof fails closed — decisions are humanCertified
+    assert.throws(
+      () => svc.decideBranchLifecycle({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        decision: 'branch_abandoned', targetStreamId: streams.a, reason: 'dead end',
+      }),
+      /Proof|proof/,
+      'humanCertified decisions must require a ConfirmationProof',
+    );
+    const authText = `branch-lifecycle-decision:branch_abandoned:thr_mx:${streams.a}:dead end`;
+    const proof = svc.issueConfirmationProofForTrustedChannel(authText, 'authorize_instruction', 'local_cli');
+    const res = svc.decideBranchLifecycle({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      decision: 'branch_abandoned', targetStreamId: streams.a, reason: 'dead end',
+      confirmationProof: proof,
+    });
+    assert.equal(res.status, 'abandoned');
+    // abandoned branch must be rejected as a merge source — written-but-unconsumed would be reverse shape dishonesty
+    assert.throws(
+      () => svc.packReconcile({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        sourceStreamIds: [streams.a, streams.b], mainGoal: 'g',
+      }),
+      /lifecycle decision 'abandoned'/,
+      'abandoned branch must be gated out of the merge pipeline',
+    );
+    // re-deciding the same branch is vacuous
+    assert.throws(
+      () => svc.decideBranchLifecycle({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        decision: 'result_accepted', targetStreamId: streams.a,
+        confirmationProof: svc.issueConfirmationProofForTrustedChannel(
+          `branch-lifecycle-decision:result_accepted:thr_mx:${streams.a}:`, 'authorize_instruction', 'local_cli'),
+      }),
+      /already carries a lifecycle decision/,
+    );
+    // undecided sibling b is unaffected — merge of b alone stays legal
+    svc.packReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.b], mainGoal: 'g2', allowSingleSourceAbsorb: true,
+    });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('partial/excluded selectors referencing no input source fail closed — garbage entries would silently exempt sources from the vacuous guard (xaudit8 r2)', () => {
   const home = makeTempHome('partial-garbage');
   try {
@@ -949,6 +1047,44 @@ test('vacuous-merge guard: absorption chains through merge-of-merge topologies (
       /vacuous merge rejected/,
       'merge-of-merge transitive absorption must reject re-merge of the inner source',
     );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('selector validation uses effective pack sources and stream-id boundaries (xiaoA round-2 刺1+刺2)', () => {
+  const home = makeTempHome('sel-boundary');
+  const svc = new ThreadPassService({ homeDir: home });
+  try {
+    svc.initThread({ projectId: 'proj_sb', threadId: 'thr_sb', mainStreamId: 'strm_main' });
+    svc.adoptExternal({ projectId: 'proj_sb', threadId: 'thr_sb', sourceLabel: 'ai_d', rawText: 'delta', streamId: 'strm_d' });
+    svc.adoptExternal({ projectId: 'proj_sb', threadId: 'thr_sb', sourceLabel: 'ai_dp', rawText: 'delta prime', streamId: 'strm_d_prime' });
+    const pack = svc.packReconcile({ projectId: 'proj_sb', threadId: 'thr_sb', sourceStreamIds: ['strm_d', 'strm_d_prime'] });
+    // 刺1: omitting sourceStreamIds at commit (pack supplies them) must not reject legal partial selectors
+    const receipt = makeReceipt({ pack_envelope_id: pack.envelope_id, partial_items: ['strm_d_prime: deferred section'] });
+    const proof = svc.issueConfirmationProofForTrustedChannel(
+      reconcileAuthorizationContent(receipt, undefined, undefined),
+      'accept_import',
+      'local_cli',
+    );
+    const committed = svc.commitReconcile({
+      projectId: 'proj_sb', threadId: 'thr_sb',
+      sourceStreamIds: [],
+      packEnvelopeId: pack.envelope_id,
+      receiptRawText: receipt,
+      confirmationProof: proof,
+    });
+    assert.ok(committed.reconciliation_id, 'pack-resolved sources validate partial selectors (刺1)');
+    // 刺2: the partial names strm_d_prime only — fully adopted sibling strm_d stays vacuous-protected;
+    // substring matching would have wrongly exempted strm_d too
+    assert.throws(
+      () => svc.packReconcile({ projectId: 'proj_sb', threadId: 'thr_sb', sourceStreamIds: ['strm_d'], allowSingleSourceAbsorb: true }),
+      /vacuous merge rejected/,
+      'prefix-collision must not exempt the fully adopted sibling (刺2)',
+    );
+    // and the genuinely partial strm_d_prime may still be re-merged for the remainder
+    const repack = svc.packReconcile({ projectId: 'proj_sb', threadId: 'thr_sb', sourceStreamIds: ['strm_d_prime'], allowSingleSourceAbsorb: true });
+    assert.ok(repack.envelope_id, 'partial source re-merge remains legal');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

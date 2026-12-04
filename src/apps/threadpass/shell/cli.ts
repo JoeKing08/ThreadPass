@@ -34,6 +34,7 @@ const BOOLEAN_FLAGS = new Set([
   'require-disaster-redundant',
   'act-as-main',
   'absorb',
+  'heal-divergence',
   'rebuild',
   'can-redelegate',
   'confirm-all',
@@ -63,9 +64,11 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   streams: ['project', 'thread'],
   'prompt checkpoint': ['project', 'thread', 'stream'],
   adopt: ['project', 'thread', 'source', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
+  decide: ['project', 'thread', 'decision', 'stream', 'reason', 'authorize'],
+  abdicate: ['project', 'thread', 'to', 'reason', 'authorize'],
   save: ['project', 'thread', 'source', 'stream', 'from-host', 'roots', 'host', 'max-events', 'host-session-id', 'base-anchor', 'ack-batch', 'ack-msgs', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
   'reconcile batch-pack': ['project', 'thread', 'item', 'goal', 'target-stream', 'new-target-stream', ...PACK_FLAGS],
-  'relay prepare': ['project', 'thread', 'item', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'act-as-main', 'target-stream', 'new-target-stream', ...PACK_FLAGS],
+  'relay prepare': ['project', 'thread', 'item', 'source', 'absorb', 'goal', 'brief', 'brief-file', 'brief-json', 'act-as-main', 'target-stream', 'new-target-stream', ...PACK_FLAGS],
   'relay commit': [
     'project',
     'thread',
@@ -83,7 +86,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   ],
   out: ['project', 'thread', 'stream', 'migrate-to-host-session-id', 'target-harvested', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', 'absorb', 'target-stream', 'new-target-stream', ...PACK_FLAGS],
   'fork batch': ['project', 'thread', 'origin', 'source-anchor', 'brief', 'brief-file', 'brief-json', 'authorize', 'act-as-main', 'require-disaster-redundant', ...PACK_FLAGS],
-  'reconcile pack': ['project', 'thread', 'sources', 'goal', 'absorb', 'target-stream', 'new-target-stream', ...PACK_FLAGS],
+  'reconcile pack': ['project', 'thread', 'sources', 'goal', 'absorb', 'heal-divergence', 'target-stream', 'new-target-stream', ...PACK_FLAGS],
   'reconcile commit': [
     'project',
     'thread',
@@ -449,18 +452,21 @@ Usage:
   thp prompt adopt-extract [--source <label>]
   thp prompt checkpoint --project <id> --thread <id> [--stream <id>]
   thp adopt --project <id> --thread <id> --source <label> (--file <path>... | --text <str>) [--authorize] [--foreign-canonical] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
-  thp save --project <id> --thread <id> --source <label> (--file <path>... | --text <str>) [--stream <id>] [--base-anchor <anchor_id>] [--authorize] — 入：收编外部会话证据（ unmanaged external，spec 两动词之「入」）
-  thp reconcile pack --project <id> --thread <id> [--sources s1,s2,...] [--goal <text>] [--absorb] [--target-stream <id>] [--new-target-stream <id>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
-  thp reconcile commit --project <id> --thread <id> [--pack <envelope_id>] [--sources s1,s2,...] (--file <path>... | --text <str>) [--authorize] [--confirm-topics <t1,t2> | --confirm-all | --no-confirm-conflicts] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
+  save --project <id> --thread <id> (--file <path>... | --text <str>) [--source <label>] [--stream <id>] [--base-anchor <anchor_id>] [--host-session-id <id>] [--foreign-canonical] [--authorize]  # 入：存新对话或续写已有流（支持多 .md 分片）
+  save --project <id> --thread <id> --from-host --stream <id> [--host <product>] [--roots <dir1>;<dir2>] [--max-events <n>]                                            # 入：从本机 AI 工具日志增量拉取
+  thp reconcile pack --project <id> --thread <id> [--sources s1,s2,...] [--goal <text>] [--absorb] [--heal-divergence] [--target-stream <id>] [--new-target-stream <id>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
+  thp reconcile commit --project <id> --thread <id> [--pack <envelope_id>] [--sources s1,s2,...] [--target-stream <id>] [--new-target-stream <id>] (--file <path>... | --text <str>) [--authorize] [--confirm-topics <t1,t2> | --confirm-all | --no-confirm-conflicts] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp handoff pack --project <id> --thread <id> [--stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp handoff migrate --project <id> --thread <id> --host-session-id <id> --authorize [--stream <id>] [--target-harvested] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--host-window-epoch <n>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
-  thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>... | --brief-json <json>...] [--absorb] [--target-stream <id>] [--new-target-stream <id>]
+  thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>... | --brief-json <json>...] [--absorb] [--target-stream <id>] [--new-target-stream <id>]  # 出：续聊/迁移/合并/拆活
   thp fork batch --project <id> --thread <id> (--brief <text> | --brief-file <path> | --brief-json <json>) [...repeat per brief]
   --brief-json schema (repeatable): {"taskBrief":"...","workspaceDir":"...","permissionBoundary":["..."],"expectedArtifacts":["..."],"grantId":"...","workerStreamId":"..."}; --workspace is the batch fallback when a brief omits workspaceDir.
-  thp relay prepare --project <id> --thread <id> (--item <label>=<file_or_dir>... | --source s1,s2,...) [briefs...] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
-  thp relay commit --project <id> --thread <id> --pack <envelope_id> [briefs...] --authorize [--goal <text>] [--require-disaster-redundant] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
-    Two-phase compound gesture: prepare validates + batch 入N (or selects existing streams) + emits the deterministic mechanical-union draft; commit rebuilds the draft byte-exact (editing banned), runs the human ceremony (never skipped), merges, then fans out. Zero briefs = many-to-one merge-only shape. actAsMain is explicitly rejected (use thp fork --act-as-main). If prepare already adopted your items, re-run only the commit phase with the same briefs/goal.
+  thp relay prepare --project <id> --thread <id> [--item <label>=<file_or_dir>...] [--source s1,s2,...] [--absorb] [briefs...] [--target-stream <id>] [--new-target-stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
+  thp relay commit --project <id> --thread <id> --pack <envelope_id> [briefs...] [--target-stream <id>] [--new-target-stream <id>] --authorize [--goal <text>] [--require-disaster-redundant] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
+    两段式直接合并/汇总再拆分：prepare 校验输入、按需原子入库野生文件并生成确定性合并草稿；commit 原样签名落账并按 briefs 拆分出子流（不传 brief 则只合流；混合 --item 与 --source 时并集入包；单源机械吸收需传 --absorb；不支持 --act-as-main）。
+  thp decide --project <id> --thread <id> --decision <branch_abandoned|result_accepted|result_rejected> --stream <id> [--reason <text>] --authorize   # 支线结案（废弃或驳回后不可再并入）
+  thp abdicate --project <id> --thread <id> --to <successor_stream> [--reason <text>] --authorize                                                     # 切换主线（把 Main 权限移交给指定流，原流保留）
   thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate] [--authorize]
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>] [--authorize]
@@ -566,6 +572,57 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'abdicate') {
+    const successor = reqFlag(flags, 'to');
+    const threadId = reqFlag(flags, 'thread');
+    const projectId = reqFlag(flags, 'project');
+    const reason = strFlag(flags, 'reason') ?? '';
+    // the authorization text binds the exact incumbent/epoch/journal-head at ceremony time —
+    // the service recomputes it fail-closed, so a drifted thread silently signing a stale
+    // abdication is impossible
+    const probe = svc.engine.openExistingStore(projectId, threadId);
+    let authorizationText;
+    try {
+      const row = probe.getSpace(threadId);
+      if (!row) throw new Error(`Thread ${threadId} not found`);
+      authorizationText = `coordinator-abdication:${threadId}:${row.coordinator_lineage_id}:${successor}:${row.coordinator_epoch + 1}:${row.journal_head_id ?? 'null'}`;
+    } finally {
+      probe.close();
+    }
+    const proof = await maybeIssueCliConfirmationProof(svc, flags, authorizationText, 'authorize_instruction');
+    const out = svc.abdicateCoordinator({
+      projectId,
+      threadId,
+      successorStreamId: successor,
+      reason: reason || undefined,
+      confirmationProof: proof,
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'decide') {
+    const decision = strFlag(flags, 'decision');
+    if (decision !== 'result_accepted' && decision !== 'result_rejected' && decision !== 'branch_abandoned') {
+      throw new Error('thp decide requires --decision result_accepted|result_rejected|branch_abandoned');
+    }
+    const targetStream = reqFlag(flags, 'stream');
+    const reason = strFlag(flags, 'reason') ?? '';
+    const threadId = reqFlag(flags, 'thread');
+    const authorizationText = `branch-lifecycle-decision:${decision}:${threadId}:${targetStream}:${reason}`;
+    const proof = await maybeIssueCliConfirmationProof(svc, flags, authorizationText, 'authorize_instruction');
+    const out = svc.decideBranchLifecycle({
+      projectId: reqFlag(flags, 'project'),
+      threadId,
+      decision,
+      targetStreamId: targetStream,
+      reason: reason || undefined,
+      confirmationProof: proof,
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
   if (cmd === 'adopt') {
     const rawText = readInputText(parsed);
     const proof = await maybeIssueCliConfirmationProof(svc, flags, rawText, 'accept_import');
@@ -590,6 +647,7 @@ async function main(): Promise<void> {
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),
       allowSingleSourceAbsorb: flags.absorb === true ? true : undefined,
+      healDivergence: flags['heal-divergence'] === true ? true : undefined,
       targetStreamId: strFlag(flags, 'target-stream'),
       newTargetStreamId: strFlag(flags, 'new-target-stream'),
       sourceStreamIds: sourcesCsv ? sourcesCsv.split(',').filter(Boolean) : undefined,
@@ -771,9 +829,8 @@ async function main(): Promise<void> {
     const sourceCsv = strFlag(flags, 'source');
     const sourceStreamIds = sourceCsv ? sourceCsv.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
     const hasItemArgs = parsed.items.length > 0;
-    if (hasItemArgs && sourceStreamIds) {
-      throw new Error('thp relay prepare accepts either --item file inputs or --source existing streams, not both; the shapes must not be silently merged');
-    }
+    // Mixed shape legal since xiaoA round-2: --item wild files are atomically adopted first,
+    // then unioned with --source existing streams as merge input — one coherent gesture.
     if (!hasItemArgs && !sourceStreamIds) {
       throw new Error('thp relay prepare requires either repeatable --item <label>=<file> (入N) or --source s1,s2 (existing in-thread streams, many-to-one mechanical union)');
     }
@@ -791,6 +848,7 @@ async function main(): Promise<void> {
       ...(sourceStreamIds ? { sourceStreamIds } : {}),
       targetStreamId: strFlag(flags, 'target-stream'),
       newTargetStreamId: strFlag(flags, 'new-target-stream'),
+      ...(flags.absorb === true ? { allowSingleSourceAbsorb: true } : {}),
       briefs,
       mainGoal: strFlag(flags, 'goal'),
       workspaceDir: relayWorkspace,

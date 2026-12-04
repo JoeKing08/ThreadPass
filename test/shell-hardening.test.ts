@@ -1523,3 +1523,201 @@ test('CLI accept-side ceremonies route accept_import end-to-end through a real p
   assert.notEqual(noTty.status, 0);
   assert.match(noTty.stderr + noTty.stdout, /interactive terminal|TTY/);
 });
+
+test('Web governance panel, status.thread abdication probe, /api/decide, /api/relay/prepare absorb, and CLI relay --absorb parity', async () => {
+  const home = makeTempHome('web-gov-absorb');
+  const { ThreadPassService } = await import('../src/apps/threadpass/shell/service.js');
+  const { startThreadPassWeb } = await import('../src/apps/threadpass/shell/web.js');
+  const vm = await import('node:vm');
+  const svc = new ThreadPassService({ homeDir: home });
+  svc.initThread({ projectId: 'proj_gov', threadId: 'thr_gov', mainStreamId: 'strm_main' });
+  svc.adoptExternal({ projectId: 'proj_gov', threadId: 'thr_gov', sourceLabel: 'ai_a', rawText: 'assistant: stream a evidence', streamId: 'strm_a' });
+  svc.adoptExternal({ projectId: 'proj_gov', threadId: 'thr_gov', sourceLabel: 'ai_b', rawText: 'assistant: stream b evidence', streamId: 'strm_b' });
+  svc.adoptExternal({ projectId: 'proj_gov', threadId: 'thr_gov', sourceLabel: 'ai_c', rawText: 'assistant: stream c evidence', streamId: 'strm_c' });
+
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
+  try {
+    const html = await (await fetch(`http://127.0.0.1:${web.port}/?token=${web.token}`)).text();
+    const detailsOpen = [...html.matchAll(/<details\b/g)].length;
+    const detailsClose = [...html.matchAll(/<\/details>/g)].length;
+    const asideOpen = [...html.matchAll(/<aside\b/g)].length;
+    const asideClose = [...html.matchAll(/<\/aside>/g)].length;
+    assert.equal(detailsOpen, detailsClose, 'HTML <details> tags must be balanced in Web UI');
+    assert.equal(asideOpen, asideClose, 'HTML <aside> tags must be balanced in Web UI');
+    assert.ok(!html.includes('</aside>  </aside>'), 'duplicated </aside> closing tag must not exist');
+
+    const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)];
+    assert.ok(scripts.length >= 1, 'inline Web script must exist');
+    for (const [, body] of scripts) {
+      assert.doesNotThrow(() => new vm.Script(body), 'inline Web script must parse cleanly');
+    }
+
+    assert.match(html, /async function doAbdicate[\s\S]*?const th = probe && probe\.thread[\s\S]*?th\.main_stream_id[\s\S]*?th\.coordinator_epoch/);
+    assert.doesNotMatch(html, /probe\.main_stream_id/);
+    assert.doesNotMatch(html, /probe\.coordinator_epoch/);
+    assert.match(html, /async function doHealPack[\s\S]*?govOut[\s\S]*?refreshStatus/);
+    assert.match(html, /async function doDecide[\s\S]*?govOut[\s\S]*?refreshStatus/);
+    assert.match(html, /async function doAbdicate[\s\S]*?govOut[\s\S]*?refreshStatus/);
+    assert.ok(html.includes('id="outAbsorb"'), 'Out card single-source absorb toggle present');
+
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-ThreadPass-Token': web.token,
+      Origin: `http://127.0.0.1:${web.port}`,
+    };
+    const post = async (endpoint: string, payload: Record<string, unknown>) => {
+      const r = await fetch(`http://127.0.0.1:${web.port}${endpoint}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      return { status: r.status, body: (await r.json()) as Record<string, unknown> };
+    };
+
+    const stRes = await post('/api/status', { projectId: 'proj_gov', threadId: 'thr_gov' });
+    assert.equal(stRes.status, 200, JSON.stringify(stRes.body));
+    const stJson = stRes.body as {
+      thread?: { main_stream_id?: string; coordinator_epoch?: number; journal_head_id?: string | null };
+    };
+    const t = stJson.thread ?? {};
+    assert.equal(t.main_stream_id, 'strm_main');
+    assert.equal(typeof t.coordinator_epoch, 'number');
+
+    const abdAuthText = `coordinator-abdication:thr_gov:${t.main_stream_id}:strm_b:${Number(t.coordinator_epoch ?? 0) + 1}:${t.journal_head_id || 'null'}`;
+    const abdPrep = await post('/api/confirm/prepare', { contentText: abdAuthText, purpose: 'authorize_instruction' });
+    assert.equal(abdPrep.status, 200, JSON.stringify(abdPrep.body));
+    const abdRes = await post('/api/abdicate', {
+      projectId: 'proj_gov',
+      threadId: 'thr_gov',
+      successorStreamId: 'strm_b',
+      reason: 'b carries main thread forward',
+      confirmChallengeId: abdPrep.body.challenge_id,
+      confirmContentSha256: abdPrep.body.content_sha256,
+    });
+    assert.equal(abdRes.status, 200, JSON.stringify(abdRes.body));
+    assert.equal(abdRes.body.successor_lineage_id, 'strm_b');
+    assert.equal(abdRes.body.new_epoch, Number(t.coordinator_epoch ?? 0) + 1);
+
+    const decAuthText = 'branch-lifecycle-decision:branch_abandoned:thr_gov:strm_a:superseded by b';
+    const decPrep = await post('/api/confirm/prepare', { contentText: decAuthText, purpose: 'authorize_instruction' });
+    assert.equal(decPrep.status, 200, JSON.stringify(decPrep.body));
+    const decRes = await post('/api/decide', {
+      projectId: 'proj_gov',
+      threadId: 'thr_gov',
+      decision: 'branch_abandoned',
+      targetStreamId: 'strm_a',
+      reason: 'superseded by b',
+      confirmChallengeId: decPrep.body.challenge_id,
+      confirmContentSha256: decPrep.body.content_sha256,
+    });
+    assert.equal(decRes.status, 200, JSON.stringify(decRes.body));
+    assert.equal(decRes.body.status, 'abandoned');
+
+    const absorbPrep = await post('/api/relay/prepare', {
+      projectId: 'proj_gov',
+      threadId: 'thr_gov',
+      sourceStreamIds: ['strm_c'],
+      allowSingleSourceAbsorb: true,
+      mainGoal: 'absorb single branch via web',
+    });
+    assert.equal(absorbPrep.status, 200, JSON.stringify(absorbPrep.body));
+    assert.ok((absorbPrep.body.pack as { envelope_id?: string } | undefined)?.envelope_id);
+
+    const cliAbsorb = runCli(home, [
+      'relay', 'prepare', '--project', 'proj_gov', '--thread', 'thr_gov',
+      '--source', 'strm_c', '--absorb', '--goal', 'absorb single branch via cli',
+    ]);
+    assert.equal(cliAbsorb.status, 0, `relay prepare --absorb must succeed; stderr: ${cliAbsorb.stderr}\nstdout: ${cliAbsorb.stdout}`);
+    const cliAbsorbJson = JSON.parse(cliAbsorb.stdout) as { pack?: { envelope_id?: string } };
+    assert.ok(cliAbsorbJson.pack?.envelope_id, 'CLI relay prepare --absorb must return pack.envelope_id');
+  } finally {
+    await web.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('packReconcile healDivergence renders distinct per-leaf sections and Divergence-Healing prompt via service and Web API', async () => {
+  const homeA = makeTempHome('heal-a');
+  const homeB = makeTempHome('heal-b');
+  const { ThreadPassService } = await import('../src/apps/threadpass/shell/service.js');
+  const { startThreadPassWeb } = await import('../src/apps/threadpass/shell/web.js');
+  const { LocalOfflineEngine } = await import('../src/profile/local-offline/txn-engine.js');
+  const { threadpassEngineOptions } = await import('../src/apps/threadpass/registry.js');
+  try {
+    const svcA = new ThreadPassService({ homeDir: homeA });
+    svcA.initThread({ projectId: 'proj_hd', threadId: 'thr_hd', mainStreamId: 'strm_main' });
+    const layoutA = svcA.engine.getLayout('proj_hd', 'thr_hd');
+    const layoutB = new LocalOfflineEngine(threadpassEngineOptions({ homeDir: homeB })).getLayout('proj_hd', 'thr_hd');
+    fs.mkdirSync(path.dirname(layoutB.rootDir), { recursive: true });
+    fs.cpSync(layoutA.rootDir, layoutB.rootDir, { recursive: true });
+    const svcB = new ThreadPassService({ homeDir: homeB });
+    {
+      const pinParams = {
+        projectId: 'proj_hd',
+        deviceId: svcB.engine.identity.device_id,
+        publicKeySpkiB64: svcB.engine.identity.public_key_spki_b64,
+      };
+      const pinDesc = svcA.describeDevicePinOperation(pinParams);
+      svcA.pinDeviceKey(
+        pinParams.projectId,
+        pinParams.deviceId,
+        pinParams.publicKeySpkiB64,
+        undefined,
+        svcA.issueConfirmationProofForTrustedChannel(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+      );
+    }
+    svcA.ingestReply({ projectId: 'proj_hd', threadId: 'thr_hd', streamId: 'strm_main', rawText: 'assistant: divergence leaf alpha finding' });
+    svcB.ingestReply({ projectId: 'proj_hd', threadId: 'thr_hd', streamId: 'strm_main', rawText: 'assistant: divergence leaf beta finding' });
+    const wlB = svcB.engine.collectSyncableWhitelist('proj_hd', 'thr_hd');
+    for (const rel of wlB.files) {
+      const src = path.join(layoutB.rootDir, ...rel.split('/'));
+      const dst = path.join(layoutA.rootDir, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      if (!fs.existsSync(dst)) fs.copyFileSync(src, dst);
+    }
+    const fsck = svcA.runFsck('proj_hd', 'thr_hd', { rebuildSqlite: true });
+    assert.equal(fsck.stream_health['strm_main'], 'divergent_heads');
+
+    const packed = svcA.packReconcile({
+      projectId: 'proj_hd',
+      threadId: 'thr_hd',
+      targetStreamId: 'strm_main',
+      healDivergence: true,
+    });
+    assert.match(packed.full_markdown, /Divergence-Healing Agent/);
+    assert.match(packed.full_markdown, /Divergent Branch #1:/);
+    assert.match(packed.full_markdown, /Divergent Branch #2:/);
+    assert.match(packed.full_markdown, /divergence leaf alpha finding/);
+    assert.match(packed.full_markdown, /divergence leaf beta finding/);
+    assert.match(packed.full_markdown, /starting with `strm_main:`/);
+    assert.match(packed.full_markdown, /"strm_main: accepted conclusions"/);
+
+    const web = await startThreadPassWeb({ service: svcA, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
+    try {
+      const r = await fetch(`http://127.0.0.1:${web.port}/api/reconcile/pack`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-ThreadPass-Token': web.token,
+          Origin: `http://127.0.0.1:${web.port}`,
+        },
+        body: JSON.stringify({
+          projectId: 'proj_hd',
+          threadId: 'thr_hd',
+          targetStreamId: 'strm_main',
+          healDivergence: true,
+        }),
+      });
+      assert.equal(r.status, 200);
+      const body = (await r.json()) as { envelope_id?: string; full_markdown?: string };
+      assert.ok(body.envelope_id);
+      assert.match(body.full_markdown ?? '', /Divergent Branch #1:/);
+      assert.match(body.full_markdown ?? '', /Divergent Branch #2:/);
+    } finally {
+      await web.close();
+    }
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});

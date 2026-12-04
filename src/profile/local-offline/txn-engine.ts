@@ -2452,7 +2452,11 @@ export class LocalOfflineEngine {
         if (!line.trim()) continue;
         const je = JSON.parse(line) as JournalEventRecord;
         parsedJournalEvents.push(je);
-        if (je.event_type === 'core:coordinator_designated' && !coordinatorLineageId) {
+        // succession (spec: coordinator abdication): a causally-later redesignation at a higher
+        // epoch supersedes earlier ones — the projection tracks the LATEST designation in shard
+        // (causal) order rather than freezing the first forever. Concurrent same-epoch double
+        // designation remains a state-machine conflict surfaced by fsck, not silently resolved here.
+        if (je.event_type === 'core:coordinator_designated') {
           coordinatorLineageId = String(je.data.coordinator_lineage_id ?? '');
         }
         if (je.coordinator_epoch > maxCoordEpoch) {
@@ -2475,6 +2479,10 @@ export class LocalOfflineEngine {
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(space_id) DO UPDATE SET
            coordinator_epoch = MAX(spaces.coordinator_epoch, excluded.coordinator_epoch),
+           coordinator_lineage_id = CASE
+             WHEN excluded.coordinator_epoch >= spaces.coordinator_epoch THEN excluded.coordinator_lineage_id
+             ELSE spaces.coordinator_lineage_id
+           END,
            journal_head_id = COALESCE(excluded.journal_head_id, spaces.journal_head_id),
            journal_last_seq = MAX(spaces.journal_last_seq, excluded.journal_last_seq)`,
       )

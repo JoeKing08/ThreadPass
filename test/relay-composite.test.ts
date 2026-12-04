@@ -358,12 +358,12 @@ test('relay over existing in-thread streams: no adoption, direct mechanical unio
     assert.equal(streamIds(svc).length, before, 'no new streams from prepare');
     assert.throws(
       () => svc.relayPrepare({ ...P, sourceStreamIds: [a.stream_id], briefs: [] }),
-      /at least two source streams/,
+      /absorb shape|at least (two|one) source streams/,
     );
-    assert.throws(
-      () => svc.relayPrepare({ ...P, items: twoItems(), sourceStreamIds: [a.stream_id, b.stream_id], briefs: [] }),
-      /not both/,
-    );
+    // mixed shape is legal since xiaoA round-2: wild items adopt atomically, then union with
+    // existing sources as merge input — single coherent gesture, nothing silent
+    const mixed = svc.relayPrepare({ ...P, items: twoItems(), sourceStreamIds: [a.stream_id, b.stream_id], briefs: [] });
+    assert.ok(mixed.source_stream_ids.length >= 3, 'mixed shape unions adopted items with existing sources');
     const proof = signDraft(svc, prep.signing_content);
     const out = svc.relayCommit({
       ...P,
@@ -650,4 +650,32 @@ test('relay commit target declaration contradicting the pack fails closed — no
     });
     assert.ok(out.reconciliation, 'consistent target declaration must commit');
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('relay prepare accepts mixed wild items + existing sources, and single-source mechanical union (xiaoA round-2 gaps)', () => {
+  const home = homeOf('relay-mixed');
+  const svc = new ThreadPassService({ homeDir: home });
+  try {
+    svc.initThread({ projectId: 'proj_rm', threadId: 'thr_rm', mainStreamId: 'strm_main' });
+    svc.adoptExternal({ projectId: 'proj_rm', threadId: 'thr_rm', sourceLabel: 'ai_existing', rawText: 'already in thread', streamId: 'strm_ex' });
+    // mixed: one wild file item + one existing stream — single coherent gesture
+    const mixed = svc.relayPrepare({
+      projectId: 'proj_rm', threadId: 'thr_rm',
+      items: [{ source_label: 'ai_wild', raw_text: 'wild external content' }],
+      sourceStreamIds: ['strm_ex'],
+      briefs: [],
+    });
+    assert.equal(mixed.source_stream_ids.length, 2, 'union of adopted wild item and existing stream');
+    assert.ok(mixed.source_stream_ids.includes('strm_ex'), 'existing source participates');
+    // 1-into-1 mechanical union over existing streams is legal
+    const single = svc.relayPrepare({
+      projectId: 'proj_rm', threadId: 'thr_rm',
+      sourceStreamIds: ['strm_ex'],
+      allowSingleSourceAbsorb: true,
+      briefs: [],
+    });
+    assert.ok(single.pack, 'single-source mechanical pack emitted');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

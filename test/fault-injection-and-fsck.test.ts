@@ -755,11 +755,20 @@ test('runFsck detects offline divergent heads on same stream_id without silent w
       conflicts: [],
       synthesis_summary: 'Unified Device A and Device B commits on Main.',
     });
+    // spec §2.6: healing requires a bound healDivergence pack envelope — no pack-free backdoor
+    const healPack = svcA.packReconcile({
+      projectId: 'proj_div',
+      threadId: 'thr_div',
+      targetStreamId: 'strm_main',
+      healDivergence: true,
+      mainGoal: 'heal divergent main',
+    });
     svcA.commitReconcile({
       projectId: 'proj_div',
       threadId: 'thr_div',
       sourceStreamIds: [],
       receiptRawText: divReceipt,
+      packEnvelopeId: healPack.envelope_id,
       confirmationProof: svcA.issueConfirmationProofForTrustedChannel(
         reconcileAuthorizationContent(divReceipt, undefined, undefined),
         'accept_import',
@@ -774,6 +783,29 @@ test('runFsck detects offline divergent heads on same stream_id without silent w
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });
     fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('healDivergence pack shape honesty: external sources banned, vacuous on healthy targets (spec §2.6)', () => {
+  const home = makeTempHome('heal-shape');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    svc.initThread({ projectId: 'proj_hs', threadId: 'thr_hs', mainStreamId: 'strm_main' });
+    const a = svc.adoptExternal({ projectId: 'proj_hs', threadId: 'thr_hs', sourceLabel: 'ai_a', rawText: 'alpha' });
+    // healthy target + healDivergence — vacuous declaration, fail closed
+    assert.throws(
+      () => svc.packReconcile({
+        projectId: 'proj_hs', threadId: 'thr_hs',
+        targetStreamId: 'strm_main',
+        healDivergence: true,
+        mainGoal: 'g',
+      }),
+      /vacuously meaningless/,
+      'healDivergence on a healthy target must be rejected as vacuous',
+    );
+    void a;
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 

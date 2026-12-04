@@ -152,14 +152,43 @@ export function projectJournalState(
     }
   }
 
-  // Check coordinator_designated uniqueness invariant
-  const coordinatorLineageIds = [...mainCandidates.keys()];
-  if (coordinatorLineageIds.length > 1) {
+  // Check coordinator_designated uniqueness invariant — epoch/causal-aware (spec: coordinator
+  // abdication). A causally-later redesignation is legal succession, NOT a conflict: the
+  // invariant bites only when two designations of DIFFERENT lineages are causally unordered
+  // (concurrent split-brain) — neither lies in the other's causal ancestry.
+  const designationEvents: Array<{ lineage: string; event_id: string }> = [];
+  for (const [lineage, eventIds] of mainCandidates.entries()) {
+    for (const eid of eventIds) designationEvents.push({ lineage, event_id: eid });
+  }
+  const journalAncestry = (eventId: string): Set<string> => {
+    const acc = new Set<string>();
+    const stack = [...(journalPredsById.get(eventId) ?? [])];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (acc.has(cur)) continue;
+      acc.add(cur);
+      for (const p of journalPredsById.get(cur) ?? []) stack.push(p);
+    }
+    return acc;
+  };
+  const concurrentPairs: string[] = [];
+  for (let i = 0; i < designationEvents.length; i++) {
+    for (let j = i + 1; j < designationEvents.length; j++) {
+      const a = designationEvents[i];
+      const b = designationEvents[j];
+      if (a.lineage === b.lineage) continue;
+      const aBeforeB = journalAncestry(b.event_id).has(a.event_id);
+      const bBeforeA = journalAncestry(a.event_id).has(b.event_id);
+      if (!aBeforeB && !bBeforeA) concurrentPairs.push(`${a.event_id}~${b.event_id}`);
+    }
+  }
+  if (concurrentPairs.length > 0) {
+    const coordinatorLineageIds = [...new Set(designationEvents.map((d) => d.lineage))];
     conflicts.push({
       kind: 'coordinator_designation_conflict',
       target_id: spaceId,
-      event_ids: [...mainCandidates.values()].flat(),
-      detail: `Multiple conflicting coordinator_lineage_id designated in space ${spaceId}: ${coordinatorLineageIds.join(', ')}`,
+      event_ids: designationEvents.map((d) => d.event_id),
+      detail: `Concurrent conflicting coordinator designations in space ${spaceId} (lineages ${coordinatorLineageIds.join(', ')}; unordered pairs: ${concurrentPairs.join(', ')}) — causally ordered redesignation is legal succession and not a conflict`,
     });
   }
 
@@ -368,9 +397,19 @@ export function projectJournalState(
     }
   }
 
+  // succession-aware projection: the operative coordinator is the lineage of the causally
+  // LATEST designation — one whose event is not an ancestor of any other designation event.
+  // Concurrent tips (split-brain) are all reported alongside the conflict above.
+  const tipLineages: string[] = [];
+  for (const cand of designationEvents) {
+    const isAncestorOfAnother = designationEvents.some(
+      (other) => other.event_id !== cand.event_id && journalAncestry(other.event_id).has(cand.event_id),
+    );
+    if (!isAncestorOfAnother && !tipLineages.includes(cand.lineage)) tipLineages.push(cand.lineage);
+  }
   return {
     space_id: spaceId,
-    coordinator_lineage_ids: coordinatorLineageIds,
+    coordinator_lineage_ids: tipLineages,
     has_blocking_conflict: conflicts.length > 0,
     conflicts,
     receipts,

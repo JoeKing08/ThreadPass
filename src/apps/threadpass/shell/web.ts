@@ -334,39 +334,62 @@ function renderHtmlPage(
   </div>
 
   </details>
+  <details class="adv"><summary style="font-size:12px;">高级治理（分叉修复 / 支线结案 / 切换主线）</summary>
+  <div style="padding:6px 4px; font-size:12px; display:grid; gap:8px;">
+    <div style="border:1px solid #444; padding:6px; border-radius:4px;">
+      <b>分叉修复打包</b>——同一条流出现两个分叉头时，自动打包全部分叉头交给 AI 合回单线（禁止混入外源）
+      <label style="display:block;">目标流 ID<input id="healTarget" type="text" placeholder="strm_..." /></label>
+      <button onclick="runUiAction('govOut', doHealPack)">生成修复包</button>
+    </div>
+    <div style="border:1px solid #444; padding:6px; border-radius:4px;">
+      <b>支线结案</b>——需签名确认；标记为废弃或驳回的支线不可再作为合并来源
+      <label style="display:block;">目标流 ID<input id="decideStream" type="text" placeholder="strm_..." /></label>
+      <label style="display:block;">结案结论<select id="decideKind"><option value="branch_abandoned">branch_abandoned（废弃，不再使用）</option><option value="result_accepted">result_accepted（验收通过）</option><option value="result_rejected">result_rejected（驳回不用）</option></select></label>
+      <label style="display:block;">备注原因<input id="decideReason" type="text" placeholder="可选" /></label>
+      <button onclick="runUiAction('govOut', doDecide)">确认结案</button>
+    </div>
+    <div style="border:1px solid #444; padding:6px; border-radius:4px;">
+      <b>切换主线（禅让）</b>——把 Main 权限正式移交给指定流，原 Main 降格为普通支线并保留全部历史
+      <label style="display:block;">新主线流 ID<input id="abdicateTo" type="text" placeholder="strm_..." /></label>
+      <label style="display:block;">备注原因<input id="abdicateReason" type="text" placeholder="可选" /></label>
+      <button onclick="runUiAction('govOut', doAbdicate)">确认切换主线</button>
+    </div>
+    <pre id="govOut" style="font-size:11px; max-height:140px; overflow:auto;"></pre>
+  </div>
+  </details>
   </aside>
   <div class="maincol">
   <div id="uiAlert" class="alert" role="status"></div>
 
   <section class="card" style="margin-bottom:12px;">
-    <h3 style="margin-top:0;">存入记录 (Save)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 自动判断：新对话导入 / 已有流更新 / 从本机拉取</span></h3>
+    <h3 style="margin-top:0;">存入记录 (Save)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 自动识别：导入新 AI 对话 / 追加到已有流 / 从本机日志拉取</span></h3>
     <div class="row">
-      <div style="flex:1; min-width:150px;"><label>Stream ID（可选，指定已有流则走更新）</label><input id="saveStream" type="text" list="streamIdsList" /></div>
-      <div style="flex:1; min-width:150px;"><label>Source Label（新来源名，可选）</label><input id="saveSource" type="text" placeholder="ai_1" /></div>
+      <div style="flex:1; min-width:150px;"><label>已有流 Stream ID（仅续写已有流时填，导入新 AI 请留空）</label><input id="saveStream" type="text" list="streamIdsList" /></div>
+      <div style="flex:1; min-width:150px;"><label>新来源名 Source Label（导入新 AI 时填）</label><input id="saveSource" type="text" placeholder="ai_1" /></div>
       <div style="flex:1; min-width:150px;"><label>Host Session ID（可选）</label><input id="saveHostSess" type="text" /></div>
-      <div style="flex:2; min-width:200px;"><label>文件（可选，.md/.json/.txt；默认单文件，多文件需勾选「每个文件作为独立来源」）</label><input id="saveFiles" type="file" multiple /></div>
-      <div style="flex:1; min-width:150px;"><label>Base Anchor ID（可选，续写基线锚点）</label><input id="saveBaseAnchor" type="text" placeholder="anc_..." /></div>
+      <div style="flex:2; min-width:200px;"><label>文件（可选，.md/.json/.txt；多个分片会按文件名顺序自动拼成一条，多个独立 AI 请勾下方「每个文件单独存一条」）</label><input id="saveFiles" type="file" multiple /></div>
+      <div style="flex:1; min-width:150px;"><label>基线锚点 Base Anchor ID（续写校验用，可选）</label><input id="saveBaseAnchor" type="text" placeholder="anc_..." /></div>
     </div>
     <label style="display:block;margin-top:8px;">或直接粘贴文本<textarea id="saveText" rows="3" style="width:100%;" placeholder="粘贴 AI 回复 / checkpoint JSON / 原始对话"></textarea></label>
     <div class="row" style="margin-top:8px;">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
-        <input id="saveConfirm" type="checkbox" /> 我已审阅原文并签发哈希绑定授权凭证
+        <input id="saveConfirm" type="checkbox" /> 我已核对原文并签名授权（设为最高信任等级 human_authority）
       </label>
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
-        <input id="saveForeignCanonical" type="checkbox" /> 显式允许跨 thread 规范流命中（foreign-canonical）
+        <input id="saveForeignCanonical" type="checkbox" /> 允许导入来自其他线程的规范导出（foreign-canonical）
       </label>
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
-        <input id="saveIndependent" type="checkbox" /> 每个文件作为独立来源（多收编）
+        <input id="saveIndependent" type="checkbox" /> 每个文件单独存一条（多 AI 批量导入）
       </label>
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
-        <input id="saveIsReceipt" type="checkbox" /> 这是合并回执（合成收尾，走确认仪式落账）
+        <input id="saveIsReceipt" type="checkbox" /> 这是 AI 合并后的回执（用于收尾落账）
       </label>
       <button onclick="runUiAction('saveOut', doSave)">存入</button>
     </div>
     <div class="row" id="saveReceiptRow" style="margin-top:8px;display:none;">
-      <div style="flex:1; min-width:170px;"><label>合并信封 ID（回执模式必填）</label><input id="saveReceiptPack" type="text" placeholder="env_..." /></div>
-      <div style="flex:2; min-width:200px;"><label>合并来源流（回执模式必填，逗号分隔）</label><input id="saveReceiptSources" type="text" placeholder="strm_a, strm_b" /></div>
-      <div style="flex:2; min-width:200px;"><label>确认的冲突主题（回执模式可选，逗号分隔）</label><input id="saveReceiptTopics" type="text" placeholder="留空=无冲突确认" /></div>
+      <div style="flex:1; min-width:170px;"><label>合并信封 ID（必填）</label><input id="saveReceiptPack" type="text" placeholder="env_..." /></div>
+      <div style="flex:2; min-width:200px;"><label>合并来源流（可选——留空自动按信封读取，逗号分隔）</label><input id="saveReceiptSources" type="text" placeholder="留空 = 按信封自动解析" /></div>
+      <div style="flex:2; min-width:200px;"><label>只确认这些冲突主题（可选，逗号分隔）</label><input id="saveReceiptTopics" type="text" placeholder="留空 = 暂无冲突需要确认" /></div>
       <div style="flex:1; min-width:130px; display:flex; align-items:flex-end;"><label style="display:flex; gap:4px; align-items:center;"><input id="saveReceiptConfirmAll" type="checkbox" />确认全部冲突</label></div>
     </div>
     <details class="adv" style="margin-top:8px;">
@@ -389,49 +412,49 @@ function renderHtmlPage(
   </section>
 
   <section class="card" style="margin-bottom:12px;">
-    <h3 style="margin-top:0;">生成交接 / 合并 / 派发 (Out)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 先声明形状，再填该形状的输入；矛盾组合物理上不可构造</span></h3>
+    <h3 style="margin-top:0;">导出 / 合并 / 派发 (Out)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 先选你要做的操作，再填对应栏位；冲突选项会自动隐藏</span></h3>
     <div class="row">
-      <div style="flex:1; min-width:220px;"><label>形状（必选，切换时未渲染的输入不参与执行）</label>
+      <div style="flex:1; min-width:220px;"><label>操作类型（切换时只提交当前显示的参数）</label>
         <select id="outShape" onchange="onOutShapeChange()">
-          <option value="handoff" selected>续聊交棒（单到单：主流或指定流生成交接信封）</option>
-          <option value="migrate">迁移（单到单+换宿主窗口，人证仪式）</option>
-          <option value="dispatch">分裂派发（单到多：原子派发多份子任务）</option>
-          <option value="merge">合并（多到单：多流并合入目标流）</option>
-          <option value="compound">复合手势（多到多：机械并集+派发，两段式仪式）</option>
+          <option value="handoff" selected>续聊交接（1→1：打包当前进度给下一位 AI 继续）</option>
+          <option value="migrate">迁移窗口（1→1：换新窗口继续，并作废旧窗口写入）</option>
+          <option value="dispatch">拆分派活（1→多：拆出多个并行子任务支线）</option>
+          <option value="merge">合并汇总（多→1：把多条流汇成 1 条目标流）</option>
+          <option value="compound">一键汇总再拆分（多→多：先直接合并，再马上派发新子任务）</option>
         </select>
       </div>
     </div>
     <div id="outShapeHint" style="font-size:12px;color:var(--muted);margin-top:4px;"></div>
     <div class="row" data-shapes="handoff migrate dispatch">
-      <div style="flex:1; min-width:150px;"><label>源流 Stream ID（缺省主流）</label><input id="outStream" type="text" list="streamIdsList" /></div>
+      <div style="flex:1; min-width:150px;"><label>从哪条流导出（留空默认当前主线 Main）</label><input id="outStream" type="text" list="streamIdsList" /></div>
     </div>
     <div class="row" data-shapes="migrate">
-      <div style="flex:1; min-width:150px;"><label>新宿主窗口 ID（必填）</label><input id="outHostSess" type="text" /></div>
+      <div style="flex:1; min-width:150px;"><label>目标新宿主窗口 ID（必填）</label><input id="outHostSess" type="text" /></div>
     </div>
     <div class="row" data-shapes="merge compound">
-      <div style="flex:2; min-width:200px;"><label>合并来源流（逗号分隔，≥2 个；单源吸收需勾选 absorb）</label><input id="outSources" type="text" placeholder="strm_a, strm_b" /></div>
+      <div style="flex:2; min-width:200px;"><label>要合并的来源流（逗号分隔，≥2 条；仅 1 条需勾选下方「单条吸收」）</label><input id="outSources" type="text" placeholder="strm_a, strm_b" /></div>
     </div>
     <div class="row" data-shapes="merge compound">
-      <div style="flex:1; min-width:170px;"><label>合并目标流（留空=Main）</label><input id="outTargetStream" type="text" placeholder="默认合进 Main" /></div>
-      <div style="flex:1; min-width:170px;"><label>或创世新流 ID（与目标流互斥）</label><input id="outNewTargetStream" type="text" placeholder="strm_j（尚不存在的 id）" /></div>
+      <div style="flex:1; min-width:170px;"><label>合进哪条现有流（留空 = 合进主线 Main）</label><input id="outTargetStream" type="text" placeholder="默认合进 Main" /></div>
+      <div style="flex:1; min-width:170px;"><label>或合出一条全新流 ID（与左栏二选一）</label><input id="outNewTargetStream" type="text" placeholder="如 strm_j（填写尚不存在的新 ID）" /></div>
     </div>
     <div class="row" style="margin-top:6px;" data-shapes="merge">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
-        <input id="outMechanical" type="checkbox" /> 直接机械合并（不经外部 AI 合成；草稿只读，确认仪式后落账）
+        <input id="outMechanical" type="checkbox" /> 不请外部 AI 总结，直接原地拼合（机械合并，生成草稿后签名确认）
       </label>
-      <span style="font-size:12px;color:var(--muted);align-self:center;">不勾选：打包交给外部 AI 做智力合成；勾选：走机械并集两段式</span>
+      <span style="font-size:12px;color:var(--muted);align-self:center;">不勾选：打包发给 AI 做结论整合；勾选：原样并集后签名落账</span>
     </div>
     <div class="row" style="margin-top:6px;" data-shapes="merge">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
-        <input id="outAbsorb" type="checkbox" /> 单源吸收 absorb（显式声明：只有一个来源流是刻意而非笔误）
+        <input id="outAbsorb" type="checkbox" /> 单条吸收 absorb（确认只合并这一条流，不是漏填）
       </label>
-      <span style="font-size:12px;color:var(--muted);align-self:center;">仅当来源恰为一条时需要；多源合并勿勾</span>
+      <span style="font-size:12px;color:var(--muted);align-self:center;">仅当上面只填了 1 条来源流时勾选（外部合成与机械合并均适用）；多源请勿勾选</span>
     </div>
     <div class="row" style="margin-top:8px;" data-shapes="handoff migrate merge compound">
-      <div style="flex:1; min-width:200px;"><label>目标（可选；合并/复合手势中为 mainGoal）</label><input id="outGoal" type="text" /></div>
+      <div style="flex:1; min-width:200px;"><label>本轮目标说明（可选；在合并/复合模式下作为 mainGoal）</label><input id="outGoal" type="text" /></div>
     </div>
     <div style="margin-top:8px;" data-shapes="dispatch compound">
-      <label style="display:block;">任务书（每份独立配置工作区/权限边界/预期产物。actAsMain 在复合手势中显式拒绝，请使用下方高级区的单 fork）</label>
+      <label style="display:block;">子任务列表（每行独立配置工作区/权限/产物。actAsMain 在复合手势中显式拒绝，如需该权限请用下方高级区单次派发）</label>
       <div id="briefRows"></div>
       <button type="button" class="sec" style="font-size:12px;padding:5px 10px;" onclick="addBriefRow()">＋ 添加任务</button>
     </div>
@@ -529,11 +552,16 @@ function renderHtmlPage(
       <button onclick="runUiAction('recOut', doBatchPack)">批量导入并打包</button>
     </div>
     <hr class="divider" />
-    <h3>显式多源合并（选择要纳入 Main 的会话流）</h3>
+    <h3>显式多源合并（选择要纳入合并目标的会话流）</h3>
     <div id="streamsChecklist" class="streams-grid"></div>
     <div class="row">
-      <div style="flex:2; min-width:200px;"><label>Main 综合目标</label><input id="recGoal" type="text" value="Synthesize all selected streams into unified ThreadPass Main engineering plan." /></div>
+      <div style="flex:2; min-width:200px;"><label>合并目标说明</label><input id="recGoal" type="text" value="" placeholder="留空自动生成" /></div>
       <div style="flex:1; min-width:180px;"><label>工作区目录（可选）</label><input id="recWorkspace" type="text" placeholder="例如 C:\\Projects\\ThreadPass" /></div>
+    </div>
+    <div class="row" style="margin-top:6px;">
+      <div style="flex:1; min-width:170px;"><label>目标流（留空默认 Main）</label><input id="recTargetStream" type="text" list="streamIdsList" placeholder="strm_d" /></div>
+      <div style="flex:1; min-width:170px;"><label>创世新流（与目标流互斥）</label><input id="recNewTargetStream" type="text" placeholder="strm_j" /></div>
+      <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);align-self:end;"><input id="recAbsorb" type="checkbox" /> 单源吸收 absorb</label>
     </div>
     <div class="row" style="margin-top:8px; gap:12px;">
       <label>单次粘贴上限 (chars)：<input id="recLimit" type="text" value="24000" style="width:90px;display:inline;" /></label>
@@ -766,7 +794,7 @@ function renderHtmlPage(
       <div style="width:120px;"><label>Max Spawns</label><input id="grantMaxSpawns" type="text" value="2" /></div>
       <div style="flex:1;"><label>Issuer Stream（留空默认 Main）</label><input id="grantIssuer" type="text" list="streamIdsList" placeholder="main" /></div>
       <div style="flex:1;"><label>Parent Grant ID（可选）</label><input id="grantParent" type="text" placeholder="gr_xxx" /></div>
-      <div style="width:110px;"><label>Max Depth</label><input id="grantMaxDepth" type="text" value="0" /></div>
+      <div style="width:110px;"><label>Max Depth</label><input id="grantMaxDepth" type="text" value="2" /></div>
     </div>
     <div class="row" style="margin-top:8px;">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
@@ -1270,11 +1298,16 @@ async function refreshStatus() {
         // overwrite consistently: fill-only-when-empty meant clicking stream B after stream A
         // left stale stream A in the inputs — the operator's latest selection is the intent
         // (小A topology review, 刺4)
-        for (const id of ['outStream', 'saveStream', 'ckptStream', 'hoStream', 'forkOrigin']) {
+        // 小A round-2 刺5: writing saveStream here silently hijacked the NEXT adoption — the
+        // operator browses a stream, then saves a new AI with a fresh Source Label, and
+        // saveUnified routes by the stale streamId first, dropping the label and stuffing the
+        // new AI into the previously clicked stream. saveStream is deliberately EXCLUDED:
+        // continuation-ingest is the rare deliberate shape; adoption is the everyday one.
+        for (const id of ['outStream', 'ckptStream', 'hoStream', 'forkOrigin']) {
           const el = document.getElementById(id);
           if (el) el.value = sid;
         }
-        showAlert('已选中流 ' + sid + '（填入送出/存入的 Stream 输入）', 'ok');
+        showAlert('已选中流 ' + sid + '（填入出卡/checkpoint/续聊的 Stream 输入；入卡 Stream 不自动填——防止静默窜流）', 'ok');
       };
       nav.appendChild(btn);
     }
@@ -1437,6 +1470,68 @@ async function prepareWebAuthChallenge(rawText, purpose) {
   return { confirmChallengeId: ch.challenge_id, confirmContentSha256: ch.content_sha256 };
 }
 
+async function doHealPack() {
+  const { projectId, threadId } = getIds();
+  const target = valOrUndef('healTarget');
+  if (!target) throw new Error('分叉修复打包必须指定出现分叉的目标流 ID');
+  const r = await api('/api/reconcile/pack', {
+    projectId, threadId,
+    targetStreamId: target,
+    healDivergence: true,
+    mainGoal: valOrUndef('outGoal') || ('Heal divergent leaf heads of stream ' + target + ' into one unified continuation.'),
+  });
+  document.getElementById('govOut').textContent = JSON.stringify({
+    envelope_id: r.envelope_id,
+    manifest_hash: r.manifest_hash,
+    parts: (r.parts || []).length,
+    leaf_anchors: r.source_anchors,
+  }, null, 2);
+  const healBase = 'heal.' + (r.envelope_id || 'bundle');
+  latestBundles.reconcile = { baseName: healBase, fullMarkdown: r.full_markdown, parts: r.parts || [] };
+  if (document.getElementById('recPackId')) document.getElementById('recPackId').value = r.envelope_id || '';
+  if (document.getElementById('saveReceiptPack')) document.getElementById('saveReceiptPack').value = r.envelope_id || '';
+  renderParts('outParts', r.parts || [], healBase);
+  showAlert('已生成分叉修复包 ' + r.envelope_id + '（已显示在下方导出区；外部 AI 总结完回执后，回顶部 Save 卡勾「这是 AI 合并后的回执」提交）', 'ok');
+  await refreshStatus();
+  return r;
+}
+async function doDecide() {
+  const { projectId, threadId } = getIds();
+  const target = valOrUndef('decideStream');
+  const decision = document.getElementById('decideKind').value;
+  const reason = valOrUndef('decideReason') || '';
+  if (!target) throw new Error('支线结案必须指定目标流 ID');
+  const authText = 'branch-lifecycle-decision:' + decision + ':' + threadId + ':' + target + ':' + reason;
+  const auth = await prepareWebAuthChallenge(authText, 'authorize_instruction');
+  const res = await api('/api/decide', {
+    projectId, threadId, decision, targetStreamId: target, reason: reason || undefined, ...auth,
+  });
+  document.getElementById('govOut').textContent = JSON.stringify(res, null, 2);
+  showAlert('已标记支线结案：' + target + ' → ' + res.status, 'ok');
+  await refreshStatus();
+  return res;
+}
+async function doAbdicate() {
+  const { projectId, threadId } = getIds();
+  const successor = valOrUndef('abdicateTo');
+  const reason = valOrUndef('abdicateReason') || '';
+  if (!successor) throw new Error('切换主线必须指定新的继任流 ID');
+  // 签署文本绑定 incumbent/epoch/journal-head——服务端 fail-closed 重算，漂移即拒；
+  // status 接口把主线与 epoch 放在 probe.thread 下（与 /api/abdicate 同构）
+  const probe = await api('/api/status', { projectId, threadId });
+  const th = probe && probe.thread;
+  if (!th || !th.main_stream_id) throw new Error('当前线程尚未初始化，请先初始化主线后再切换');
+  const nextEpoch = Number(th.coordinator_epoch ?? 0) + 1;
+  const authText = 'coordinator-abdication:' + threadId + ':' + th.main_stream_id + ':' + successor + ':' + nextEpoch + ':' + (th.journal_head_id || 'null');
+  const auth = await prepareWebAuthChallenge(authText, 'authorize_instruction');
+  const res = await api('/api/abdicate', {
+    projectId, threadId, successorStreamId: successor, reason: reason || undefined, ...auth,
+  });
+  document.getElementById('govOut').textContent = JSON.stringify(res, null, 2);
+  showAlert('已将主线 Main 切换至 ' + res.successor_lineage_id + '（epoch=' + res.new_epoch + '）', 'ok');
+  await refreshStatus();
+  return res;
+}
 async function doAdopt() {
   const { projectId, threadId } = getIds();
   const rawText = document.getElementById('adoptText').value;
@@ -1499,15 +1594,21 @@ async function packReconcile() {
   const workspaceDir = valOrUndef('recWorkspace');
   const writeAttachment = Boolean(document.getElementById('recWriteAtt').checked);
   const writePartAttachments = Boolean(document.getElementById('recWriteParts').checked);
+  const recTarget = valOrUndef('recTargetStream');
+  const recNewTarget = valOrUndef('recNewTargetStream');
+  if (recTarget && recNewTarget) throw new Error('目标流与创世新流互斥——二选一');
   const res = await api('/api/reconcile/pack', {
     projectId,
     threadId,
     sourceStreamIds: selected,
-    mainGoal: document.getElementById('recGoal').value,
+    mainGoal: document.getElementById('recGoal').value || undefined,
     workspaceDir,
     perTurnLimit,
     writeAttachment,
-    writePartAttachments
+    writePartAttachments,
+    targetStreamId: recTarget,
+    newTargetStreamId: recNewTarget,
+    allowSingleSourceAbsorb: document.getElementById('recAbsorb').checked || undefined
   });
   const baseName = 'reconcile.' + (res.envelope_id || 'bundle');
   latestBundles.reconcile = { baseName, fullMarkdown: res.full_markdown, parts: res.parts || [] };
@@ -1556,13 +1657,17 @@ async function commitReconcile() {
   const machineFingerprint = valOrUndef('recMachineFp');
   const remoteUri = valOrUndef('recRemoteUri');
   const upload = await readOptionalUpload('recUploadFile');
+  const recTargetC = valOrUndef('recTargetStream');
+  const recNewTargetC = valOrUndef('recNewTargetStream');
+  if (recTargetC && recNewTargetC) throw new Error('目标流与创世新流互斥——二选一');
   const res = await api('/api/reconcile/commit', {
     projectId, threadId, sourceStreamIds: selected, receiptRawText, packEnvelopeId,
     confirmedConflictTopics, confirmAllConflicts, workspaceDir, ...authFields,
+    targetStreamId: recTargetC, newTargetStreamId: recNewTargetC,
     transcriptFilePath, cloudProvider, hostSessionId, machineHostname, machineFingerprint, remoteUri, ...upload
   });
   document.getElementById('recOut').textContent = JSON.stringify(res, null, 2);
-  showAlert('已合并提交到 Main (anchor=' + res.anchor_id + ')', 'ok');
+  showAlert('已合并提交（anchor=' + res.anchor_id + (res.merge_target_stream_id ? '，目标流 ' + res.merge_target_stream_id : '') + '）', 'ok');
   await refreshStatus();
 }
 
@@ -2000,11 +2105,11 @@ function collectBriefRows(containerId) {
 }
 
 const OUT_SHAPE_HINTS = {
-  handoff: '续聊交棒：为主流（或指定流）生成交接信封，粘贴给下一个会话续聊。',
-  migrate: '迁移：交接并迁入新宿主窗口——人证仪式必经；目标已收割请在高级区勾选。',
-  dispatch: '分裂派发：从主流（或指定流）原子派发多份子任务，每份任务书可逐份签发。',
-  merge: '合并：多个来源流并合入目标流（默认 Main，可指定非 Main 或创世新流）。不勾机械合并=打包给外部 AI 智力合成；勾选=机械并集两段式（草稿预览→仪式确认）。',
-  compound: '复合手势：多流机械并集+派发子任务，两段式仪式——人证统一绑定合并回执与派发计划，任务书不逐份签发。',
+  handoff: '续聊交接：把当前主线（或指定流）的最新进度打包，贴给新窗口无缝续聊。',
+  migrate: '迁移窗口：交接给新宿主窗口，并停用旧窗口的后续写入（需签名确认）。',
+  dispatch: '拆分派活：从主线（或指定流）拆出多条独立子任务支线。',
+  merge: '合并汇总：把多条流汇成 1 条目标流（默认合进 Main，也可合进指定流或新建流）。不勾选直接拼合 = 打包给 AI 整合；勾选 = 直接并集后签名落账。',
+  compound: '一键汇总再拆分：先把多条流直接合并，再马上基于结果拆出新子任务（两步签名，只绑一份确认）。',
 };
 function onOutShapeChange() {
   const shape = document.getElementById('outShape').value;
@@ -2092,12 +2197,12 @@ async function doOut() {
     const absorb = Boolean(document.getElementById('outAbsorb').checked);
     if (shape === 'merge') {
       const mechanical = Boolean(document.getElementById('outMechanical').checked);
-      if (mechanical && absorb) {
-        throw new Error('机械合并不读取 absorb 声明——机械并集强制 ≥2 来源，单源吸收请走外部合成路（不勾机械合并）；两个勾选同时生效时 absorb 会被静默吞没，请去掉其一');
+      if (sources.length > 1 && absorb) {
+        throw new Error('多条来源流合并时不需要勾选「单条吸收（absorb）」，请取消勾选');
       }
       if (!mechanical) {
         // external-synthesis merge pack — single shot via /api/out
-        if (sources.length < 2 && !absorb) throw new Error('合并至少需要 2 个来源流；单源吸收请勾选 absorb 显式声明');
+        if (sources.length < 2 && !absorb) throw new Error('只有 1 条来源流时，请勾选「单条吸收（absorb）」明确确认，或再补充 1 条来源流');
         const tgt = readOutTargetInputs();
         const body = { projectId: projectId, threadId: threadId, sourceStreamIds: sources, ...adv };
         if (goal) body.goal = goal;
@@ -2111,7 +2216,11 @@ async function doOut() {
       // mechanical merge — falls through to the relay two-step below with zero briefs
     }
     // relay two-step (mechanical merge or compound gesture)
-    if (sources.length < 2) throw new Error('机械合并/复合手势至少需要 2 个来源流——单源吸收请走经典两段式 reconcile（不勾机械合并）');
+    if (sources.length < 2 && !(shape === 'merge' && absorb)) {
+      throw new Error(shape === 'merge'
+        ? '只有 1 条来源流时，请勾选「单条吸收（absorb）」明确确认，或再补充 1 条来源流'
+        : '一键汇总再拆分至少需要 2 条来源流（单条直接合并请切到「合并汇总」并勾选「单条吸收」）');
+    }
     let briefs = [];
     if (shape === 'compound') {
       const rows = collectBriefRows();
@@ -2128,6 +2237,7 @@ async function doOut() {
       perTurnLimit: adv.perTurnLimit,
       writeAttachment: adv.writeAttachment,
       writePartAttachments: adv.writePartAttachments,
+      ...(shape === 'merge' && absorb ? { allowSingleSourceAbsorb: true } : {}),
       ...(tgtRelay.targetStreamId ? { targetStreamId: tgtRelay.targetStreamId } : {}),
       ...(tgtRelay.newTargetStreamId ? { newTargetStreamId: tgtRelay.newTargetStreamId } : {}),
     });
@@ -2195,15 +2305,23 @@ async function doSave() {
 
   // 合并回执路由：粘贴的回执文本直接走 reconcile commit（多到单 智力合成的收尾）。仪式不省略。
   if (isReceipt) {
-    if (files.length > 0) throw new Error('回执模式与文件输入互斥——回执必须粘贴全文到文本框；请清空文件选择或取消回执勾选');
+    if (files.length > 1) throw new Error('回执模式：一次只能选一个回执文件（或粘贴全文到文本框）');
     if (independent) throw new Error('回执模式与多收编模式互斥——两者只能勾选一个');
     if (valOrUndef('saveStream') || valOrUndef('saveSource') || valOrUndef('saveHostSess') || valOrUndef('saveBaseAnchor') || document.getElementById('saveForeignCanonical').checked) throw new Error('回执模式下 Stream/Source/Host/Base-Anchor 字段无意义且会被静默忽略——形状参数不得静默吞没，请清空这些字段');
-    const receiptText = document.getElementById('saveText').value;
-    if (!receiptText.trim()) throw new Error('回执模式：请把合并回执全文粘贴到文本框');
+    // 小A round-2 尾项: receipt files are legal input — read the chosen file as the receipt
+    // text instead of forcing copy-paste; the textarea remains the paste path.
+    let receiptText = document.getElementById('saveText').value;
+    if (files.length === 1) {
+      if (receiptText.trim()) throw new Error('回执模式：文件与粘贴文本二选一，同时给出会被静默吞没其一——请清空其一');
+      receiptText = await files[0].text();
+    }
+    if (!receiptText.trim()) throw new Error('回执模式：请把合并回执全文粘贴到文本框或选择回执文件');
     const packEnvelopeId = valOrUndef('saveReceiptPack');
     if (!packEnvelopeId) throw new Error('回执模式：必须填写合并信封 ID（env_...）——漂移核验以信封为准');
     const receiptSources = (valOrUndef('saveReceiptSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
-    if (receiptSources.length === 0) throw new Error('回执模式：必须填写合并来源流（与信封来源一致）');
+    // 小A round-2 尾项: sources are optional — the commit resolves them from the pack
+    // manifest (drift-checked). The field remains as an explicit-shape override.
+    if (receiptSources.length === 0) { /* resolved from pack server-side */ }
     const receiptTopicsRaw = (valOrUndef('saveReceiptTopics') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
     const receiptConfirmAll = document.getElementById('saveReceiptConfirmAll').checked;
     if (receiptTopicsRaw.length > 0 && receiptConfirmAll) throw new Error('确认的冲突主题与「确认全部冲突」互斥——二选一');
@@ -2235,17 +2353,34 @@ async function doSave() {
     // 原子批量收编（spec §4.6）：一次服务端调用单事务提交——任一失败全部零写入，
     // 不再有逐个 fetch 落半成品的窗口（小A review 刺2）
     const batchItems = [];
+    let skippedEmpty = 0;
+    const usedLabels = new Set();
+    const renames = [];
     for (const f of files) {
       const text = await f.text();
-      if (!text.trim()) continue;
-      const label = f.name.replace(/\\.(md|json|txt)$/i, '').replace(/[^a-z0-9_]/gi, '_').slice(0, 40) || 'ai_src';
+      if (!text.trim()) { skippedEmpty += 1; continue; }
+      // 小A round-2 刺4: naive sanitization collides on non-ASCII names (千问.md/豆包.md both
+      // become underscores) — auto-uniquify within the batch and REPORT renames explicitly;
+      // silent collision failure was dead-on-arrival UX, silent renaming would be shape swallowing.
+      let label = f.name.replace(/\\.(md|json|txt)$/i, '').replace(/[^a-z0-9_]/gi, '_').replace(/_+/g, '_').replace(/^_|_$/g, '').slice(0, 40) || 'ai_src';
+      if (usedLabels.has(label)) {
+        let n = 2;
+        while (usedLabels.has(label + '_' + n)) n += 1;
+        const uniquified = label + '_' + n;
+        renames.push(f.name + ' → ' + uniquified);
+        label = uniquified;
+      }
+      usedLabels.add(label);
       batchItems.push({ source_label: label, raw_text: text });
     }
-    if (batchItems.length === 0) throw new Error('多收编模式：所选文件全部为空');
+    if (batchItems.length === 0) throw new Error('多收编模式：所选文件全部为空（' + skippedEmpty + ' 个空文件）');
     const batchRes = await api('/api/save-batch', { projectId: projectId, threadId: threadId, items: batchItems });
     const results = batchRes.items || [];
     document.getElementById('saveOut').textContent = JSON.stringify(results, null, 2).slice(0, 6000);
-    showAlert('多收编完成（原子）：' + results.length + '/' + batchItems.length + ' 个来源已存入——可去「出」卡填写这些流进行合并', 'ok');
+    const notes = [];
+    if (renames.length > 0) notes.push('重名自动改名：' + renames.join('；'));
+    if (skippedEmpty > 0) notes.push('跳过 ' + skippedEmpty + ' 个空文件');
+    showAlert('多收编完成（原子）：' + results.length + '/' + files.length + ' 个文件已存入' + (notes.length ? '（' + notes.join('；') + '）' : '') + '——可去「出」卡填写这些流进行合并', 'ok');
     await refreshStatus();
     return;
   }
@@ -3278,7 +3413,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/reconcile/pack') {
-          rejectUnknownShapeKeys('/api/reconcile/pack', new Set(['projectId', 'threadId', 'sourceStreamIds', 'targetStreamId', 'newTargetStreamId', 'allowSingleSourceAbsorb', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']));
+          rejectUnknownShapeKeys('/api/reconcile/pack', new Set(['projectId', 'threadId', 'sourceStreamIds', 'targetStreamId', 'newTargetStreamId', 'allowSingleSourceAbsorb', 'healDivergence', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']));
           sendJson(
             res,
             200,
@@ -3289,6 +3424,7 @@ export async function startThreadPassWeb(
                 ? body.sourceStreamIds.map(String)
                 : undefined,
               allowSingleSourceAbsorb: body.allowSingleSourceAbsorb === true ? true : undefined,
+              healDivergence: body.healDivergence === true ? true : undefined,
               targetStreamId: trimStr(body.targetStreamId),
               newTargetStreamId: trimStr(body.newTargetStreamId),
               mainGoal: trimStr(body.mainGoal),
@@ -3761,6 +3897,48 @@ export async function startThreadPassWeb(
           }));
           return;
         }
+        if (reqUrl.pathname === '/api/decide') {
+          rejectUnknownShapeKeys('/api/decide', new Set(['projectId', 'threadId', 'decision', 'targetStreamId', 'reason', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize']));
+          const decision = reqBodyStr(body, 'decision');
+          if (decision !== 'result_accepted' && decision !== 'result_rejected' && decision !== 'branch_abandoned') {
+            throw new Error('/api/decide requires decision in result_accepted|result_rejected|branch_abandoned');
+          }
+          const decideThread = reqBodyStr(body, 'threadId');
+          const decideTarget = reqBodyStr(body, 'targetStreamId');
+          const decideReason = trimStr(body.reason) || '';
+          const decideAuthText = `branch-lifecycle-decision:${decision}:${decideThread}:${decideTarget}:${decideReason}`;
+          sendJson(res, 200, svc.decideBranchLifecycle({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: decideThread,
+            decision,
+            targetStreamId: decideTarget,
+            reason: decideReason || undefined,
+            confirmationProof: consumeWebChallengeProof(svc, body, decideAuthText),
+          }));
+          return;
+        }
+        if (reqUrl.pathname === '/api/abdicate') {
+          rejectUnknownShapeKeys('/api/abdicate', new Set(['projectId', 'threadId', 'successorStreamId', 'reason', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize']));
+          const abdThread = reqBodyStr(body, 'threadId');
+          const abdSuccessor = reqBodyStr(body, 'successorStreamId');
+          const abdProbe = svc.engine.openExistingStore(reqBodyStr(body, 'projectId'), abdThread);
+          let abdAuthText;
+          try {
+            const abdRow = abdProbe.getSpace(abdThread);
+            if (!abdRow) throw new Error(`Thread ${abdThread} not found`);
+            abdAuthText = `coordinator-abdication:${abdThread}:${abdRow.coordinator_lineage_id}:${abdSuccessor}:${abdRow.coordinator_epoch + 1}:${abdRow.journal_head_id ?? 'null'}`;
+          } finally {
+            abdProbe.close();
+          }
+          sendJson(res, 200, svc.abdicateCoordinator({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: abdThread,
+            successorStreamId: abdSuccessor,
+            reason: trimStr(body.reason) || undefined,
+            confirmationProof: consumeWebChallengeProof(svc, body, abdAuthText),
+          }));
+          return;
+        }
         if (reqUrl.pathname === '/api/save-batch') {
           rejectUnknownShapeKeys('/api/save-batch', new Set(['projectId', 'threadId', 'items']));
           const batchItems = (Array.isArray(body.items) ? body.items : []).map((item, itemIndex) => {
@@ -3861,7 +4039,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/relay/prepare' || reqUrl.pathname === '/api/relay/commit') {
-          const relayPrepareKeys = new Set(['projectId', 'threadId', 'items', 'briefs', 'sourceStreamIds', 'targetStreamId', 'newTargetStreamId', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']);
+          const relayPrepareKeys = new Set(['projectId', 'threadId', 'items', 'briefs', 'sourceStreamIds', 'allowSingleSourceAbsorb', 'targetStreamId', 'newTargetStreamId', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']);
           const relayCommitKeys = new Set(['projectId', 'threadId', 'briefs', 'sourceStreamIds', 'targetStreamId', 'newTargetStreamId', 'packEnvelopeId', 'receiptRawText', 'mainGoal', 'requireDisasterRedundant', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256', 'confirmedConflictTopics', 'confirmAllConflicts']);
           const relayAllowed = reqUrl.pathname === '/api/relay/prepare' ? relayPrepareKeys : relayCommitKeys;
           const relayExtras = Object.keys(body).filter((k) => !relayAllowed.has(k) && body[k] !== undefined && body[k] !== null && body[k] !== '');
@@ -3929,6 +4107,7 @@ export async function startThreadPassWeb(
               newTargetStreamId: trimStr(body.newTargetStreamId),
               ...(relayItems.length > 0 ? { items: relayItems } : {}),
               ...(relaySources && relaySources.length > 0 ? { sourceStreamIds: relaySources } : {}),
+              ...(body.allowSingleSourceAbsorb === true ? { allowSingleSourceAbsorb: true } : {}),
               briefs: relayBriefs,
               mainGoal: trimStr(body.mainGoal),
               workspaceDir: trimStr(body.workspaceDir),

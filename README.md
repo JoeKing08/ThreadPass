@@ -33,18 +33,28 @@ node dist/src/apps/threadpass/shell/cli.js --help
 
 ## 快速用法（两动词：入 `save` / 出 `out`）
 
-日常使用只有两个动词：**入**（把外部 AI 会话证据收进谱系）与**出**（交棒/迁移/派发/合并/复合手势），形状由参数组合声明，矛盾组合物理上不可构造：
+日常操作只有两个入口：**入（`save`）** 把外部对话或进度存入档案，**出（`out`）** 从档案导出续聊包、合并多条流或拆分派发子任务；传参矛盾会直接拦截：
 
 ```bash
-# 入：收编一个外部 AI 会话（多 .md 分片直接重复 --file）
+# 入（save）：导入一个外部 AI 对话（多个 .md 分片直接重复 --file）
 node dist/src/apps/threadpass/shell/cli.js save --project ThreadPass --thread main_dev --source ai_1 --file ai_1.part1.md --file ai_1.part2.md
 
-# 出·合并：多源合并到任意目标流（含非 Main 与创世新流）；单源吸收须显式 --absorb 声明
-node dist/src/apps/threadpass/shell/cli.js reconcile pack --project ThreadPass --thread main_dev --sources s1,s2 --target-stream <stream> [--new-target-stream <new_stream>] [--absorb]
+# 出·续聊 / 派发（out）：导出现有流去新窗口续聊，或拆出子任务（合并来源请重复传 --source）
+node dist/src/apps/threadpass/shell/cli.js out --project ThreadPass --thread main_dev
+node dist/src/apps/threadpass/shell/cli.js out --project ThreadPass --thread main_dev --brief "实现模块 A" --brief "补充测试 B"
+node dist/src/apps/threadpass/shell/cli.js out --project ThreadPass --thread main_dev --source s1 --source s2 --target-stream <stream> [--new-target-stream <new_stream>]
 
-# 出·复合手势：relay 两段式（机械并集 + 原子派发），prepare 生成草稿，commit 人证仪式后落账
+# 出·合并与分叉修复（reconcile）：给外部 AI 打包合成 / 单条吸收 / 修复同流分叉头
+node dist/src/apps/threadpass/shell/cli.js reconcile pack --project ThreadPass --thread main_dev --sources s1,s2 --target-stream <stream> [--new-target-stream <new_stream>] [--absorb]
+node dist/src/apps/threadpass/shell/cli.js reconcile pack --project ThreadPass --thread main_dev --target-stream <divergent_stream> --heal-divergence
+
+# 出·直接汇总并拆活（relay）：支持混入野生 --item 文件与已有 --source 流，单源加 --absorb
 node dist/src/apps/threadpass/shell/cli.js relay prepare --project ThreadPass --thread main_dev --source s1,s2 --brief "任务书"
 node dist/src/apps/threadpass/shell/cli.js relay commit --project ThreadPass --thread main_dev --pack <env_id> --brief "任务书" --authorize
+
+# 治理动作：标记支线结案（废弃/验收/驳回）或把主线权限切换（禅让）给指定流
+node dist/src/apps/threadpass/shell/cli.js decide --project ThreadPass --thread main_dev --decision branch_abandoned --stream <stream> --reason "不再采用" --authorize
+node dist/src/apps/threadpass/shell/cli.js abdicate --project ThreadPass --thread main_dev --to <successor_stream> --authorize
 ```
 
 以下为底层完整流程（7-AI 合并 → 备份回 Main → 拆 Subagent）——`adopt` / `ingest` / `reconcile` / `fork` 是 `save` / `out` 的分解原语，高级场景与脚本化使用：

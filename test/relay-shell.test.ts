@@ -231,7 +231,9 @@ test('Web /api/relay rejects actAsMain and unsupported brief fields without sile
       projectId: 'p_relay', threadId: 't_relay', items, sourceStreamIds: ['main'], briefs: [{ taskBrief: 'x' }],
     });
     assert.notEqual(mixedInputs.status, 200);
-    assert.match(JSON.stringify(mixedInputs.body), /either file items or existing sourceStreamIds|not both/);
+    // mixed items+sources is legal since xiaoA round-2 — but main as a merge source remains a
+    // causality category error, so this exact combination still fails closed for the right reason
+    assert.match(JSON.stringify(mixedInputs.body), /main\/coordinator lineage|category error|not both|either file items/);
 
     // xaudit4 r18: top-level allowlist — unknown/misplaced fields fail closed, not silently dropped
     const topLevelJunk = await post('/api/relay/prepare', {
@@ -300,9 +302,11 @@ test('CLI thp relay two-phase: prepare emits pack id, commit re-derives draft, a
     assert.notEqual(noInputs.status, 0);
     assert.match(noInputs.stderr + noInputs.stdout, /--item|--source/);
 
-    const mixedInputs = run([...prepArgs, '--source', 'main']);
-    assert.notEqual(mixedInputs.status, 0);
-    assert.match(mixedInputs.stderr + mixedInputs.stdout, /not both|either --item|either file items/);
+    // main as a merge source is a causality category error regardless of shape mixing —
+    // probe it on the pure-sources path so the rejection is direct, not masked by adoption order
+    const mainSource = run(['relay', 'prepare', '--project', 'p_relay', '--thread', 't_relay', '--source', 'main']);
+    assert.notEqual(mainSource.status, 0);
+    assert.match(mainSource.stderr + mainSource.stdout, /main\/coordinator lineage|category error|absorb shape/);
 
     const actAsMain = run([...prepArgs, '--brief', 'x', '--act-as-main']);
     assert.notEqual(actAsMain.status, 0);

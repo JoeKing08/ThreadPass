@@ -449,6 +449,15 @@ export interface TranscriptInputOptions {
   transcriptNote?: string;
 }
 
+
+// xiaoA round-2 刺2: substring matching (`entry.includes(sid)`) mis-fires on prefix-related
+// stream ids — strm_d vs strm_d_prime, wrk_1 vs wrk_10 — wrongly crediting/exempting the shorter
+// sibling. Stream ids are [a-z0-9_-]; a mention counts only at a non-id-character boundary.
+function selectorMentionsStream(entry: string, streamId: string): boolean {
+  const escaped = streamId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^a-z0-9_-])${escaped}([^a-z0-9_-]|$)`, 'i').test(entry);
+}
+
 function defaultAdoptStreamId(label: string, rawText: string): string {
   return `adopt_${label.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').slice(0, 20)}_${sha256Hex(rawText).slice(0, 8)}`;
 }
@@ -2155,6 +2164,186 @@ export class ThreadPassService {
     };
   }
 
+  /** Branch lifecycle decisions (spec kernel §4 advisory/decision events): result_accepted /
+   *  result_rejected adjudicate a worker stream's dispatch outcome; branch_abandoned formally
+   *  tombstones a branch. All three are humanCertified journal events — they REQUIRE a
+   *  ConfirmationProof. Written-but-unconsumed events would be reverse shape dishonesty, so the
+   *  merge/handoff paths scan these decisions and reject abandoned/rejected branches. */
+  private scanBranchDecisions(
+    store: { listJournalEvents(threadId: string): JournalEventRecord[] },
+    threadId: string,
+  ): Map<string, { status: string; reason?: string }> {
+    const decisions = new Map<string, { status: string; reason?: string }>();
+    for (const je of store.listJournalEvents(threadId)) {
+      if (
+        je.event_type !== 'core:result_accepted' &&
+        je.event_type !== 'core:result_rejected' &&
+        je.event_type !== 'core:branch_abandoned'
+      ) continue;
+      const data = je.data as unknown as { target_id?: string; receipt_id?: string; reason?: string };
+      const targetId = data.target_id || data.receipt_id;
+      if (!targetId) continue;
+      // first decision wins within a causal ordering — conflicting duplicates are state-machine
+      // conflicts surfaced by fsck; the shell treats the earliest committed decision as operative
+      if (!decisions.has(targetId)) {
+        decisions.set(targetId, {
+          status:
+            je.event_type === 'core:result_accepted'
+              ? 'accepted'
+              : je.event_type === 'core:result_rejected'
+                ? 'rejected'
+                : 'abandoned',
+          reason: data.reason,
+        });
+      }
+    }
+    return decisions;
+  }
+
+  /** Coordinator abdication (spec kernel 禅让): epoch-incremented redesignation is the only
+   *  causally legal succession shape. No self-cession evidence from the old Main (lineages are
+   *  evidence, not actors); causality excludes the successor's head (space-level authority act). */
+  abdicateCoordinator(params: {
+    projectId: string;
+    threadId: string;
+    successorStreamId: string;
+    reason?: string;
+    confirmationProof?: ConfirmationProof;
+  }): { journal_event_id: string; txn_id: string; successor_lineage_id: string; new_epoch: number } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    assertSafeIdentifier('successor_stream_id', params.successorStreamId);
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    try {
+      const threadRow = store.getSpace(params.threadId);
+      if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
+      const successorRow = store.getLineage(params.successorStreamId);
+      if (!successorRow) throw new Error(`Successor stream ${params.successorStreamId} not found in thread ${params.threadId}`);
+      if (successorRow.health === 'quarantined' || successorRow.health === 'divergent_heads') {
+        throw new Error(
+          `Successor stream ${params.successorStreamId} has health=${successorRow.health} — a lineage that cannot even speak for itself cannot carry coordinator authority; resolve fsck/divergence before abdication`,
+        );
+      }
+      const currentCoordinator = threadRow.coordinator_lineage_id;
+      if (params.successorStreamId === currentCoordinator) {
+        throw new Error(
+          `abdicating to the incumbent coordinator ${currentCoordinator} is vacuous — nothing would change; pick a different successor or drop the gesture`,
+        );
+      }
+      const newEpoch = threadRow.coordinator_epoch + 1;
+      const authorizationText = `coordinator-abdication:${params.threadId}:${currentCoordinator}:${params.successorStreamId}:${newEpoch}:${threadRow.journal_head_id ?? 'null'}`;
+      this.requireOperationProof(
+        store,
+        params.projectId,
+        params.threadId,
+        params.confirmationProof,
+        authorizationText,
+        'coordinator_abdication',
+      );
+      const nowIso = new Date().toISOString();
+      const journalEv: JournalEventRecord = {
+        schema_version: SCHEMA_VERSION,
+        journal_event_id: newId('je', 8),
+        space_id: params.threadId,
+        coordinator_lineage_id: params.successorStreamId,
+        event_type: 'core:coordinator_designated',
+        actor_lineage_id: currentCoordinator,
+        causal_predecessors: threadRow.journal_head_id ? [threadRow.journal_head_id] : [],
+        commit_txn_id: 'pending',
+        coordinator_epoch: newEpoch,
+        created_at: nowIso,
+        data: {
+          coordinator_lineage_id: params.successorStreamId,
+          operation_confirmation_proof: params.confirmationProof,
+          ...(params.reason ? { reason: params.reason } : {}),
+          predecessor_coordinator_lineage_id: currentCoordinator,
+        },
+      };
+      const res = this.engine.executeTransaction(params.projectId, {
+        space_id: params.threadId,
+        expected_journal_head: threadRow.journal_head_id,
+        affected_lineages: [],
+        journal_events: [journalEv],
+      });
+      return {
+        journal_event_id: journalEv.journal_event_id,
+        txn_id: res.txn_id,
+        successor_lineage_id: params.successorStreamId,
+        new_epoch: newEpoch,
+      };
+    } finally {
+      store.close();
+    }
+  }
+
+  decideBranchLifecycle(params: {
+    projectId: string;
+    threadId: string;
+    decision: 'result_accepted' | 'result_rejected' | 'branch_abandoned';
+    targetStreamId: string;
+    reason?: string;
+    confirmationProof?: ConfirmationProof;
+  }): { journal_event_id: string; txn_id: string; status: string } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    assertSafeIdentifier('target_stream_id', params.targetStreamId);
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    try {
+      const threadRow = store.getSpace(params.threadId);
+      if (!threadRow) throw new Error(`Thread ${params.threadId} not found`);
+      const targetRow = store.getLineage(params.targetStreamId);
+      if (!targetRow) throw new Error(`Target stream ${params.targetStreamId} not found in thread ${params.threadId}`);
+      const existing = this.scanBranchDecisions(store, params.threadId).get(params.targetStreamId);
+      if (existing) {
+        throw new Error(
+          `branch ${params.targetStreamId} already carries a lifecycle decision (${existing.status}) — re-adjudicating a decided branch is vacuous; the first committed decision stands (conflicting duplicates are fsck-visible state-machine conflicts)`,
+        );
+      }
+      const authorizationText = `branch-lifecycle-decision:${params.decision}:${params.threadId}:${params.targetStreamId}:${params.reason ?? ''}`;
+      this.requireOperationProof(
+        store,
+        params.projectId,
+        params.threadId,
+        params.confirmationProof,
+        authorizationText,
+        'branch_lifecycle_decision',
+      );
+      const nowIso = new Date().toISOString();
+      const eventType = `core:${params.decision}` as JournalEventRecord['event_type'];
+      const journalEv: JournalEventRecord = {
+        schema_version: SCHEMA_VERSION,
+        journal_event_id: newId('je', 8),
+        space_id: params.threadId,
+        coordinator_lineage_id: threadRow.coordinator_lineage_id,
+        event_type: eventType,
+        actor_lineage_id: threadRow.coordinator_lineage_id,
+        causal_predecessors: threadRow.journal_head_id ? [threadRow.journal_head_id] : [],
+        commit_txn_id: 'pending',
+        coordinator_epoch: threadRow.coordinator_epoch + 1,
+        created_at: nowIso,
+        data: {
+          receipt_id: `${params.decision}_${params.targetStreamId}`,
+          target_id: params.targetStreamId,
+          ...(params.reason ? { reason: params.reason } : {}),
+          operation_confirmation_proof: params.confirmationProof,
+        },
+      };
+      const res = this.engine.executeTransaction(params.projectId, {
+        space_id: params.threadId,
+        expected_journal_head: threadRow.journal_head_id,
+        affected_lineages: [],
+        journal_events: [journalEv],
+      });
+      return {
+        journal_event_id: journalEv.journal_event_id,
+        txn_id: res.txn_id,
+        status: params.decision === 'result_accepted' ? 'accepted' : params.decision === 'result_rejected' ? 'rejected' : 'abandoned',
+      };
+    } finally {
+      store.close();
+    }
+  }
+
   getCheckpointPrompt(
     projectId: string,
     threadId: string,
@@ -2511,6 +2700,9 @@ export class ThreadPassService {
     budget?: HostBudgetSpec;
     writeAttachment?: boolean;
     writePartAttachments?: boolean;
+    /** Mixed relay shape (xiaoA round-2 gap): existing in-thread streams to union with the
+     * freshly adopted items as merge sources. */
+    additionalSourceStreamIds?: string[];
   }): {
     items: Array<{ source_label: string; route: string; stream_id: string }>;
     commit_txn_id: string;
@@ -2682,9 +2874,19 @@ export class ThreadPassService {
       // the evidence operators expect to be included. When the target IS Main both expressions
       // coincide, so the original protection is preserved.
       const batchTargetLineageId = params.newTargetStreamId ?? params.targetStreamId ?? batchMainLineageId;
-      const mergeSourceIds = committed
-        .map((c) => c.stream_id)
-        .filter((sid) => sid !== batchTargetLineageId);
+      // Explicit additional sources naming the merge target itself are a self-merge category
+      // error — fail closed. (The silent filter below exists ONLY for continuation items that
+      // legitimately landed on the target during this batch's ingest phase; an explicit operator
+      // enumeration carries no such excuse and must not be silently dropped.)
+      for (const sid of params.additionalSourceStreamIds ?? []) {
+        if (sid === batchTargetLineageId) {
+          throw new Error(`explicit source stream ${sid} IS the merge target — merging a stream into itself is a causality category error; remove it from the source list`);
+        }
+      }
+      const mergeSourceIds = [...new Set([
+        ...committed.map((c) => c.stream_id),
+        ...(params.additionalSourceStreamIds ?? []),
+      ])].filter((sid) => sid !== batchTargetLineageId);
       if (mergeSourceIds.length === 0) {
         throw new Error(
           'batch items all continued the target lineage directly; there is no foreign evidence to merge — reconcile packing is meaningless for this batch',
@@ -3107,6 +3309,7 @@ export class ThreadPassService {
     targetStreamId?: string;
     newTargetStreamId?: string;
     allowSingleSourceAbsorb?: boolean;
+    healDivergence?: boolean;
     mainGoal?: string;
     workspaceDir?: string;
     budget?: HostBudgetSpec;
@@ -3128,6 +3331,7 @@ export class ThreadPassService {
     let sourceSnapshots: ReconcilePackSourceSnapshot[] = [];
     let commonAncestors: string[] = [];
     let transcriptLocators: HostTranscriptLocator[] = [];
+    let healingMode = false;
 
     try {
       threadRow = store.getSpace(params.threadId);
@@ -3158,18 +3362,35 @@ export class ThreadPassService {
           );
         }
         if (targetStreamRow.health === 'divergent_heads') {
-          // xaudit8 r3: a divergent target has head_anchor_id NULLed by the engine — accepting it
-          // here both makes the merge anchor's causal parent ambiguous (which head?) AND silently
-          // disables the vacuous-merge guard below (its ancestry base resolves to null). Heal the
-          // divergence first; merging fresh external evidence into a forked identity double-counts
-          // or strands it on one side of the split.
-          throw new Error(
-            `Target stream ${targetStreamId} has health=divergent_heads; heal the divergence before merging external evidence into it — the causal parent of the merge would be ambiguous and the vacuous-merge guard cannot engage on a headless lineage (xaudit8 r3)`,
-          );
+          if (params.healDivergence !== true) {
+            // xaudit8 r3: a divergent target has head_anchor_id NULLed by the engine — accepting it
+            // here both makes the merge anchor's causal parent ambiguous (which head?) AND silently
+            // disables the vacuous-merge guard below (its ancestry base resolves to null). Heal the
+            // divergence first; merging fresh external evidence into a forked identity double-counts
+            // or strands it on one side of the split.
+            throw new Error(
+              `Target stream ${targetStreamId} has health=divergent_heads; heal the divergence before merging external evidence into it — the causal parent of the merge would be ambiguous and the vacuous-merge guard cannot engage on a headless lineage. For the healing shape pass healDivergence: true with NO external sources (spec §2.6, xaudit8 r3)`,
+            );
+          }
+          if (params.sourceStreamIds && params.sourceStreamIds.length > 0) {
+            throw new Error(
+              'healDivergence is a zero-external-source shape: mixing external evidence into a divergence heal re-creates the ambiguous-causal-parent shape the health gate exists to prevent (spec §2.6). Drop sourceStreamIds — the divergent leaf heads are the inputs',
+            );
+          }
+          mainBaseAnchorId = null;
+          // healing leaf heads are resolved below after selectedIds branching (deterministic
+          // function of lineage state — operator-picked heads would be a meaningless shape)
+        } else {
+          if (params.healDivergence === true) {
+            throw new Error(
+              `healDivergence is vacuously meaningless on healthy target ${targetStreamId} — there is no divergence to heal; the declaration would be silently ignored. Drop the flag (spec §2.6)`,
+            );
+          }
+          mainBaseAnchorId = targetStreamRow.head_anchor_id ?? null;
         }
-        mainBaseAnchorId = targetStreamRow.head_anchor_id ?? null;
       }
       const allStreams = store.listLineages(params.threadId);
+      healingMode = params.healDivergence === true && targetStreamRow?.health === 'divergent_heads';
       const selectedIds =
         params.sourceStreamIds && params.sourceStreamIds.length > 0
           ? params.sourceStreamIds
@@ -3177,7 +3398,7 @@ export class ThreadPassService {
               .filter((s) => s.lineage_id !== targetStreamId)
               .map((s) => s.lineage_id);
 
-      if (selectedIds.length === 0) {
+      if (selectedIds.length === 0 && params.healDivergence !== true) {
         throw new Error('No source streams available to reconcile');
       }
       if (params.allowSingleSourceAbsorb === true && (params.sourceStreamIds === undefined || params.sourceStreamIds.length === 0)) {
@@ -3205,7 +3426,7 @@ export class ThreadPassService {
         );
       }
       const seenSelected = new Set<string>();
-      for (const sid of selectedIds) {
+      for (const sid of healingMode ? [] : selectedIds) {
         if (seenSelected.has(sid)) {
           throw new Error(
             `duplicate source stream ${sid} in reconcile pack; the same evidence cannot count as two independent sources`,
@@ -3215,7 +3436,70 @@ export class ThreadPassService {
       }
 
       sources = [];
-      for (const sid of selectedIds) {
+      if (healingMode) {
+        // spec §2.6 divergence-healing pack: the inputs are the divergent lineage's OWN leaf
+        // heads — a deterministic function of lineage state, never operator-picked. Events are
+        // attributed per branch via anchor ancestry (anchors carry head_event_ids); shared
+        // trunk events appear in every branch and the envelope dedupe collapses them.
+        const lineageAnchors = store
+          .listAnchors(params.threadId)
+          .filter((a) => a.lineage_id === targetStreamId);
+        const referencedAsParent = new Set<string>();
+        for (const la of lineageAnchors) {
+          for (const p of la.parents) referencedAsParent.add(p);
+        }
+        const leafHeads = lineageAnchors
+          .filter((la) => !referencedAsParent.has(la.anchor_id))
+          .sort((a, b) => a.anchor_id.localeCompare(b.anchor_id));
+        if (leafHeads.length < 2) {
+          throw new Error(
+            `divergent target ${targetStreamId} resolves to ${leafHeads.length} leaf head(s) — a single-leaf divergence is a contradiction in the lineage state; run fsck before healing`,
+          );
+        }
+        const allLines = this.engine.readCommittedLineageLines(
+          params.projectId,
+          params.threadId,
+          targetStreamId,
+        ) as ThreadPassShardLine[];
+        const allEvents = allLines.filter((l): l is ThreadPassEventRecord => l.kind === 'event');
+        const anchorById = new Map(lineageAnchors.map((la) => [la.anchor_id, la]));
+        for (const leaf of leafHeads) {
+          // branch-visible events: union of head_event_ids over the leaf's anchor ancestry
+          const branchEventIds = new Set<string>();
+          const stack = [leaf.anchor_id];
+          const seen = new Set<string>();
+          while (stack.length > 0) {
+            const cur = stack.pop()!;
+            if (seen.has(cur)) continue;
+            seen.add(cur);
+            const anc = anchorById.get(cur);
+            if (!anc) continue;
+            for (const eid of anc.head_event_ids ?? []) branchEventIds.add(eid);
+            for (const p of anc.parents) stack.push(p);
+          }
+          const branchEvents = allEvents.filter((e) => branchEventIds.has(e.event_id));
+          const distinctTiers = new Set(branchEvents.map((e) => e.trust_tier));
+          const originSummary: ReferenceOriginSummary =
+            distinctTiers.size === 1
+              ? [...distinctTiers][0]
+              : 'mixed_origin';
+          sourceSnapshots.push({
+            lineage_id: targetStreamId,
+            anchor_id: leaf.anchor_id,
+            anchor_sha256: canonicalSha256(leaf),
+            completeness: 'divergent_heads',
+          });
+          sources.push({
+            streamId: targetStreamId,
+            anchor: leaf as ThreadPassAnchor,
+            events: branchEvents,
+            trustTier: originSummary,
+            completeness: 'divergent_heads',
+            sourceLabel: `${targetStreamId}#leaf:${leaf.anchor_id.slice(0, 12)}`,
+          });
+        }
+      }
+      for (const sid of healingMode ? [] : selectedIds) {
         if (sid === targetStreamId) {
           throw new Error(
             `Source stream ${sid} is the merge target itself; merging a stream into itself is a causality category error — sources must not contain the target (spec §2.5 target-generalized form of the main-self-merge ban)`,
@@ -3228,6 +3512,16 @@ export class ThreadPassService {
         if (sRow.health === 'quarantined' || sRow.health === 'divergent_heads') {
           throw new Error(
             `Source stream ${sid} has health=${sRow.health}; resolve fsck/divergent heads before reconciling`,
+          );
+        }
+        // lifecycle decisions are operative, not decorative (spec kernel decision events):
+        // an abandoned branch is tombstoned — merging it as evidence contradicts the operator's
+        // own humanCertified adjudication; a rejected worker result likewise must not re-enter
+        // the merge pipeline as if the rejection never happened.
+        const branchDecision = this.scanBranchDecisions(store, params.threadId).get(sid);
+        if (branchDecision && branchDecision.status !== 'accepted') {
+          throw new Error(
+            `Source stream ${sid} carries lifecycle decision '${branchDecision.status}'${branchDecision.reason ? ` (${branchDecision.reason})` : ''} — merging a ${branchDecision.status} branch as evidence contradicts the operator's own adjudication; if the decision was wrong, that is a governance question, not something the merge pipeline may silently override`,
           );
         }
         if (!sRow.head_anchor_id) {
@@ -3340,7 +3634,7 @@ export class ThreadPassService {
                 const exemptedLineages = new Set<string>();
                 for (const entry of [...(rec.partial_items ?? []), ...(rec.excluded_items ?? [])]) {
                   for (const src of rec.input_sources ?? []) {
-                    if (src.lineage_id && entry.includes(src.lineage_id)) exemptedLineages.add(src.lineage_id);
+                    if (src.lineage_id && selectorMentionsStream(entry, src.lineage_id)) exemptedLineages.add(src.lineage_id);
                   }
                 }
                 for (const src of rec.input_sources ?? []) {
@@ -3407,10 +3701,13 @@ export class ThreadPassService {
       threadId: params.threadId,
       mainStreamId: targetStreamId,
       mergeTargetIsCoordinator: targetStreamId === threadRow.coordinator_lineage_id,
+      healDivergence: healingMode,
       sources,
       mainGoal:
         params.mainGoal ??
-        'Synthesize the selected independent AI sessions into a single unified plan and engineering checklist as ThreadPass Main.',
+        (healingMode
+          ? `Heal divergent leaf heads on stream ${targetStreamId} into one unified continuation preserving work from every branch.`
+          : `Synthesize the selected independent AI sessions into a single unified plan and engineering checklist advancing merge target stream ${targetStreamId}.`),
       targetWorkspace: targetWs,
       transcriptLocators,
       transcriptContext: this.getTranscriptFormatContext(params.projectId, params.threadId),
@@ -3527,16 +3824,6 @@ export class ThreadPassService {
     // (xaudit8 r2 probe: bogus item id -> zero-increment re-merge packed). The system cannot
     // verify free-text selectors against source content, but it CAN enforce the minimal honest
     // shape: every selector must reference at least one input source lineage of this merge.
-    for (const [fieldName, entries] of [['partial_items', sanitizedPartial], ['excluded_items', sanitizedExcluded]] as const) {
-      for (const entry of entries) {
-        const referencesInput = params.sourceStreamIds.some((sid) => entry.includes(sid));
-        if (!referencesInput) {
-          throw new Error(
-            `${fieldName} entry "${entry.slice(0, 80)}" references no input source lineage of this merge — a selector that names nothing real would silently exempt the sources from the vacuous-merge guard (spec matrix: partial requires a precise selector). Reference the source stream id in the selector, or drop the entry`,
-          );
-        }
-      }
-    }
     const sanitizedProvenanceRefs = this.sanitizeTextList(parsed.provenance_only_refs).items;
     const sanitizedNextActions = this.sanitizeTextList(parsed.next_actions).items;
 
@@ -3672,6 +3959,8 @@ export class ThreadPassService {
           .sort();
       }
 
+      const healingLeafDriftCheck = isDivergentRecovery && params.sourceStreamIds.length === 0;
+      const packedLeafAnchors: string[] = [];
       if (loadedPack) {
         if (loadedPack.coordinator_lineage_id !== targetStreamId) {
           throw new ReconcileDriftError(
@@ -3704,10 +3993,17 @@ export class ThreadPassService {
             );
           }
         }
+        // spec §2.6: in divergence-healing commits the pack "sources" are the target lineage's own
+        // leaf heads — divergent health is their expected state, and the per-head drift validation
+        // below is replaced by exact leaf-set equality after this loop.
         for (const ps of loadedPack.sources) {
           const sRow = store.getLineage(ps.lineage_id);
           if (!sRow) {
             throw new ReconcileDriftError(`Packed source stream ${ps.lineage_id} no longer exists`);
+          }
+          if (healingLeafDriftCheck && ps.lineage_id === targetStreamId) {
+            packedLeafAnchors.push(ps.anchor_id);
+            continue;
           }
           if (sRow.health === 'quarantined' || sRow.health === 'divergent_heads') {
             throw new ReconcileDriftError(
@@ -3746,13 +4042,44 @@ export class ThreadPassService {
           });
         }
       } else if (params.sourceStreamIds.length === 0 && isDivergentRecovery) {
-        // Explicit Main/Journal divergence healing without external sources is allowed without a pack
+        // spec §2.6: divergence healing MUST carry a bound pack envelope — the pack-free
+        // backdoor is abolished. No envelope means no frozen leaf-head snapshots, no drift
+        // verification, no evidence boundary: a violation of the input-fixation hard boundary.
+        if (!loadedPack) {
+          throw new ReconcileDriftError(
+            'divergence-healing commits require a bound packEnvelopeId from a healDivergence pack (spec §2.6) — the pack-free healing backdoor is abolished: without frozen leaf-head snapshots there is no drift verification and no evidence boundary',
+          );
+        }
       } else {
         throw new ReconcileDriftError(
           'commitReconcile requires a bound packEnvelopeId from packReconcile to verify exact packed snapshots',
         );
       }
 
+      if (healingLeafDriftCheck) {
+        // exact leaf-set equality (spec §2.6.3): any leaf-head drift — new leaf appearing, a leaf
+        // merged away — invalidates the pack; re-pack instead of healing a stale split.
+        const lineageAnchorsNow = store
+          .listAnchors(params.threadId)
+          .filter((a) => a.lineage_id === targetStreamId);
+        const referencedNow = new Set<string>();
+        for (const la of lineageAnchorsNow) {
+          for (const p of la.parents) referencedNow.add(p);
+        }
+        const currentLeafs = lineageAnchorsNow
+          .filter((la) => !referencedNow.has(la.anchor_id))
+          .map((la) => la.anchor_id)
+          .sort();
+        const packedSorted = [...packedLeafAnchors].sort();
+        if (
+          currentLeafs.length !== packedSorted.length ||
+          currentLeafs.some((id, idx) => id !== packedSorted[idx])
+        ) {
+          throw new ReconcileDriftError(
+            `divergent leaf heads drifted vs healing pack: current=[${currentLeafs.join(',')}] packed=[${packedSorted.join(',')}]; re-pack the divergence before committing the heal`,
+          );
+        }
+      }
       const proofEval = this.evaluateConfirmationProof(
         store,
         params.projectId,
@@ -3766,6 +4093,20 @@ export class ThreadPassService {
       proofAccepted = proofEval.proofAccepted;
     } finally {
       store.close();
+    }
+
+    // xaudit8 r2 selector honesty, validated against the EFFECTIVE input sources (xiaoA round-2
+    // 刺1: validating params.sourceStreamIds before loadedPack resolution rejected every legal
+    // commit that omits --sources — the pack supplies the source list in that flow).
+    for (const [fieldName, entries] of [['partial_items', sanitizedPartial], ['excluded_items', sanitizedExcluded]] as const) {
+      for (const entry of entries) {
+        const referencesInput = inputSources.some((src) => selectorMentionsStream(entry, src.lineage_id));
+        if (!referencesInput) {
+          throw new Error(
+            `${fieldName} entry "${entry.slice(0, 80)}" references no input source lineage of this merge — a selector that names nothing real would silently exempt the sources from the vacuous-merge guard (spec matrix: partial requires a precise selector). Reference the source stream id in the selector, or drop the entry`,
+          );
+        }
+      }
     }
 
     // Exact-duplicate merge guard: a reconciliation whose input source anchors are all
@@ -5639,6 +5980,7 @@ export class ThreadPassService {
     threadId: string;
     items?: Array<{ source_label: string; raw_text: string }>;
     sourceStreamIds?: string[];
+    allowSingleSourceAbsorb?: boolean;
     targetStreamId?: string;
     newTargetStreamId?: string;
     briefs?: Array<{
@@ -5671,12 +6013,14 @@ export class ThreadPassService {
     const briefs = params.briefs ?? [];
     const hasItems = Array.isArray(params.items) && params.items.length > 0;
     const hasSources = Array.isArray(params.sourceStreamIds) && params.sourceStreamIds.length > 0;
-    if (hasItems && hasSources) {
-      throw new Error('relay prepare accepts either file items or existing sourceStreamIds, not both; the shapes must not be silently merged');
-    }
     if (!hasItems && !hasSources) {
       throw new Error('relay prepare requires either file items (入N) or existing sourceStreamIds (many-to-one mechanical union of in-thread streams)');
     }
+    // Mixed shape is legal and explicit (xiaoA round-2 gap): wild file items are adopted in the
+    // atomic batch first, then their fresh stream ids UNION with the operator's existing source
+    // streams as the merge input — one coherent gesture replacing the forced two-step
+    // "save the wild ones, then merge". Nothing is silent: the adoption is the batch commit,
+    // the merge sources are the union, both visible in the resulting pack.
     // actAsMain is rejected unconditionally in relay: each actAsMain brief needs its own
     // per-brief coordinator-epoch-offset operation ceremony, which a single compressed
     // gesture can never carry.
@@ -5693,6 +6037,7 @@ export class ThreadPassService {
     let pack: Record<string, unknown>;
     let sourceStreamIds: string[];
     if (hasItems) {
+      const adoptionOnly = !hasSources;
       let batch;
       try {
         batch = this.reconcileBatchPack({
@@ -5706,6 +6051,7 @@ export class ThreadPassService {
           budget: params.budget,
           writeAttachment: params.writeAttachment,
           writePartAttachments: params.writePartAttachments,
+          ...(hasSources ? { additionalSourceStreamIds: params.sourceStreamIds } : {}),
         });
       } catch (err) {
         // Mid-gesture retries hit the already-adopted wall by design; the error must
@@ -5720,11 +6066,12 @@ export class ThreadPassService {
       committedItems = batch.items;
       commitTxnId = batch.commit_txn_id;
       pack = batch.pack;
-      sourceStreamIds = batch.items.map((i) => i.stream_id);
+      sourceStreamIds = [...new Set([...batch.items.map((i) => i.stream_id), ...(params.sourceStreamIds ?? [])])];
+      void adoptionOnly;
     } else {
       sourceStreamIds = [...new Set(params.sourceStreamIds!)];
-      if (sourceStreamIds.length < 2) {
-        throw new Error('relay mechanical union over existing streams requires at least two source streams');
+      if (sourceStreamIds.length < 1) {
+        throw new Error('relay mechanical union over existing streams requires at least one source stream');
       }
       pack = this.packReconcile({
         projectId: params.projectId,
@@ -5737,6 +6084,9 @@ export class ThreadPassService {
         budget: params.budget,
         writeAttachment: params.writeAttachment,
         writePartAttachments: params.writePartAttachments,
+        // single-source mechanical union IS the absorb shape — legal only under explicit
+        // declaration, never silently (xiaoA round-2 gap closed with shape honesty preserved)
+        ...(params.allowSingleSourceAbsorb === true ? { allowSingleSourceAbsorb: true } : {}),
       }) as unknown as Record<string, unknown>;
     }
     const layout = this.engine.getLayout(params.projectId, params.threadId);
