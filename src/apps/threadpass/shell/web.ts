@@ -3814,6 +3814,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/recover') {
+          rejectUnknownShapeKeys('/api/recover', new Set(['projectId', 'threadId', 'streamId', 'recoveryStreamId', 'sourceAnchorId', 'reason']));
           sendJson(res, 200, svc.recoverStream({
             projectId: reqBodyStr(body, 'projectId'),
             threadId: reqBodyStr(body, 'threadId'),
@@ -4034,6 +4035,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/migrate') {
+          rejectUnknownShapeKeys('/api/migrate', new Set(['kind', 'projectId', 'threadId', 'outDir']));
           const kind = reqBodyStr(body, 'kind');
           if (kind !== 'consensus' && kind !== 'shared-log') {
             throw new Error('migration kind must be consensus or shared-log');

@@ -250,6 +250,18 @@ test('Web /api/relay rejects actAsMain and unsupported brief fields without sile
     });
     assert.notEqual(outJunkBrief.status, 200);
     assert.match(JSON.stringify(outJunkBrief.body), /unsupported field/);
+
+    // xaudit5 r16: /api/recover + /api/migrate allowlists — write endpoints missed by the follow-up enumeration
+    const recoverJunk = await post('/api/recover', {
+      projectId: 'p_relay', threadId: 't_relay', streamId: 'strm_x', junkField: 'swallow-me',
+    });
+    assert.notEqual(recoverJunk.status, 200);
+    assert.match(JSON.stringify(recoverJunk.body), /silently meaningless/);
+    const migrateJunk = await post('/api/migrate', {
+      kind: 'consensus', projectId: 'p_relay', threadId: 't_relay', outDir: '/tmp/x', junkField: 'swallow-me',
+    });
+    assert.notEqual(migrateJunk.status, 200);
+    assert.match(JSON.stringify(migrateJunk.body), /silently meaningless/);
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });
