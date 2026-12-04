@@ -331,7 +331,7 @@ function renderHtmlPage(
       <div style="flex:1; min-width:150px;"><label>Stream ID（可选，指定已有流则走更新）</label><input id="saveStream" type="text" list="streamIdsList" /></div>
       <div style="flex:1; min-width:150px;"><label>Source Label（新来源名，可选）</label><input id="saveSource" type="text" placeholder="ai_1" /></div>
       <div style="flex:1; min-width:150px;"><label>Host Session ID（可选）</label><input id="saveHostSess" type="text" /></div>
-      <div style="flex:2; min-width:200px;"><label>文件（可选，.md/.json/.txt，多选自动合并）</label><input id="saveFiles" type="file" multiple /></div>
+      <div style="flex:2; min-width:200px;"><label>文件（可选，.md/.json/.txt；默认单文件，多文件需勾选「每个文件作为独立来源」）</label><input id="saveFiles" type="file" multiple /></div>
       <div style="flex:1; min-width:150px;"><label>Base Anchor ID（可选，续写基线锚点）</label><input id="saveBaseAnchor" type="text" placeholder="anc_..." /></div>
     </div>
     <label style="display:block;margin-top:8px;">或直接粘贴文本<textarea id="saveText" rows="3" style="width:100%;" placeholder="粘贴 AI 回复 / checkpoint JSON / 原始对话"></textarea></label>
@@ -2153,6 +2153,9 @@ async function doSave() {
     return;
   }
 
+  // 默认路由的回执字段守卫：信封/来源流输入只在回执模式被读取，未勾选回执时填写它们
+  // 会被静默吞没（且回执文本会被误存为普通流——错误形状执行）（xaudit5 r10）
+  if (valOrUndef('saveReceiptPack') || valOrUndef('saveReceiptSources')) throw new Error('合并信封 ID/来源流字段仅在勾选「这是合并回执」后才有意义——当前模式下它们会被静默忽略；请勾选回执模式或清空这两个字段');
   if (!rawText.trim()) throw new Error('请选择文件或粘贴文本');
   const confirmSave = document.getElementById('saveConfirm').checked;
   const authFields = confirmSave ? await prepareWebAuthChallenge(rawText, 'accept_import') : {};
