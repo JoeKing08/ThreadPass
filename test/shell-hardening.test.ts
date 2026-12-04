@@ -1421,7 +1421,7 @@ test('harvestIncremental cursor never advances past an unparseable host record',
 });
 
 
-test('CLI reconcile commit ceremony uses accept_import: certified classic reconcile completes end-to-end through a real pty (xaudit3 r5 regression)', () => {
+test('CLI reconcile commit ceremony uses accept_import: certified classic reconcile completes end-to-end through a real pty (xaudit3 r5 regression)', { skip: process.platform !== 'linux' }, () => {
   const home = makeTempHome('recon-purpose');
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-recon-work-'));
   fs.writeFileSync(path.join(work, 'a.txt'), 'assistant: AAA evidence');
@@ -1463,7 +1463,7 @@ test('CLI reconcile commit ceremony uses accept_import: certified classic reconc
 });
 
 
-test('CLI accept-side ceremonies route accept_import end-to-end through a real pty: save/adopt/ingest all land human_authority (xaudit3 r9 blind-zone closure)', () => {
+test('CLI accept-side ceremonies route accept_import end-to-end through a real pty: save/adopt/ingest all land human_authority (xaudit3 r9 blind-zone closure)', { skip: process.platform !== 'linux' }, () => {
   const home = makeTempHome('accept-pty');
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-accept-work-'));
   fs.writeFileSync(path.join(work, 'a.txt'), 'assistant: adopt evidence body');
