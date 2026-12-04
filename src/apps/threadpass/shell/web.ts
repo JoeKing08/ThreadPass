@@ -1121,6 +1121,11 @@ async function loadNavProjects() {
 }
 
 async function selectNavProject(p) {
+  if (document.getElementById('projectId').value !== p) {
+    // scope switch invalidates the thread selection: a same-named thread in another project
+    // is a different universe — carrying the stale id would silently operate there (xaudit6 r10)
+    document.getElementById('threadId').value = '';
+  }
   document.getElementById('projectId').value = p;
   const res = await api('/api/threads', { projectId: p });
   const box = document.getElementById('navThreads');
