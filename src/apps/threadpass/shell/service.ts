@@ -242,7 +242,9 @@ export function buildMechanicalUnionReceiptDraft(pack: ReconcilePackManifest, ma
     provenance_only_refs: [],
     conflicts: [],
     synthesis_summary:
-      `机械并集：${sources.length} 个来源流全部完整并入主线，未做智力合成、语义冲突检测或条目裁决` +
+      `机械并集：${sources.length} 个来源流全部完整并入目标流 ${pack.coordinator_lineage_id}` +
+      `${pack.coordinator_base_anchor_id === null ? '（创世合并——该流由本次合并诞生，因果父为全部来源锚点）' : ''}` +
+      `，未做智力合成、语义冲突检测或条目裁决` +
       `（机械合并不具备语义判断能力，冲突检测需智力合成，本回执未执行；下游任务书负责消费并集内容）。` +
       (mainGoal ? `主线目标：${mainGoal}` : ''),
     next_actions: [],
