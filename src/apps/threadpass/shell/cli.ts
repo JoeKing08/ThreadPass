@@ -33,6 +33,7 @@ const BOOLEAN_FLAGS = new Set([
   'attachment-parts',
   'require-disaster-redundant',
   'act-as-main',
+  'absorb',
   'rebuild',
   'can-redelegate',
   'confirm-all',
@@ -448,12 +449,13 @@ Usage:
   thp prompt adopt-extract [--source <label>]
   thp prompt checkpoint --project <id> --thread <id> [--stream <id>]
   thp adopt --project <id> --thread <id> --source <label> (--file <path>... | --text <str>) [--authorize] [--foreign-canonical] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
-  thp reconcile pack --project <id> --thread <id> [--sources s1,s2,...] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
+  thp save --project <id> --thread <id> --source <label> (--file <path>... | --text <str>) [--stream <id>] [--base-anchor <anchor_id>] [--authorize] — 入：收编外部会话证据（ unmanaged external，spec 两动词之「入」）
+  thp reconcile pack --project <id> --thread <id> [--sources s1,s2,...] [--goal <text>] [--absorb] [--target-stream <id>] [--new-target-stream <id>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp reconcile commit --project <id> --thread <id> [--pack <envelope_id>] [--sources s1,s2,...] (--file <path>... | --text <str>) [--authorize] [--confirm-topics <t1,t2> | --confirm-all | --no-confirm-conflicts] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp handoff pack --project <id> --thread <id> [--stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp handoff migrate --project <id> --thread <id> --host-session-id <id> --authorize [--stream <id>] [--target-harvested] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--host-window-epoch <n>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
-  thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>... | --brief-json <json>...]
+  thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>... | --brief-json <json>...] [--absorb] [--target-stream <id>] [--new-target-stream <id>]
   thp fork batch --project <id> --thread <id> (--brief <text> | --brief-file <path> | --brief-json <json>) [...repeat per brief]
   --brief-json schema (repeatable): {"taskBrief":"...","workspaceDir":"...","permissionBoundary":["..."],"expectedArtifacts":["..."],"grantId":"...","workerStreamId":"..."}; --workspace is the batch fallback when a brief omits workspaceDir.
   thp relay prepare --project <id> --thread <id> (--item <label>=<file_or_dir>... | --source s1,s2,...) [briefs...] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]

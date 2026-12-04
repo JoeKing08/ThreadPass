@@ -31,7 +31,23 @@ npm test
 node dist/src/apps/threadpass/shell/cli.js --help
 ```
 
-## 快速用法（7-AI 合并 → 备份回 Main → 拆 Subagent）
+## 快速用法（两动词：入 `save` / 出 `out`）
+
+日常使用只有两个动词：**入**（把外部 AI 会话证据收进谱系）与**出**（交棒/迁移/派发/合并/复合手势），形状由参数组合声明，矛盾组合物理上不可构造：
+
+```bash
+# 入：收编一个外部 AI 会话（多 .md 分片直接重复 --file）
+node dist/src/apps/threadpass/shell/cli.js save --project ThreadPass --thread main_dev --source ai_1 --file ai_1.part1.md --file ai_1.part2.md
+
+# 出·合并：多源合并到任意目标流（含非 Main 与创世新流）；单源吸收须显式 --absorb 声明
+node dist/src/apps/threadpass/shell/cli.js reconcile pack --project ThreadPass --thread main_dev --sources s1,s2 --target-stream <stream> [--new-target-stream <new_stream>] [--absorb]
+
+# 出·复合手势：relay 两段式（机械并集 + 原子派发），prepare 生成草稿，commit 人证仪式后落账
+node dist/src/apps/threadpass/shell/cli.js relay prepare --project ThreadPass --thread main_dev --source s1,s2 --brief "任务书"
+node dist/src/apps/threadpass/shell/cli.js relay commit --project ThreadPass --thread main_dev --pack <env_id> --brief "任务书" --authorize
+```
+
+以下为底层完整流程（7-AI 合并 → 备份回 Main → 拆 Subagent）——`adopt` / `ingest` / `reconcile` / `fork` 是 `save` / `out` 的分解原语，高级场景与脚本化使用：
 
 启动按需本机临时交互台（仅监听 `127.0.0.1`、带一次性高熵 Token、无后台守护进程）：
 

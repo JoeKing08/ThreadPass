@@ -3217,17 +3217,50 @@ export class ThreadPassService {
           // target lineage's committed reconciliation records — each names the exact source
           // anchors absorbed at that merge — and union them into the ancestry set.
           try {
-            const lines = this.engine.readCommittedLineageLines(params.projectId, params.threadId, targetStreamId) as Array<{
-              kind: string;
-              payload?: { type?: string; record?: { input_sources?: Array<{ anchor_id?: string }> } };
-            }>;
-            for (const line of lines) {
-              if (line.kind !== 'control' || line.payload?.type !== 'core:reconciliation_record') continue;
-              for (const src of line.payload.record?.input_sources ?? []) {
-                if (src.anchor_id) ancestry.add(src.anchor_id);
+            // Absorption is transitive and cross-stream (xaudit8 刺3): adopting an anchor adopts
+            // its entire causal history, and a merge committed on a parent stream BEFORE the
+            // target forked still counts (the fork inherits the absorption through anchor
+            // parents). So: scan EVERY lineage's reconciliation records in the thread, count a
+            // record when its output anchor lies in the target ancestry, union its input source
+            // anchors AND their full parent chains into the ancestry.
+            const streamIds = store.listLineages(params.threadId).map((r) => r.lineage_id);
+            const expandInto = (anchorId: string) => {
+              const inner = [anchorId];
+              while (inner.length > 0) {
+                const cur = inner.pop()!;
+                if (ancestry.has(cur)) continue;
+                ancestry.add(cur);
+                for (const pp of store.getAnchor(cur)?.parents ?? []) inner.push(pp);
+              }
+            };
+            for (const sid of streamIds) {
+              const lines = this.engine.readCommittedLineageLines(params.projectId, params.threadId, sid) as Array<{
+                kind: string;
+                payload?: {
+                  type?: string;
+                  record?: {
+                    output_anchor_id?: string;
+                    input_sources?: Array<{ anchor_id?: string }>;
+                    partial_items?: string[];
+                    excluded_items?: string[];
+                  };
+                };
+              }>;
+              for (const line of lines) {
+                if (line.kind !== 'control' || line.payload?.type !== 'core:reconciliation_record') continue;
+                const rec = line.payload.record;
+                if (!rec?.output_anchor_id || !ancestry.has(rec.output_anchor_id)) continue;
+                // A merge that consciously adopted only part of the evidence (non-empty
+                // partial/excluded items) did NOT fully absorb its sources — re-merging them
+                // to adopt the rest is real increment, not vacuity (xaudit8 刺3 deadlock fix).
+                if ((rec.partial_items?.length ?? 0) > 0 || (rec.excluded_items?.length ?? 0) > 0) continue;
+                for (const src of rec.input_sources ?? []) {
+                  if (src.anchor_id) expandInto(src.anchor_id);
+                }
               }
             }
-          } catch {
+          } catch (e) {
+            if (e instanceof Error && e.message.startsWith('vacuous-merge guard:')) throw e;
             // read failure must not silently weaken the guard — but the lineage always exists here
             // (non-genesis target), so a failure means the store is broken; surface it.
             throw new Error('vacuous-merge guard: failed to read target lineage reconciliation history');
@@ -3638,8 +3671,12 @@ export class ThreadPassService {
       ) as Array<{ kind: string; payload?: { type?: string; record?: { input_sources?: Array<{ lineage_id: string; anchor_id: string }> } } }>;
       for (const line of priorLines) {
         if (line.kind !== 'control' || line.payload?.type !== 'core:reconciliation_record') continue;
-        const priorSources = line.payload.record?.input_sources;
+        const priorRec = line.payload.record as { input_sources?: Array<{ lineage_id: string; anchor_id: string }>; partial_items?: string[]; excluded_items?: string[] } | undefined;
+        const priorSources = priorRec?.input_sources;
         if (!Array.isArray(priorSources) || priorSources.length === 0) continue;
+        // Consciously partial first-round adoption is not full absorption: re-merging the
+        // same unchanged anchors to adopt the remainder is real increment (xaudit8 刺3).
+        if ((priorRec?.partial_items?.length ?? 0) > 0 || (priorRec?.excluded_items?.length ?? 0) > 0) continue;
         if (key(priorSources) === wantKey) {
           throw new Error(
             'reconcile commit rejected: an identical merge over exactly these source anchors is already committed on the target lineage (spec §2.5 per-target duplicate accounting) — re-merging the same unchanged evidence double-counts it; if a source produced new content, re-run packReconcile so its anchor advances',
