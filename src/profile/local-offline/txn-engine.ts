@@ -2320,6 +2320,21 @@ export class LocalOfflineEngine {
               `Input dependency ${idm.input_dependency_id}/${item.id} references ${what} ${item.target_id} which exists neither in committed history nor in this transaction — a dangling dependency reference is causality inversion waiting to happen (write-time validation, spec §1.1)`,
             );
           };
+          const sameTxnStaged =
+            (item.ref_type === 'anchor' && stagedAnchorIds.has(item.target_id)) ||
+            (item.ref_type === 'journal_event' && stagedJournalIds.has(item.target_id)) ||
+            (item.ref_type === 'cross_stream_message' && stagedMessageIds.has(item.target_id)) ||
+            (item.ref_type === 'event_range' && stagedEventIds.has(item.target_id));
+          if (sameTxnStaged) {
+            // xaudit7 r2: a dependency is the causal claim "this object existed BEFORE me".
+            // everything in this transaction commits atomically with the dependent — same-txn
+            // content does not pre-exist it, so the claim is vacuous at best and causality
+            // inversion at worst (shape-honesty: a declaration must never be silently
+            // meaningless). reject it outright rather than approximating.
+            throw new TransactionContractError(
+              `Input dependency ${idm.input_dependency_id}/${item.id} references ${item.ref_type} ${item.target_id} committed by this very transaction — same-transaction content does not pre-exist the dependent, so the dependency claim is vacuous or causally inverted (spec §1.1); commit the dependency target in an earlier transaction`,
+            );
+          }
           if (item.ref_type === 'anchor') {
             if (!stagedAnchorIds.has(item.target_id) && !store.getAnchor(item.target_id)) dangling('anchor');
           } else if (item.ref_type === 'journal_event') {

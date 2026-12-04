@@ -2531,6 +2531,108 @@ test('device key pinning cannot overwrite key material or reactivate revoked key
   }
 });
 
+test('same-transaction dependency targets rejected as vacuous causal claims (xaudit7 r2)', () => {
+  const home = makeTempHome('same-txn-dep');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_std', threadId: 'thr_std' });
+    // commit a first anchor so a second transaction has a head to build on
+    const first = svc.engine.executeTransaction('proj_std', {
+      space_id: 'thr_std',
+      affected_lineages: [{
+        lineage_id: init.main_stream_id,
+        expected_parent_head: init.anchor_id,
+        anchor: {
+          anchor_id: 'anc_std_1', space_id: 'thr_std', lineage_id: init.main_stream_id,
+          parents: [init.anchor_id], workspace_manifest: captureWorkspaceManifest(),
+          summary: 'first', head_event_ids: [], created_at: new Date().toISOString(),
+        },
+        events: [],
+      }],
+    });
+    void first;
+    // a dependency on an anchor committed by THIS VERY transaction is a vacuous/inverted
+    // causal claim: same-txn content does not pre-exist the dependent (atomic commit).
+    assert.throws(
+      () => svc.engine.executeTransaction('proj_std', {
+        space_id: 'thr_std',
+        affected_lineages: [{
+          lineage_id: init.main_stream_id,
+          expected_parent_head: 'anc_std_1',
+          anchor: {
+            anchor_id: 'anc_std_2', space_id: 'thr_std', lineage_id: init.main_stream_id,
+            parents: ['anc_std_1'], workspace_manifest: captureWorkspaceManifest(),
+            summary: 'second carrying a same-txn dependency', head_event_ids: [], created_at: new Date().toISOString(),
+          },
+          events: [],
+        }, {
+          lineage_id: 'strm_std_b',
+          expected_parent_head: null,
+          anchor: {
+            anchor_id: 'anc_std_b', space_id: 'thr_std', lineage_id: 'strm_std_b',
+            parents: [], workspace_manifest: captureWorkspaceManifest(),
+            summary: 'independent same-txn target', head_event_ids: [], created_at: new Date().toISOString(),
+          },
+          events: [],
+        }],
+        journal_events: [{
+          schema_version: SCHEMA_VERSION,
+          journal_event_id: 'je_std_staged',
+          space_id: 'thr_std',
+          coordinator_lineage_id: init.main_stream_id,
+          event_type: 'core:coordinator_designated' as const,
+          actor_lineage_id: init.main_stream_id,
+          causal_predecessors: [],
+          commit_txn_id: 'pending',
+          coordinator_epoch: 2,
+          created_at: new Date().toISOString(),
+          data: { coordinator_lineage_id: init.main_stream_id },
+        }],
+        input_dependency_manifests: [{
+          input_dependency_id: 'dep_std',
+          items: [{
+            id: 'dep_std_item',
+            ref_type: 'journal_event' as const,
+            target_id: 'je_std_staged',
+            sha256: sha256Hex('whatever'),
+            observability: 'exact' as const,
+            required_for_recovery: true,
+          }],
+        }],
+      }),
+      /same-transaction content does not pre-exist|vacuous or causally inverted/,
+      'same-transaction dependency target must be rejected (spec §1.1)',
+    );
+    // the same dependency against a COMMITTED anchor remains legal
+    svc.engine.executeTransaction('proj_std', {
+      space_id: 'thr_std',
+      affected_lineages: [{
+        lineage_id: init.main_stream_id,
+        expected_parent_head: 'anc_std_1',
+        anchor: {
+          anchor_id: 'anc_std_3', space_id: 'thr_std', lineage_id: init.main_stream_id,
+          parents: ['anc_std_1'], workspace_manifest: captureWorkspaceManifest(),
+          summary: 'legal committed dependency', head_event_ids: [], created_at: new Date().toISOString(),
+        },
+        events: [],
+      }],
+      input_dependency_manifests: [{
+        input_dependency_id: 'dep_std_ok',
+        items: [{
+          id: 'dep_std_ok_item',
+          ref_type: 'anchor' as const,
+          target_id: 'anc_std_1',
+          sha256: sha256Hex('whatever'),
+          observability: 'exact' as const,
+          required_for_recovery: true,
+        }],
+      }],
+    });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('cross-type causal cycle through event dependency rejected at write time (xaudit7 r1)', () => {
   const home = makeTempHome('cross-type-cycle');
   try {
