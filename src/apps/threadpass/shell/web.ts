@@ -3652,10 +3652,15 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/reconcile/batch-pack') {
+          rejectUnknownShapeKeys('/api/reconcile/batch-pack', new Set(['projectId', 'threadId', 'items', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']));
           const itemsRaw = Array.isArray(body.items) ? body.items : [];
-          const items = itemsRaw.map((item) => {
+          const items = itemsRaw.map((item, itemIndex) => {
             if (!item || typeof item !== 'object') throw new Error('batch items must be objects');
             const rec = item as Record<string, unknown>;
+            const unknownItemKeys = Object.keys(rec).filter((key) => key !== 'source_label' && key !== 'raw_text');
+            if (unknownItemKeys.length > 0) {
+              throw new Error(`batch item #${itemIndex + 1} has unsupported field(s) ${unknownItemKeys.join(', ')}; consumed fields: source_label, raw_text — unknown fields fail closed instead of being silently dropped (xaudit5 r9)`);
+            }
             return {
               source_label: typeof rec.source_label === 'string' ? rec.source_label.trim() : '',
               raw_text: typeof rec.raw_text === 'string' ? rec.raw_text : '',
