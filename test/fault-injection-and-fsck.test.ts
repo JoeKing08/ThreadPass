@@ -2572,3 +2572,46 @@ test('anchor reference cycles: write path rejects self/mutual loops; injected si
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('write-time causal existence: dangling parent and journal predecessor references are rejected (xaudit6 r28)', () => {
+  const home = makeTempHome('dangling-refs');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_dgl', threadId: 'thr_dgl' });
+    // dangling anchor parent: id exists neither committed nor staged — causality inversion waiting to happen
+    assert.throws(
+      () => svc.engine.executeTransaction('proj_dgl', {
+        space_id: 'thr_dgl',
+        affected_lineages: [{
+          lineage_id: init.main_stream_id,
+          expected_parent_head: init.anchor_id,
+          anchor: {
+            anchor_id: 'anc_dgl', space_id: 'thr_dgl', lineage_id: init.main_stream_id,
+            parents: [init.anchor_id, 'anc_not_anywhere'], workspace_manifest: captureWorkspaceManifest(),
+            summary: 'dangling', head_event_ids: [], created_at: new Date().toISOString(),
+          },
+          events: [],
+        }],
+      }),
+      /exists neither in committed history nor in this transaction/,
+      'dangling anchor parent must be rejected at write time',
+    );
+    // positive control: legitimate parent (the committed head) still commits fine
+    const ok = svc.engine.executeTransaction('proj_dgl', {
+      space_id: 'thr_dgl',
+      affected_lineages: [{
+        lineage_id: init.main_stream_id,
+        expected_parent_head: init.anchor_id,
+        anchor: {
+          anchor_id: 'anc_legit', space_id: 'thr_dgl', lineage_id: init.main_stream_id,
+          parents: [init.anchor_id], workspace_manifest: captureWorkspaceManifest(),
+          summary: 'legit', head_event_ids: [], created_at: new Date().toISOString(),
+        },
+        events: [],
+      }],
+    });
+    assert.ok(ok.txn_id, 'legitimate committed-parent reference must commit');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

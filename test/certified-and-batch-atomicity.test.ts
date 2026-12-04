@@ -101,10 +101,14 @@ test('executeTransactionBatch rolls back the whole batch when commit-time CAS fa
     const engine = new LocalOfflineEngine({ homeDir: home, registry });
 
     engine.executeTransaction('proj_batch', spec('thr_batch', 'strm_existing', 'anc_base', 'base_fact', true));
+    // advance the stream so anc_base is an existing-but-STALE head: the CAS mismatch test then
+    // exercises genuine staleness rather than a dangling parent reference (dangling references
+    // are now rejected earlier by write-time causal-existence validation, xaudit6 r28)
+    engine.executeTransaction('proj_batch', spec('thr_batch', 'strm_existing', 'anc_tip', 'tip_fact', true, 'anc_base'));
 
-    const validNewSpec = spec('thr_batch', 'strm_new_valid', 'anc_new_valid', 'new_valid_fact', true);
+    const validNewSpec = spec('thr_batch', 'strm_new_valid', 'anc_new_valid', 'new_valid_fact', true, 'anc_tip');
     delete validNewSpec.is_new_space;
-    const staleContinuationSpec = spec('thr_batch', 'strm_existing', 'anc_stale_child', 'stale_fact', true, 'anc_missing_parent');
+    const staleContinuationSpec = spec('thr_batch', 'strm_existing', 'anc_stale_child', 'stale_fact', true, 'anc_base');
     assert.throws(
       () => engine.executeTransactionBatch('proj_batch', [validNewSpec, staleContinuationSpec]),
       /Parent head CAS mismatch/,
@@ -113,7 +117,7 @@ test('executeTransactionBatch rolls back the whole batch when commit-time CAS fa
     const store = engine.openExistingStore('proj_batch', 'thr_batch');
     try {
       assert.equal(store.getLineage('strm_new_valid') ?? undefined, undefined, 'earlier batch item must not become canonical');
-      assert.equal(store.getLineage('strm_existing')?.head_anchor_id, 'anc_base', 'pre-existing stream head must remain unchanged');
+      assert.equal(store.getLineage('strm_existing')?.head_anchor_id, 'anc_tip', 'pre-existing stream head must remain unchanged');
     } finally {
       store.close();
     }

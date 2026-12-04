@@ -2119,6 +2119,37 @@ export class LocalOfflineEngine {
     const store = this.openStore(namespaceId, spec.space_id);
     let ctx: PreparedTxnContext | undefined;
     try {
+      // Write-time causal existence (xaudit6 r28): a parent reference is the causal claim
+      // "this anchor existed before me". Without an existence check the write path commits
+      // dangling edges — and if the referenced id is committed LATER, the reference becomes
+      // retroactively valid: causality inversion, a parent younger than its child. Every
+      // parent must already be committed in this space or staged in this same transaction.
+      // This also structurally bans cross-space parent references (spec §5.2: cross-space
+      // lineage references are snapshot-only), because other spaces' anchors never exist
+      // in this space's store.
+      const stagedAnchorIds = new Set(spec.affected_lineages.map((sInput) => sInput.anchor.anchor_id));
+      for (const sInput of spec.affected_lineages) {
+        for (const parentId of sInput.anchor.parents) {
+          if (stagedAnchorIds.has(parentId)) continue;
+          if (!store.getAnchor(parentId)) {
+            throw new TransactionContractError(
+              `Anchor ${sInput.anchor.anchor_id} references parent ${parentId} which exists neither in committed history nor in this transaction — a dangling causal reference is causality inversion waiting to happen (write-time validation, xaudit6 r28)`,
+            );
+          }
+        }
+      }
+      const committedJournalIds = new Set(store.listJournalEvents(spec.space_id).map((je) => je.journal_event_id));
+      const stagedJournalIds = new Set((spec.journal_events ?? []).map((je) => je.journal_event_id));
+      for (const je of spec.journal_events ?? []) {
+        for (const predId of je.causal_predecessors) {
+          if (stagedJournalIds.has(predId)) continue;
+          if (!committedJournalIds.has(predId)) {
+            throw new TransactionContractError(
+              `Journal event ${je.journal_event_id} references predecessor ${predId} which exists neither in committed history nor in this transaction — dangling causal reference (write-time validation, xaudit6 r28)`,
+            );
+          }
+        }
+      }
       // Recover any prior interrupted transactions before starting new work
       this.recoverPendingTransactions(namespaceId, spec.space_id, { store });
       ctx = this.reserveTransaction(store, namespaceId, spec);
