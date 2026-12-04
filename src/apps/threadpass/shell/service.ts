@@ -3439,6 +3439,8 @@ export class ThreadPassService {
       if (params.targetStreamId !== undefined && params.newTargetStreamId !== undefined) {
         throw new Error('targetStreamId and newTargetStreamId are mutually exclusive (spec §2.5)');
       }
+      if (params.targetStreamId !== undefined) assertSafeIdentifier('target_stream_id', params.targetStreamId);
+      if (params.newTargetStreamId !== undefined) assertSafeIdentifier('new_target_stream_id', params.newTargetStreamId);
       const declaredTarget = params.newTargetStreamId ?? params.targetStreamId;
       const packTarget = loadedPack ? loadedPack.coordinator_lineage_id : undefined;
       if (declaredTarget !== undefined && packTarget !== undefined && declaredTarget !== packTarget) {
@@ -5609,6 +5611,8 @@ export class ThreadPassService {
       }
     }
     assertSafeIdentifier('pack_envelope_id', params.packEnvelopeId);
+    if (params.targetStreamId !== undefined) assertSafeIdentifier('target_stream_id', params.targetStreamId);
+    if (params.newTargetStreamId !== undefined) assertSafeIdentifier('new_target_stream_id', params.newTargetStreamId);
     // Pre-validate everything that could fail in the fan-out phase BEFORE the merge commit.
     validateForkBriefsShape(briefs, 'relay');
     if (briefs.length > 0) {

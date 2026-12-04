@@ -536,3 +536,29 @@ test('relay pre-flight rejects worker id colliding with the merge target — gen
     assert.equal(streamIds(svc).includes('strm_j'), false, 'genesis target must not exist after pre-flight rejection');
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
+
+test('reconcile/relay reject pathological target stream identifiers at entry (xaudit6 r6)', () => {
+  const home = homeOf('target-id-validation');
+  try {
+    const svc = initSvc(home);
+    const a = svc.adoptExternal({ ...P, sourceLabel: 'x1', rawText: 'assistant: one' });
+    const b = svc.adoptExternal({ ...P, sourceLabel: 'x2', rawText: 'assistant: two' });
+    const proof = signDraft(svc, 'rc');
+    assert.throws(
+      () => svc.commitReconcile({
+        ...P, packEnvelopeId: undefined as unknown as string, sourceStreamIds: [],
+        receiptRawText: 'rc', confirmationProof: proof, newTargetStreamId: '../../evil',
+      }),
+      /target|identifier|safe/i,
+      'pathological genesis target id must be rejected at entry, not by incidental downstream checks',
+    );
+    const prep = svc.relayPrepare({ ...P, sourceStreamIds: [a.stream_id, b.stream_id], newTargetStreamId: 'strm_j', briefs: [] });
+    assert.throws(
+      () => svc.relayCommit({
+        ...P, packEnvelopeId: prep.pack.envelope_id as string, sourceStreamIds: prep.source_stream_ids,
+        receiptRawText: prep.receipt_draft, confirmationProof: proof, briefs: [], newTargetStreamId: '../evil',
+      }),
+      /identifier|safe|contradicts/i,
+    );
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
