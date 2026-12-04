@@ -508,6 +508,44 @@ export class ThreadPassService {
     }) as typeof this.engine.executeTransaction;
   }
 
+  /** Read-only namespace discovery: list all project ids present in this home (spec §prompt-handoff navigation clause). */
+  public listProjects(): string[] {
+    const root = path.join(this.engine.homeDir, 'namespaces');
+    if (!fs.existsSync(root)) return [];
+    return fs.readdirSync(root, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && fs.existsSync(path.join(root, d.name, 'spaces')))
+      .map((d) => d.name)
+      .sort();
+  }
+
+  /** Read-only namespace discovery: list all thread ids of a project. */
+  public listThreads(projectId: string): string[] {
+    assertSafeIdentifier('project_id', projectId);
+    const root = path.join(this.engine.homeDir, 'namespaces', projectId, 'spaces');
+    if (!fs.existsSync(root)) return [];
+    return fs.readdirSync(root, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && fs.existsSync(path.join(root, d.name, 'state.sqlite')))
+      .map((d) => d.name)
+      .sort();
+  }
+
+  /** Read-only namespace discovery: list streams of a thread with coordinator flag. */
+  public listStreams(projectId: string, threadId: string): Array<{ stream_id: string; is_main: boolean }> {
+    assertSafeIdentifier('project_id', projectId);
+    assertSafeIdentifier('thread_id', threadId);
+    const dbPath = path.join(this.engine.homeDir, 'namespaces', projectId, 'spaces', threadId, 'state.sqlite');
+    if (!fs.existsSync(dbPath)) return [];
+    const store = this.engine.openExistingStore(projectId, threadId);
+    try {
+      return store.listLineages().map((r) => ({
+        stream_id: r.lineage_id,
+        is_main: r.is_coordinator === 1,
+      }));
+    } finally {
+      store.close();
+    }
+  }
+
   private sanitizeTextList(items: readonly string[]): { items: string[]; redactedCount: number } {
     let redactedCount = 0;
     const out: string[] = [];

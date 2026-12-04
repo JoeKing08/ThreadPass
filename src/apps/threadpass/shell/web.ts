@@ -278,6 +278,14 @@ function renderHtmlPage(
   <div class="layout">
   <aside class="sidebar">
   <div class="bar">
+    <div style="display:flex;align-items:center;justify-content:space-between;">
+      <label style="margin:0;">分层导航（只读发现，点击即选）</label>
+      <button class="sec" style="padding:2px 10px;font-size:11px;" onclick="loadNavProjects()">刷新</button>
+    </div>
+    <div id="navProjects" style="margin-top:6px;max-height:130px;overflow-y:auto;"></div>
+    <div id="navThreads" style="margin-top:4px;max-height:130px;overflow-y:auto;"></div>
+  </div>
+  <div class="bar">
     <div class="row">
       <div style="flex:1; min-width:150px;"><label>Project ID</label><input id="projectId" type="text" /></div>
       <div style="flex:1; min-width:150px;"><label>Thread ID</label><input id="threadId" type="text" /></div>
@@ -1085,7 +1093,57 @@ function showTab(id, btn) {
   if (wasActive) return;
   document.getElementById('panel-' + id).classList.add('active');
   btn.classList.add('active');
+  loadNavProjects().catch(() => {});
   refreshStatus().catch(() => {});
+}
+
+async function loadNavProjects() {
+  try {
+    const res = await api('/api/projects', {});
+    const box = document.getElementById('navProjects');
+    box.textContent = '';
+    if (!res.projects || res.projects.length === 0) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'color:var(--mut);font-size:11px;padding:4px 2px;';
+      empty.textContent = '本机尚无项目';
+      box.appendChild(empty);
+      return;
+    }
+    res.projects.forEach(function(p) {
+      const b = document.createElement('button');
+      b.className = 'sec';
+      b.style.cssText = 'display:block;width:100%;text-align:left;margin:2px 0;padding:4px 8px;font-size:12px;';
+      b.textContent = '📁 ' + p;
+      b.onclick = function() { selectNavProject(p); };
+      box.appendChild(b);
+    });
+  } catch (e) { /* read-only discovery; failure is non-fatal */ }
+}
+
+async function selectNavProject(p) {
+  document.getElementById('projectId').value = p;
+  const res = await api('/api/threads', { projectId: p });
+  const box = document.getElementById('navThreads');
+  box.textContent = '';
+  (res.threads || []).forEach(function(t) {
+    const b = document.createElement('button');
+    b.className = 'sec';
+    b.style.cssText = 'display:block;width:100%;text-align:left;margin:2px 0;padding:4px 8px;font-size:12px;';
+    b.textContent = '🧵 ' + t;
+    b.onclick = function() { selectNavThread(t); };
+    box.appendChild(b);
+  });
+  if (!res.threads || res.threads.length === 0) {
+    const empty = document.createElement('div');
+    empty.style.cssText = 'color:var(--mut);font-size:11px;padding:4px 2px;';
+    empty.textContent = '该项目尚无线程';
+    box.appendChild(empty);
+  }
+}
+
+async function selectNavThread(t) {
+  document.getElementById('threadId').value = t;
+  await refreshStatus().catch(() => {});
 }
 
 function getIds() {
@@ -2812,6 +2870,21 @@ export async function startThreadPassWeb(
             }
           };
 
+        if (reqUrl.pathname === '/api/projects') {
+          rejectUnknownShapeKeys('/api/projects', new Set());
+          sendJson(res, 200, { projects: svc.listProjects() });
+          return;
+        }
+        if (reqUrl.pathname === '/api/threads') {
+          rejectUnknownShapeKeys('/api/threads', new Set(['projectId']));
+          sendJson(res, 200, { project_id: reqBodyStr(body, 'projectId'), threads: svc.listThreads(reqBodyStr(body, 'projectId')) });
+          return;
+        }
+        if (reqUrl.pathname === '/api/streams') {
+          rejectUnknownShapeKeys('/api/streams', new Set(['projectId', 'threadId']));
+          sendJson(res, 200, { project_id: reqBodyStr(body, 'projectId'), thread_id: reqBodyStr(body, 'threadId'), streams: svc.listStreams(reqBodyStr(body, 'projectId'), reqBodyStr(body, 'threadId')) });
+          return;
+        }
         if (reqUrl.pathname === '/api/init') {
           rejectUnknownShapeKeys('/api/init', new Set(['projectId', 'threadId', 'mainStreamId', 'summary', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']));
           const summary = trimStr(body.summary);

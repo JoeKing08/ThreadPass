@@ -57,6 +57,9 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   init: ['project', 'thread', 'main', 'workspace', 'summary', 'authorize', ...TRANSCRIPT_FLAGS],
   status: ['project', 'thread'],
   'prompt adopt-extract': ['source'],
+  projects: [],
+  threads: ['project'],
+  streams: ['project', 'thread'],
   'prompt checkpoint': ['project', 'thread', 'stream'],
   adopt: ['project', 'thread', 'source', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
   save: ['project', 'thread', 'source', 'stream', 'from-host', 'roots', 'host', 'max-events', 'host-session-id', 'base-anchor', 'ack-batch', 'ack-msgs', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
@@ -433,6 +436,9 @@ function printHelp(): void {
   console.log(`ThreadPass CLI (thp) — Pure Node.js local-offline kernel & prompt shell
 
 Usage:
+  thp projects                       只读枚举本机所有项目（分层导航，spec §prompt-handoff）
+  thp threads --project <id>         只读枚举项目的线程列表
+  thp streams --project <id> --thread <id>  只读枚举线程的流列表（is_main 标记主流）
   thp init --project <id> [--thread <id>] [--main <stream>] [--workspace <dir>] [--summary <text>] [--authorize] [--host-session-id <id>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--upload-transcript <path>]
   thp status --project <id> --thread <id>
   thp prompt adopt-extract [--source <label>]
@@ -497,6 +503,23 @@ async function main(): Promise<void> {
   }
 
   const svc = new ThreadPassService();
+
+  if (cmd === 'projects') {
+    console.log(JSON.stringify({ projects: svc.listProjects() }, null, 2));
+    return;
+  }
+
+  if (cmd === 'threads') {
+    console.log(JSON.stringify({ project_id: reqFlag(flags, 'project'), threads: svc.listThreads(reqFlag(flags, 'project')) }, null, 2));
+    return;
+  }
+
+  if (cmd === 'streams') {
+    const projectId = reqFlag(flags, 'project');
+    const threadId = reqFlag(flags, 'thread');
+    console.log(JSON.stringify({ project_id: projectId, thread_id: threadId, streams: svc.listStreams(projectId, threadId) }, null, 2));
+    return;
+  }
 
   if (cmd === 'init') {
     const tOpts = readTranscriptOptions(flags);
