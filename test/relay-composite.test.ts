@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildMechanicalUnionReceiptDraft, RelayFanoutPhaseError, ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { reconcileAuthorizationContent } from '../src/apps/threadpass/shell/trust.js';
+import { transcriptLocateMarker } from '../src/apps/threadpass/shell/locate.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-relay-${label}-`));
@@ -561,4 +562,42 @@ test('reconcile/relay reject pathological target stream identifiers at entry (xa
       /identifier|safe|contradicts/i,
     );
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+
+test('vacuous-merge guard is not defeated by locator-only head advances (xaudit6 r8)', () => {
+  const home = homeOf('locator-vacuity');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-loc-root-'));
+  try {
+    const svc = initSvc(home);
+    const a = svc.adoptExternal({ ...P, sourceLabel: 'x1', rawText: 'assistant: one' });
+    const b = svc.adoptExternal({ ...P, sourceLabel: 'x2', rawText: 'assistant: two' });
+    // merge {A,B} into main — both absorbed
+    const p1 = svc.packReconcile({ ...P, sourceStreamIds: [a.stream_id, b.stream_id] });
+    const proof1 = signDraft(svc, 'm1');
+    svc.commitReconcile({ ...P, packEnvelopeId: p1.pack_manifest.envelope_id, sourceStreamIds: [a.stream_id, b.stream_id], receiptRawText: 'm1', confirmationProof: proof1 });
+    // locator-only head advance on A: transcript file carrying A's locate marker gets scanned in
+    const marker = transcriptLocateMarker(P.projectId, P.threadId, a.stream_id);
+    fs.writeFileSync(path.join(root, 'sess.jsonl'), `{"role":"user","text":"handoff ${marker}"}\n`);
+    const loc = svc.locateTranscript({ ...P, streamId: a.stream_id, roots: [root] });
+    assert.equal(loc.recorded, true, 'locator scan setup must record the transcript');
+    const store = svc.engine.openExistingStore(P.projectId, P.threadId);
+    let headAdvanced = false;
+    try {
+      const headNow = store.getLineage(a.stream_id)?.head_anchor_id;
+      const anchorNow = headNow ? store.getAnchor(headNow) : null;
+      headAdvanced = anchorNow?.control_only_kind === 'threadpass:transcript_locator';
+    } finally { store.close(); }
+    assert.ok(headAdvanced, 'locator scan must produce a control-only locator anchor head advance');
+    // re-merge attempt with unchanged conversation content — must be vacuous even though
+    // the raw head anchor differs from the absorbed one
+    assert.throws(
+      () => svc.packReconcile({ ...P, sourceStreamIds: [a.stream_id, b.stream_id] }),
+      /vacuous merge rejected/,
+      'locator-only advance must not masquerade as new content for the vacuity guard',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

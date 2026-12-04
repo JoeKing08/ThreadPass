@@ -3230,7 +3230,25 @@ export class ThreadPassService {
             // (non-genesis target), so a failure means the store is broken; surface it.
             throw new Error('vacuous-merge guard: failed to read target lineage reconciliation history');
           }
-          const absorbed = sources.filter((s) => ancestry.has(s.anchor.anchor_id));
+          // Locator-only head advances must not defeat the guard (xaudit6 r8): a transcript
+          // locator anchor is content-noise by system design (drift checks already tolerate
+          // locator-only advances). If the source head differs from an already-absorbed anchor
+          // only by locator steps, re-merging it re-adopts identical conversation content —
+          // zero content increment masquerading as progress.
+          const isAbsorbedModuloLocators = (headId: string): boolean => {
+            if (ancestry.has(headId)) return true;
+            let cur: string | null = headId;
+            for (let hops = 0; hops < 10_000; hops += 1) {
+              const a = store.getAnchor(cur);
+              if (!a || a.control_only_kind !== 'threadpass:transcript_locator' || a.head_event_ids.length > 0 || a.parents.length !== 1) {
+                return false;
+              }
+              cur = a.parents[0];
+              if (cur && ancestry.has(cur)) return true;
+            }
+            return false;
+          };
+          const absorbed = sources.filter((s) => isAbsorbedModuloLocators(s.anchor.anchor_id));
           if (absorbed.length === sources.length) {
             throw new Error(
               `vacuous merge rejected: every source head anchor is already fully absorbed into target stream ${targetStreamId} (all lie in the target head causal ancestry) — the merge would be zero-increment work masquerading as progress; if a source produced new content, let its head advance first (spec §2.5 constraint 2 — the ban bites when the whole merge is empty, partially absorbed sources in an incremental merge remain legal)`,
