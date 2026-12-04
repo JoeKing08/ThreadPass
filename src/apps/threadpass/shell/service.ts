@@ -3293,22 +3293,30 @@ export class ThreadPassService {
                 for (const pp of store.getAnchor(cur)?.parents ?? []) inner.push(pp);
               }
             };
+            const allRecords: Array<{
+              output_anchor_id?: string;
+              input_sources?: Array<{ anchor_id?: string }>;
+              partial_items?: string[];
+              excluded_items?: string[];
+            }> = [];
             for (const sid of streamIds) {
               const lines = this.engine.readCommittedLineageLines(params.projectId, params.threadId, sid) as Array<{
                 kind: string;
-                payload?: {
-                  type?: string;
-                  record?: {
-                    output_anchor_id?: string;
-                    input_sources?: Array<{ anchor_id?: string }>;
-                    partial_items?: string[];
-                    excluded_items?: string[];
-                  };
-                };
+                payload?: { type?: string; record?: Record<string, unknown> };
               }>;
               for (const line of lines) {
                 if (line.kind !== 'control' || line.payload?.type !== 'core:reconciliation_record') continue;
-                const rec = line.payload.record;
+                allRecords.push(line.payload.record as (typeof allRecords)[number]);
+              }
+            }
+            // Fixpoint, not single pass (xaudit8 r1): absorption chains through merge-of-merge
+            // topologies — A merged into X, then X merged into the target. Expanding X's head
+            // brings the intermediate merge's output anchor into the ancestry only AFTER the
+            // outer record is processed, so a single scan order-dependently misses the inner
+            // record's inputs. Iterate until the ancestry stops growing.
+            for (;;) {
+              const before = ancestry.size;
+              for (const rec of allRecords) {
                 if (!rec?.output_anchor_id || !ancestry.has(rec.output_anchor_id)) continue;
                 // A merge that consciously adopted only part of the evidence (non-empty
                 // partial/excluded items) did NOT fully absorb its sources — re-merging them
@@ -3318,6 +3326,7 @@ export class ThreadPassService {
                   if (src.anchor_id) expandInto(src.anchor_id);
                 }
               }
+              if (ancestry.size === before) break;
             }
           } catch (e) {
             if (e instanceof Error && e.message.startsWith('vacuous-merge guard:')) throw e;

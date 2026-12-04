@@ -831,3 +831,47 @@ test('vacuous-merge guard: transitive cross-stream inheritance and partial-adopt
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('vacuous-merge guard: absorption chains through merge-of-merge topologies (xaudit8 r1 fixpoint)', () => {
+  const home = makeTempHome('vacuity-chain');
+  const svc = new ThreadPassService({ homeDir: home });
+  const mergeInto = (srcs: string[], targetStreamId: string | undefined) => {
+    const pack = svc.packReconcile({
+      projectId: 'proj_ch', threadId: 'thr_ch',
+      sourceStreamIds: srcs,
+      ...(targetStreamId ? { targetStreamId } : {}),
+    });
+    const receipt = makeReceipt();
+    const proof = svc.issueConfirmationProofForTrustedChannel(
+      reconcileAuthorizationContent(receipt, undefined, undefined),
+      'accept_import',
+      'local_cli',
+    );
+    return svc.commitReconcile({
+      projectId: 'proj_ch', threadId: 'thr_ch',
+      sourceStreamIds: srcs,
+      ...(targetStreamId ? { targetStreamId } : {}),
+      packEnvelopeId: pack.envelope_id,
+      receiptRawText: receipt,
+      confirmationProof: proof,
+    });
+  };
+  try {
+    svc.initThread({ projectId: 'proj_ch', threadId: 'thr_ch', mainStreamId: 'strm_main' });
+    svc.adoptExternal({ projectId: 'proj_ch', threadId: 'thr_ch', sourceLabel: 'ai_a', rawText: 'alpha', streamId: 'strm_a' });
+    svc.adoptExternal({ projectId: 'proj_ch', threadId: 'thr_ch', sourceLabel: 'ai_x', rawText: 'xray', streamId: 'strm_x' });
+    svc.adoptExternal({ projectId: 'proj_ch', threadId: 'thr_ch', sourceLabel: 'ai_y', rawText: 'yankee', streamId: 'strm_y' });
+    // chain: A absorbed into X first (multi-source to avoid the absorb declaration path), then X into Main
+    mergeInto(['strm_a', 'strm_y'], 'strm_x');
+    mergeInto(['strm_x', 'strm_y'], undefined);
+    // merging the unchanged A into Main must now be vacuous — absorbed transitively through X,
+    // regardless of which order streams happen to be scanned in
+    assert.throws(
+      () => svc.packReconcile({ projectId: 'proj_ch', threadId: 'thr_ch', sourceStreamIds: ['strm_a'], allowSingleSourceAbsorb: true }),
+      /vacuous merge rejected/,
+      'merge-of-merge transitive absorption must reject re-merge of the inner source',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
