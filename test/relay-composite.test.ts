@@ -507,3 +507,32 @@ test('relay into non-Main target: merge lands on target and fanout workers are c
     } finally { store.close(); }
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
+
+test('relay pre-flight rejects worker id colliding with the merge target — genesis target included (xaudit6 r4)', () => {
+  const home = homeOf('worker-target-collision');
+  try {
+    const svc = initSvc(home);
+    const a = svc.adoptExternal({ ...P, sourceLabel: 'x1', rawText: 'assistant: one' });
+    const b = svc.adoptExternal({ ...P, sourceLabel: 'x2', rawText: 'assistant: two' });
+    const prep = svc.relayPrepare({
+      ...P,
+      sourceStreamIds: [a.stream_id, b.stream_id],
+      newTargetStreamId: 'strm_j',
+      briefs: [{ taskBrief: 'worker', workerStreamId: 'strm_j' }],
+    });
+    const proof = signDraft(svc, prep.signing_content);
+    assert.throws(
+      () => svc.relayCommit({
+        ...P,
+        packEnvelopeId: prep.pack.envelope_id as string,
+        sourceStreamIds: prep.source_stream_ids,
+        receiptRawText: prep.receipt_draft,
+        confirmationProof: proof,
+        briefs: [{ taskBrief: 'worker', workerStreamId: 'strm_j' }],
+      }),
+      /equals the merge target stream id/,
+    );
+    // crucially: the merge must NOT have committed — nothing stranded
+    assert.equal(streamIds(svc).includes('strm_j'), false, 'genesis target must not exist after pre-flight rejection');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});

@@ -5613,9 +5613,27 @@ export class ThreadPassService {
       // can simply pick a fresh id.
       const preStore = this.engine.openExistingStore(params.projectId, params.threadId);
       try {
+        // The merge target itself is a collision oracle the naive existence check misses:
+        // a genesis target does not exist yet at pre-flight time but WILL exist post-merge,
+        // so a worker sharing the target id strands the merge mid-gesture (xaudit6 r4).
+        let mergeTargetId: string | undefined = params.newTargetStreamId ?? params.targetStreamId;
+        if (mergeTargetId === undefined) {
+          const preLayout = this.engine.getLayout(params.projectId, params.threadId);
+          const prePackPath = path.join(preLayout.reconcilePacksDir, `${params.packEnvelopeId}.pack.json`);
+          if (fs.existsSync(prePackPath)) {
+            try {
+              mergeTargetId = (JSON.parse(fs.readFileSync(prePackPath, 'utf8')) as ReconcilePackManifest).coordinator_lineage_id;
+            } catch { /* corrupt pack surfaces in the integrity check below */ }
+          }
+        }
         for (const item of briefs) {
           if (item.workerStreamId && preStore.getLineage(item.workerStreamId)) {
             throw new Error(`relay fan-out pre-flight: worker stream ${item.workerStreamId} already exists in thread ${params.threadId}; choose a fresh id — the merge was NOT committed`);
+          }
+          if (item.workerStreamId && mergeTargetId !== undefined && item.workerStreamId === mergeTargetId) {
+            throw new Error(
+              `relay fan-out pre-flight: worker stream id ${item.workerStreamId} equals the merge target stream id — the merge would commit first and the worker creation would then collide with it, stranding the gesture mid-flight; choose a distinct worker id — the merge was NOT committed (xaudit6 r4)`,
+            );
           }
         }
       } finally {
