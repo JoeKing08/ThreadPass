@@ -3038,6 +3038,11 @@ export class ThreadPassService {
       if (selectedIds.length === 0) {
         throw new Error('No source streams available to reconcile');
       }
+      if (params.allowSingleSourceAbsorb === true && (params.sourceStreamIds === undefined || params.sourceStreamIds.length === 0)) {
+        throw new Error(
+          'allowSingleSourceAbsorb with an omitted source list is vacuous and misleading: the default all-foreign resolution cannot be constrained by the declaration — the operator may believe they selected one deliberate source while every foreign stream is merged instead. List the single source explicitly together with the declaration (xaudit5 r3)',
+        );
+      }
       if (
         params.allowSingleSourceAbsorb === true &&
         params.sourceStreamIds !== undefined &&
