@@ -236,6 +236,38 @@ function assertStagedTransactionContracts(spec: TransactionSpec): void {
       );
     }
   }
+
+  // Write-time acyclicity (xaudit6-cycle): anchor ids are random rather than content-bound,
+  // so without an explicit check the write path itself can commit self-loops or intra-transaction
+  // mutual reference cycles (parents satisfy the CAS head inclusion yet still loop). Committed
+  // anchors are immutable and can never reference future staged anchors, so any cycle a
+  // transaction could introduce consists entirely of its own staged nodes — checking the staged
+  // subgraph is sound and complete for write-time prevention. Committed-side and injected cycles
+  // are quarantined by the fsck/read/sync closure checks.
+  const stagedAnchorEdges = spec.affected_lineages.map(
+    (sInput) => [sInput.anchor.anchor_id, sInput.anchor.parents] as const,
+  );
+  const unpeeledStagedAnchorIds = unpeeledCycleNodes(stagedAnchorEdges);
+  const cyclicStagedAnchor = spec.affected_lineages.find((sInput) =>
+    unpeeledStagedAnchorIds.has(sInput.anchor.anchor_id),
+  );
+  if (cyclicStagedAnchor) {
+    throw new TransactionContractError(
+      `Anchor ${cyclicStagedAnchor.anchor.anchor_id} forms a causal reference cycle within this transaction (self-loop or mutual parent references) — anchor parent graphs must be acyclic`,
+    );
+  }
+  const stagedJournalEdges = (spec.journal_events ?? []).map(
+    (je) => [je.journal_event_id, je.causal_predecessors] as const,
+  );
+  const unpeeledStagedJournalIds = unpeeledCycleNodes(stagedJournalEdges);
+  const cyclicStagedJournal = (spec.journal_events ?? []).find((je) =>
+    unpeeledStagedJournalIds.has(je.journal_event_id),
+  );
+  if (cyclicStagedJournal) {
+    throw new TransactionContractError(
+      `Journal event ${cyclicStagedJournal.journal_event_id} forms a causal predecessor cycle within this transaction — the journal DAG must be acyclic`,
+    );
+  }
 }
 
 function isSafeTxnComponent(value: string): boolean {
@@ -286,6 +318,51 @@ function existingRegularFileInsideRoot(rootDir: string, relativePath: string): s
   }
 }
 
+/**
+ * Kahn-peeling cycle detection over id-reference graphs (anchor parents / journal
+ * predecessors). Anchor ids are random rather than content-bound, so a malicious or
+ * compromised trusted device — or a write-path validation gap — can inject self-loops or
+ * mutual reference cycles whose every parent "exists, is unique, and is not broken",
+ * evading existence-only closure checks. Peel every node whose in-graph parents are fully
+ * peeled; whatever remains unpeeled is part of a cycle or hangs downstream of one.
+ */
+function unpeeledCycleNodes(edges: ReadonlyArray<readonly [string, readonly string[]]>): Set<string> {
+  const inGraph = new Set<string>();
+  const parentsOf = new Map<string, string[]>();
+  for (const [id, parents] of edges) {
+    if (inGraph.has(id)) continue; // duplicates are already broken via the count check
+    inGraph.add(id);
+    parentsOf.set(id, [...parents]);
+  }
+  const remaining = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  for (const [id, parents] of parentsOf) {
+    const inGraphParents = parents.filter((p) => inGraph.has(p));
+    remaining.set(id, inGraphParents.length);
+    for (const p of inGraphParents) {
+      const list = dependents.get(p) ?? [];
+      list.push(id);
+      dependents.set(p, list);
+    }
+  }
+  const queue: string[] = [];
+  for (const [id, count] of remaining) if (count === 0) queue.push(id);
+  const peeled = new Set<string>();
+  while (queue.length > 0) {
+    const id = queue.pop()!;
+    if (peeled.has(id)) continue;
+    peeled.add(id);
+    for (const dependent of dependents.get(id) ?? []) {
+      const left = (remaining.get(dependent) ?? 0) - 1;
+      remaining.set(dependent, left);
+      if (left === 0) queue.push(dependent);
+    }
+  }
+  const unpeeled = new Set<string>();
+  for (const id of inGraph) if (!peeled.has(id)) unpeeled.add(id);
+  return unpeeled;
+}
+
 /** Returns the subset whose anchor parent chain is fully present, propagating closure failures iteratively. */
 function filterAnchorClosureVerifiedTxns<
   T extends {
@@ -319,6 +396,19 @@ function filterAnchorClosureVerifiedTxns<
       else localOnlyBlobSet.add(blob.manifest.sha256);
     }
   }
+  // Cycle detection: see unpeeledCycleNodes — cycles evade the existence-only closure below.
+  const anchorEdges: Array<readonly [string, readonly string[]]> = [];
+  for (const txn of txns) {
+    for (const anchor of txn.anchors) anchorEdges.push([anchor.anchor_id, anchor.parents]);
+  }
+  const journalEdges: Array<readonly [string, readonly string[]]> = [];
+  for (const txn of txns) {
+    for (const journalEvent of txn.journalEvents ?? []) {
+      journalEdges.push([journalEvent.journal_event_id, journalEvent.causal_predecessors]);
+    }
+  }
+  const unpeeledAnchors = unpeeledCycleNodes(anchorEdges);
+  const unpeeledJournals = unpeeledCycleNodes(journalEdges);
   const inputDependenciesOf = (txn: T): InputDependencyManifest[] => {
     const deps: InputDependencyManifest[] = [];
     for (const lines of txn.shardLinesByLineage?.values() ?? []) {
@@ -377,11 +467,17 @@ function filterAnchorClosureVerifiedTxns<
           return false;
         }),
       );
+      const cyclicAnchor = txn.anchors.some((anchor) => unpeeledAnchors.has(anchor.anchor_id));
+      const cyclicJournalPredecessor = (txn.journalEvents ?? []).some((journalEvent) =>
+        unpeeledJournals.has(journalEvent.journal_event_id),
+      );
       if (
         hasDuplicateAnchor ||
         missingParent ||
+        cyclicAnchor ||
         hasDuplicateJournal ||
         missingJournalPredecessor ||
+        cyclicJournalPredecessor ||
         missingInputDependency ||
         missingRequiredBlob
       ) {
@@ -3048,6 +3144,35 @@ export class LocalOfflineEngine {
             verifiedBlobSet.add(hashFile);
           }
         }
+      }
+    }
+
+    // Topological cycle detection over verified artifacts (xaudit6-cycle): anchors and journal
+    // events form id-reference graphs, and the existence-only propagation below cannot see cycles —
+    // a self-loop or mutual pair's every parent "exists and is verified". Peel the DAG; any verified
+    // txn containing an unpeeled node is in a cycle or hangs downstream of one and is broken here,
+    // before the topological ordering below (which assumes acyclicity) ever runs.
+    const fsckAnchorEdges: Array<readonly [string, readonly string[]]> = [];
+    const fsckJournalEdges: Array<readonly [string, readonly string[]]> = [];
+    for (const data of txnData.values()) {
+      if (data.report.status !== 'verified') continue;
+      for (const a of data.anchors) fsckAnchorEdges.push([a.anchor_id, a.parents]);
+      for (const je of data.journalEvents) fsckJournalEdges.push([je.journal_event_id, je.causal_predecessors]);
+    }
+    const fsckUnpeeledAnchors = unpeeledCycleNodes(fsckAnchorEdges);
+    const fsckUnpeeledJournals = unpeeledCycleNodes(fsckJournalEdges);
+    for (const data of txnData.values()) {
+      if (data.report.status !== 'verified') continue;
+      const cyclicAnchor = data.anchors.find((a) => fsckUnpeeledAnchors.has(a.anchor_id));
+      if (cyclicAnchor) {
+        data.report.status = 'broken_dependency_closure';
+        data.report.reason = `Anchor ${cyclicAnchor.anchor_id} is part of a causal reference cycle or depends on one — anchor parent graphs must be acyclic`;
+        continue;
+      }
+      const cyclicJournal = data.journalEvents.find((je) => fsckUnpeeledJournals.has(je.journal_event_id));
+      if (cyclicJournal) {
+        data.report.status = 'broken_dependency_closure';
+        data.report.reason = `Journal event ${cyclicJournal.journal_event_id} is part of a causal predecessor cycle or depends on one — the journal DAG must be acyclic`;
       }
     }
 

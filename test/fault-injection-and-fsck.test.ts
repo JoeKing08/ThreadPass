@@ -1379,7 +1379,8 @@ test('read and sync paths enforce causal anchor closure before activating child 
           },
         ],
       }),
-      /already exists in committed history/,
+      /already exists in committed history|causal reference cycle/,
+      'forged duplicate anchor identity must fail closed — note a duplicate-of-head forge is inherently also a self-loop, and either contract rejection is correct',
     );
 
     const layout = svc.engine.getLayout('proj_closure', 'thr_closure');
@@ -2455,5 +2456,119 @@ test('device key pinning cannot overwrite key material or reactivate revoked key
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(peerHome, { recursive: true, force: true });
+  }
+});
+
+test('anchor reference cycles: write path rejects self/mutual loops; injected signed cycles quarantined by fsck and excluded from reads/sync (xaudit6-cycle)', () => {
+  const home = makeTempHome('anchor-cycles');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_cyc', threadId: 'thr_cyc' });
+
+    // 1. write path: self-loop with CAS head satisfied must be rejected
+    assert.throws(
+      () => svc.engine.executeTransaction('proj_cyc', {
+        space_id: 'thr_cyc',
+        affected_lineages: [{
+          lineage_id: init.main_stream_id,
+          expected_parent_head: init.anchor_id,
+          anchor: {
+            anchor_id: 'anc_selfX', space_id: 'thr_cyc', lineage_id: init.main_stream_id,
+            parents: [init.anchor_id, 'anc_selfX'], workspace_manifest: captureWorkspaceManifest(),
+            summary: 'self loop', head_event_ids: [], created_at: new Date().toISOString(),
+          },
+          events: [],
+        }],
+      }),
+      /causal reference cycle/,
+      'self-loop anchor must be rejected at write time',
+    );
+
+    // 2. write path: mutual pair inside one transaction must be rejected
+    assert.throws(
+      () => svc.engine.executeTransaction('proj_cyc', {
+        space_id: 'thr_cyc',
+        affected_lineages: [
+          {
+            lineage_id: init.main_stream_id,
+            expected_parent_head: init.anchor_id,
+            anchor: {
+              anchor_id: 'anc_mutA', space_id: 'thr_cyc', lineage_id: init.main_stream_id,
+              parents: [init.anchor_id, 'anc_mutB'], workspace_manifest: captureWorkspaceManifest(),
+              summary: 'mutual A', head_event_ids: [], created_at: new Date().toISOString(),
+            },
+            events: [],
+          },
+          {
+            lineage_id: 'strm_mut_b',
+            expected_parent_head: null,
+            anchor: {
+              anchor_id: 'anc_mutB', space_id: 'thr_cyc', lineage_id: 'strm_mut_b',
+              parents: ['anc_mutA'], workspace_manifest: captureWorkspaceManifest(),
+              summary: 'mutual B', head_event_ids: [], created_at: new Date().toISOString(),
+            },
+            events: [],
+          },
+        ],
+      }),
+      /causal reference cycle/,
+      'intra-transaction mutual parent cycle must be rejected at write time',
+    );
+
+    // 3. injection path: a compromised trusted device signs a cyclic artifact — commit a valid
+    //    txn, then tamper the shard anchor into a self-loop and re-sign (the Gemini threat model)
+    const committed = svc.engine.executeTransaction('proj_cyc', {
+      space_id: 'thr_cyc',
+      affected_lineages: [{
+        lineage_id: init.main_stream_id,
+        expected_parent_head: init.anchor_id,
+        anchor: {
+          anchor_id: 'anc_inject', space_id: 'thr_cyc', lineage_id: init.main_stream_id,
+          parents: [init.anchor_id], workspace_manifest: captureWorkspaceManifest(),
+          summary: 'valid before tampering', head_event_ids: [], created_at: new Date().toISOString(),
+        },
+        events: [],
+      }],
+    });
+    const layout = svc.engine.getLayout('proj_cyc', 'thr_cyc');
+    const shard = committed.manifest.shards[0];
+    const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
+    const rows = fs.readFileSync(shardPath, 'utf8').split(/\r?\n/).filter((l) => l.trim().length > 0)
+      .map((l) => JSON.parse(l) as LineageShardLine);
+    const anchorRow = rows.find(
+      (r): r is ControlRecord => r.kind === 'control' && r.payload.type === 'core:anchor',
+    )!;
+    (anchorRow.payload as { type: 'core:anchor'; anchor: LineageAnchor }).anchor.parents = [init.anchor_id, 'anc_inject'];
+    const mutatedShardText = `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`;
+    fs.writeFileSync(shardPath, mutatedShardText, 'utf8');
+    const mutatedShardSha = sha256Hex(mutatedShardText);
+    mutateAndResignCommittedTxn(svc, 'proj_cyc', 'thr_cyc', committed.txn_id, (manifest) => {
+      manifest.shards[0].sha256 = mutatedShardSha;
+    });
+    // fix the closure digest over the mutated shard, mirroring the existing tamper harness
+    const certPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.finalized.json`);
+    const cert = JSON.parse(fs.readFileSync(certPath, 'utf8')) as TransactionFinalizationCertificate;
+    cert.publication_closure_proof = { ...cert.publication_closure_proof, closure_digest: sha256Hex(mutatedShardSha) };
+    fs.writeFileSync(certPath, JSON.stringify(cert), 'utf8');
+
+    const report = svc.engine.runFsck('proj_cyc', 'thr_cyc', { rebuildSqlite: true });
+    const badTxn = report.txn_reports.find((r) => r.txn_id === committed.txn_id)!;
+    assert.equal(badTxn.status, 'broken_dependency_closure', 'cyclic artifact must be quarantined');
+    assert.match(badTxn.reason ?? '', /cycle/);
+
+    const readable = svc.engine.readCommittedLineageLines('proj_cyc', 'thr_cyc', init.main_stream_id);
+    assert.equal(
+      readable.some((line) => line.commit_txn_id === committed.txn_id),
+      false,
+      'active reads must exclude cyclic artifacts',
+    );
+    const whitelist = svc.engine.collectSyncableWhitelist('proj_cyc', 'thr_cyc');
+    assert.ok(
+      !whitelist.files.some((rel) => rel.includes(committed.txn_id)),
+      'sync export must exclude cyclic artifacts',
+    );
+    assert.ok(whitelist.excludedInvalidTxns.includes(committed.txn_id));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
