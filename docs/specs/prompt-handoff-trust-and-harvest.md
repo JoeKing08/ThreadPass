@@ -113,6 +113,9 @@ export interface ConfirmationProof {
    - **多重度矩阵的完整覆盖**：复合手势的输入与输出形状覆盖多源流转场景——输入侧既支持批量文件（入N），也支持线程内既有流集合（不经收编直接机械并集）；输出侧任务书为零时走**多→单**纯合并形状（合并落账即终态，无分裂段），任务书为 N 时走**多→多**。整体分工为：单收编与单流存档由 `入 (save)` 覆盖（`save` 多选文件用于单 AI 分片拼接），多源批量收编由复合手势准备段（`relay prepare`）、`batch-pack` 或 `save` 多收编模式（服务端 `/api/save-batch` 单事务原子提交，任一失败全部零写入，不得逐条独立提交落半成品）覆盖，单→单交棒由 `出·续聊` 覆盖，单→多由 `出·分裂` 覆盖，多→单与多→多由复合手势覆盖。
    - **actAsMain 同边界**：复合手势的分裂段与批量分裂入口同边界——CLI/Web 必须显式拒绝 actAsMain 任务书并指引单 fork 路径。
    - **零冲突仍保留确认**：机械并集虽无语义冲突条目，合并落账的人工确认仍不省略，表现为一次整文确认；凭证始终绑定最终签署的完整草稿内容。
+8. **壳层与提示词人话契约（Plain-Language Shell & Prompt Contract）**：壳层（Web UI、CLI `--help`、`README.md`）与打包给外部 AI 的提示词必须让人与 AI 一眼看懂意图与后果，不得因安全严格而堆砌晦涩行话：
+   - **对人说人话**：界面标签、按钮、选项、提示语与报错应优先使用日常汉语直述动作与边界（如“保存/导入”、“续聊/迁移/合并/拆分”、“分叉修复”、“支线结案”、“切换主线”、“独立授权”），仅在括号内或排障细节中按需保留规范英文/协议名；通俗化不得削弱任何 fail-closed 守卫、哈希凭证绑定与漂移校验。
+   - **对 AI 说清楚**：发给外部 AI 的简报与输出模板必须中性、简洁、直截了当，如实说明当前操作形态（单流续聊、跨流合并、非 Main 目标合并或单流分叉修复），禁止把单流修复写成“合成 Main”；凡服务端硬校验的 JSON 格式约束（如 `pack_envelope_id`、`host_window_epoch`、以及 `partial_items` / `excluded_items` 每条必须带来源 `stream_id:` 前缀）必须在提示词与模板中事先明示，避免 AI 正常回答后在提交阶段被拒。
 
 ## 4.1 面向 AI 的压缩谱系 DAG 视图
 
@@ -132,4 +135,4 @@ export interface ConfirmationProof {
    - WebAuthn 注册与验证使用 `attestationType: none`：它证明“已注册 credential 的持有者完成了 user verification”，**不**声称证明具体 authenticator 硬件型号或平台身份。
    - 首次注册是明确的本机 TOFU（trust-on-first-use）边界；已有 credential 后追加新 Passkey 必须先用既有 Passkey 完成一次绑定 `webauthn_credential_register` 操作的确认挑战；轮换流程是先注册新 credential，再通过本机 shell 的 credential lifecycle 面板用确认挑战吊销旧 credential。丢失所有 Passkey 时，运维恢复路径是删除/重建 `<homeDir>/webauthn-credentials.json` 并重新执行首次注册。
    - credential store 的所有注册/断言 counter 更新与吊销都必须经过 `<homeDir>/webauthn-credentials.json.lock` 跨进程互斥锁和原子 rename 写入；不得直接半增量改写 JSON 文件。过期 registration/confirmation challenge 必须定期修剪且只能一次性消费。
-5. **全量功能齐平**：与 `thp` CLI 保持参数级齐平，完整覆盖 `init` / `status` / `adopt` / `save` / `reconcile`（含 `batch-pack`）/ `handoff` / `ingest` / `fork` / `mailbox` / `grant` / `lifecycle` / `recover` / `harvest` / `host` / `native-resume` / `disaster` / `migrate` / `profile` / `sync` / `peek` / `gc` / `device` / `fsck` 及双向 `.md` 完整/分片导入导出；内联脚本中所有 DOM 引用必须可静态解析到已定义元素。
+5. **全量功能齐平**：与 `thp` CLI 保持参数级齐平，完整覆盖 `init` / `status` / `adopt` / `save` / `reconcile`（含 `batch-pack` 与 `--heal-divergence`）/ `handoff` / `ingest` / `fork` / `decide` / `abdicate` / `mailbox` / `grant` / `lifecycle` / `recover` / `harvest` / `host` / `native-resume` / `disaster` / `migrate` / `profile` / `sync` / `peek` / `gc` / `device` / `fsck` 及双向 `.md` 完整/分片导入导出；内联脚本中所有 DOM 引用必须可静态解析到已定义元素。Web 治理按钮（分叉修复打包、支线结案、切换主线）必须准确读取嵌套的 `status.thread` 字段，渲染结构化结果并刷新页面状态，禁止 DOM 标签错配或静默吞掉返回结果。

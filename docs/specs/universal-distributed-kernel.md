@@ -229,6 +229,21 @@ export interface ArbiterPort<Evidence = unknown> {
 4. **建议性提示（Advisory Hint）**：如 `baton_handoff`，仅作协作防呆线索，不提供互斥或隔离保证。
 5. **诚实状态契约（Honest State Contract）**：协议状态类型必须如实区分未决、降级、并发与未校验态（如 `complete` / `partial_blobs_local_only` / `divergent_heads` / `quarantined`，以及生命周期的 `concurrent` / `unknown`）。
 
+### 5.1 分支生命周期裁决的 Shell 接线语义
+
+`result_accepted`/`result_rejected`/`branch_abandoned` 为 humanCertified Journal 事件——shell 必须要求绑定操作的人证凭证（`branch_lifecycle_decision` 操作类型，签署文本确定性编码 decision/thread/stream/reason 四元组）；凭证证据嵌入事件 data 的 `operation_confirmation_proof` 供引擎证书校验。裁决不是装饰性记录：被 abandoned/rejected 的分支在合并管线中必须被拒绝作为证据来源——操作者自己的人证裁决不被合并手势静默推翻；重复裁决同一目标是空废操作，fail-closed（冲突性重复由状态机不变量在 fsck 层面暴露）。`baton_handoff` 为 monotonic 建议性提示，不携带互斥语义。
+
+### 5.2 Coordinator 禅让（Abdication / Succession）
+
+空间创世指定的 Main 不是终身制。禅让是因果合法的换帅形状：
+
+1. **禅让=epoch 递增的重指定**：`core:coordinator_designated` Journal 事件以 `coordinator_epoch` = 当前 epoch + 1 指向继任谱系，`causal_predecessors` 必须包含当前 coordinator Journal 头——重指定在因果上严格后于被取代权威的全部已提交历史。**不存在追溯改写**：原 Main 的历史、其签发的一切授权与合并回执权威性与效力不变。
+2. **唯一性不变量的 epoch 化**：同一 epoch 内最多一个 designation（同 epoch 双指定=`coordinator_designation_conflict` 照旧）；跨 epoch 高 designation 取代低——投影的当前 coordinator=最高 epoch 的 designation。低 epoch 被取代是演进不是冲突。
+3. **继任资格**：本空间已存在、health 非 quarantined/divergent_heads 的谱系。创世全新谱系直接当 coordinator 不属于禅让。
+4. **人证绑定**：ConfirmationProof 绑操作类型 `coordinator_abdication`、space_id、原 coordinator_lineage_id、继任 lineage_id、新 epoch 与原 coordinator journal 头哈希；任一漂移 fail-closed。epoch 绑入凭证使旧 epoch 凭证禅让后自动失效（在飞 actAsMain 任务书 fail-closed 要求重签而非静默继续）。
+5. **禅让后不变量**：原 Main 不删除不改写，降格为普通支流，可继续作为合并来源/目标参与非特权形状；禁止双 Main 并立、禁止不重增 epoch 的覆盖式重指定、禁止以改写或删除原谱系历史实现禅让。
+6. **不需要原 Main 自我让位证据**：谱系是证据不是演员，权威来自操作者人证；禅让 causality 不含继任者头——空间级权威行为与继任流进度无关。
+
 ## 6. 应用记录注册、`InvocationRecord` 与通用投影契约
 
 ### 6.1 `RecordTypeRegistry`
