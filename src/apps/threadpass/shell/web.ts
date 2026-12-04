@@ -374,34 +374,50 @@ function renderHtmlPage(
   </section>
 
   <section class="card" style="margin-bottom:12px;">
-    <h3 style="margin-top:0;">生成交接 / 合并 / 派发 (Out)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 按「合并来源流」与「下游任务」两框自动路由全部四种形状：留空→续聊交棒 / 填任务→单到多派发 / 填来源→多到单合并 / 两者皆填→多到多复合手势</span></h3>
+    <h3 style="margin-top:0;">生成交接 / 合并 / 派发 (Out)<span style="font-size:12px;color:var(--muted);font-weight:normal;"> — 先声明形状，再填该形状的输入；矛盾组合物理上不可构造</span></h3>
     <div class="row">
-      <div style="flex:1; min-width:150px;"><label>源流 Stream ID（续聊用，缺省主流）</label><input id="outStream" type="text" list="streamIdsList" /></div>
-      <div style="flex:1; min-width:150px;"><label>新宿主窗口 ID（可选，填了则迁移+交棒）</label><input id="outHostSess" type="text" /></div>
-      <div style="flex:2; min-width:200px;"><label>合并来源流（可选，逗号分隔，≥2 个即走合并）</label><input id="outSources" type="text" placeholder="strm_a, strm_b" /></div>
+      <div style="flex:1; min-width:220px;"><label>形状（必选，切换时未渲染的输入不参与执行）</label>
+        <select id="outShape" onchange="onOutShapeChange()">
+          <option value="handoff" selected>续聊交棒（单到单：主流或指定流生成交接信封）</option>
+          <option value="migrate">迁移（单到单+换宿主窗口，人证仪式）</option>
+          <option value="dispatch">分裂派发（单到多：原子派发多份子任务）</option>
+          <option value="merge">合并（多到单：多流并合入主线）</option>
+          <option value="compound">复合手势（多到多：机械并集+派发，两段式仪式）</option>
+        </select>
+      </div>
     </div>
-    <div class="row" style="margin-top:6px;">
+    <div id="outShapeHint" style="font-size:12px;color:var(--muted);margin-top:4px;"></div>
+    <div class="row" data-shapes="handoff migrate dispatch">
+      <div style="flex:1; min-width:150px;"><label>源流 Stream ID（缺省主流）</label><input id="outStream" type="text" list="streamIdsList" /></div>
+    </div>
+    <div class="row" data-shapes="migrate">
+      <div style="flex:1; min-width:150px;"><label>新宿主窗口 ID（必填）</label><input id="outHostSess" type="text" /></div>
+    </div>
+    <div class="row" data-shapes="merge compound">
+      <div style="flex:2; min-width:200px;"><label>合并来源流（逗号分隔，≥2 个；单源吸收需勾选 absorb）</label><input id="outSources" type="text" placeholder="strm_a, strm_b" /></div>
+    </div>
+    <div class="row" style="margin-top:6px;" data-shapes="merge">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="outMechanical" type="checkbox" /> 直接机械合并（不经外部 AI 合成；草稿只读，确认仪式后落账）
       </label>
-      <span style="font-size:12px;color:var(--muted);align-self:center;">填来源且不勾选：打包交给外部 AI 做智力合成；勾选或同时填任务：走机械并集复合手势</span>
+      <span style="font-size:12px;color:var(--muted);align-self:center;">不勾选：打包交给外部 AI 做智力合成；勾选：走机械并集两段式</span>
     </div>
-    <div class="row" style="margin-top:6px;">
+    <div class="row" style="margin-top:6px;" data-shapes="merge">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="outAbsorb" type="checkbox" /> 单源吸收 absorb（显式声明：只有一个来源流是刻意而非笔误）
       </label>
       <span style="font-size:12px;color:var(--muted);align-self:center;">仅当来源恰为一条时需要；多源合并勿勾</span>
     </div>
-    <div class="row" style="margin-top:8px;">
-      <div style="flex:1; min-width:200px;"><label>合并目标（可选）</label><input id="outGoal" type="text" /></div>
+    <div class="row" style="margin-top:8px;" data-shapes="handoff migrate merge compound">
+      <div style="flex:1; min-width:200px;"><label>目标（可选；合并/复合手势中为 mainGoal）</label><input id="outGoal" type="text" /></div>
     </div>
-    <div style="margin-top:8px;">
-      <label style="display:block;">任务书（可选，每份独立配置工作区/权限边界/预期产物；填了即走分裂 fan-out。actAsMain 在复合手势中显式拒绝，请使用下方高级区的单 fork；旧版 <code>---</code> 分隔已移除，请按“添加任务书”逐份填写）</label>
+    <div style="margin-top:8px;" data-shapes="dispatch compound">
+      <label style="display:block;">任务书（每份独立配置工作区/权限边界/预期产物。actAsMain 在复合手势中显式拒绝，请使用下方高级区的单 fork）</label>
       <div id="briefRows"></div>
       <button type="button" class="sec" style="font-size:12px;padding:5px 10px;" onclick="addBriefRow()">＋ 添加任务</button>
     </div>
-    <label style="display:flex;align-items:center;gap:6px;margin:6px 0 0;color:var(--fg);">
-      <input id="outConfirmBriefs" type="checkbox" /> 逐份审阅并签发任务书授权凭证（human_authority）
+    <label data-shapes="dispatch" style="display:flex;align-items:center;gap:6px;margin:6px 0 0;color:var(--fg);">
+      <input id="outConfirmBriefs" type="checkbox" /> 逐份审阅并签发任务书授权凭证（human_authority；复合手势不逐份签发——人证在确认仪式统一绑定）
     </label>
     <details class="adv" style="margin-top:8px;">
       <summary>高级参数（预算 / 附件 / 迁移与分裂选项）</summary>
@@ -412,8 +428,8 @@ function renderHtmlPage(
         <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);align-self:flex-end;"><input id="outWriteParts" type="checkbox" /> 写分片附件</label>
       </div>
       <div class="row" style="margin-top:8px;">
-        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);"><input id="outTargetHarvested" type="checkbox" /> 迁移目标已收割（target-harvested）</label>
-        <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);"><input id="outRequireDR" type="checkbox" /> 分裂要求灾备冗余（require-disaster-redundant）</label>
+        <label data-shapes="migrate" style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);"><input id="outTargetHarvested" type="checkbox" /> 迁移目标已收割（target-harvested）</label>
+        <label data-shapes="dispatch compound" style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);"><input id="outRequireDR" type="checkbox" /> 分裂要求灾备冗余（require-disaster-redundant）</label>
       </div>
     </details>
     <div class="row" style="margin-top:8px;">
@@ -1067,7 +1083,8 @@ function showTab(id, btn) {
   if (wasActive) return;
   document.getElementById('panel-' + id).classList.add('active');
   btn.classList.add('active');
-  if (id === 'reconcile' || id === 'handoff') refreshStatus().catch(() => {});
+  if (id === 'reconcile' || id === 'handoff') onOutShapeChange();
+refreshStatus().catch(() => {});
 }
 
 function getIds() {
@@ -1897,87 +1914,136 @@ function collectBriefRows(containerId) {
   }
   return briefsFromRowValues(values);
 }
+
+const OUT_SHAPE_HINTS = {
+  handoff: '续聊交棒：为主流（或指定流）生成交接信封，粘贴给下一个会话续聊。',
+  migrate: '迁移：交接并迁入新宿主窗口——人证仪式必经；目标已收割请在高级区勾选。',
+  dispatch: '分裂派发：从主流（或指定流）原子派发多份子任务，每份任务书可逐份签发。',
+  merge: '合并：多个来源流并合入主线。不勾机械合并=打包给外部 AI 智力合成；勾选=机械并集两段式（草稿预览→仪式确认）。',
+  compound: '复合手势：多流机械并集+派发子任务，两段式仪式——人证统一绑定合并回执与派发计划，任务书不逐份签发。',
+};
+function onOutShapeChange() {
+  const shape = document.getElementById('outShape').value;
+  document.querySelectorAll('[data-shapes]').forEach(function(el) {
+    const shapes = el.getAttribute('data-shapes').split(' ');
+    const visible = shapes.indexOf(shape) >= 0;
+    el.style.display = visible ? '' : 'none';
+    if (!visible) {
+      // hidden inputs must not silently participate — clear scalar values so stale
+      // content can never leak into another shape's execution. brief rows are heavy
+      // structured input: they are excluded from execution by the shape router instead
+      // of being destroyed, but they are never read outside dispatch/compound.
+      el.querySelectorAll('input[type=text], input[type=number]').forEach(function(inp) { inp.value = inp.defaultValue || ''; });
+      el.querySelectorAll('input[type=checkbox]').forEach(function(inp) { inp.checked = inp.defaultChecked; });
+    }
+  });
+  document.getElementById('outShapeHint').textContent = OUT_SHAPE_HINTS[shape] || '';
+  // a prepared draft belongs to whatever shape generated it; switching shapes invalidates it
+  if (outPrepared) {
+    outPrepared = null;
+    document.getElementById('outDraftArea').style.display = 'none';
+    document.getElementById('outDraft').value = '';
+  }
+}
+
 async function doOut() {
   const { projectId, threadId } = getIds();
-  const streamId = valOrUndef('outStream');
-  const hostSessionId = valOrUndef('outHostSess');
-  const sources = (valOrUndef('outSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
-  const confirmBriefs = Boolean(document.getElementById('outConfirmBriefs').checked);
-  // reject impossible shape combinations BEFORE any ceremony — an operator must never
-  // sign per-brief challenges for briefs the compound gesture will refuse to execute
-  const preSources = (valOrUndef('outSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
-  const preBriefCount = collectBriefRows().length;
-  const preMechanical = Boolean(document.getElementById('outMechanical').checked);
-  if (preSources.length > 0 && (preMechanical || preBriefCount > 0) && confirmBriefs) {
-    throw new Error('复合手势的任务书不逐份签发——人证在确认仪式统一绑定合并回执+派发计划；请去掉「逐份审阅签发」勾选');
-  }
-  if (preMechanical && preSources.length === 0) {
-    throw new Error('「直接机械合并」需要填写合并来源流——无来源时该勾选静默无效；请填来源或去掉勾选');
-  }
-  if (confirmBriefs && preBriefCount === 0) {
-    throw new Error('「逐份审阅签发」勾选时没有任务书可签——该勾选静默无效；请添加任务或去掉勾选');
-  }
-  if (preMechanical && preBriefCount > 0) {
-    throw new Error('填写下游任务时形状必为复合手势（机械并集+派发），「直接机械合并」勾选静默无效——请去掉该勾选');
-  }
-  const briefs = [];
-  const topWs = valOrUndef('outWorkspace');
-  for (const b of collectBriefRows()) {
-    const brief = b;
-    if (!brief.workspaceDir && topWs) brief.workspaceDir = topWs;
-    if (confirmBriefs) {
-      const auth = await prepareWebAuthChallenge(canonicalBriefAuthText(brief));
-      Object.assign(brief, auth);
-    }
-    briefs.push(brief);
-  }
+  const shape = document.getElementById('outShape').value;
+  // declarative shape routing: only the rendered shape's inputs are read — hidden inputs
+  // are cleared on switch and never participate (defense-in-depth server guards unchanged)
   const goal = valOrUndef('outGoal');
-  const body = { projectId: projectId, threadId: threadId };
-  if (streamId) body.streamId = streamId;
-  if (goal) body.goal = goal;
-  if (sources.length) body.sourceStreamIds = sources;
-  if (briefs.length) body.briefs = briefs;
-  if (hostSessionId && !sources.length && !briefs.length) {
-    const desc = await api('/api/handoff/migrate/describe', { projectId: projectId, threadId: threadId, streamId: streamId, hostSessionId: hostSessionId });
-    const authFields = await prepareWebAuthChallenge(desc.confirmation_text);
-    body.migrateToHostSessionId = hostSessionId;
-    Object.assign(body, authFields);
-  } else if (hostSessionId) {
-    body.migrateToHostSessionId = hostSessionId;
+  const adv = {
+    perTurnLimit: Number(document.getElementById('outLimit').value) || 24000,
+    writeAttachment: Boolean(document.getElementById('outWriteAtt').checked),
+    writePartAttachments: Boolean(document.getElementById('outWriteParts').checked),
+  };
+  const ws = valOrUndef('outWorkspace');
+  if (ws) adv.workspaceDir = ws;
+
+  if (shape === 'handoff' || shape === 'migrate') {
+    const body = { projectId: projectId, threadId: threadId, ...adv };
+    const streamId = valOrUndef('outStream');
+    if (streamId) body.streamId = streamId;
+    if (goal) body.goal = goal;
+    if (shape === 'migrate') {
+      const hostSessionId = valOrUndef('outHostSess');
+      if (!hostSessionId) throw new Error('迁移形状：必须填写新宿主窗口 ID');
+      const desc = await api('/api/handoff/migrate/describe', { projectId: projectId, threadId: threadId, streamId: streamId, hostSessionId: hostSessionId });
+      const authFields = await prepareWebAuthChallenge(desc.confirmation_text);
+      body.migrateToHostSessionId = hostSessionId;
+      Object.assign(body, authFields);
+      if (document.getElementById('outTargetHarvested').checked) body.targetHarvested = true;
+    }
+    const res = await api('/api/out', body);
+    renderOutResult(res, shape === 'migrate' ? '迁移交棒' : '续聊交棒');
+    return;
   }
-  body.perTurnLimit = Number(document.getElementById('outLimit').value) || 24000;
-  body.writeAttachment = Boolean(document.getElementById('outWriteAtt').checked);
-  body.writePartAttachments = Boolean(document.getElementById('outWriteParts').checked);
-  if (valOrUndef('outWorkspace')) body.workspaceDir = valOrUndef('outWorkspace');
-  if (document.getElementById('outTargetHarvested').checked) body.targetHarvested = true;
-  if (document.getElementById('outRequireDR').checked) body.requireDisasterRedundant = true;
-  // 四形状路由：机械合并勾选或（来源+任务书）同填 → relay 复合手势两段式；
-  // 其余维持 /api/out 单形状（handoff/dispatch/merge-pack）
-  const mechanical = Boolean(document.getElementById('outMechanical').checked);
-  if (sources.length > 0 && (mechanical || briefs.length > 0)) {
-    if (hostSessionId) throw new Error('迁移窗口与合并/复合手势互斥——迁移是单到单形状，请先去掉新宿主窗口 ID 或去掉来源流');
-    if (streamId) throw new Error('源流 Stream ID 属于续聊交棒形状（单到单），与合并/复合手势互斥——请清空该框或去掉来源流');
-    if (sources.length < 2) throw new Error('机械合并/复合手势至少需要 2 个来源流');
-    // 复合手势的逐份人证由回执内嵌派发计划统一绑定——briefs 不得携带逐份 challenge 字段
-    for (const b of briefs) {
-      if (b.confirmChallengeId || b.confirmContentSha256) throw new Error('复合手势的任务书不逐份签发——人证在确认仪式统一绑定合并回执+派发计划；请去掉「逐份审阅签发」勾选');
+
+  if (shape === 'dispatch') {
+    const rows = collectBriefRows();
+    if (rows.length === 0) throw new Error('分裂派发形状：至少需要一份任务书');
+    const confirmBriefs = Boolean(document.getElementById('outConfirmBriefs').checked);
+    const briefs = [];
+    for (const b of rows) {
+      const brief = b;
+      if (!brief.workspaceDir && ws) brief.workspaceDir = ws;
+      if (confirmBriefs) {
+        const auth = await prepareWebAuthChallenge(canonicalBriefAuthText(brief));
+        Object.assign(brief, auth);
+      }
+      briefs.push(brief);
+    }
+    const body = { projectId: projectId, threadId: threadId, briefs: briefs, ...adv };
+    const streamId = valOrUndef('outStream');
+    if (streamId) body.streamId = streamId;
+    if (document.getElementById('outRequireDR').checked) body.requireDisasterRedundant = true;
+    const res = await api('/api/out', body);
+    renderOutResult(res, '分裂 fan-out');
+    return;
+  }
+
+  if (shape === 'merge' || shape === 'compound') {
+    const sources = (valOrUndef('outSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
+    if (sources.length === 0) throw new Error((shape === 'merge' ? '合并' : '复合手势') + '形状：必须填写合并来源流');
+    const absorb = Boolean(document.getElementById('outAbsorb').checked);
+    if (shape === 'merge') {
+      const mechanical = Boolean(document.getElementById('outMechanical').checked);
+      if (!mechanical) {
+        // external-synthesis merge pack — single shot via /api/out
+        if (sources.length < 2 && !absorb) throw new Error('合并至少需要 2 个来源流；单源吸收请勾选 absorb 显式声明');
+        const body = { projectId: projectId, threadId: threadId, sourceStreamIds: sources, ...adv };
+        if (goal) body.goal = goal;
+        if (absorb) body.allowSingleSourceAbsorb = true;
+        const res = await api('/api/out', body);
+        renderOutResult(res, '合并信封（外部合成）');
+        return;
+      }
+      // mechanical merge — falls through to the relay two-step below with zero briefs
+    }
+    // relay two-step (mechanical merge or compound gesture)
+    if (sources.length < 2) throw new Error('机械合并/复合手势至少需要 2 个来源流——单源吸收请走经典两段式 reconcile（不勾机械合并）');
+    let briefs = [];
+    if (shape === 'compound') {
+      const rows = collectBriefRows();
+      if (rows.length === 0) throw new Error('复合手势形状：至少需要一份下游任务书——纯合并请改用「合并」形状');
+      briefs = rows.map(function(b) { const c = Object.assign({}, b); if (!c.workspaceDir && ws) c.workspaceDir = ws; return c; });
     }
     const prep = await api('/api/relay/prepare', {
       projectId, threadId,
       sourceStreamIds: sources,
       briefs,
       mainGoal: goal,
-      workspaceDir: valOrUndef('outWorkspace'),
-      perTurnLimit: Number(document.getElementById('outLimit').value) || undefined,
-      writeAttachment: Boolean(document.getElementById('outWriteAtt').checked),
-      writePartAttachments: Boolean(document.getElementById('outWriteParts').checked),
+      workspaceDir: ws,
+      perTurnLimit: adv.perTurnLimit,
+      writeAttachment: adv.writeAttachment,
+      writePartAttachments: adv.writePartAttachments,
     });
     outPrepared = { res: prep, briefs: briefs, mainGoal: goal, projectId: projectId, threadId: threadId, options: {
       requireDisasterRedundant: Boolean(document.getElementById('outRequireDR').checked),
-      workspaceDir: valOrUndef('outWorkspace'),
-      perTurnLimit: Number(document.getElementById('outLimit').value) || undefined,
-      writeAttachment: Boolean(document.getElementById('outWriteAtt').checked),
-      writePartAttachments: Boolean(document.getElementById('outWriteParts').checked),
+      workspaceDir: ws,
+      perTurnLimit: adv.perTurnLimit,
+      writeAttachment: adv.writeAttachment,
+      writePartAttachments: adv.writePartAttachments,
     } };
     document.getElementById('outDraft').value = prep.receipt_draft || '';
     const cdiv = document.getElementById('outMergeConflicts');
@@ -2000,7 +2066,10 @@ async function doOut() {
     return;
   }
 
-  const res = await api('/api/out', body);
+  throw new Error('未知形状：' + shape);
+}
+
+function renderOutResult(res, shapeLabel) {
   const shape = res.shape || 'unknown';
   const payload = res.result || res;
   if (payload.parts) {
@@ -2012,8 +2081,8 @@ async function doOut() {
   }
   document.getElementById('outOut').textContent = JSON.stringify(payload, null, 2).slice(0, 6000);
   const shapeNames = { handoff: '续聊交棒', merge: '合并信封', dispatch: '分裂 fan-out' };
-  showAlert('已按形状路由：' + (shapeNames[shape] || shape), 'ok');
-  await refreshStatus();
+  showAlert('已执行：' + shapeLabel + '（服务端形状 ' + (shapeNames[shape] || shape) + '）', 'ok');
+  refreshStatus();
 }
 
 async function doSave() {

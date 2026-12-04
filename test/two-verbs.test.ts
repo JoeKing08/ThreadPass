@@ -481,7 +481,14 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
     assert.ok(html.includes('id="saveBaseAnchor"'));
     assert.ok(html.includes('id="saveForeignCanonical"'));
     assert.ok(html.includes('function renderOutWorkers('));
-    assert.ok(html.includes('旧版 <code>---</code> 分隔已移除'));
+    // declarative shape router (task 1): the selector exists, all five shapes are offered,
+    // and shape-scoped inputs carry the data-shapes visibility contract
+    assert.ok(html.includes('id="outShape"'));
+    for (const shapeValue of ['value="handoff"', 'value="migrate"', 'value="dispatch"', 'value="merge"', 'value="compound"']) {
+      assert.ok(html.includes(shapeValue), `shape option ${shapeValue} must exist`);
+    }
+    assert.ok(html.includes('data-shapes="merge compound"'));
+    assert.ok(html.includes('function onOutShapeChange('));
     const browserScript = html.split('<script>')[1]?.split('</script>')[0];
     assert.ok(browserScript.includes('function briefsFromRowValues'));
     new vm.Script(browserScript, { filename: 'threadpass-web-script.js' });
