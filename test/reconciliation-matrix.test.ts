@@ -618,6 +618,43 @@ test('non-Main merge target: direct merge into worker stream, genesis merge crea
   }
 });
 
+test('partial/excluded selectors referencing no input source fail closed — garbage entries would silently exempt sources from the vacuous guard (xaudit8 r2)', () => {
+  const home = makeTempHome('partial-garbage');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const streams = setupSources(svc);
+    const pack1 = svc.packReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b], mainGoal: 'g',
+    });
+    const garbageReceipt = makeReceipt({ partial_items: ['totally-bogus-item-never-existed'] });
+    const proofBad = svc.issueConfirmationProofForTrustedChannel(garbageReceipt, 'accept_import', 'local_cli');
+    assert.throws(
+      () => svc.commitReconcile({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        sourceStreamIds: [streams.a, streams.b],
+        receiptRawText: garbageReceipt,
+        packEnvelopeId: pack1.envelope_id,
+        confirmationProof: proofBad,
+      }),
+      /references no input source lineage/,
+      'a partial_items entry naming nothing real must be rejected — it permanently exempts the sources from the vacuous-merge guard',
+    );
+    // honest selector referencing the input source commits fine
+    const honestReceipt = makeReceipt({ partial_items: [`${streams.a}: 只采信了第一轮结论，余量待续`] });
+    const proofOk = svc.issueConfirmationProofForTrustedChannel(honestReceipt, 'accept_import', 'local_cli');
+    svc.commitReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b],
+      receiptRawText: honestReceipt,
+      packEnvelopeId: pack1.envelope_id,
+      confirmationProof: proofOk,
+    });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('vacuous merge guard: source head already absorbed into target ancestry fails closed (spec §2.5 constraint 2)', () => {
   const home = makeTempHome('vacuous');
   try {

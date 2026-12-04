@@ -3509,6 +3509,22 @@ export class ThreadPassService {
     const sanitizedAdopted = this.sanitizeTextList(parsed.adopted_items).items;
     const sanitizedPartial = this.sanitizeTextList(parsed.partial_items).items;
     const sanitizedExcluded = this.sanitizeTextList(parsed.excluded_items).items;
+    // partial/excluded items are selectors into the merged sources' evidence (spec matrix line:
+    // "partial + 精确 selector"). Their non-emptiness permanently exempts the record's input
+    // sources from the vacuous-merge guard — so a garbage entry is a zero-cost guard bypass
+    // (xaudit8 r2 probe: bogus item id -> zero-increment re-merge packed). The system cannot
+    // verify free-text selectors against source content, but it CAN enforce the minimal honest
+    // shape: every selector must reference at least one input source lineage of this merge.
+    for (const [fieldName, entries] of [['partial_items', sanitizedPartial], ['excluded_items', sanitizedExcluded]] as const) {
+      for (const entry of entries) {
+        const referencesInput = params.sourceStreamIds.some((sid) => entry.includes(sid));
+        if (!referencesInput) {
+          throw new Error(
+            `${fieldName} entry "${entry.slice(0, 80)}" references no input source lineage of this merge — a selector that names nothing real would silently exempt the sources from the vacuous-merge guard (spec matrix: partial requires a precise selector). Reference the source stream id in the selector, or drop the entry`,
+          );
+        }
+      }
+    }
     const sanitizedProvenanceRefs = this.sanitizeTextList(parsed.provenance_only_refs).items;
     const sanitizedNextActions = this.sanitizeTextList(parsed.next_actions).items;
 
