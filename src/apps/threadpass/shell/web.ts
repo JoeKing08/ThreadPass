@@ -3952,6 +3952,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/sync/export') {
+          rejectUnknownShapeKeys('/api/sync/export', new Set(['projectId', 'threadId', 'outDir']));
           sendJson(res, 200, svc.exportSyncPackage(
             reqBodyStr(body, 'projectId'),
             reqBodyStr(body, 'threadId'),
@@ -3960,6 +3961,12 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/sync/import/describe' || reqUrl.pathname === '/api/sync/import') {
+          rejectUnknownShapeKeys(
+            reqUrl.pathname,
+            reqUrl.pathname === '/api/sync/import/describe'
+              ? new Set(['projectId', 'threadId', 'packageDir', 'trustedRootAuthorizationRefs'])
+              : new Set(['projectId', 'threadId', 'packageDir', 'trustedRootAuthorizationRefs', 'operationConfirmChallengeId', 'operationConfirmContentSha256']),
+          );
           const trustedRootAuthorizationRefs = Array.isArray(body.trustedRootAuthorizationRefs)
             ? body.trustedRootAuthorizationRefs.map((x) => String(x).trim()).filter(Boolean).sort()
             : [];
@@ -4018,6 +4025,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/disaster/verify' || reqUrl.pathname === '/api/disaster/drill') {
+          rejectUnknownShapeKeys(reqUrl.pathname, new Set(['projectId', 'threadId', 'packageDir', 'replicaIdentity', 'replicaChannel']));
           const params = {
             projectId: reqBodyStr(body, 'projectId'),
             threadId: reqBodyStr(body, 'threadId'),
