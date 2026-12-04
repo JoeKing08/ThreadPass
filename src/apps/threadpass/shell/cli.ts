@@ -63,7 +63,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   'prompt checkpoint': ['project', 'thread', 'stream'],
   adopt: ['project', 'thread', 'source', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
   save: ['project', 'thread', 'source', 'stream', 'from-host', 'roots', 'host', 'max-events', 'host-session-id', 'base-anchor', 'ack-batch', 'ack-msgs', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
-  'reconcile batch-pack': ['project', 'thread', 'item', 'goal', ...PACK_FLAGS],
+  'reconcile batch-pack': ['project', 'thread', 'item', 'goal', 'target-stream', 'new-target-stream', ...PACK_FLAGS],
   'relay prepare': ['project', 'thread', 'item', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'act-as-main', 'target-stream', 'new-target-stream', ...PACK_FLAGS],
   'relay commit': [
     'project',
@@ -80,7 +80,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
     'require-disaster-redundant',
     ...PACK_FLAGS,
   ],
-  out: ['project', 'thread', 'stream', 'migrate-to-host-session-id', 'target-harvested', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', 'absorb', ...PACK_FLAGS],
+  out: ['project', 'thread', 'stream', 'migrate-to-host-session-id', 'target-harvested', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', 'absorb', 'target-stream', 'new-target-stream', ...PACK_FLAGS],
   'fork batch': ['project', 'thread', 'origin', 'source-anchor', 'brief', 'brief-file', 'brief-json', 'authorize', 'act-as-main', 'require-disaster-redundant', ...PACK_FLAGS],
   'reconcile pack': ['project', 'thread', 'sources', 'goal', 'absorb', 'target-stream', 'new-target-stream', ...PACK_FLAGS],
   'reconcile commit': [
@@ -749,6 +749,8 @@ async function main(): Promise<void> {
       threadId: reqFlag(flags, 'thread'),
       items,
       mainGoal: strFlag(flags, 'goal'),
+      targetStreamId: strFlag(flags, 'target-stream'),
+      newTargetStreamId: strFlag(flags, 'new-target-stream'),
       workspaceDir: strFlag(flags, 'workspace'),
       budget: readBudgetOption(flags),
       writeAttachment: flags.attachment === true,
