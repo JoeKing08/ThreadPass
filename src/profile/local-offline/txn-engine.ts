@@ -501,6 +501,10 @@ function filterAnchorClosureVerifiedTxns<
       const missingInputDependency = inputDependenciesOf(txn).some((dep) =>
         dep.items.some((item) => {
           if (!item.required_for_recovery) return false;
+          // Cross-space references are snapshot-only and hash-pinned (spec §5.2/§1.1): causal
+          // existence validation applies to same-space references only, consistently across
+          // write-time, fsck, and read/sync closure — never asymmetrically.
+          if (item.space_id !== undefined && item.space_id !== txn.manifest.space_id) return false;
           if (item.ref_type === 'anchor') {
             const depTxn = anchorToTxn.get(item.target_id);
             return !depTxn || (anchorCounts.get(item.target_id) ?? 0) !== 1 || broken.has(depTxn);
@@ -3428,6 +3432,9 @@ export class LocalOfflineEngine {
           for (const idm of data.requiredInputDeps) {
             for (const item of idm.items) {
               if (!item.required_for_recovery) continue;
+              // Cross-space references are snapshot-only and hash-pinned (spec §5.2/§1.1) —
+              // same scoping as write-time validation and the read/sync closure filter.
+              if (item.space_id !== undefined && item.space_id !== spaceId) continue;
               if (item.ref_type === 'anchor') {
                 const pTxn = verifiedAnchorToTxn.get(item.target_id);
                 if (!pTxn || txnData.get(pTxn)?.report.status !== 'verified') {

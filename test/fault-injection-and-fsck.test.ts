@@ -3010,3 +3010,55 @@ test('lifecycle projection quarantines dangling-predecessor and cyclic observati
     'active',
   );
 });
+
+test('cross-space snapshot dependency references activate — closure validation scopes causal existence to same-space items consistently (xaudit7 r1 regression)', () => {
+  const home = makeTempHome('xs-dep');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_xs', threadId: 'thr_xs' });
+    const head = svc.engine.openStore('proj_xs', 'thr_xs').getLineage(init.main_stream_id)!.head_anchor_id!;
+    const txn = svc.engine.executeTransaction('proj_xs', {
+      space_id: 'thr_xs',
+      affected_lineages: [
+        {
+          lineage_id: init.main_stream_id,
+          expected_parent_head: head,
+          anchor: {
+            anchor_id: 'anc_xs_child',
+            space_id: 'thr_xs',
+            lineage_id: init.main_stream_id,
+            parents: [head],
+            workspace_manifest: captureWorkspaceManifest(),
+            summary: 'cross-space snapshot dep',
+            head_event_ids: [],
+            created_at: new Date().toISOString(),
+          },
+          events: [],
+        },
+      ],
+      input_dependency_manifests: [{
+        input_dependency_id: 'dep_xs',
+        items: [{
+          id: 'dep_xs_item',
+          ref_type: 'anchor',
+          target_id: 'anc_in_other_space',
+          space_id: 'other_space',
+          sha256: 'f'.repeat(64),
+          observability: 'exact',
+          required_for_recovery: true,
+        }],
+      }],
+    });
+    assert.ok(txn.txn_id, 'cross-space snapshot dep must commit (hash-pinned, spec §5.2)');
+    const fsck = svc.engine.runFsck('proj_xs', 'thr_xs', { rebuildSqlite: true });
+    assert.equal(
+      fsck.txn_reports.find((r) => r.txn_id === txn.txn_id)?.status,
+      'verified',
+      'fsck must not demand same-space causal existence for cross-space snapshot references',
+    );
+    const activeLines = svc.engine.readCommittedLineageLines('proj_xs', 'thr_xs', init.main_stream_id);
+    assert.ok(activeLines.some((l) => l.commit_txn_id === txn.txn_id), 'cross-space dep txn must activate');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
