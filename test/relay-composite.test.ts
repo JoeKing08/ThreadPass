@@ -131,7 +131,7 @@ test('relay commit rejects actAsMain and missing/tampered proofs; adoption hones
     );
     assert.throws(
       () => svc.relayCommit({ ...base, briefs: twoBriefs(), originStreamId: 'main', confirmationProof: signDraft(svc, prep.signing_content) }),
-      /rejects originStreamId.*post-merge main head/,
+      /rejects originStreamId.*post-merge target head/,
       'origin override must be rejected even pointing at main: the fan-out causal anchor is structural, not a parameter',
     );
     assert.equal(mainHasReconciliation(svc), false, 'no merge may land without a valid proof');
@@ -454,5 +454,56 @@ test('relay commit phase direct entry: prepare state is fully reconstructible fr
     const manifest = JSON.parse(fs.readFileSync(path.join(layout.reconcilePacksDir, `${prep.pack.envelope_id}.pack.json`), 'utf8'));
     const rebuilt = buildMechanicalUnionReceiptDraft(manifest, undefined, twoBriefs());
     assert.equal(rebuilt, prep.receipt_draft, 'draft must be exactly reconstructible from durable state for ceremony retry');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('relay into non-Main target: merge lands on target and fanout workers are causally anchored on post-merge target head (xaudit6 r2)', () => {
+  const home = homeOf('nonmain-target');
+  try {
+    const svc = initSvc(home);
+    const target = svc.adoptExternal({ ...P, sourceLabel: 'target_stream', rawText: 'assistant: target base' });
+    const a = svc.adoptExternal({ ...P, sourceLabel: 'x1', rawText: 'assistant: src one' });
+    const b = svc.adoptExternal({ ...P, sourceLabel: 'x2', rawText: 'assistant: src two' });
+    const prep = svc.relayPrepare({
+      ...P,
+      sourceStreamIds: [a.stream_id, b.stream_id],
+      targetStreamId: target.stream_id,
+      briefs: [{ taskBrief: 'downstream worker' }],
+    });
+    const proof = signDraft(svc, prep.signing_content);
+    const out = svc.relayCommit({
+      ...P,
+      packEnvelopeId: prep.pack.envelope_id as string,
+      sourceStreamIds: prep.source_stream_ids,
+      receiptRawText: prep.receipt_draft,
+      confirmationProof: proof,
+      briefs: [{ taskBrief: 'downstream worker' }],
+    });
+    // merge must land on the TARGET lineage, not main
+    const targetLines = svc.engine.readCommittedLineageLines(P.projectId, P.threadId, target.stream_id);
+    assert.ok(
+      targetLines.some((l) => l.kind === 'control' && (l.payload as { type?: string }).type === 'core:reconciliation_record'),
+      'reconciliation record must be committed on the target stream',
+    );
+    assert.equal(mainHasReconciliation(svc), false, 'main must not receive the merge');
+    // fanout worker must be causally anchored on the target stream (not main)
+    const workers = out.fanout!.workers as Array<{ worker_stream_id: string }>;
+    assert.equal(workers.length, 1);
+    const store = svc.engine.openExistingStore(P.projectId, P.threadId);
+    try {
+      const targetHead = store.getLineage(target.stream_id)?.head_anchor_id;
+      const mainHead = store.getLineage('main')?.head_anchor_id;
+      const workerAnchors = store.listAnchors(P.threadId).filter((x) => x.lineage_id === workers[0].worker_stream_id);
+      assert.ok(workerAnchors.length > 0);
+      const allParents = workerAnchors.flatMap((x) => x.parents);
+      assert.ok(
+        targetHead && allParents.includes(targetHead),
+        'worker causal parent must be the post-merge target head — fanout anchored on the merged content (spec §2.5 constraint 8)',
+      );
+      assert.ok(
+        !mainHead || !allParents.includes(mainHead) || mainHead === targetHead,
+        'worker causal parent must not be the main head when the merge target is non-Main',
+      );
+    } finally { store.close(); }
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });

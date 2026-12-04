@@ -4627,6 +4627,8 @@ export class ThreadPassService {
     projectId: string;
     threadId: string;
     originStreamId?: string;
+    /** Internal-only: compound relay fan-out umbrella authorization (never API-exposed). */
+    compoundRelayAuthorized?: boolean;
     sourceAnchorId?: string;
     workerStreamId?: string;
     /** Optional explicit dispatch grant selection for nested forks. */
@@ -4754,7 +4756,8 @@ export class ThreadPassService {
         );
       }
 
-      if (originSid !== threadRow.coordinator_lineage_id && !params.actAsMain) {
+      const compoundExempt = (params as { compoundRelayAuthorized?: boolean }).compoundRelayAuthorized === true;
+      if (originSid !== threadRow.coordinator_lineage_id && !params.actAsMain && !compoundExempt) {
         const nowMs = Date.now();
         const validGrant = [...jProj.grants.values()].find(
           (g) =>
@@ -5151,6 +5154,8 @@ export class ThreadPassService {
     projectId: string;
     threadId: string;
     originStreamId?: string;
+    /** Internal-only: set by relayCommit when the fan-out is covered by the compound human ceremony. Never accepted from API surfaces. */
+    compoundRelayAuthorized?: boolean;
     sourceAnchorId?: string;
     briefs: Array<{
       taskBrief: string;
@@ -5195,6 +5200,7 @@ export class ThreadPassService {
       const worker = this.forkDispatch({
         projectId: params.projectId,
         threadId: params.threadId,
+        ...((params as { compoundRelayAuthorized?: boolean }).compoundRelayAuthorized === true ? { compoundRelayAuthorized: true } : {}),
         ...(params.originStreamId ? { originStreamId: params.originStreamId } : {}),
         ...(params.sourceAnchorId ? { sourceAnchorId: params.sourceAnchorId } : {}),
         ...item,
@@ -5583,7 +5589,7 @@ export class ThreadPassService {
     assertSafeIdentifier('thread_id', params.threadId);
     if (params.originStreamId !== undefined) {
       throw new Error(
-        'relay commit rejects originStreamId: the compound gesture fan-out must be causally anchored on the post-merge main head (spec §4.0.7) — an origin override would detach workers from the merged content; use the standalone fork path for non-main origins',
+        'relay commit rejects originStreamId: the compound gesture fan-out must be causally anchored on the post-merge target head (spec §4.0.7, §2.5 constraint 8) — an origin override would detach workers from the merged content; use the standalone fork path for non-main origins',
       );
     }
     const briefs = params.briefs ?? [];
@@ -5660,7 +5666,8 @@ export class ThreadPassService {
       fanout = this.forkBatch({
         projectId: params.projectId,
         threadId: params.threadId,
-        originStreamId: params.originStreamId,
+        originStreamId: manifest.coordinator_lineage_id,
+        compoundRelayAuthorized: true,
         briefs,
         requireDisasterRedundant: params.requireDisasterRedundant,
         budget: params.budget,
@@ -5683,7 +5690,7 @@ export class ThreadPassService {
       }
       throw new RelayFanoutPhaseError(
         'fanout',
-        `relay merge committed as reconciliation ${reconciliation.reconciliation_id} (txn ${reconciliation.txn_id}), but the fan-out phase failed before any worker write: ${(err as Error).message}; do NOT retry the merge — retry only the dispatch over the already-merged main stream`,
+        `relay merge committed as reconciliation ${reconciliation.reconciliation_id} (txn ${reconciliation.txn_id}), but the fan-out phase failed before any worker write: ${(err as Error).message}; do NOT retry the merge — retry only the dispatch over the already-merged target stream`,
         String(reconciliation.reconciliation_id),
         String(reconciliation.txn_id),
         err,
