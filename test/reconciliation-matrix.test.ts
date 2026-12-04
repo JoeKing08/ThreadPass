@@ -724,3 +724,63 @@ test('commitReconcile: genesis declaration naming an existing stream fails close
     } finally { store2.close(); }
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
+
+test('vacuous conflict confirmations fail closed — unmatched topics (r25) and blanket-on-empty (r26)', () => {
+  const home = makeTempHome('vacuous-confirm');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const streams = setupSources(svc);
+    const doPack = () => svc.packReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b], mainGoal: 'g',
+    });
+    const sign = (text: string, topics?: string[], all?: boolean) =>
+      svc.issueConfirmationProofForTrustedChannel(reconcileAuthorizationContent(text, topics, all), 'accept_import', 'local_cli');
+
+    // r26: blanket confirmation on a conflict-free receipt — vacuous, must fail closed
+    const conflictFree = makeReceipt();
+    const pack1 = doPack();
+    assert.throws(
+      () => svc.commitReconcile({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        sourceStreamIds: [streams.a, streams.b],
+        packEnvelopeId: pack1.envelope_id,
+        receiptRawText: conflictFree,
+        confirmAllConflicts: true,
+        confirmationProof: sign(conflictFree, undefined, true),
+      }),
+      /vacuous on a conflict-free receipt/,
+      'blanket confirmation with zero conflicts must fail closed',
+    );
+
+    // r25 behavioral verification: topic matching no conflict — vacuous, must fail closed
+    const withConflict = makeReceipt({
+      conflicts: [{ topic: 'real-topic', positions: ['a', 'b'], resolution: 'pick a' }],
+    });
+    const pack2 = doPack();
+    assert.throws(
+      () => svc.commitReconcile({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        sourceStreamIds: [streams.a, streams.b],
+        packEnvelopeId: pack2.envelope_id,
+        receiptRawText: withConflict,
+        confirmedConflictTopics: ['real-topic-typo'],
+        confirmationProof: sign(withConflict, ['real-topic-typo'], undefined),
+      }),
+      /match no conflict/,
+      'unmatched topic confirmation must fail closed',
+    );
+
+    // positive control: correctly matched topic on a conflict-bearing receipt commits
+    const pack3 = doPack();
+    const out = svc.commitReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b],
+      packEnvelopeId: pack3.envelope_id,
+      receiptRawText: withConflict,
+      confirmedConflictTopics: ['real-topic'],
+      confirmationProof: sign(withConflict, ['real-topic'], undefined),
+    });
+    assert.ok(out.reconciliation_id, 'matched topic confirmation must commit');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});

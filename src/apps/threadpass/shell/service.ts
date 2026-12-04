@@ -3690,6 +3690,15 @@ export class ThreadPassService {
       );
     }
 
+    if (params.confirmAllConflicts === true && parsed.conflicts.length === 0) {
+      // Vacuous blanket confirmation (xaudit6 r26): the all-conflicts blanket is bound into
+      // the signed ceremony text yet applies to nothing on a conflict-free receipt — the
+      // operator believes they human-confirmed conflicts that do not exist (a wrong-receipt
+      // paste or stale draft is the realistic cause). Same fail-closed class as r25.
+      throw new Error(
+        'confirmAllConflicts is vacuous on a conflict-free receipt — there is nothing to blanket-confirm; drop the flag (zero-conflict commits need no conflict confirmation), or re-check that you are signing the intended receipt',
+      );
+    }
     if (normalizedConfirmTopics && normalizedConfirmTopics.length > 0) {
       // Vacuous-confirmation guard (xaudit6 r25): a confirmed topic matching no conflict in
       // the receipt is a declaration the ceremony binds into the signed text yet the commit

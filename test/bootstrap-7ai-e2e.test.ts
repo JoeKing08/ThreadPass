@@ -1774,9 +1774,8 @@ test('Identity continuity framing and sensitive-model anti-false-positive prompt
       sourceStreamIds: ['strm_alpha', 'strm_beta'],
       packEnvelopeId: recPack.envelope_id,
       receiptRawText: recText,
-      confirmAllConflicts: true,
       confirmationProof: svc.issueConfirmationProofForTrustedChannel(
-        reconcileAuthorizationContent(recText, undefined, true),
+        reconcileAuthorizationContent(recText, undefined, undefined),
         'accept_import',
         'local_cli',
       ),
