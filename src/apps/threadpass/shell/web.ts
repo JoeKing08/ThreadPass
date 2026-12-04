@@ -3199,6 +3199,12 @@ export async function startThreadPassWeb(
           reqUrl.pathname === '/api/handoff/migrate/describe' ||
           reqUrl.pathname === '/api/handoff/migrate'
         ) {
+          rejectUnknownShapeKeys(
+            reqUrl.pathname,
+            reqUrl.pathname === '/api/handoff/migrate/describe'
+              ? new Set(['projectId', 'threadId', 'streamId', 'hostSessionId'])
+              : new Set(['projectId', 'threadId', 'streamId', 'hostSessionId', 'targetHarvested', 'goalOverride', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256']),
+          );
           const desc = svc.describeHostWindowMigration({
             projectId: reqBodyStr(body, 'projectId'),
             threadId: reqBodyStr(body, 'threadId'),
