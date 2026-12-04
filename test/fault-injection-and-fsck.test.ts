@@ -2531,6 +2531,71 @@ test('device key pinning cannot overwrite key material or reactivate revoked key
   }
 });
 
+test('cross-type causal cycle through event dependency rejected at write time (xaudit7 r1)', () => {
+  const home = makeTempHome('cross-type-cycle');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_xtc', threadId: 'thr_xtc' });
+    const mkAnchor = (anchorId: string, lineageId: string, parents: string[], headEventIds: string[]) => ({
+      anchor_id: anchorId, space_id: 'thr_xtc', lineage_id: lineageId,
+      parents, workspace_manifest: captureWorkspaceManifest(),
+      summary: anchorId, head_event_ids: headEventIds, created_at: new Date().toISOString(),
+    });
+    // B parents=[A] (A before B) while A depends on evt_xtc emitted by B in the same txn
+    // (B before evt before A) — a causal cycle woven across edge types.
+    assert.throws(
+      () => svc.engine.executeTransaction('proj_xtc', {
+        space_id: 'thr_xtc',
+        affected_lineages: [
+          {
+            lineage_id: init.main_stream_id,
+            expected_parent_head: init.anchor_id,
+            anchor: mkAnchor('anc_xtcA', init.main_stream_id, [init.anchor_id], []),
+            events: [],
+          },
+          {
+            lineage_id: 'strm_xtc_b',
+            expected_parent_head: null,
+            anchor: mkAnchor('anc_xtcB', 'strm_xtc_b', ['anc_xtcA'], ['evt_xtc']),
+            events: [{
+              schema_version: SCHEMA_VERSION,
+              kind: 'event' as const,
+              event_id: 'evt_xtc',
+              lineage_id: 'strm_xtc_b',
+              seq: 1,
+              commit_txn_id: 'pending',
+              trust_tier: 'human_authority' as const,
+              provenance: {
+                capture_origin: 'test',
+                verification_method: 'local_cli_direct' as const,
+                source_event_ref: '1',
+                adapter_version: '0.1.0',
+              },
+              payload: { type: 'threadpass:human_message', text: 'carrier event' } as never,
+              created_at: new Date().toISOString(),
+            }],
+          },
+        ],
+        input_dependency_manifests: [{
+          input_dependency_id: 'dep_xtc',
+          items: [{
+            id: 'dep_xtc_item',
+            ref_type: 'event_range' as const,
+            target_id: 'evt_xtc',
+            sha256: sha256Hex('carrier event'),
+            observability: 'exact' as const,
+            required_for_recovery: true,
+          }],
+        }],
+      }),
+      /causal reference cycle|causal predecessor cycle|unified/,
+      'cycle woven through an event dependency must be rejected at write time (spec §1.1)',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('journal predecessor cycles rejected at write time — self-loop and mutual pair (xaudit6 r29)', () => {
   const home = makeTempHome('journal-cycles');
   try {

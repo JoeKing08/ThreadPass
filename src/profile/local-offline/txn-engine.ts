@@ -256,6 +256,49 @@ function assertStagedTransactionContracts(spec: TransactionSpec): void {
       `Anchor ${cyclicStagedAnchor.anchor.anchor_id} forms a causal reference cycle within this transaction (self-loop or mutual parent references) — anchor parent graphs must be acyclic`,
     );
   }
+  // Cross-type unified write-time acyclicity (xaudit7 r1): dependency edges must join the SAME
+  // graph as anchor parents and journal predecessors — a dependency on an event/message emitted
+  // by an anchor of this very transaction is a causal claim on that carrier anchor, so a cycle
+  // woven through events (B parents A; A depends on B's event) must not evade detection.
+  const stagedEventCarrier = new Map<string, string>();
+  const stagedMessageCarrier = new Map<string, string>();
+  for (const sInput of spec.affected_lineages) {
+    for (const ev of sInput.events ?? []) {
+      stagedEventCarrier.set(ev.event_id, sInput.anchor.anchor_id);
+      const payload = (ev as { payload?: { type?: string; message_id?: string } }).payload;
+      if (payload?.type === 'core:cross_stream_message' && typeof payload.message_id === 'string') {
+        stagedMessageCarrier.set(payload.message_id, sInput.anchor.anchor_id);
+      }
+    }
+  }
+  const stagedDepTargets = (spec.input_dependency_manifests ?? []).flatMap((m) =>
+    m.items
+      .filter((item) => item.ref_type !== 'blob' && item.ref_type !== 'artifact')
+      .map((item) => {
+        if (item.ref_type === 'cross_stream_message') {
+          return stagedMessageCarrier.get(item.target_id) ?? item.target_id;
+        }
+        if (item.ref_type === 'event_range') {
+          return stagedEventCarrier.get(item.target_id) ?? item.target_id;
+        }
+        return item.target_id;
+      }),
+  );
+  const stagedUnifiedEdges: Array<readonly [string, readonly string[]]> = spec.affected_lineages.map(
+    (sInput) => [sInput.anchor.anchor_id, [...sInput.anchor.parents, ...stagedDepTargets]] as const,
+  );
+  for (const je of spec.journal_events ?? []) {
+    stagedUnifiedEdges.push([je.journal_event_id, je.causal_predecessors]);
+  }
+  const unpeeledStagedUnified = unpeeledCycleNodes(stagedUnifiedEdges);
+  const cyclicUnifiedNode = spec.affected_lineages.find((sInput) =>
+    unpeeledStagedUnified.has(sInput.anchor.anchor_id),
+  );
+  if (cyclicUnifiedNode) {
+    throw new TransactionContractError(
+      `Anchor ${cyclicUnifiedNode.anchor.anchor_id} forms a causal reference cycle within this transaction through the unified parent/predecessor/dependency graph (spec §1.1) — causal graphs must be acyclic across edge types`,
+    );
+  }
   const stagedJournalEdges = (spec.journal_events ?? []).map(
     (je) => [je.journal_event_id, je.causal_predecessors] as const,
   );
@@ -402,6 +445,22 @@ function filterAnchorClosureVerifiedTxns<
   const eventCounts = new Map<string, number>();
   const messageToEvent = new Map<string, string>();
   const messageCounts = new Map<string, number>();
+  // xaudit7 r1: events are leaf nodes in the unified graph (no outgoing edges), so dependency
+  // edges targeting them can never close a cycle — a cycle woven through an event (anchor A
+  // depends on event E; E's carrier anchor B parents A) would evade detection. resolve event
+  // and message dependency targets to the CARRIER anchor, the causal carrier of the event.
+  const eventToCarrierAnchor = new Map<string, string>();
+  for (const txn of txns) {
+    for (const [lineageId, lines] of txn.shardLinesByLineage?.entries() ?? []) {
+      const carrier = txn.anchors.find((a) => a.lineage_id === lineageId);
+      if (!carrier) continue;
+      for (const line of lines) {
+        if (line.kind !== 'event') continue;
+        const evId = (line as { event_id?: string }).event_id;
+        if (typeof evId === 'string' && evId) eventToCarrierAnchor.set(evId, carrier.anchor_id);
+      }
+    }
+  }
   for (const txn of txns) {
     for (const lines of txn.shardLinesByLineage?.values() ?? []) {
       for (const line of lines) {
@@ -425,13 +484,6 @@ function filterAnchorClosureVerifiedTxns<
   // the causal carriers of the transaction. blob/artifact refs are content-addressed leaves with
   // no outgoing edges and cannot participate in cycles.
   const depTargetsOfTxn = (txn: T): string[] => {
-    // Intra-transaction dependency edges never encode causality inversion: batch linearization
-    // legitimately produces dependencies on objects staged earlier in the same atomic commit,
-    // and the causal ordering inside one commit is the transaction's own affair. Only edges
-    // crossing transaction boundaries participate in cycle detection — otherwise a same-txn
-    // self-dependency false-positives as a self-loop (xaudit7 r2).
-    const ownIds = new Set<string>(txn.anchors.map((a) => a.anchor_id));
-    for (const je of txn.journalEvents ?? []) ownIds.add(je.journal_event_id);
     const targets: string[] = [];
     for (const lines of txn.shardLinesByLineage?.values() ?? []) {
       for (const line of lines) {
@@ -440,11 +492,17 @@ function filterAnchorClosureVerifiedTxns<
           for (const item of manifest.items) {
             if (item.ref_type === 'blob' || item.ref_type === 'artifact') continue;
             if (item.ref_type === 'cross_stream_message') {
-              const resolved = messageToEvent.get(item.target_id);
-              if (resolved && !ownIds.has(resolved)) targets.push(resolved);
+              const resolvedEvent = messageToEvent.get(item.target_id);
+              const carrier = resolvedEvent ? eventToCarrierAnchor.get(resolvedEvent) : undefined;
+              if (carrier) { targets.push(carrier); continue; }
+              if (resolvedEvent) targets.push(resolvedEvent);
               continue;
             }
-            if (!ownIds.has(item.target_id)) targets.push(item.target_id);
+            if (item.ref_type === 'event_range') {
+              const carrier = eventToCarrierAnchor.get(item.target_id);
+              if (carrier) { targets.push(carrier); continue; }
+            }
+            targets.push(item.target_id);
           }
         }
       }
@@ -3017,6 +3075,7 @@ export class LocalOfflineEngine {
         eventIds: string[];
         messageIds: string[];
         messageToEventId: Map<string, string>;
+        eventLineage: Map<string, string>;
       }
     >();
 
@@ -3039,6 +3098,7 @@ export class LocalOfflineEngine {
         eventIds: [] as string[],
         messageIds: [] as string[],
         messageToEventId: new Map<string, string>(),
+        eventLineage: new Map<string, string>(),
       };
 
       if (!fs.existsSync(certPath) || !fs.existsSync(manifestPath)) {
@@ -3178,6 +3238,7 @@ export class LocalOfflineEngine {
             entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(ep) ?? []));
             if (typeof rec.event_id === 'string' && rec.event_id) {
               entry.eventIds.push(rec.event_id);
+              entry.eventLineage.set(rec.event_id, s.lineage_id ?? '');
               if (ep.type === 'core:cross_stream_message') {
                 const mid = (ep as { message_id?: string }).message_id;
                 if (typeof mid === 'string' && mid) {
@@ -3403,19 +3464,35 @@ export class LocalOfflineEngine {
     const fsckUnifiedEdges: Array<readonly [string, readonly string[]]> = [];
     for (const data of txnData.values()) {
       if (data.report.status !== 'verified') continue;
-      // Intra-transaction dependency edges are excluded from cycle detection (xaudit7 r2):
-      // batch linearization legitimately depends on objects staged earlier in the same commit.
-      const ownIds = new Set<string>([...data.anchors.map((a) => a.anchor_id), ...data.journalEvents.map((je) => je.journal_event_id), ...data.eventIds]);
+      // Events are leaf nodes, so dependency edges targeting them can never close a cycle —
+      // resolve event/message targets to the CARRIER anchor of the producing lineage, the
+      // causal carrier of the event (xaudit7 r1, fsck-side). Intra-transaction cycles are NOT
+      // excluded: a same-txn dependency cycle is causality inversion by construction and must
+      // quarantine — legitimate batch-linearized dependencies point backwards and never cycle.
+      const carrierOf = (eventId: string): string | undefined => {
+        const ownerTxnId = verifiedEventToTxn.get(eventId);
+        const owner = ownerTxnId ? txnData.get(ownerTxnId) : undefined;
+        if (!owner) return undefined;
+        const lineage = owner.eventLineage.get(eventId);
+        return owner.anchors.find((a) => a.lineage_id === lineage)?.anchor_id;
+      };
       const depTargets: string[] = [];
       for (const idm of data.requiredInputDeps) {
         for (const item of idm.items) {
           if (item.ref_type === 'blob' || item.ref_type === 'artifact') continue;
           if (item.ref_type === 'cross_stream_message') {
             const resolved = fsckMessageToEvent.get(item.target_id);
-            if (resolved && !ownIds.has(resolved)) depTargets.push(resolved);
+            if (resolved) {
+              const carrier = carrierOf(resolved);
+              depTargets.push(carrier ?? resolved);
+            }
             continue;
           }
-          if (!ownIds.has(item.target_id)) depTargets.push(item.target_id);
+          if (item.ref_type === 'event_range') {
+            const carrier = carrierOf(item.target_id);
+            if (carrier) { depTargets.push(carrier); continue; }
+          }
+          depTargets.push(item.target_id);
         }
       }
       for (const a of data.anchors) fsckUnifiedEdges.push([a.anchor_id, [...a.parents, ...depTargets]]);
