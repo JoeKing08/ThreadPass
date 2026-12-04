@@ -2591,6 +2591,11 @@ async function shutdownServer() {
 wireDropAndFile('adoptText');
 wireDropAndFile('recReceipt');
 wireDropAndFile('ckptText');
+// declarative shape UI must initialize before any interaction: without this call every
+// data-shapes row renders simultaneously on first load, leaving visible inputs that the
+// selected shape never reads — a silent-swallow violation of the shape-honesty invariant
+// (xaudit5 r4)
+onOutShapeChange();
 refreshStatus().catch(() => {});
 </script>
 </body>
