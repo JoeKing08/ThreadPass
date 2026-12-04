@@ -5166,6 +5166,9 @@ export class ThreadPassService {
     if (hasSources && hasBriefs) {
       throw new Error('Ambiguous 出 shape: source streams and task briefs were both supplied. Choose either merge (sources only) or dispatch fan-out (briefs only); remove one input set.');
     }
+    if (!hasSources && params.allowSingleSourceAbsorb !== undefined) {
+      throw new Error('allowSingleSourceAbsorb is a merge-shape (absorb) declaration and is vacuously meaningless in handoff/dispatch shapes — it would be silently ignored. Remove it, or provide sourceStreamIds for the absorb/merge shape (xaudit5 r13)');
+    }
     if (params.migrateToHostSessionId && (hasSources || hasBriefs)) {
       throw new Error('Ambiguous 出 shape: migrateToHostSessionId is only valid for continuation handoff. Remove migration for merge/dispatch, or remove sources/briefs for migration handoff.');
     }

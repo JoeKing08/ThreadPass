@@ -560,7 +560,7 @@ async function main(): Promise<void> {
     const out = svc.packReconcile({
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),
-      allowSingleSourceAbsorb: flags.absorb === true,
+      allowSingleSourceAbsorb: flags.absorb === true ? true : undefined,
       sourceStreamIds: sourcesCsv ? sourcesCsv.split(',').filter(Boolean) : undefined,
       mainGoal: strFlag(flags, 'goal'),
       workspaceDir: strFlag(flags, 'workspace'),
@@ -955,7 +955,7 @@ async function main(): Promise<void> {
       streamId: strFlag(flags, 'stream'),
       migrateToHostSessionId: strFlag(flags, 'migrate-to-host-session-id'),
       sourceStreamIds,
-      allowSingleSourceAbsorb: flags.absorb === true,
+      allowSingleSourceAbsorb: flags.absorb === true ? true : undefined,
       goal: strFlag(flags, 'goal'),
       briefs: briefs.length > 0 ? briefs : undefined,
       confirmationProof: proof,
