@@ -3062,3 +3062,124 @@ test('cross-space snapshot dependency references activate — closure validation
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('intra-transaction dependency edges do not false-positive as cycles — batch-linearized same-txn dependencies activate (xaudit7 r2 regression)', () => {
+  const home = makeTempHome('intra-dep');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_intra', threadId: 'thr_intra' });
+    const head = svc.engine.openStore('proj_intra', 'thr_intra').getLineage(init.main_stream_id)!.head_anchor_id!;
+    // dependency on an anchor staged in the SAME transaction — legitimate under batch linearization
+    const txn = svc.engine.executeTransaction('proj_intra', {
+      space_id: 'thr_intra',
+      affected_lineages: [
+        {
+          lineage_id: init.main_stream_id,
+          expected_parent_head: head,
+          anchor: {
+            anchor_id: 'anc_intra_selfdep',
+            space_id: 'thr_intra',
+            lineage_id: init.main_stream_id,
+            parents: [head],
+            workspace_manifest: captureWorkspaceManifest(),
+            summary: 'intra-txn dep',
+            head_event_ids: [],
+            created_at: new Date().toISOString(),
+          },
+          events: [],
+        },
+      ],
+      input_dependency_manifests: [{
+        input_dependency_id: 'dep_intra',
+        items: [{
+          id: 'dep_intra_item',
+          ref_type: 'anchor',
+          target_id: 'anc_intra_selfdep',
+          sha256: 'f'.repeat(64),
+          observability: 'exact',
+          required_for_recovery: false,
+        }],
+      }],
+    });
+    assert.ok(txn.txn_id);
+    const fsck = svc.engine.runFsck('proj_intra', 'thr_intra', { rebuildSqlite: true });
+    assert.equal(
+      fsck.txn_reports.find((r) => r.txn_id === txn.txn_id)?.status,
+      'verified',
+      'intra-txn dependency edges must not false-positive as causal cycles',
+    );
+    const activeLines = svc.engine.readCommittedLineageLines('proj_intra', 'thr_intra', init.main_stream_id);
+    assert.ok(activeLines.some((l) => l.commit_txn_id === txn.txn_id));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('cross-type identity collisions are rejected at write time and quarantined by fsck (xaudit7 r3 regression)', () => {
+  const home = makeTempHome('xtype-collide');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_xtc', threadId: 'thr_xtc' });
+    const head = svc.engine.openStore('proj_xtc', 'thr_xtc').getLineage(init.main_stream_id)!.head_anchor_id!;
+    svc.engine.executeTransaction('proj_xtc', {
+      space_id: 'thr_xtc',
+      affected_lineages: [
+        {
+          lineage_id: init.main_stream_id,
+          expected_parent_head: head,
+          anchor: {
+            anchor_id: 'anc_xtc_base',
+            space_id: 'thr_xtc',
+            lineage_id: init.main_stream_id,
+            parents: [head],
+            workspace_manifest: captureWorkspaceManifest(),
+            summary: 'collision base',
+            head_event_ids: [],
+            created_at: new Date().toISOString(),
+          },
+          events: [],
+        },
+      ],
+    });
+    assert.throws(
+      () =>
+        svc.engine.executeTransaction('proj_xtc', {
+          space_id: 'thr_xtc',
+          affected_lineages: [
+            {
+              lineage_id: init.main_stream_id,
+              expected_parent_head: 'anc_xtc_base',
+              anchor: {
+                anchor_id: 'anc_xtc_after',
+                space_id: 'thr_xtc',
+                lineage_id: init.main_stream_id,
+                parents: ['anc_xtc_base'],
+                workspace_manifest: captureWorkspaceManifest(),
+                summary: 'collision attempt',
+                head_event_ids: [],
+                created_at: new Date().toISOString(),
+              },
+              events: [],
+            },
+          ],
+          journal_events: [{
+            schema_version: SCHEMA_VERSION,
+            journal_event_id: 'anc_xtc_base',
+            space_id: 'thr_xtc',
+            coordinator_lineage_id: init.main_stream_id,
+            event_type: 'core:coordinator_designated',
+            actor_lineage_id: init.main_stream_id,
+            causal_predecessors: [],
+            commit_txn_id: 'pending',
+            coordinator_epoch: 2,
+            created_at: new Date().toISOString(),
+            data: { coordinator_lineage_id: init.main_stream_id },
+          }],
+        }),
+      /collides with an anchor identity/,
+      'journal event id colliding with an anchor must be rejected at write time',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

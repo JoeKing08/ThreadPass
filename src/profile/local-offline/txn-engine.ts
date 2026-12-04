@@ -425,6 +425,13 @@ function filterAnchorClosureVerifiedTxns<
   // the causal carriers of the transaction. blob/artifact refs are content-addressed leaves with
   // no outgoing edges and cannot participate in cycles.
   const depTargetsOfTxn = (txn: T): string[] => {
+    // Intra-transaction dependency edges never encode causality inversion: batch linearization
+    // legitimately produces dependencies on objects staged earlier in the same atomic commit,
+    // and the causal ordering inside one commit is the transaction's own affair. Only edges
+    // crossing transaction boundaries participate in cycle detection — otherwise a same-txn
+    // self-dependency false-positives as a self-loop (xaudit7 r2).
+    const ownIds = new Set<string>(txn.anchors.map((a) => a.anchor_id));
+    for (const je of txn.journalEvents ?? []) ownIds.add(je.journal_event_id);
     const targets: string[] = [];
     for (const lines of txn.shardLinesByLineage?.values() ?? []) {
       for (const line of lines) {
@@ -434,10 +441,10 @@ function filterAnchorClosureVerifiedTxns<
             if (item.ref_type === 'blob' || item.ref_type === 'artifact') continue;
             if (item.ref_type === 'cross_stream_message') {
               const resolved = messageToEvent.get(item.target_id);
-              if (resolved) targets.push(resolved);
+              if (resolved && !ownIds.has(resolved)) targets.push(resolved);
               continue;
             }
-            targets.push(item.target_id);
+            if (!ownIds.has(item.target_id)) targets.push(item.target_id);
           }
         }
       }
@@ -476,6 +483,13 @@ function filterAnchorClosureVerifiedTxns<
       const txnId = txn.manifest.txn_id;
       if (broken.has(txnId)) continue;
       const hasDuplicateAnchor = txn.anchors.some((anchor) => (anchorCounts.get(anchor.anchor_id) ?? 0) !== 1);
+      // Cross-type identity collision (xaudit7 r3): an anchor id claimed by any journal event —
+      // or vice versa — makes references ambiguous and must quarantine both sides.
+      const journalIdSet = new Set(journalToTxn.keys());
+      const anchorIdSet = new Set(anchorToTxn.keys());
+      const hasCrossTypeCollision =
+        txn.anchors.some((anchor) => journalIdSet.has(anchor.anchor_id)) ||
+        (txn.journalEvents ?? []).some((je) => anchorIdSet.has(je.journal_event_id));
       const missingParent = txn.anchors.some((anchor) =>
         anchor.parents.some((parentId) => {
           const parentTxn = anchorToTxn.get(parentId);
@@ -537,6 +551,7 @@ function filterAnchorClosureVerifiedTxns<
       );
       if (
         hasDuplicateAnchor ||
+        hasCrossTypeCollision ||
         missingParent ||
         cyclicAnchor ||
         hasDuplicateJournal ||
@@ -2279,6 +2294,27 @@ export class LocalOfflineEngine {
           }
         }
       }
+      // Cross-type identity collision ban (xaudit7 r3): anchors, journal events, and events share
+      // one causal object namespace — a journal event named like an anchor makes every reference
+      // to that id ambiguous and merges two distinct objects into one node in the unified causal
+      // graph, evading cycle detection and mis-resolving dependencies. Collisions with committed
+      // history or within the staged set are rejected outright.
+      for (const sInput of spec.affected_lineages) {
+        const id = sInput.anchor.anchor_id;
+        if (stagedJournalIds.has(id) || committedJournalIds.has(id)) {
+          throw new TransactionContractError(
+            `Anchor id ${id} collides with a journal event identity — causal object identities must be unique across types (write-time validation, xaudit7 r3)`,
+          );
+        }
+      }
+      const stagedAndCommittedAnchorIds = new Set(stagedAnchorIds);
+      for (const je of spec.journal_events ?? []) {
+        if (stagedAndCommittedAnchorIds.has(je.journal_event_id) || store.getAnchor(je.journal_event_id)) {
+          throw new TransactionContractError(
+            `Journal event id ${je.journal_event_id} collides with an anchor identity — causal object identities must be unique across types (write-time validation, xaudit7 r3)`,
+          );
+        }
+      }
       ctx = this.reserveTransaction(store, namespaceId, spec);
       this.prepareTransaction(store, ctx);
       if (faultHooks?.afterPrepareBeforeCommitIntent) {
@@ -3293,6 +3329,20 @@ export class LocalOfflineEngine {
     }
     for (const data of txnData.values()) {
       if (data.report.status !== 'verified') continue;
+      // Cross-type identity collision (xaudit7 r3): ambiguous causal object identities
+      // quarantine both sides regardless of per-type uniqueness.
+      const collidingAnchor = data.anchors.find((a) => journalIdentityCounts.has(a.anchor_id) || [...txnData.values()].some((d) => d !== data && d.report.status === 'verified' && d.journalEvents.some((je) => je.journal_event_id === a.anchor_id)));
+      if (collidingAnchor) {
+        data.report.status = 'broken_dependency_closure';
+        data.report.reason = `Anchor identity ${collidingAnchor.anchor_id} collides with a journal event identity — causal object identities must be unique across types`;
+        continue;
+      }
+      const collidingJournal = data.journalEvents.find((je) => anchorIdentityCounts.has(je.journal_event_id) || [...txnData.values()].some((d) => d.report.status === 'verified' && d.anchors.some((a) => a.anchor_id === je.journal_event_id)));
+      if (collidingJournal) {
+        data.report.status = 'broken_dependency_closure';
+        data.report.reason = `Journal event identity ${collidingJournal.journal_event_id} collides with an anchor identity — causal object identities must be unique across types`;
+        continue;
+      }
       const duplicateAnchor = data.anchors.find((a) => (anchorIdentityCounts.get(a.anchor_id) ?? 0) !== 1);
       if (duplicateAnchor) {
         data.report.status = 'broken_dependency_closure';
@@ -3353,16 +3403,19 @@ export class LocalOfflineEngine {
     const fsckUnifiedEdges: Array<readonly [string, readonly string[]]> = [];
     for (const data of txnData.values()) {
       if (data.report.status !== 'verified') continue;
+      // Intra-transaction dependency edges are excluded from cycle detection (xaudit7 r2):
+      // batch linearization legitimately depends on objects staged earlier in the same commit.
+      const ownIds = new Set<string>([...data.anchors.map((a) => a.anchor_id), ...data.journalEvents.map((je) => je.journal_event_id), ...data.eventIds]);
       const depTargets: string[] = [];
       for (const idm of data.requiredInputDeps) {
         for (const item of idm.items) {
           if (item.ref_type === 'blob' || item.ref_type === 'artifact') continue;
           if (item.ref_type === 'cross_stream_message') {
             const resolved = fsckMessageToEvent.get(item.target_id);
-            if (resolved) depTargets.push(resolved);
+            if (resolved && !ownIds.has(resolved)) depTargets.push(resolved);
             continue;
           }
-          depTargets.push(item.target_id);
+          if (!ownIds.has(item.target_id)) depTargets.push(item.target_id);
         }
       }
       for (const a of data.anchors) fsckUnifiedEdges.push([a.anchor_id, [...a.parents, ...depTargets]]);
