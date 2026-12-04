@@ -38,6 +38,23 @@ function runCli(home: string, args: string[]) {
   });
 }
 
+test('multi-adopt batch mode fail-closes the ceremony checkbox instead of silently degrading trust (xaudit8 r1)', () => {
+  // regression lock: the multi-adopt branch must reject a checked saveConfirm rather than
+  // proceeding with silently degraded trust tiers (batch ceremony proofs are not yet wired)
+  const webSrc = fs.readFileSync(new URL('../../src/apps/threadpass/shell/web.ts', import.meta.url), 'utf8');
+  const guardIdx = webSrc.indexOf('多收编模式下 Stream/Source/Host/Base-Anchor/信封/确认授权字段无意义');
+  assert.ok(guardIdx > 0, 'multi-adopt shape guard must exist and mention the ceremony field');
+  const guardLine = webSrc.slice(Math.max(0, guardIdx - 600), guardIdx);
+  assert.ok(
+    guardLine.includes("document.getElementById('saveConfirm').checked"),
+    'saveConfirm checkbox must be part of the fail-closed condition — silently ignoring it degrades batch-adopted evidence trust tier without operator consent',
+  );
+  assert.ok(
+    webSrc.includes('批量人证仪式尚未接线'),
+    'error copy must honestly state why the rejection happens and name the unwired batch ceremony',
+  );
+});
+
 test('Handoff pack keeps untrusted adopted summary and tool errors out of active task_goal', () => {
   const home = makeTempHome('handoff-trust');
   try {

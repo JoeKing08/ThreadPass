@@ -2231,7 +2231,7 @@ async function doSave() {
   if (independent) {
     if (files.length === 0) throw new Error('多收编模式：请至少选择一个文件');
     if (document.getElementById('saveText').value.trim()) throw new Error('多收编模式与粘贴文本互斥——每文件独立收编，文本框内容会被静默忽略；请清空文本框');
-    if (valOrUndef('saveStream') || valOrUndef('saveSource') || valOrUndef('saveHostSess') || valOrUndef('saveBaseAnchor') || valOrUndef('saveReceiptPack') || valOrUndef('saveReceiptSources') || valOrUndef('saveReceiptTopics') || document.getElementById('saveReceiptConfirmAll').checked || document.getElementById('saveForeignCanonical').checked) throw new Error('多收编模式下 Stream/Source/Host/Base-Anchor/信封字段无意义且会被静默忽略——形状参数不得静默吞没，请清空这些字段');
+    if (valOrUndef('saveStream') || valOrUndef('saveSource') || valOrUndef('saveHostSess') || valOrUndef('saveBaseAnchor') || valOrUndef('saveReceiptPack') || valOrUndef('saveReceiptSources') || valOrUndef('saveReceiptTopics') || document.getElementById('saveReceiptConfirmAll').checked || document.getElementById('saveForeignCanonical').checked || document.getElementById('saveConfirm').checked) throw new Error('多收编模式下 Stream/Source/Host/Base-Anchor/信封/确认授权字段无意义且会被静默忽略——形状参数不得静默吞没，请清空这些字段（批量人证仪式尚未接线：勾选授权凭证无法对每份来源逐一签署，故 fail-closed 拒绝而非静默降级信任级——需要人证收编请逐份走单收编）');
     // 原子批量收编（spec §4.6）：一次服务端调用单事务提交——任一失败全部零写入，
     // 不再有逐个 fetch 落半成品的窗口（小A review 刺2）
     const batchItems = [];
