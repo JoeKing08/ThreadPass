@@ -406,6 +406,10 @@ function renderHtmlPage(
     <div class="row" data-shapes="merge compound">
       <div style="flex:2; min-width:200px;"><label>合并来源流（逗号分隔，≥2 个；单源吸收需勾选 absorb）</label><input id="outSources" type="text" placeholder="strm_a, strm_b" /></div>
     </div>
+    <div class="row" data-shapes="merge compound">
+      <div style="flex:1; min-width:170px;"><label>合并目标流（留空=Main）</label><input id="outTargetStream" type="text" placeholder="默认合进 Main" /></div>
+      <div style="flex:1; min-width:170px;"><label>或创世新流 ID（与目标流互斥）</label><input id="outNewTargetStream" type="text" placeholder="strm_j（尚不存在的 id）" /></div>
+    </div>
     <div class="row" style="margin-top:6px;" data-shapes="merge">
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);">
         <input id="outMechanical" type="checkbox" /> 直接机械合并（不经外部 AI 合成；草稿只读，确认仪式后落账）
@@ -2078,9 +2082,12 @@ async function doOut() {
       if (!mechanical) {
         // external-synthesis merge pack — single shot via /api/out
         if (sources.length < 2 && !absorb) throw new Error('合并至少需要 2 个来源流；单源吸收请勾选 absorb 显式声明');
+        const tgt = readOutTargetInputs();
         const body = { projectId: projectId, threadId: threadId, sourceStreamIds: sources, ...adv };
         if (goal) body.goal = goal;
         if (absorb) body.allowSingleSourceAbsorb = true;
+        if (tgt.targetStreamId) body.targetStreamId = tgt.targetStreamId;
+        if (tgt.newTargetStreamId) body.newTargetStreamId = tgt.newTargetStreamId;
         const res = await api('/api/out', body);
         renderOutResult(res, '合并信封（外部合成）');
         return;
@@ -2095,6 +2102,7 @@ async function doOut() {
       if (rows.length === 0) throw new Error('复合手势形状：至少需要一份下游任务书——纯合并请改用「合并」形状');
       briefs = rows.map(function(b) { const c = Object.assign({}, b); if (!c.workspaceDir && ws) c.workspaceDir = ws; return c; });
     }
+    const tgtRelay = readOutTargetInputs();
     const prep = await api('/api/relay/prepare', {
       projectId, threadId,
       sourceStreamIds: sources,
@@ -2104,8 +2112,10 @@ async function doOut() {
       perTurnLimit: adv.perTurnLimit,
       writeAttachment: adv.writeAttachment,
       writePartAttachments: adv.writePartAttachments,
+      ...(tgtRelay.targetStreamId ? { targetStreamId: tgtRelay.targetStreamId } : {}),
+      ...(tgtRelay.newTargetStreamId ? { newTargetStreamId: tgtRelay.newTargetStreamId } : {}),
     });
-    outPrepared = { res: prep, briefs: briefs, mainGoal: goal, projectId: projectId, threadId: threadId, shape: shape, options: {
+    outPrepared = { res: prep, briefs: briefs, mainGoal: goal, projectId: projectId, threadId: threadId, shape: shape, target: tgtRelay, options: {
       requireDisasterRedundant: Boolean(document.getElementById('outRequireDR').checked),
       workspaceDir: ws,
       perTurnLimit: adv.perTurnLimit,
@@ -2317,6 +2327,13 @@ async function doBatchPack() {
 }
 
 let outPrepared = null;
+function readOutTargetInputs() {
+  const t = valOrUndef('outTargetStream');
+  const n = valOrUndef('outNewTargetStream');
+  if (t && n) throw new Error('合并目标流与创世新流互斥——二选一或都留空（默认 Main）');
+  return { targetStreamId: t, newTargetStreamId: n };
+}
+
 async function doOutCommit() {
   const { projectId, threadId } = getIds();
   if (!outPrepared) throw new Error('请先点击 ① 生成合并草稿');
@@ -2332,6 +2349,10 @@ async function doOutCommit() {
   }
   if ((valOrUndef('outGoal') || undefined) !== (outPrepared.mainGoal || undefined)) {
     throw new Error('下游任务目标在生成草稿后被修改——确认将执行旧草稿；请重新点击 ① 生成合并草稿');
+  }
+  const nowTgt = readOutTargetInputs();
+  if (JSON.stringify(nowTgt) !== JSON.stringify(outPrepared.target || { targetStreamId: undefined, newTargetStreamId: undefined })) {
+    throw new Error('合并目标在生成草稿后被修改——确认将执行旧草稿（合进旧目标）而非屏幕上的新目标；请重新点击 ① 生成合并草稿');
   }
   if (outPrepared.shape === 'compound') {
     // brief rows participate only in the compound shape; in merge shape they are hidden and
@@ -2366,6 +2387,8 @@ async function doOutCommit() {
     receiptRawText: receiptRawText,
     mainGoal: outPrepared.mainGoal,
     briefs: outPrepared.briefs,
+    ...(outPrepared.target && outPrepared.target.targetStreamId ? { targetStreamId: outPrepared.target.targetStreamId } : {}),
+    ...(outPrepared.target && outPrepared.target.newTargetStreamId ? { newTargetStreamId: outPrepared.target.newTargetStreamId } : {}),
     requireDisasterRedundant: outPrepared.options.requireDisasterRedundant,
     workspaceDir: outPrepared.options.workspaceDir,
     perTurnLimit: outPrepared.options.perTurnLimit,
