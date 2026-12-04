@@ -655,6 +655,47 @@ test('partial/excluded selectors referencing no input source fail closed — gar
   }
 });
 
+test('partial-adoption exemption is per-source: fully adopted siblings of a partial merge stay vacuous-protected (xaudit8 r3)', () => {
+  const home = makeTempHome('per-source-exempt');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const streams = setupSources(svc);
+    // merge a+b where only a is partial — b is FULLY adopted
+    const pack1 = svc.packReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b], mainGoal: 'g',
+    });
+    const receipt = makeReceipt({
+      adopted_items: [`${streams.b}: fully adopted`],
+      partial_items: [`${streams.a}: remainder pending`],
+    });
+    const proof = svc.issueConfirmationProofForTrustedChannel(receipt, 'accept_import', 'local_cli');
+    svc.commitReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a, streams.b],
+      receiptRawText: receipt,
+      packEnvelopeId: pack1.envelope_id,
+      confirmationProof: proof,
+    });
+    // b re-merge unchanged: vacuous — record-level exemption must not over-exempt fully adopted siblings
+    assert.throws(
+      () => svc.packReconcile({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        sourceStreamIds: [streams.b], mainGoal: 'g2', allowSingleSourceAbsorb: true,
+      }),
+      /vacuous merge rejected/,
+      'fully adopted sibling must remain vacuous-protected even when a sibling source was partial',
+    );
+    // a re-merge unchanged: legal — genuine remainder adoption
+    svc.packReconcile({
+      projectId: 'proj_mx', threadId: 'thr_mx',
+      sourceStreamIds: [streams.a], mainGoal: 'g3', allowSingleSourceAbsorb: true,
+    });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('vacuous merge guard: source head already absorbed into target ancestry fails closed (spec §2.5 constraint 2)', () => {
   const home = makeTempHome('vacuous');
   try {

@@ -3305,7 +3305,7 @@ export class ThreadPassService {
             };
             const allRecords: Array<{
               output_anchor_id?: string;
-              input_sources?: Array<{ anchor_id?: string }>;
+              input_sources?: Array<{ anchor_id?: string; lineage_id?: string }>;
               partial_items?: string[];
               excluded_items?: string[];
             }> = [];
@@ -3331,8 +3331,20 @@ export class ThreadPassService {
                 // A merge that consciously adopted only part of the evidence (non-empty
                 // partial/excluded items) did NOT fully absorb its sources — re-merging them
                 // to adopt the rest is real increment, not vacuity (xaudit8 刺3 deadlock fix).
-                if ((rec.partial_items?.length ?? 0) > 0 || (rec.excluded_items?.length ?? 0) > 0) continue;
+                // xaudit8 r3: the exemption is per-SOURCE, not per-record (spec matrix ③ says
+                // "该来源未被完全采信"). r2 made selectors machine-attributable (each must reference
+                // an input lineage id), so only the lineages actually named by partial/excluded
+                // entries stay unabsorbed — siblings fully adopted in the same merge must still
+                // expand, or the record-level exemption over-exempts them (probe: fully-adopted
+                // source re-merged vacuously because a sibling was partial).
+                const exemptedLineages = new Set<string>();
+                for (const entry of [...(rec.partial_items ?? []), ...(rec.excluded_items ?? [])]) {
+                  for (const src of rec.input_sources ?? []) {
+                    if (src.lineage_id && entry.includes(src.lineage_id)) exemptedLineages.add(src.lineage_id);
+                  }
+                }
                 for (const src of rec.input_sources ?? []) {
+                  if (src.lineage_id && exemptedLineages.has(src.lineage_id)) continue;
                   if (src.anchor_id) expandInto(src.anchor_id);
                 }
               }
