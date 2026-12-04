@@ -1083,8 +1083,7 @@ function showTab(id, btn) {
   if (wasActive) return;
   document.getElementById('panel-' + id).classList.add('active');
   btn.classList.add('active');
-  if (id === 'reconcile' || id === 'handoff') onOutShapeChange();
-refreshStatus().catch(() => {});
+  refreshStatus().catch(() => {});
 }
 
 function getIds() {
@@ -2138,7 +2137,7 @@ async function doSave() {
     for (const f of files) {
       const text = await f.text();
       if (!text.trim()) { results.push({ file: f.name, error: 'empty file skipped' }); continue; }
-      const label = f.name.replace(/\.(md|json|txt)$/i, '').replace(/[^a-z0-9_]/gi, '_').slice(0, 40) || 'ai_src';
+      const label = f.name.replace(/\\.(md|json|txt)$/i, '').replace(/[^a-z0-9_]/gi, '_').slice(0, 40) || 'ai_src';
       const auth0 = indConfirm ? await prepareWebAuthChallenge(text, 'accept_import') : {};
       try {
         const r0 = await api('/api/save', { projectId, threadId, rawText: text, sourceLabel: label, ...auth0 });
