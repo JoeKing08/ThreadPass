@@ -784,3 +784,50 @@ test('vacuous conflict confirmations fail closed — unmatched topics (r25) and 
     assert.ok(out.reconciliation_id, 'matched topic confirmation must commit');
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
+
+test('vacuous-merge guard: transitive cross-stream inheritance and partial-adoption exemption (xaudit8 刺3)', () => {
+  const home = makeTempHome('vacuity-closure');
+  const svc = new ThreadPassService({ homeDir: home });
+  const mergeOnce = (targetStreamId: string | undefined, receiptOverrides: Record<string, unknown> = {}) => {
+    const pack = svc.packReconcile({
+      projectId: 'proj_vc', threadId: 'thr_vc',
+      sourceStreamIds: ['strm_a'],
+      allowSingleSourceAbsorb: true,
+      ...(targetStreamId ? { targetStreamId } : {}),
+    });
+    const receipt = makeReceipt(receiptOverrides);
+    const proof = svc.issueConfirmationProofForTrustedChannel(
+      reconcileAuthorizationContent(receipt, undefined, undefined),
+      'accept_import',
+      'local_cli',
+    );
+    return svc.commitReconcile({
+      projectId: 'proj_vc', threadId: 'thr_vc',
+      sourceStreamIds: ['strm_a'],
+      ...(targetStreamId ? { targetStreamId } : {}),
+      packEnvelopeId: pack.envelope_id,
+      receiptRawText: receipt,
+      confirmationProof: proof,
+    });
+  };
+  try {
+    svc.initThread({ projectId: 'proj_vc', threadId: 'thr_vc', mainStreamId: 'strm_main' });
+    svc.adoptExternal({ projectId: 'proj_vc', threadId: 'thr_vc', sourceLabel: 'ai_a', rawText: 'alpha', streamId: 'strm_a' });
+
+    // partial first round: same unchanged anchors may be re-merged to adopt the remainder
+    mergeOnce(undefined, { partial_items: ['strm_a: deliberately deferred detail'] });
+    const second = mergeOnce(undefined, { partial_items: [] });
+    assert.ok(second.reconciliation_id, 're-merge after partial first round is real increment, not vacuous');
+
+    // cross-stream inheritance: fork D from main AFTER full absorption, then merging the same
+    // unchanged A into D must be rejected — D inherits the absorption through anchor parents
+    svc.forkDispatch({ projectId: 'proj_vc', threadId: 'thr_vc', workerStreamId: 'wrk_d', taskBrief: 'child branch' });
+    assert.throws(
+      () => svc.packReconcile({ projectId: 'proj_vc', threadId: 'thr_vc', sourceStreamIds: ['strm_a'], targetStreamId: 'wrk_d', allowSingleSourceAbsorb: true }),
+      /vacuous merge rejected/,
+      'forked child inherits parent-stream absorption transitively',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
