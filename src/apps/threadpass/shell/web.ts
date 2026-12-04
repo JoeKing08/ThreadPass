@@ -3126,6 +3126,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/reconcile/pack') {
+          rejectUnknownShapeKeys('/api/reconcile/pack', new Set(['projectId', 'threadId', 'sourceStreamIds', 'allowSingleSourceAbsorb', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']));
           sendJson(
             res,
             200,
@@ -3135,6 +3136,7 @@ export async function startThreadPassWeb(
               sourceStreamIds: Array.isArray(body.sourceStreamIds)
                 ? body.sourceStreamIds.map(String)
                 : undefined,
+              allowSingleSourceAbsorb: body.allowSingleSourceAbsorb === true ? true : undefined,
               mainGoal: trimStr(body.mainGoal),
               workspaceDir: trimStr(body.workspaceDir),
               budget: parseWebBudget(body),
