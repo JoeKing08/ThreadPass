@@ -46,6 +46,7 @@ export interface WebShellHandle {
 export interface WebBriefRowValues {
   taskBrief: string;
   workspaceDir?: string;
+  workerStreamId?: string;
   permissionBoundary?: string;
   permissionBoundaryEmpty?: boolean;
   expectedArtifacts?: string;
@@ -56,6 +57,7 @@ export interface WebBriefRowValues {
 export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
   taskBrief: string;
   workspaceDir?: string;
+  workerStreamId?: string;
   grantId?: string;
   permissionBoundary?: string[];
   expectedArtifacts?: string[];
@@ -63,6 +65,7 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
   const briefs: Array<{
     taskBrief: string;
     workspaceDir?: string;
+    workerStreamId?: string;
     grantId?: string;
     permissionBoundary?: string[];
     expectedArtifacts?: string[];
@@ -74,9 +77,10 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
     const pb = String(row.permissionBoundary || '').trim();
     const ea = String(row.expectedArtifacts || '').trim();
     const gr = String(row.grantId || '').trim();
+    const wsid = String(row.workerStreamId || '').trim();
     if (!text) {
-      if (ws || pb || ea || gr) {
-        throw new Error(`第 ${i + 1} 份任务书缺少任务内容，但其工作区/权限边界/预期产物/grant 已填写；补全任务内容或删除该行，避免被静默降级为其他形状`);
+      if (ws || pb || ea || gr || wsid) {
+        throw new Error(`第 ${i + 1} 份任务书缺少任务内容，但其工作区/权限边界/预期产物/grant/worker 流 ID 已填写；补全任务内容或删除该行，避免被静默降级为其他形状`);
       }
       continue;
     }
@@ -94,6 +98,7 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
       expectedArtifacts?: string[];
     } = { taskBrief: text };
     if (ws) brief.workspaceDir = ws;
+    if (wsid) (brief as { workerStreamId?: string }).workerStreamId = wsid;
     const permissionBoundary = splitList(pb, '权限边界');
     if (row.permissionBoundaryEmpty === true) {
       if (permissionBoundary) {
@@ -358,7 +363,7 @@ function renderHtmlPage(
       </label>
       <button onclick="runUiAction('saveOut', doSave)">存入</button>
     </div>
-    <div class="row" id="saveReceiptRow" style="margin-top:8px;">
+    <div class="row" id="saveReceiptRow" style="margin-top:8px;display:none;">
       <div style="flex:1; min-width:170px;"><label>合并信封 ID（回执模式必填）</label><input id="saveReceiptPack" type="text" placeholder="env_..." /></div>
       <div style="flex:2; min-width:200px;"><label>合并来源流（回执模式必填，逗号分隔）</label><input id="saveReceiptSources" type="text" placeholder="strm_a, strm_b" /></div>
       <div style="flex:2; min-width:200px;"><label>确认的冲突主题（回执模式可选，逗号分隔）</label><input id="saveReceiptTopics" type="text" placeholder="留空=无冲突确认" /></div>
@@ -391,7 +396,7 @@ function renderHtmlPage(
           <option value="handoff" selected>续聊交棒（单到单：主流或指定流生成交接信封）</option>
           <option value="migrate">迁移（单到单+换宿主窗口，人证仪式）</option>
           <option value="dispatch">分裂派发（单到多：原子派发多份子任务）</option>
-          <option value="merge">合并（多到单：多流并合入主线）</option>
+          <option value="merge">合并（多到单：多流并合入目标流）</option>
           <option value="compound">复合手势（多到多：机械并集+派发，两段式仪式）</option>
         </select>
       </div>
@@ -1262,12 +1267,13 @@ async function refreshStatus() {
       btn.appendChild(nameEl);
       btn.appendChild(meta);
       btn.onclick = function() {
+        // overwrite consistently: fill-only-when-empty meant clicking stream B after stream A
+        // left stale stream A in the inputs — the operator's latest selection is the intent
+        // (小A topology review, 刺4)
         for (const id of ['outStream', 'saveStream', 'ckptStream', 'hoStream', 'forkOrigin']) {
           const el = document.getElementById(id);
-          if (el && !el.value.trim()) el.value = sid;
+          if (el) el.value = sid;
         }
-        const outEl = document.getElementById('outStream');
-        if (outEl) outEl.value = sid;
         showAlert('已选中流 ' + sid + '（填入送出/存入的 Stream 输入）', 'ok');
       };
       nav.appendChild(btn);
@@ -1951,6 +1957,7 @@ function addBriefRow(prefill, containerId) {
   fields.className = 'brief-fields';
   const specs = [
     ['brief-ws', '工作区目录（可选）', prefill && prefill.workspaceDir],
+    ['brief-wsid', 'Worker 流 ID（可选，如 strm_f；留空自动生成）', prefill && prefill.workerStreamId],
     ['brief-pb', '权限边界（逗号分隔，可选）', prefill && prefill.permissionBoundary],
     ['brief-ea', '预期产物（逗号分隔，可选）', prefill && prefill.expectedArtifacts],
     ['brief-grant', 'Grant ID（嵌套分裂用，可选）', prefill && prefill.grantId],
@@ -1982,6 +1989,7 @@ function collectBriefRows(containerId) {
     values.push({
       taskBrief: row.querySelector('.brief-text').value,
       workspaceDir: row.querySelector('.brief-ws').value,
+      workerStreamId: row.querySelector('.brief-wsid').value,
       permissionBoundary: row.querySelector('.brief-pb').value,
       permissionBoundaryEmpty: row.querySelector('.brief-pb-empty').checked,
       expectedArtifacts: row.querySelector('.brief-ea').value,
@@ -1995,7 +2003,7 @@ const OUT_SHAPE_HINTS = {
   handoff: '续聊交棒：为主流（或指定流）生成交接信封，粘贴给下一个会话续聊。',
   migrate: '迁移：交接并迁入新宿主窗口——人证仪式必经；目标已收割请在高级区勾选。',
   dispatch: '分裂派发：从主流（或指定流）原子派发多份子任务，每份任务书可逐份签发。',
-  merge: '合并：多个来源流并合入主线。不勾机械合并=打包给外部 AI 智力合成；勾选=机械并集两段式（草稿预览→仪式确认）。',
+  merge: '合并：多个来源流并合入目标流（默认 Main，可指定非 Main 或创世新流）。不勾机械合并=打包给外部 AI 智力合成；勾选=机械并集两段式（草稿预览→仪式确认）。',
   compound: '复合手势：多流机械并集+派发子任务，两段式仪式——人证统一绑定合并回执与派发计划，任务书不逐份签发。',
 };
 function onOutShapeChange() {
@@ -2144,7 +2152,8 @@ async function doOut() {
       source_stream_ids: prep.source_stream_ids,
       signing_content_sha256: prep.signing_content_sha256,
     }, null, 2);
-    const shapeHint = briefs.length > 0 ? ('多→多：合并并派发 ' + briefs.length + ' 个子任务') : '多→单 纯合并：仅合并到主线（merge 终态）';
+    const mergeTargetLabel = valOrUndef('outNewTargetStream') || valOrUndef('outTargetStream') || 'Main';
+    const shapeHint = briefs.length > 0 ? ('多→多：合并进 ' + mergeTargetLabel + ' 并派发 ' + briefs.length + ' 个子任务') : ('多→单 纯合并：仅合并进 ' + mergeTargetLabel + '（merge 终态）');
     document.getElementById('outMergeShape').textContent = '当前形状：' + shapeHint + '（草稿按内容确定性生成，确认时逐字校验）';
     showAlert('合并草稿已生成（' + shapeHint + '），请审阅后点 ② 确认执行', 'ok');
     await refreshStatus();
@@ -2178,8 +2187,9 @@ async function doSave() {
   const independent = Boolean(document.getElementById('saveIndependent').checked);
   if (files.length > 0 && !isReceipt && !independent) {
     if (rawText.trim()) throw new Error('粘贴文本与文件输入互斥——同时提供时文本会被静默丢弃；请清空文本框或文件选择');
-    if (files.length > 1) throw new Error('默认存入是单来源形状——一次只能选一个文件；多文件请勾选「每个文件作为独立来源」（多收编）');
-    rawText = await files[0].text();
+    // 多文件按文件名自然序拼接为单 AI 分片 transcript（spec prompt-handoff §113 明文：
+    // save 多选文件用于单 AI 分片拼接）——多 AI 独立来源请勾「每个文件作为独立来源」
+    rawText = await sortAndReadFiles(files);
   }
 
 
@@ -2222,22 +2232,20 @@ async function doSave() {
     if (files.length === 0) throw new Error('多收编模式：请至少选择一个文件');
     if (document.getElementById('saveText').value.trim()) throw new Error('多收编模式与粘贴文本互斥——每文件独立收编，文本框内容会被静默忽略；请清空文本框');
     if (valOrUndef('saveStream') || valOrUndef('saveSource') || valOrUndef('saveHostSess') || valOrUndef('saveBaseAnchor') || valOrUndef('saveReceiptPack') || valOrUndef('saveReceiptSources') || valOrUndef('saveReceiptTopics') || document.getElementById('saveReceiptConfirmAll').checked || document.getElementById('saveForeignCanonical').checked) throw new Error('多收编模式下 Stream/Source/Host/Base-Anchor/信封字段无意义且会被静默忽略——形状参数不得静默吞没，请清空这些字段');
-    const indConfirm = document.getElementById('saveConfirm').checked;
-    const results = [];
+    // 原子批量收编（spec §4.6）：一次服务端调用单事务提交——任一失败全部零写入，
+    // 不再有逐个 fetch 落半成品的窗口（小A review 刺2）
+    const batchItems = [];
     for (const f of files) {
       const text = await f.text();
-      if (!text.trim()) { results.push({ file: f.name, error: 'empty file skipped' }); continue; }
+      if (!text.trim()) continue;
       const label = f.name.replace(/\\.(md|json|txt)$/i, '').replace(/[^a-z0-9_]/gi, '_').slice(0, 40) || 'ai_src';
-      const auth0 = indConfirm ? await prepareWebAuthChallenge(text, 'accept_import') : {};
-      try {
-        const r0 = await api('/api/save', { projectId, threadId, rawText: text, sourceLabel: label, ...auth0 });
-        results.push({ file: f.name, source_label: label, route: r0.route, stream_id: r0.stream_id });
-      } catch (e) {
-        results.push({ file: f.name, source_label: label, error: String(e && e.message ? e.message : e) });
-      }
+      batchItems.push({ source_label: label, raw_text: text });
     }
+    if (batchItems.length === 0) throw new Error('多收编模式：所选文件全部为空');
+    const batchRes = await api('/api/save-batch', { projectId: projectId, threadId: threadId, items: batchItems });
+    const results = batchRes.items || [];
     document.getElementById('saveOut').textContent = JSON.stringify(results, null, 2).slice(0, 6000);
-    showAlert('多收编完成：' + results.filter(function(r){return !r.error;}).length + '/' + results.length + ' 个来源已存入——可去「出」卡填写这些流进行合并', 'ok');
+    showAlert('多收编完成（原子）：' + results.length + '/' + batchItems.length + ' 个来源已存入——可去「出」卡填写这些流进行合并', 'ok');
     await refreshStatus();
     return;
   }
@@ -2412,7 +2420,8 @@ async function doOutCommit() {
   if (workers.length > 0) {
     renderOutWorkers('outParts', workers);
   }
-  showAlert(res.fanout ? ('已完成：合并已保存，并派发 ' + workers.length + ' 个子任务') : '已完成：多流已合并到主线（merge 终态）', 'ok');
+  const doneTargetLabel = valOrUndef('outNewTargetStream') || valOrUndef('outTargetStream') || 'Main';
+  showAlert(res.fanout ? ('已完成：合并进 ' + doneTargetLabel + ' 已保存，并派发 ' + workers.length + ' 个子任务') : ('已完成：多流已合并进 ' + doneTargetLabel + '（merge 终态）'), 'ok');
   await refreshStatus();
 }
 
@@ -2700,6 +2709,19 @@ async function shutdownServer() {
 wireDropAndFile('adoptText');
 wireDropAndFile('recReceipt');
 wireDropAndFile('ckptText');
+wireDropAndFile('saveText');
+// 回执行显隐跟随回执勾选——永久摊开只会诱导误填触发吞没守卫（小A review 刺2）
+document.getElementById('saveIsReceipt').addEventListener('change', function() {
+  document.getElementById('saveReceiptRow').style.display = this.checked ? '' : 'none';
+  if (!this.checked) {
+    for (const id of ['saveReceiptPack', 'saveReceiptSources', 'saveReceiptTopics']) {
+      const el = document.getElementById(id);
+      if (el) el.value = '';
+    }
+    const ca = document.getElementById('saveReceiptConfirmAll');
+    if (ca) ca.checked = false;
+  }
+});
 // declarative shape UI must initialize before any interaction: without this call every
 // data-shapes row renders simultaneously on first load, leaving visible inputs that the
 // selected shape never reads — a silent-swallow violation of the shape-honesty invariant
@@ -3739,6 +3761,27 @@ export async function startThreadPassWeb(
           }));
           return;
         }
+        if (reqUrl.pathname === '/api/save-batch') {
+          rejectUnknownShapeKeys('/api/save-batch', new Set(['projectId', 'threadId', 'items']));
+          const batchItems = (Array.isArray(body.items) ? body.items : []).map((item, itemIndex) => {
+            if (!item || typeof item !== 'object') throw new Error('save-batch items must be objects');
+            const rec = item as Record<string, unknown>;
+            const unknownKeys = Object.keys(rec).filter((key) => key !== 'source_label' && key !== 'raw_text');
+            if (unknownKeys.length > 0) {
+              throw new Error(`save-batch item #${itemIndex + 1} has unsupported field(s) ${unknownKeys.join(', ')}; consumed: source_label, raw_text — unknown fields fail closed (batch ceremony proofs are not yet wired; do not send confirm fields)`);
+            }
+            return {
+              source_label: typeof rec.source_label === 'string' ? rec.source_label.trim() : '',
+              raw_text: typeof rec.raw_text === 'string' ? rec.raw_text : '',
+            };
+          });
+          sendJson(res, 200, svc.adoptInboxBatch({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            items: batchItems,
+          }));
+          return;
+        }
         if (reqUrl.pathname === '/api/save') {
           if (body.fromHost === true) {
             if (typeof body.rawText === 'string' && body.rawText.trim()) {
@@ -3789,7 +3832,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/reconcile/batch-pack') {
-          rejectUnknownShapeKeys('/api/reconcile/batch-pack', new Set(['projectId', 'threadId', 'items', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']));
+          rejectUnknownShapeKeys('/api/reconcile/batch-pack', new Set(['projectId', 'threadId', 'items', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'targetStreamId', 'newTargetStreamId']));
           const itemsRaw = Array.isArray(body.items) ? body.items : [];
           const items = itemsRaw.map((item, itemIndex) => {
             if (!item || typeof item !== 'object') throw new Error('batch items must be objects');
@@ -3812,6 +3855,8 @@ export async function startThreadPassWeb(
             budget: parseWebBudget(body),
             writeAttachment: Boolean(body.writeAttachment),
             writePartAttachments: Boolean(body.writePartAttachments),
+            ...(trimStr(body.targetStreamId) ? { targetStreamId: trimStr(body.targetStreamId) } : {}),
+            ...(trimStr(body.newTargetStreamId) ? { newTargetStreamId: trimStr(body.newTargetStreamId) } : {}),
           }));
           return;
         }

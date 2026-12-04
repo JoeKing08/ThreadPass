@@ -37,11 +37,13 @@ export function buildCurrentRoleBriefing(params: {
   taskGoal: string;
   canDelegateDispatch: boolean;
   expectedOutputFormat: string;
+  dutyLabelOverride?: string;
 }): string {
   const dutyLabel =
-    params.role === 'main_coordinator'
+    params.dutyLabelOverride ??
+    (params.role === 'main_coordinator'
       ? 'Active Main Agent (synthesizing and advancing the logical main ThreadPass stream)'
-      : 'Scoped Worker Agent (completing a focused subtask branch for the main stream)';
+      : 'Scoped Worker Agent (completing a focused subtask branch for the main stream)');
   return [
     `# Session Handoff Overview`,
     `This is a user-provided project handoff note exported from the user's local ThreadPass tool so you can pick up ongoing work seamlessly.`,
@@ -722,6 +724,10 @@ export function formatLineageDagSection(input: LineageDagViewInput): string {
 export function packReconcileEnvelope(params: {
   threadId: string;
   mainStreamId: string;
+  /** Whether the merge target IS the thread coordinator. When false the role briefing must
+   *  not claim the synthesis produces "new Main" — it advances the named target stream
+   *  (小A topology review, 刺4 residual Main-hardcoding). */
+  mergeTargetIsCoordinator?: boolean;
   sources: readonly ReconcileSourceInput[];
   mainGoal: string;
   targetWorkspace: WorkspaceManifest;
@@ -733,12 +739,16 @@ export function packReconcileEnvelope(params: {
   const envelopeId = newId('env', 8);
   const sections: BudgetedSection[] = [];
 
+  const targetIsCoordinator = params.mergeTargetIsCoordinator !== false;
   const roleText = buildCurrentRoleBriefing({
     threadId: params.threadId,
     streamId: params.mainStreamId,
     role: 'main_coordinator',
     taskGoal: params.mainGoal,
     canDelegateDispatch: true,
+    dutyLabelOverride: targetIsCoordinator
+      ? undefined
+      : `Reconciliation Synthesis Agent (merging the listed source streams into the target stream \`${params.mainStreamId}\` — NOT the thread Main; your receipt advances exactly that target)`,
     expectedOutputFormat:
       'Output ONE valid RFC-8259 ```json ReconciliationReceipt block (or multipart ```json chunks with part_group_id/part_index/total_parts/is_final if very long) containing `adopted_items`, `partial_items`, `excluded_items`, `provenance_only_refs`, `conflicts`, `synthesis_summary`, and `next_actions`, referencing input stream/anchor IDs explicitly.',
   });
@@ -865,7 +875,7 @@ export function packReconcileEnvelope(params: {
         excluded_items: [],
         provenance_only_refs: [],
         conflicts: [],
-        synthesis_summary: 'Unified engineering synthesis as new Main...',
+        synthesis_summary: 'Unified engineering synthesis advancing the merge target stream...',
         next_actions: ['Concrete Next Action 1'],
       },
       null,

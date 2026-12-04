@@ -2441,6 +2441,65 @@ export class ThreadPassService {
   }
 
   /** Batch adopt/save multiple sources then pack a reconcile envelope in one shot. Two-phase: validate ALL inputs first; any parse/validation failure aborts before a single commit. */
+  /** Atomic multi-source adoption (spec §4.6 batch atomicity, 小A review 刺2): every item is
+   *  validated and prepared with capture-not-commit, then all specs commit in ONE engine-level
+   *  atomic transaction — either every source lands or none does. The previous client-side
+   *  per-file loop committed item by item, stranding partial batches on mid-failure. */
+  adoptInboxBatch(params: {
+    projectId: string;
+    threadId: string;
+    items: Array<{ source_label: string; raw_text: string; confirmationProof?: ConfirmationProof }>;
+  }): { items: Array<{ source_label: string; route: string; stream_id: string }>; txn_id: string } {
+    if (!Array.isArray(params.items) || params.items.length === 0) {
+      throw new Error('adoptInboxBatch requires at least one item');
+    }
+    const seenLabels = new Set<string>();
+    for (const item of params.items) {
+      if (!item.source_label || !item.source_label.trim()) throw new Error('batch items require non-empty source_label');
+      if (!item.raw_text || !item.raw_text.trim()) throw new Error(`batch item ${item.source_label} has empty raw_text`);
+      if (seenLabels.has(item.source_label)) {
+        throw new Error(`duplicate source_label ${item.source_label} in batch — adoption stream identity derives from the label; rename one item`);
+      }
+      seenLabels.add(item.source_label);
+    }
+    // Phase 1: validate all targets before any write — every item must be a fresh adoption
+    // (batch continuation belongs to reconcileBatchPack; mixing shapes here would be ambiguous).
+    const validStore = this.engine.openExistingStore(params.projectId, params.threadId);
+    try {
+      for (const item of params.items) {
+        const wouldBeStream = defaultAdoptStreamId(item.source_label, item.raw_text);
+        if (validStore.getLineage(wouldBeStream)) {
+          throw new Error(`batch item ${item.source_label} targets already-adopted stream ${wouldBeStream}; the batch is aborted with zero writes — use save/ingest explicitly for continuation`);
+        }
+      }
+    } finally {
+      validStore.close();
+    }
+    // Phase 2: capture-not-commit per item, then one atomic batch transaction.
+    const capturedSpecs: TransactionSpec[] = [];
+    const committed: Array<{ source_label: string; route: string; stream_id: string }> = [];
+    for (const item of params.items) {
+      let captured: TransactionSpec | undefined;
+      const captureExecutor: TransactionExecutor = (spec) => {
+        captured = spec;
+        return { txn_id: 'batch_capture_pending', manifest: {}, certificate: {} } as unknown as TransactionExecutionResult;
+      };
+      const saved = this.saveUnified({
+        projectId: params.projectId,
+        threadId: params.threadId,
+        rawText: item.raw_text,
+        sourceLabel: item.source_label,
+        confirmationProof: item.confirmationProof,
+        transactionExecutor: captureExecutor,
+      });
+      if (!captured) throw new Error(`batch item ${item.source_label} did not produce a transaction spec`);
+      capturedSpecs.push(captured);
+      committed.push({ source_label: item.source_label, route: saved.route, stream_id: saved.stream_id });
+    }
+    const batchTxn = this.engine.executeTransactionBatch(params.projectId, capturedSpecs);
+    return { items: committed, txn_id: batchTxn.txn_id };
+  }
+
   reconcileBatchPack(params: {
     projectId: string;
     threadId: string;
@@ -2613,21 +2672,22 @@ export class ThreadPassService {
       } finally {
         batchStore.close();
       }
-      // Continuations that landed directly on the main/coordinator lineage are already
-      // canonical content — they must not be merge *sources* (merging main into itself is a
-      // causality category error). Only evidence on non-main streams participates in the union.
-      // spec §2.5 generalization (xaudit6 r3): the merge target is subject to the same rule —
-      // a continuation that landed on the TARGET stream is already in place where the merge
-      // would put it, so it is filtered exactly like main continuations; otherwise the batch
-      // dies on the target-self ban even though the operator intent (merge the other items
-      // into the target) is coherent.
+      // Continuations that landed directly on the merge TARGET lineage are already in place
+      // where the merge would put them — they must not be merge *sources* (merging a stream
+      // into itself is a causality category error). The filter key is the target and ONLY the
+      // target (xaudit6 r3 symmetric form, corrected by 小A topology review): when the target
+      // is non-Main or a genesis stream, continuations that landed on Main are NOT in the
+      // target — they are legitimate foreign evidence and must participate; filtering them
+      // out was a residual Main-hardcoding that silently starved non-Main merges of exactly
+      // the evidence operators expect to be included. When the target IS Main both expressions
+      // coincide, so the original protection is preserved.
       const batchTargetLineageId = params.newTargetStreamId ?? params.targetStreamId ?? batchMainLineageId;
       const mergeSourceIds = committed
         .map((c) => c.stream_id)
-        .filter((sid) => sid !== batchMainLineageId && sid !== batchTargetLineageId);
+        .filter((sid) => sid !== batchTargetLineageId);
       if (mergeSourceIds.length === 0) {
         throw new Error(
-          'batch items all continued the main/target lineage directly; there is no foreign evidence to merge — reconcile packing is meaningless for this batch',
+          'batch items all continued the target lineage directly; there is no foreign evidence to merge — reconcile packing is meaningless for this batch',
         );
       }
       pack = this.packReconcile({
@@ -3302,15 +3362,20 @@ export class ThreadPassService {
     }
 
     const targetWs = captureWorkspaceManifest(params.workspaceDir);
+    // DAG role labeling must key on the thread's TRUE coordinator — passing the merge target
+    // here mislabeled non-Main/genesis targets as role=MAIN and the real Main as WORKER
+    // (小A topology review, 刺4). The pack envelope's own mainStreamId wire field stays the
+    // target by spec §2.5 semantic redefinition; that is envelope content, not view labeling.
     const lineageDag = this.getLineageDagInput(
       params.projectId,
       params.threadId,
-      targetStreamId,
+      threadRow.coordinator_lineage_id,
       [targetStreamId, ...sources.map((s) => s.streamId)],
     );
     const packed = packReconcileEnvelope({
       threadId: params.threadId,
       mainStreamId: targetStreamId,
+      mergeTargetIsCoordinator: targetStreamId === threadRow.coordinator_lineage_id,
       sources,
       mainGoal:
         params.mainGoal ??

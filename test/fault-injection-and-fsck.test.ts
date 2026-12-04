@@ -2531,6 +2531,52 @@ test('device key pinning cannot overwrite key material or reactivate revoked key
   }
 });
 
+test('adoptInboxBatch is atomic — mid-batch failure leaves zero writes (xiaoA review stab2, spec 4.6)', () => {
+  const home = makeTempHome('adopt-batch-atomic');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    svc.initThread({ projectId: 'proj_ab', threadId: 'thr_ab' });
+    const ok = svc.adoptInboxBatch({
+      projectId: 'proj_ab', threadId: 'thr_ab',
+      items: [
+        { source_label: 'ai_alpha', raw_text: 'assistant: alpha evidence' },
+        { source_label: 'ai_beta', raw_text: 'assistant: beta evidence' },
+      ],
+    });
+    assert.equal(ok.items.length, 2);
+    assert.throws(
+      () => svc.adoptInboxBatch({
+        projectId: 'proj_ab', threadId: 'thr_ab',
+        items: [
+          { source_label: 'ai_gamma', raw_text: 'assistant: gamma evidence' },
+          { source_label: 'ai_gamma', raw_text: 'assistant: gamma dup' },
+        ],
+      }),
+      /duplicate source_label/,
+    );
+    assert.throws(
+      () => svc.adoptInboxBatch({
+        projectId: 'proj_ab', threadId: 'thr_ab',
+        items: [
+          { source_label: 'ai_delta', raw_text: 'assistant: delta evidence' },
+          { source_label: 'ai_alpha', raw_text: 'assistant: alpha evidence' },
+        ],
+      }),
+      /already-adopted stream/,
+    );
+    const store = svc.engine.openExistingStore('proj_ab', 'thr_ab');
+    try {
+      const ids = store.listLineages('thr_ab').map((l) => l.lineage_id);
+      assert.ok(!ids.some((id) => id.includes('gamma')), 'gamma must not exist — batch failed before any write');
+      assert.ok(!ids.some((id) => id.includes('delta')), 'delta must not exist — phase-1 validation aborted the batch');
+    } finally {
+      store.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('same-transaction dependency targets rejected as vacuous causal claims (xaudit7 r2)', () => {
   const home = makeTempHome('same-txn-dep');
   try {
