@@ -991,6 +991,8 @@ async function main(): Promise<void> {
       migrateToHostSessionId: strFlag(flags, 'migrate-to-host-session-id'),
       sourceStreamIds,
       allowSingleSourceAbsorb: flags.absorb === true ? true : undefined,
+      targetStreamId: strFlag(flags, 'target-stream'),
+      newTargetStreamId: strFlag(flags, 'new-target-stream'),
       goal: strFlag(flags, 'goal'),
       briefs: briefs.length > 0 ? briefs : undefined,
       confirmationProof: proof,

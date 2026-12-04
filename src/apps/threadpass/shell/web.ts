@@ -3603,7 +3603,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/out') {
-          rejectUnknownShapeKeys('/api/out', new Set(['projectId', 'threadId', 'streamId', 'sourceStreamIds', 'briefs', 'migrateToHostSessionId', 'goal', 'targetHarvested', 'requireDisasterRedundant', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'allowSingleSourceAbsorb']));
+          rejectUnknownShapeKeys('/api/out', new Set(['projectId', 'threadId', 'streamId', 'sourceStreamIds', 'briefs', 'migrateToHostSessionId', 'goal', 'targetHarvested', 'requireDisasterRedundant', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'allowSingleSourceAbsorb', 'targetStreamId', 'newTargetStreamId']));
           const sources = Array.isArray(body.sourceStreamIds)
             ? body.sourceStreamIds.map((x) => String(x).trim()).filter(Boolean)
             : undefined;
@@ -3690,6 +3690,8 @@ export async function startThreadPassWeb(
             ...(sources && sources.length ? { sourceStreamIds: sources } : {}),
             ...(trimStr(body.goal) ? { goal: trimStr(body.goal) } : {}),
             ...(body.allowSingleSourceAbsorb === true ? { allowSingleSourceAbsorb: true } : {}),
+            ...(trimStr(body.targetStreamId) ? { targetStreamId: trimStr(body.targetStreamId) } : {}),
+            ...(trimStr(body.newTargetStreamId) ? { newTargetStreamId: trimStr(body.newTargetStreamId) } : {}),
             ...(briefs && briefs.length ? { briefs } : {}),
             ...(confirmationProof ? { confirmationProof } : {}),
             ...(body.targetHarvested === true ? { targetHarvested: true } : {}),

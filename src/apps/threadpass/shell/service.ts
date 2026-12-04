@@ -5286,6 +5286,8 @@ export class ThreadPassService {
     migrateToHostSessionId?: string;
     sourceStreamIds?: string[];
     allowSingleSourceAbsorb?: boolean;
+    targetStreamId?: string;
+    newTargetStreamId?: string;
     goal?: string;
     briefs?: Array<{
       taskBrief: string;
@@ -5351,6 +5353,8 @@ export class ThreadPassService {
           threadId: params.threadId,
           sourceStreamIds: params.sourceStreamIds,
           allowSingleSourceAbsorb: params.allowSingleSourceAbsorb,
+          targetStreamId: params.targetStreamId,
+          newTargetStreamId: params.newTargetStreamId,
           mainGoal: params.goal,
           workspaceDir: params.workspaceDir,
           budget: params.budget,
