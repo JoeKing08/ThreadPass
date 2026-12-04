@@ -2038,7 +2038,7 @@ async function doOut() {
       writeAttachment: adv.writeAttachment,
       writePartAttachments: adv.writePartAttachments,
     });
-    outPrepared = { res: prep, briefs: briefs, mainGoal: goal, projectId: projectId, threadId: threadId, options: {
+    outPrepared = { res: prep, briefs: briefs, mainGoal: goal, projectId: projectId, threadId: threadId, shape: shape, options: {
       requireDisasterRedundant: Boolean(document.getElementById('outRequireDR').checked),
       workspaceDir: ws,
       perTurnLimit: adv.perTurnLimit,
@@ -2252,13 +2252,18 @@ async function doOutCommit() {
   if ((valOrUndef('outGoal') || undefined) !== (outPrepared.mainGoal || undefined)) {
     throw new Error('下游任务目标在生成草稿后被修改——确认将执行旧草稿；请重新点击 ① 生成合并草稿');
   }
-  let nowBriefs;
-  try { nowBriefs = collectBriefRows(); } catch (e) { throw new Error('任务书行已变化且无效——请重新点击 ① 生成合并草稿'); }
-  const topWsNow = valOrUndef('outWorkspace');
-  for (const nb of nowBriefs) { if (!nb.workspaceDir && topWsNow) nb.workspaceDir = topWsNow; }
-  const stripWs = function(b){ const c = Object.assign({}, b); delete c.confirmChallengeId; delete c.confirmContentSha256; return c; };
-  if (JSON.stringify(nowBriefs.map(stripWs)) !== JSON.stringify((outPrepared.briefs || []).map(stripWs))) {
-    throw new Error('任务书在生成草稿后被修改——确认将执行旧草稿而非屏幕上的新内容；请重新点击 ① 生成合并草稿');
+  if (outPrepared.shape === 'compound') {
+    // brief rows participate only in the compound shape; in merge shape they are hidden and
+    // inert by design, so comparing them would false-positive-lock the commit behind rows
+    // the operator cannot even see (xaudit5 r1)
+    let nowBriefs;
+    try { nowBriefs = collectBriefRows(); } catch (e) { throw new Error('任务书行已变化且无效——请重新点击 ① 生成合并草稿'); }
+    const topWsNow = valOrUndef('outWorkspace');
+    for (const nb of nowBriefs) { if (!nb.workspaceDir && topWsNow) nb.workspaceDir = topWsNow; }
+    const stripWs = function(b){ const c = Object.assign({}, b); delete c.confirmChallengeId; delete c.confirmContentSha256; return c; };
+    if (JSON.stringify(nowBriefs.map(stripWs)) !== JSON.stringify((outPrepared.briefs || []).map(stripWs))) {
+      throw new Error('任务书在生成草稿后被修改——确认将执行旧草稿而非屏幕上的新内容；请重新点击 ① 生成合并草稿');
+    }
   }
   const nowOptions = {
     requireDisasterRedundant: Boolean(document.getElementById('outRequireDR').checked),
