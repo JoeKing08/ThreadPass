@@ -2442,6 +2442,8 @@ export class ThreadPassService {
   reconcileBatchPack(params: {
     projectId: string;
     threadId: string;
+    targetStreamId?: string;
+    newTargetStreamId?: string;
     items: Array<{ source_label: string; raw_text: string }>;
     mainGoal?: string;
     workspaceDir?: string;
@@ -2628,6 +2630,8 @@ export class ThreadPassService {
         // exists to catch — but the declaration is only truthful when the derived list is in fact
         // single-source; declaring it over a multi-source batch would be vacuous (xaudit5 r2)
         ...(mergeSourceIds.length === 1 ? { allowSingleSourceAbsorb: true } : {}),
+        targetStreamId: params.targetStreamId,
+        newTargetStreamId: params.newTargetStreamId,
         mainGoal: params.mainGoal,
         workspaceDir: params.workspaceDir,
         budget: params.budget,
@@ -5471,6 +5475,8 @@ export class ThreadPassService {
         batch = this.reconcileBatchPack({
           projectId: params.projectId,
           threadId: params.threadId,
+          targetStreamId: params.targetStreamId,
+          newTargetStreamId: params.newTargetStreamId,
           items: params.items!,
           mainGoal: params.mainGoal,
           workspaceDir: params.workspaceDir,
