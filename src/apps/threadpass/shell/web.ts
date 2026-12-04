@@ -2177,6 +2177,10 @@ async function doSaveFromHost() {
   const { projectId, threadId } = getIds();
   const streamId = valOrUndef('saveHostStream');
   if (!streamId) throw new Error('从宿主拉取需要指定 Stream ID');
+  if (document.getElementById('saveText').value.trim()) throw new Error('从宿主拉取与粘贴文本互斥——拉取形状从宿主存储读取，文本框内容会被静默忽略；请清空文本框或改用「存入」');
+  if ((document.getElementById('saveFiles').files || []).length > 0) throw new Error('从宿主拉取与文件输入互斥——拉取形状从宿主存储读取，文件选择会被静默忽略；请清空文件选择或改用「存入」');
+  if (document.getElementById('saveIsReceipt').checked) throw new Error('从宿主拉取与回执模式互斥——回执是 reconcile commit 的收尾形状，拉取是 harvest 形状；请取消回执勾选');
+  if (document.getElementById('saveIndependent').checked) throw new Error('从宿主拉取与多收编模式互斥——多收编针对文件输入，拉取形状无文件可收编；请取消勾选');
   const res = await api('/api/save', {
     projectId, threadId,
     fromHost: true,
