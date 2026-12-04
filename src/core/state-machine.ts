@@ -399,7 +399,50 @@ export function projectLifecycle(
       referencedAsPred.add(p);
     }
   }
-  const heads = observations.filter((o) => !referencedAsPred.has(o.observation_id));
+  // Causal honesty for the lifecycle predecessor graph (spec §1.1): observations with dangling
+  // predecessors or in/after reference cycles are semantically quarantined — a state projected
+  // from causally invalid inputs would be a fiction. Peel the DAG; only fully peeled,
+  // fully-resolving observations participate in the projection.
+  const valid = new Set<string>();
+  const remaining = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  for (const obs of observations) {
+    const inGraphPreds = obs.causal_predecessors.filter((p) => byId.has(p));
+    const hasDangling = obs.causal_predecessors.some((p) => !byId.has(p));
+    if (hasDangling) {
+      // dangling predecessors never peel — exclude from projection entirely
+      remaining.set(obs.observation_id, Number.POSITIVE_INFINITY);
+    } else {
+      remaining.set(obs.observation_id, inGraphPreds.length);
+    }
+    for (const p of inGraphPreds) {
+      const list = dependents.get(p) ?? [];
+      list.push(obs.observation_id);
+      dependents.set(p, list);
+    }
+  }
+  const queue: string[] = [];
+  for (const [id, count] of remaining) if (count === 0) queue.push(id);
+  while (queue.length > 0) {
+    const id = queue.pop()!;
+    if (valid.has(id)) continue;
+    valid.add(id);
+    for (const dep of dependents.get(id) ?? []) {
+      if (remaining.get(dep) === Number.POSITIVE_INFINITY) continue;
+      const left = (remaining.get(dep) ?? 0) - 1;
+      remaining.set(dep, left);
+      if (left === 0) queue.push(dep);
+    }
+  }
+  const projectionInputs = observations.filter((o) => valid.has(o.observation_id));
+  if (projectionInputs.length === 0) {
+    return 'unknown';
+  }
+  const referencedValid = new Set<string>();
+  for (const obs of projectionInputs) {
+    for (const p of obs.causal_predecessors) referencedValid.add(p);
+  }
+  const heads = projectionInputs.filter((o) => !referencedValid.has(o.observation_id));
   if (heads.length === 0) {
     return 'unknown';
   }

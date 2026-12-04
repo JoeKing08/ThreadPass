@@ -396,19 +396,67 @@ function filterAnchorClosureVerifiedTxns<
       else localOnlyBlobSet.add(blob.manifest.sha256);
     }
   }
-  // Cycle detection: see unpeeledCycleNodes — cycles evade the existence-only closure below.
-  const anchorEdges: Array<readonly [string, readonly string[]]> = [];
+  // Scan shard events for cross-stream messages and plain event ids — the resolution targets
+  // of cross_stream_message / event_range input dependency references.
+  const eventToTxn = new Map<string, string>();
+  const eventCounts = new Map<string, number>();
+  const messageToEvent = new Map<string, string>();
+  const messageCounts = new Map<string, number>();
   for (const txn of txns) {
-    for (const anchor of txn.anchors) anchorEdges.push([anchor.anchor_id, anchor.parents]);
-  }
-  const journalEdges: Array<readonly [string, readonly string[]]> = [];
-  for (const txn of txns) {
-    for (const journalEvent of txn.journalEvents ?? []) {
-      journalEdges.push([journalEvent.journal_event_id, journalEvent.causal_predecessors]);
+    for (const lines of txn.shardLinesByLineage?.values() ?? []) {
+      for (const line of lines) {
+        if (line.kind !== 'event') continue;
+        const ev = line as { event_id?: string; payload?: { type?: string; message_id?: string } };
+        if (typeof ev.event_id === 'string' && ev.event_id) {
+          eventToTxn.set(ev.event_id, txn.manifest.txn_id);
+          eventCounts.set(ev.event_id, (eventCounts.get(ev.event_id) ?? 0) + 1);
+        }
+        if (ev.payload?.type === 'core:cross_stream_message' && typeof ev.payload.message_id === 'string') {
+          messageToEvent.set(ev.payload.message_id, ev.event_id ?? '');
+          messageCounts.set(ev.payload.message_id, (messageCounts.get(ev.payload.message_id) ?? 0) + 1);
+        }
+      }
     }
   }
-  const unpeeledAnchors = unpeeledCycleNodes(anchorEdges);
-  const unpeeledJournals = unpeeledCycleNodes(journalEdges);
+  // Unified causal cycle detection (spec §1.1): anchor parents, journal predecessors, and input
+  // dependency edges all encode the causal claim "the target existed before me", so they must be
+  // acyclic as ONE graph — a cycle woven across edge types (anchor deps on journal event whose
+  // txn's anchor deps back) evades per-type peeling. Dependency edges attach to the txn's anchors,
+  // the causal carriers of the transaction. blob/artifact refs are content-addressed leaves with
+  // no outgoing edges and cannot participate in cycles.
+  const depTargetsOfTxn = (txn: T): string[] => {
+    const targets: string[] = [];
+    for (const lines of txn.shardLinesByLineage?.values() ?? []) {
+      for (const line of lines) {
+        if (line.kind === 'control' && line.payload.type === 'core:input_dependency_manifest') {
+          const manifest = (line.payload as Extract<CoreControlPayload, { type: 'core:input_dependency_manifest' }>).manifest;
+          for (const item of manifest.items) {
+            if (item.ref_type === 'blob' || item.ref_type === 'artifact') continue;
+            if (item.ref_type === 'cross_stream_message') {
+              const resolved = messageToEvent.get(item.target_id);
+              if (resolved) targets.push(resolved);
+              continue;
+            }
+            targets.push(item.target_id);
+          }
+        }
+      }
+    }
+    return targets;
+  };
+  const unifiedEdges: Array<readonly [string, readonly string[]]> = [];
+  for (const txn of txns) {
+    const depTargets = depTargetsOfTxn(txn);
+    for (const anchor of txn.anchors) unifiedEdges.push([anchor.anchor_id, [...anchor.parents, ...depTargets]]);
+  }
+  for (const txn of txns) {
+    for (const journalEvent of txn.journalEvents ?? []) {
+      unifiedEdges.push([journalEvent.journal_event_id, journalEvent.causal_predecessors]);
+    }
+  }
+  const unpeeledUnified = unpeeledCycleNodes(unifiedEdges);
+  const unpeeledAnchors = unpeeledUnified;
+  const unpeeledJournals = unpeeledUnified;
   const inputDependenciesOf = (txn: T): InputDependencyManifest[] => {
     const deps: InputDependencyManifest[] = [];
     for (const lines of txn.shardLinesByLineage?.values() ?? []) {
@@ -463,6 +511,18 @@ function filterAnchorClosureVerifiedTxns<
           }
           if (item.ref_type === 'blob' || item.ref_type === 'artifact') {
             return !verifiedBlobSet.has(item.sha256) && !localOnlyBlobSet.has(item.sha256);
+          }
+          if (item.ref_type === 'cross_stream_message') {
+            const eventId = messageToEvent.get(item.target_id);
+            if (!eventId || (messageCounts.get(item.target_id) ?? 0) !== 1) return true;
+            const depTxn = eventToTxn.get(eventId);
+            return !depTxn || broken.has(depTxn);
+          }
+          if (item.ref_type === 'event_range') {
+            const anchorTxn = anchorToTxn.get(item.target_id);
+            if (anchorTxn) return (anchorCounts.get(item.target_id) ?? 0) !== 1 || broken.has(anchorTxn);
+            const evTxn = eventToTxn.get(item.target_id);
+            return !evTxn || (eventCounts.get(item.target_id) ?? 0) !== 1 || broken.has(evTxn);
           }
           return false;
         }),
@@ -2119,6 +2179,13 @@ export class LocalOfflineEngine {
     const store = this.openStore(namespaceId, spec.space_id);
     let ctx: PreparedTxnContext | undefined;
     try {
+      // Recovery must precede write-time causal existence checks: the finalization certificate
+      // is the irreversible commit point, so anchors of a certificate-finalized transaction are
+      // committed history even when a crash interrupted the SQLite projection. Rolling forward
+      // first ensures the existence validation below sees the true committed state — otherwise a
+      // new transaction legitimately referencing such an anchor as its parent would be wrongly
+      // rejected as a dangling reference (GPT topology review P2).
+      this.recoverPendingTransactions(namespaceId, spec.space_id, { store });
       // Write-time causal existence (xaudit6 r28): a parent reference is the causal claim
       // "this anchor existed before me". Without an existence check the write path commits
       // dangling edges — and if the referenced id is committed LATER, the reference becomes
@@ -2150,8 +2217,64 @@ export class LocalOfflineEngine {
           }
         }
       }
-      // Recover any prior interrupted transactions before starting new work
-      this.recoverPendingTransactions(namespaceId, spec.space_id, { store });
+      // Write-time causal existence for input dependencies (spec §1.1): a required_for_recovery
+      // dependency is the causal claim "this object existed before me", subject to the same
+      // causality-inversion ban as anchor parents. Validation is scoped to same-space references —
+      // cross-space items (item.space_id set to another space) are snapshot references governed by
+      // hash pinning (spec §5.2), not by causal existence in this space's store.
+      const stagedBlobShas = new Set(Object.values(spec.blobs ?? {}).map((b) => sha256Hex(typeof b.bytes === 'string' ? Buffer.from(b.bytes, 'utf8') : Buffer.from(b.bytes))));
+      const stagedEventIds = new Set(
+        spec.affected_lineages.flatMap((l) => (l.events ?? []).map((e) => e.event_id)),
+      );
+      const stagedMessageIds = new Set(
+        spec.affected_lineages.flatMap((l) =>
+          (l.events ?? [])
+            .filter((e) => (e.payload as { type?: string }).type === 'core:cross_stream_message')
+            .map((e) => (e.payload as { message_id?: string }).message_id)
+            .filter((m): m is string => typeof m === 'string' && m.length > 0),
+        ),
+      );
+      for (const idm of spec.input_dependency_manifests ?? []) {
+        for (const item of idm.items) {
+          if (!item.required_for_recovery) continue;
+          if (item.space_id !== undefined && item.space_id !== spec.space_id) continue;
+          const dangling = (what: string): never => {
+            throw new TransactionContractError(
+              `Input dependency ${idm.input_dependency_id}/${item.id} references ${what} ${item.target_id} which exists neither in committed history nor in this transaction — a dangling dependency reference is causality inversion waiting to happen (write-time validation, spec §1.1)`,
+            );
+          };
+          if (item.ref_type === 'anchor') {
+            if (!stagedAnchorIds.has(item.target_id) && !store.getAnchor(item.target_id)) dangling('anchor');
+          } else if (item.ref_type === 'journal_event') {
+            if (!stagedJournalIds.has(item.target_id) && !committedJournalIds.has(item.target_id)) dangling('journal event');
+          } else if (item.ref_type === 'cross_stream_message') {
+            if (!stagedMessageIds.has(item.target_id)) {
+              const row = store.db
+                .prepare('SELECT message_id FROM mailbox_proj WHERE message_id = ?')
+                .get(item.target_id);
+              if (!row) dangling('cross-stream message');
+            }
+          } else if (item.ref_type === 'event_range') {
+            const inStagedEvents = stagedEventIds.has(item.target_id);
+            const inStagedAnchors = stagedAnchorIds.has(item.target_id);
+            if (!inStagedEvents && !inStagedAnchors && !store.getAnchor(item.target_id)) {
+              const fps = store.lookupEventFingerprints([item.target_id]);
+              if (fps.length === 0) dangling('event-range anchor/event');
+            }
+          } else if (item.ref_type === 'blob' || item.ref_type === 'artifact') {
+            if (!stagedBlobShas.has(item.sha256)) {
+              const row = store.db
+                .prepare('SELECT sha256 FROM blobs_index WHERE sha256 = ?')
+                .get(item.sha256);
+              if (!row) {
+                throw new TransactionContractError(
+                  `Input dependency ${idm.input_dependency_id}/${item.id} references ${item.ref_type} (${item.sha256.slice(0, 16)}…) which exists neither in the committed blob store nor in this transaction — dangling dependency reference (write-time validation, spec §1.1)`,
+                );
+              }
+            }
+          }
+        }
+      }
       ctx = this.reserveTransaction(store, namespaceId, spec);
       this.prepareTransaction(store, ctx);
       if (faultHooks?.afterPrepareBeforeCommitIntent) {
@@ -2851,6 +2974,9 @@ export class LocalOfflineEngine {
         requiredInputDeps: InputDependencyManifest[];
         snapshotBlobRefs: string[];
         notifyReceipts: NotifyReceiptRecord[];
+        eventIds: string[];
+        messageIds: string[];
+        messageToEventId: Map<string, string>;
       }
     >();
 
@@ -2870,6 +2996,9 @@ export class LocalOfflineEngine {
         requiredInputDeps: [] as InputDependencyManifest[],
         snapshotBlobRefs: [] as string[],
         notifyReceipts: [] as NotifyReceiptRecord[],
+        eventIds: [] as string[],
+        messageIds: [] as string[],
+        messageToEventId: new Map<string, string>(),
       };
 
       if (!fs.existsSync(certPath) || !fs.existsSync(manifestPath)) {
@@ -3007,6 +3136,16 @@ export class LocalOfflineEngine {
             const ep = rec.payload as EventPayload;
             const def = this.registry.find('event', ep.type);
             entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(ep) ?? []));
+            if (typeof rec.event_id === 'string' && rec.event_id) {
+              entry.eventIds.push(rec.event_id);
+              if (ep.type === 'core:cross_stream_message') {
+                const mid = (ep as { message_id?: string }).message_id;
+                if (typeof mid === 'string' && mid) {
+                  entry.messageIds.push(mid);
+                  entry.messageToEventId.set(mid, rec.event_id);
+                }
+              }
+            }
           } else if (rec.kind === 'control') {
             const cp = rec.payload as CoreControlPayload;
             if (cp.type === 'core:anchor') {
@@ -3133,6 +3272,21 @@ export class LocalOfflineEngine {
         );
       }
     }
+    const verifiedEventToTxn = new Map<string, string>();
+    const verifiedMessageToTxn = new Map<string, string>();
+    const eventIdentityCounts = new Map<string, number>();
+    const messageIdentityCounts = new Map<string, number>();
+    for (const [txnId, data] of txnData.entries()) {
+      if (data.report.status !== 'verified' || !data.manifest) continue;
+      for (const eid of data.eventIds) {
+        verifiedEventToTxn.set(eid, txnId);
+        eventIdentityCounts.set(eid, (eventIdentityCounts.get(eid) ?? 0) + 1);
+      }
+      for (const mid of data.messageIds) {
+        verifiedMessageToTxn.set(mid, txnId);
+        messageIdentityCounts.set(mid, (messageIdentityCounts.get(mid) ?? 0) + 1);
+      }
+    }
     for (const data of txnData.values()) {
       if (data.report.status !== 'verified') continue;
       const duplicateAnchor = data.anchors.find((a) => (anchorIdentityCounts.get(a.anchor_id) ?? 0) !== 1);
@@ -3183,15 +3337,37 @@ export class LocalOfflineEngine {
     // a self-loop or mutual pair's every parent "exists and is verified". Peel the DAG; any verified
     // txn containing an unpeeled node is in a cycle or hangs downstream of one and is broken here,
     // before the topological ordering below (which assumes acyclicity) ever runs.
-    const fsckAnchorEdges: Array<readonly [string, readonly string[]]> = [];
-    const fsckJournalEdges: Array<readonly [string, readonly string[]]> = [];
+    // Unified causal cycle detection (spec §1.1): input dependency edges encode the same causal
+    // claim as parents/predecessors, so anchors, journal events, events and dependency edges are
+    // peeled as ONE graph — cross-edge-type cycles evade per-type peeling. Dependency edges attach
+    // to the txn's anchors, the causal carriers of the transaction.
+    const fsckMessageToEvent = new Map<string, string>();
     for (const data of txnData.values()) {
       if (data.report.status !== 'verified') continue;
-      for (const a of data.anchors) fsckAnchorEdges.push([a.anchor_id, a.parents]);
-      for (const je of data.journalEvents) fsckJournalEdges.push([je.journal_event_id, je.causal_predecessors]);
+      for (const [mid, eid] of data.messageToEventId) fsckMessageToEvent.set(mid, eid);
     }
-    const fsckUnpeeledAnchors = unpeeledCycleNodes(fsckAnchorEdges);
-    const fsckUnpeeledJournals = unpeeledCycleNodes(fsckJournalEdges);
+    const fsckUnifiedEdges: Array<readonly [string, readonly string[]]> = [];
+    for (const data of txnData.values()) {
+      if (data.report.status !== 'verified') continue;
+      const depTargets: string[] = [];
+      for (const idm of data.requiredInputDeps) {
+        for (const item of idm.items) {
+          if (item.ref_type === 'blob' || item.ref_type === 'artifact') continue;
+          if (item.ref_type === 'cross_stream_message') {
+            const resolved = fsckMessageToEvent.get(item.target_id);
+            if (resolved) depTargets.push(resolved);
+            continue;
+          }
+          depTargets.push(item.target_id);
+        }
+      }
+      for (const a of data.anchors) fsckUnifiedEdges.push([a.anchor_id, [...a.parents, ...depTargets]]);
+      for (const je of data.journalEvents) fsckUnifiedEdges.push([je.journal_event_id, je.causal_predecessors]);
+      for (const eid of data.eventIds) fsckUnifiedEdges.push([eid, []]);
+    }
+    const fsckUnpeeledUnified = unpeeledCycleNodes(fsckUnifiedEdges);
+    const fsckUnpeeledAnchors = fsckUnpeeledUnified;
+    const fsckUnpeeledJournals = fsckUnpeeledUnified;
     for (const data of txnData.values()) {
       if (data.report.status !== 'verified') continue;
       const cyclicAnchor = data.anchors.find((a) => fsckUnpeeledAnchors.has(a.anchor_id));
@@ -3270,6 +3446,27 @@ export class LocalOfflineEngine {
                   !localOnlyBlobSet.has(item.sha256)
                 ) {
                   brokenReason = `Missing required input_dependency ${item.ref_type} (${item.sha256})`;
+                  break;
+                }
+              } else if (item.ref_type === 'cross_stream_message') {
+                const mTxn = verifiedMessageToTxn.get(item.target_id);
+                if (
+                  !mTxn ||
+                  (messageIdentityCounts.get(item.target_id) ?? 0) !== 1 ||
+                  txnData.get(mTxn)?.report.status !== 'verified'
+                ) {
+                  brokenReason = `Missing or unverified required input_dependency cross_stream_message ${item.target_id}`;
+                  break;
+                }
+              } else if (item.ref_type === 'event_range') {
+                const aTxn = verifiedAnchorToTxn.get(item.target_id);
+                const eTxn = verifiedEventToTxn.get(item.target_id);
+                const resolvedTxn = aTxn ?? eTxn;
+                if (
+                  !resolvedTxn ||
+                  txnData.get(resolvedTxn)?.report.status !== 'verified'
+                ) {
+                  brokenReason = `Missing or unverified required input_dependency event_range anchor/event ${item.target_id}`;
                   break;
                 }
               }

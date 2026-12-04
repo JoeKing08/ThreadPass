@@ -1241,17 +1241,83 @@ test('read and sync paths enforce required input dependency closure', () => {
     const svc = new ThreadPassService({ homeDir: home });
     const init = svc.initThread({ projectId: 'proj_input_closure', threadId: 'thr_input_closure' });
     const missingSha = 'f'.repeat(64);
-    const child = svc.engine.executeTransaction('proj_input_closure', {
+    // Write-time validation (spec §1.1) rejects dangling required dependencies up front —
+    // the broken-closure artifact below must therefore be constructed by committing a VALID
+    // dependency and then losing the blob object, simulating corruption/partial sync import.
+    assert.throws(
+      () =>
+        svc.engine.executeTransaction('proj_input_closure', {
+          space_id: 'thr_input_closure',
+          affected_lineages: [
+            {
+              lineage_id: init.main_stream_id,
+              expected_parent_head: init.anchor_id,
+              anchor: {
+                anchor_id: 'anc_dangling_dep_rejected',
+                space_id: 'thr_input_closure',
+                lineage_id: init.main_stream_id,
+                parents: [init.anchor_id],
+                workspace_manifest: captureWorkspaceManifest(),
+                summary: 'dangling dep must be rejected at write time',
+                head_event_ids: [],
+                created_at: new Date().toISOString(),
+              },
+              events: [],
+            },
+          ],
+          input_dependency_manifests: [{
+            input_dependency_id: 'dep_missing_blob',
+            items: [{
+              id: 'dep_item_missing_blob',
+              ref_type: 'blob',
+              target_id: missingSha,
+              sha256: missingSha,
+              observability: 'exact',
+              required_for_recovery: true,
+            }],
+          }],
+        }),
+      /exists neither in the committed blob store nor in this transaction/,
+      'write path must reject dangling required input dependencies (spec §1.1)',
+    );
+    const blobBytes = 'dependency blob payload';
+    const realSha = sha256Hex(blobBytes);
+    // Parent txn legitimately commits the dependency blob; child txn depends on it.
+    // Losing the blob afterwards leaves the parent incomplete and the child's closure broken —
+    // two distinct correct classifications.
+    const parent = svc.engine.executeTransaction('proj_input_closure', {
+      blobs: { depblob: { bytes: blobBytes } },
       space_id: 'thr_input_closure',
       affected_lineages: [
         {
           lineage_id: init.main_stream_id,
           expected_parent_head: init.anchor_id,
           anchor: {
-            anchor_id: 'anc_input_closure_child',
+            anchor_id: 'anc_input_closure_parent',
             space_id: 'thr_input_closure',
             lineage_id: init.main_stream_id,
             parents: [init.anchor_id],
+            workspace_manifest: captureWorkspaceManifest(),
+            summary: 'parent committing dependency blob',
+            head_event_ids: [],
+            created_at: new Date().toISOString(),
+          },
+          events: [],
+        },
+      ],
+    });
+    assert.ok(parent.txn_id);
+    const child = svc.engine.executeTransaction('proj_input_closure', {
+      space_id: 'thr_input_closure',
+      affected_lineages: [
+        {
+          lineage_id: init.main_stream_id,
+          expected_parent_head: 'anc_input_closure_parent',
+          anchor: {
+            anchor_id: 'anc_input_closure_child',
+            space_id: 'thr_input_closure',
+            lineage_id: init.main_stream_id,
+            parents: ['anc_input_closure_parent'],
             workspace_manifest: captureWorkspaceManifest(),
             summary: 'child with missing required dependency',
             head_event_ids: [],
@@ -1265,13 +1331,19 @@ test('read and sync paths enforce required input dependency closure', () => {
         items: [{
           id: 'dep_item_missing_blob',
           ref_type: 'blob',
-          target_id: missingSha,
-          sha256: missingSha,
+          target_id: realSha,
+          sha256: realSha,
           observability: 'exact',
           required_for_recovery: true,
         }],
       }],
     });
+    // The dependency was valid at commit time. Now the blob object is lost —
+    // closure enforcement must quarantine the dependent transaction everywhere.
+    const layout = svc.engine.getLayout('proj_input_closure', 'thr_input_closure');
+    const blobPath = path.join(layout.blobsObjectsDir, realSha.slice(0, 2), realSha);
+    assert.ok(fs.existsSync(blobPath), 'committed blob object must exist before simulated loss');
+    fs.rmSync(blobPath);
 
     const activeLines = svc.engine.readCommittedLineageLines('proj_input_closure', 'thr_input_closure', init.main_stream_id);
     assert.equal(
@@ -2655,4 +2727,286 @@ test('write-time causal existence: dangling parent and journal predecessor refer
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('crash-finalized anchor is a valid parent for the next transaction without manual recover — recovery precedes write-time causal existence checks (GPT P2 regression)', () => {
+  const home = makeTempHome('crash-p2-order');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_p2', threadId: 'thr_p2' });
+    const store0 = svc.engine.openStore('proj_p2', 'thr_p2');
+    const headBefore = store0.getLineage(init.main_stream_id)!.head_anchor_id!;
+    store0.close();
+
+    const mkAnchor = (anchorId: string, parents: string[], eventId: string, seq: number) => ({
+      anchor_id: anchorId,
+      space_id: 'thr_p2',
+      lineage_id: init.main_stream_id,
+      parents,
+      workspace_manifest: {
+        schema_version: SCHEMA_VERSION,
+        workspace_id: 'ws_none',
+        workspace_kind: 'none' as const,
+        vcs: 'none' as const,
+        dirty_files: [],
+        untracked_files: [],
+        status_hash: sha256Hex('none'),
+        completeness: 'complete' as const,
+        blind_spots: [],
+      },
+      summary: 'p2 ordering test',
+      head_event_ids: [eventId],
+      created_at: new Date().toISOString(),
+    });
+    const mkEvent = (eventId: string, seq: number) => ({
+      schema_version: SCHEMA_VERSION,
+      kind: 'event' as const,
+      event_id: eventId,
+      lineage_id: init.main_stream_id,
+      seq,
+      commit_txn_id: 'pending',
+      trust_tier: 'human_authority',
+      provenance: {
+        capture_origin: 'test',
+        verification_method: 'local_cli_direct',
+        source_event_ref: String(seq),
+        adapter_version: '0.1.0',
+      },
+      created_at: new Date().toISOString(),
+      payload: { type: 'threadpass:human_message', text: `p2 msg ${seq}` } as ThreadPassEventRecord['payload'],
+    });
+    const runTxn = (anchor: ReturnType<typeof mkAnchor>, event: ReturnType<typeof mkEvent>, hooks?: Parameters<typeof svc.engine.executeTransaction>[2]) =>
+      svc.engine.executeTransaction(
+        'proj_p2',
+        {
+          space_id: 'thr_p2',
+          affected_lineages: [
+            {
+              lineage_id: init.main_stream_id,
+              expected_parent_head: anchor.parents[0]!,
+              anchor,
+              events: [event],
+            },
+          ],
+        },
+        hooks,
+      );
+
+    // Crash right after the finalization certificate link but before the SQLite projection commit:
+    // anc_p2_parent IS irreversibly committed (Certificate-as-Commit), yet the store still shows the old head.
+    assert.throws(
+      () =>
+        runTxn(mkAnchor('anc_p2_parent', [headBefore], 'evt_p2_1', 2), mkEvent('evt_p2_1', 2), {
+          afterFinalizedLinkBeforeSqliteCommit: () => {
+            throw new SimulatedCrashError('simulated crash after finalized link');
+          },
+        }),
+      SimulatedCrashError,
+    );
+    const storeMid = svc.engine.openStore('proj_p2', 'thr_p2');
+    assert.equal(storeMid.getLineage(init.main_stream_id)!.head_anchor_id, headBefore, 'sqlite projection must still be stale pre-recovery');
+    storeMid.close();
+
+    // The next transaction references anc_p2_parent as its parent WITHOUT any manual recover call.
+    // Before the fix this was wrongly rejected as a dangling causal reference, because the write-time
+    // existence check ran before recoverPendingTransactions. Now executeTransaction must roll forward
+    // first and accept the commit.
+    const continued = runTxn(mkAnchor('anc_p2_child', ['anc_p2_parent'], 'evt_p2_2', 3), mkEvent('evt_p2_2', 3));
+    assert.ok(continued.txn_id);
+    const storeAfter = svc.engine.openStore('proj_p2', 'thr_p2');
+    assert.equal(storeAfter.getLineage(init.main_stream_id)!.head_anchor_id, 'anc_p2_child');
+    assert.ok(storeAfter.getAnchor('anc_p2_parent'), 'rolled-forward parent anchor must be visible');
+    storeAfter.close();
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('input dependency graph: write-time causal existence covers all six ref types (spec §1.1, GPT P1 regression)', () => {
+  const home = makeTempHome('dep-write-time');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_dwt', threadId: 'thr_dwt' });
+    const head = svc.engine.openStore('proj_dwt', 'thr_dwt').getLineage(init.main_stream_id)!.head_anchor_id!;
+    const mkSpec = (depItem: Record<string, unknown>) => ({
+      space_id: 'thr_dwt',
+      affected_lineages: [
+        {
+          lineage_id: init.main_stream_id,
+          expected_parent_head: head,
+          anchor: {
+            anchor_id: 'anc_dwt_child',
+            space_id: 'thr_dwt',
+            lineage_id: init.main_stream_id,
+            parents: [head],
+            workspace_manifest: captureWorkspaceManifest(),
+            summary: 'dep write-time test',
+            head_event_ids: [],
+            created_at: new Date().toISOString(),
+          },
+          events: [],
+        },
+      ],
+      input_dependency_manifests: [{
+        input_dependency_id: 'dep_dwt',
+        items: [{
+          id: 'dep_dwt_item',
+          observability: 'exact' as const,
+          required_for_recovery: true,
+          sha256: 'f'.repeat(64),
+          ...depItem,
+        }],
+      }],
+    });
+    for (const [refType, target] of [
+      ['anchor', 'anc_never_existed'],
+      ['journal_event', 'jne_never_existed'],
+      ['cross_stream_message', 'msg_never_existed'],
+      ['event_range', 'evt_never_existed'],
+    ] as const) {
+      assert.throws(
+        () => svc.engine.executeTransaction('proj_dwt', mkSpec({ ref_type: refType, target_id: target }) as never),
+        /exists neither in committed history nor in this transaction/,
+        `${refType} dangling dependency must be rejected at write time`,
+      );
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('input dependency cycle across transactions: injected mutual dependency quarantined by fsck and excluded from reads (spec §1.1, GPT P1 regression)', () => {
+  const home = makeTempHome('dep-cycle');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_dcyc', threadId: 'thr_dcyc' });
+    const head0 = svc.engine.openStore('proj_dcyc', 'thr_dcyc').getLineage(init.main_stream_id)!.head_anchor_id!;
+    const mkTxn = (anchorId: string, parents: string[], depTargetAnchor?: string) =>
+      svc.engine.executeTransaction('proj_dcyc', {
+        space_id: 'thr_dcyc',
+        affected_lineages: [
+          {
+            lineage_id: init.main_stream_id,
+            expected_parent_head: parents[0]!,
+            anchor: {
+              anchor_id: anchorId,
+              space_id: 'thr_dcyc',
+              lineage_id: init.main_stream_id,
+              parents,
+              workspace_manifest: captureWorkspaceManifest(),
+              summary: 'dep cycle test',
+              head_event_ids: [],
+              created_at: new Date().toISOString(),
+            },
+            events: [],
+          },
+        ],
+        ...(depTargetAnchor
+          ? {
+              input_dependency_manifests: [{
+                input_dependency_id: `dep_${anchorId}`,
+                items: [{
+                  id: `dep_item_${anchorId}`,
+                  ref_type: 'anchor' as const,
+                  target_id: depTargetAnchor,
+                  sha256: 'f'.repeat(64),
+                  observability: 'exact' as const,
+                  required_for_recovery: false,
+                }],
+              }],
+            }
+          : {}),
+      });
+    // Honest chain first: anc_dc1 (deps on nothing extra). Write-time validation rightly makes a
+    // REAL mutual dependency cycle impossible — so forge one: mutate both committed txns to carry
+    // dependency manifests pointing at each other's anchors, simulating a compromised-device import.
+    const t1 = mkTxn('anc_dc1', [head0]);
+    const t2 = mkTxn('anc_dc2', ['anc_dc1']);
+    const layout = svc.engine.getLayout('proj_dcyc', 'thr_dcyc');
+    const injectDep = (txnId: string, depId: string, targetAnchor: string) => {
+      const manifestPath = path.join(layout.txnsCommittedDir, `${txnId}.manifest.json`);
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest;
+      const shard = manifest.shards[0]!;
+      const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
+      const lines = fs.readFileSync(shardPath, 'utf8').trimEnd().split('\n');
+      lines.push(JSON.stringify({
+        schema_version: lines[0] ? (JSON.parse(lines[0]) as { schema_version?: string }).schema_version ?? 'threadpass/v1' : 'threadpass/v1',
+        kind: 'control',
+        lineage_id: init.main_stream_id,
+        commit_txn_id: txnId,
+        payload: {
+          type: 'core:input_dependency_manifest',
+          manifest: {
+            input_dependency_id: depId,
+            items: [{
+              id: `${depId}_item`,
+              ref_type: 'anchor',
+              target_id: targetAnchor,
+              sha256: 'f'.repeat(64),
+              observability: 'exact',
+              required_for_recovery: false,
+            }],
+          },
+        },
+      }));
+      const newContent = lines.join('\n') + '\n';
+      fs.writeFileSync(shardPath, newContent);
+      shard.sha256 = sha256Hex(newContent);
+      return manifest;
+    };
+    // t1 deps on anc_dc2, t2 deps on anc_dc1 — a mutual dependency cycle across committed txns
+    const m1 = injectDep(t1.txn_id, 'dep_dc1', 'anc_dc2');
+    const m2 = injectDep(t2.txn_id, 'dep_dc2', 'anc_dc1');
+    // rehash + resign both certs
+    for (const [txnId, manifest] of [[t1.txn_id, m1], [t2.txn_id, m2]] as const) {
+      const manifestPath = path.join(layout.txnsCommittedDir, `${txnId}.manifest.json`);
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
+      mutateAndResignCommittedTxn(svc, 'proj_dcyc', 'thr_dcyc', txnId, () => {});
+    }
+    const fsck = svc.engine.runFsck('proj_dcyc', 'thr_dcyc', { rebuildSqlite: true });
+    const r1 = fsck.txn_reports.find((r) => r.txn_id === t1.txn_id);
+    const r2 = fsck.txn_reports.find((r) => r.txn_id === t2.txn_id);
+    assert.equal(r1?.status, 'broken_dependency_closure', `t1 must be quarantined as cyclic, got ${r1?.status}: ${r1?.reason}`);
+    assert.equal(r2?.status, 'broken_dependency_closure', `t2 must be quarantined as cyclic, got ${r2?.status}: ${r2?.reason}`);
+    const activeLines = svc.engine.readCommittedLineageLines('proj_dcyc', 'thr_dcyc', init.main_stream_id);
+    assert.equal(activeLines.some((l) => l.commit_txn_id === t1.txn_id), false, 'cyclic t1 must not activate');
+    assert.equal(activeLines.some((l) => l.commit_txn_id === t2.txn_id), false, 'cyclic t2 must not activate');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('lifecycle projection quarantines dangling-predecessor and cyclic observations (spec §1.1, GPT lifecycle regression)', async () => {
+  const { projectLifecycle } = await import('../src/core/state-machine.js');
+  const mk = (id: string, state: 'active' | 'unavailable', preds: string[]) => ({
+    observation_id: id,
+    state,
+    causal_predecessors: preds,
+    observed_at: new Date().toISOString(),
+    observer: 'test',
+  });
+  // honest chain projects normally
+  assert.equal(
+    projectLifecycle([mk('o1', 'active', []), mk('o2', 'unavailable', ['o1'])] as never),
+    'unavailable',
+  );
+  // dangling predecessor: the observation is quarantined, projection falls back to the honest remainder
+  assert.equal(
+    projectLifecycle([mk('o1', 'active', []), mk('o2', 'unavailable', ['o_ghost'])] as never),
+    'active',
+  );
+  // pure cycle: nothing valid remains
+  assert.equal(
+    projectLifecycle([mk('o1', 'active', ['o2']), mk('o2', 'unavailable', ['o1'])] as never),
+    'unknown',
+  );
+  // cycle downstream: valid base survives, cyclic/descendant observations quarantined
+  assert.equal(
+    projectLifecycle([
+      mk('o1', 'active', []),
+      mk('o2', 'unavailable', ['o1', 'o3']),
+      mk('o3', 'unavailable', ['o2']),
+    ] as never),
+    'active',
+  );
 });
