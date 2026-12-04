@@ -3098,6 +3098,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/locate') {
+          rejectUnknownShapeKeys('/api/locate', new Set(['projectId', 'threadId', 'streamId', 'roots', 'dryRun']));
           const rootsRaw = typeof body.roots === 'string' ? body.roots : '';
           sendJson(
             res,
@@ -3353,6 +3354,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/peek') {
+          rejectUnknownShapeKeys('/api/peek', new Set(['projectId', 'threadId', 'streamId']));
           const streamId = reqBodyStr(body, 'streamId');
           const lines = svc.peekStream(reqBodyStr(body, 'projectId'), reqBodyStr(body, 'threadId'), streamId);
           sendJson(res, 200, { stream_id: streamId, count: lines.length, lines });
@@ -3826,6 +3828,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/harvest') {
+          rejectUnknownShapeKeys('/api/harvest', new Set(['projectId', 'threadId', 'streamId', 'roots', 'maxEvents', 'host']));
           const hostProduct = trimStr(body.host);
           if (hostProduct) {
             const adapter = bundledHostAdapters().find(
@@ -3930,6 +3933,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/profile/set') {
+          rejectUnknownShapeKeys('/api/profile/set', new Set(['projectId', 'threadId', 'profile']));
           const profile = reqBodyStr(body, 'profile');
           if (!['local-offline', 'online-consensus', 'shared-log-cloud-object'].includes(profile)) {
             throw new Error('profile must be local-offline, online-consensus, or shared-log-cloud-object');
