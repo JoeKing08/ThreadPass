@@ -3157,6 +3157,16 @@ export class ThreadPassService {
             `Target stream ${targetStreamId} has health=quarantined; resolve fsck before packing reconcile (target health gate is target-generic per spec §2.5)`,
           );
         }
+        if (targetStreamRow.health === 'divergent_heads') {
+          // xaudit8 r3: a divergent target has head_anchor_id NULLed by the engine — accepting it
+          // here both makes the merge anchor's causal parent ambiguous (which head?) AND silently
+          // disables the vacuous-merge guard below (its ancestry base resolves to null). Heal the
+          // divergence first; merging fresh external evidence into a forked identity double-counts
+          // or strands it on one side of the split.
+          throw new Error(
+            `Target stream ${targetStreamId} has health=divergent_heads; heal the divergence before merging external evidence into it — the causal parent of the merge would be ambiguous and the vacuous-merge guard cannot engage on a headless lineage (xaudit8 r3)`,
+          );
+        }
         mainBaseAnchorId = targetStreamRow.head_anchor_id ?? null;
       }
       const allStreams = store.listLineages(params.threadId);

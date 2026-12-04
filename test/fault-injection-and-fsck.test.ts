@@ -3404,3 +3404,42 @@ test('cross-type identity collisions are rejected at write time and quarantined 
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('packReconcile fail-closes on divergent_heads merge target (xaudit8 r3)', () => {
+  const homeA = makeTempHome('divtgt-a');
+  const homeB = makeTempHome('divtgt-b');
+  try {
+    const svcA = new ThreadPassService({ homeDir: homeA });
+    svcA.initThread({ projectId: 'proj_dt', threadId: 'thr_dt', mainStreamId: 'strm_main' });
+    const layoutA = svcA.engine.getLayout('proj_dt', 'thr_dt');
+    const layoutB = new LocalOfflineEngine(threadpassEngineOptions({ homeDir: homeB })).getLayout('proj_dt', 'thr_dt');
+    fs.mkdirSync(path.dirname(layoutB.rootDir), { recursive: true });
+    fs.cpSync(layoutA.rootDir, layoutB.rootDir, { recursive: true });
+    const svcB = new ThreadPassService({ homeDir: homeB });
+    {
+      const pinParams = { projectId: 'proj_dt', deviceId: svcB.engine.identity.device_id, publicKeySpkiB64: svcB.engine.identity.public_key_spki_b64 };
+      const pinDesc = svcA.describeDevicePinOperation(pinParams);
+      svcA.pinDeviceKey(pinParams.projectId, pinParams.deviceId, pinParams.publicKeySpkiB64, undefined, svcA.issueConfirmationProofForTrustedChannel(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'));
+    }
+    svcA.ingestReply({ projectId: 'proj_dt', threadId: 'thr_dt', streamId: 'strm_main', rawText: 'assistant: head A' });
+    svcB.ingestReply({ projectId: 'proj_dt', threadId: 'thr_dt', streamId: 'strm_main', rawText: 'assistant: head B' });
+    const wlB = svcB.engine.collectSyncableWhitelist('proj_dt', 'thr_dt');
+    for (const rel of wlB.files) {
+      const src = path.join(layoutB.rootDir, ...rel.split('/'));
+      const dst = path.join(layoutA.rootDir, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      if (!fs.existsSync(dst)) fs.copyFileSync(src, dst);
+    }
+    const fsck = svcA.runFsck('proj_dt', 'thr_dt', { rebuildSqlite: true });
+    assert.equal(fsck.stream_health['strm_main'], 'divergent_heads');
+    svcA.adoptExternal({ projectId: 'proj_dt', threadId: 'thr_dt', sourceLabel: 'ai_x', rawText: 'ext', streamId: 'strm_x' });
+    assert.throws(
+      () => svcA.packReconcile({ projectId: 'proj_dt', threadId: 'thr_dt', sourceStreamIds: ['strm_x'] }),
+      /divergent_heads/,
+      'merging external evidence into a divergent target must fail closed',
+    );
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
