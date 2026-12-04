@@ -2614,12 +2614,18 @@ export class ThreadPassService {
       // Continuations that landed directly on the main/coordinator lineage are already
       // canonical content — they must not be merge *sources* (merging main into itself is a
       // causality category error). Only evidence on non-main streams participates in the union.
+      // spec §2.5 generalization (xaudit6 r3): the merge target is subject to the same rule —
+      // a continuation that landed on the TARGET stream is already in place where the merge
+      // would put it, so it is filtered exactly like main continuations; otherwise the batch
+      // dies on the target-self ban even though the operator intent (merge the other items
+      // into the target) is coherent.
+      const batchTargetLineageId = params.newTargetStreamId ?? params.targetStreamId ?? batchMainLineageId;
       const mergeSourceIds = committed
         .map((c) => c.stream_id)
-        .filter((sid) => sid !== batchMainLineageId);
+        .filter((sid) => sid !== batchMainLineageId && sid !== batchTargetLineageId);
       if (mergeSourceIds.length === 0) {
         throw new Error(
-          'batch items all continued the main lineage directly; there is no foreign evidence to merge — reconcile packing is meaningless for this batch',
+          'batch items all continued the main/target lineage directly; there is no foreign evidence to merge — reconcile packing is meaningless for this batch',
         );
       }
       pack = this.packReconcile({
