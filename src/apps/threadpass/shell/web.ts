@@ -1129,6 +1129,14 @@ async function selectNavProject(p) {
     // scope switch invalidates the thread selection: a same-named thread in another project
     // is a different universe — carrying the stale id would silently operate there (xaudit6 r10)
     document.getElementById('threadId').value = '';
+    // same scope invalidation for a prepared out draft: the commit guard already fail-closes
+    // on the project mismatch, but leaving the foreign draft text displayed misleads the
+    // operator into believing it is still armed for this project (xaudit6 r15)
+    if (typeof outPrepared !== 'undefined' && outPrepared && outPrepared.projectId !== p) {
+      outPrepared = null;
+      document.getElementById('outDraftArea').style.display = 'none';
+      document.getElementById('outDraft').value = '';
+    }
   }
   document.getElementById('projectId').value = p;
   const res = await api('/api/threads', { projectId: p });
