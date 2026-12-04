@@ -3128,53 +3128,51 @@ test('cross-space snapshot dependency references activate — closure validation
   }
 });
 
-test('intra-transaction dependency edges do not false-positive as cycles — batch-linearized same-txn dependencies activate (xaudit7 r2 regression)', () => {
+test('intra-transaction dependency cycles are causality inversion and rejected at write time (xaudit7 r2/r1-merged regression)', () => {
   const home = makeTempHome('intra-dep');
   try {
     const svc = new ThreadPassService({ homeDir: home });
     const init = svc.initThread({ projectId: 'proj_intra', threadId: 'thr_intra' });
     const head = svc.engine.openStore('proj_intra', 'thr_intra').getLineage(init.main_stream_id)!.head_anchor_id!;
-    // dependency on an anchor staged in the SAME transaction — legitimate under batch linearization
-    const txn = svc.engine.executeTransaction('proj_intra', {
-      space_id: 'thr_intra',
-      affected_lineages: [
-        {
-          lineage_id: init.main_stream_id,
-          expected_parent_head: head,
-          anchor: {
-            anchor_id: 'anc_intra_selfdep',
-            space_id: 'thr_intra',
-            lineage_id: init.main_stream_id,
-            parents: [head],
-            workspace_manifest: captureWorkspaceManifest(),
-            summary: 'intra-txn dep',
-            head_event_ids: [],
-            created_at: new Date().toISOString(),
-          },
-          events: [],
-        },
-      ],
-      input_dependency_manifests: [{
-        input_dependency_id: 'dep_intra',
-        items: [{
-          id: 'dep_intra_item',
-          ref_type: 'anchor',
-          target_id: 'anc_intra_selfdep',
-          sha256: 'f'.repeat(64),
-          observability: 'exact',
-          required_for_recovery: false,
-        }],
-      }],
-    });
-    assert.ok(txn.txn_id);
-    const fsck = svc.engine.runFsck('proj_intra', 'thr_intra', { rebuildSqlite: true });
-    assert.equal(
-      fsck.txn_reports.find((r) => r.txn_id === txn.txn_id)?.status,
-      'verified',
-      'intra-txn dependency edges must not false-positive as causal cycles',
+    // self-dependency: an anchor depending on itself is circular by construction — the unified
+    // write-time graph must reject it. (Batch-linearized forward dependencies point backwards in
+    // linearization order and remain perfectly legal; cycles are what is banned.)
+    assert.throws(
+      () =>
+        svc.engine.executeTransaction('proj_intra', {
+          space_id: 'thr_intra',
+          affected_lineages: [
+            {
+              lineage_id: init.main_stream_id,
+              expected_parent_head: head,
+              anchor: {
+                anchor_id: 'anc_intra_selfdep',
+                space_id: 'thr_intra',
+                lineage_id: init.main_stream_id,
+                parents: [head],
+                workspace_manifest: captureWorkspaceManifest(),
+                summary: 'intra-txn self dep',
+                head_event_ids: [],
+                created_at: new Date().toISOString(),
+              },
+              events: [],
+            },
+          ],
+          input_dependency_manifests: [{
+            input_dependency_id: 'dep_intra',
+            items: [{
+              id: 'dep_intra_item',
+              ref_type: 'anchor',
+              target_id: 'anc_intra_selfdep',
+              sha256: 'f'.repeat(64),
+              observability: 'exact',
+              required_for_recovery: false,
+            }],
+          }],
+        }),
+      /causal reference cycle|causality|acyclic/i,
+      'intra-txn self-dependency must be rejected as a causal cycle at write time',
     );
-    const activeLines = svc.engine.readCommittedLineageLines('proj_intra', 'thr_intra', init.main_stream_id);
-    assert.ok(activeLines.some((l) => l.commit_txn_id === txn.txn_id));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
