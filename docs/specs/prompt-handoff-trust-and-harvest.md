@@ -125,6 +125,16 @@ export interface ConfirmationProof {
 3. **预算折叠是优先级选择而非滚动窗口**：内联块数有上限，超出部分按"当前目标流 > main 路径 > 含云端/上传线索 > 时间"排名保留，被折块折叠为一行并附精确指针；存储层（`lineage.json`/`transcript-index.json`/分片）永远完整，任何久远节点均可由 AI 按指针自行追查，裁剪只决定"什么零成本内联"，从不决定"什么可查"。
 4. **与扁平定位符清单的关系**：扁平清单继续保留——它是 superseded 位置追踪、同会话多路径记录与导出来源细节的唯一信封载体，与 DAG 视图互补而非重复。
 
+## 4.2 分派记忆继承下限（Worker Memory Inheritance）
+
+`fork` 与 `relay` fan-out 派生出的 `scoped_worker` 是因果父流/合并节点派生出的工作分身，不是只领一张孤立任务书的外部人。派发信封必须以“尽可能保留”为原则继承 canonical memory：
+
+1. **继承对象以因果为准**：单→多分裂至少继承直接因果父流截至 `source_anchor_id` 的全部已提交 canonical event memory；多→多复合手势在合并后分裂时，除合并目标流自身记忆外，还必须继承该合并节点 `input_dependency` 指向的来源流记忆闭包。递归展开必须按流与事件去重；`partial_items` / `excluded_items` 涉及的记忆不得伪装成已完整并入。
+2. **禁止固定滚动窗口冒充记忆继承**：不得把“最近 N 条事件”或“每条固定截断若干字符”作为 worker 默认记忆策略。预算允许时必须完整内联事件正文；只有统一宿主预算不足时才允许压缩，且压缩规则必须来自 `completeness-floor-and-host-budget.md` 的同一裁决器。
+3. **新近优先、旧块先折**：canonical memory 应按确定性序号/时间分块进入预算裁决；越新的记忆保留优先级越高，越旧的块越先折叠。折叠不是删除：必须留下精确事件范围、内容哈希与 `thp peek` / transcript 指针，使 worker 能明确知道自己缺哪段记忆。
+4. **合并来源必须透明**：多→多 fan-out 的信封必须分清哪些记忆来自合并目标流、哪些来自各输入来源流；不得把机械并集摘要误写成智力综合，也不得让 worker 误以为 sibling worker 的任务书或结果自动可见。sibling worker 之间默认互不继承，除非任务书、mailbox 或后续 reconcile 显式提供。
+5. **定位符是补偿不是替代**：`lineage_dag_locators`、扁平 locator 与 `thp peek` 用于追查完整档案，但不能替代 canonical memory 的内联继承。可达性受限（异机、云端、缺失或未 operator-verified）时必须显式标注为记忆缺口，而不是静默等同“已交接”。
+
 ## 5. `thp web` 本机临时交互台安全与功能齐平契约
 
 `src/apps/threadpass/shell/web.ts` 基于 Node 内置 `node:http`、内嵌单页与唯一批准的服务端 WebAuthn 验证库 `@simplewebauthn/server` 实现，遵守以下安全边界与齐平要求：
