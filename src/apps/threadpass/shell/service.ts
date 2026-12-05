@@ -3555,6 +3555,7 @@ export class ThreadPassService {
           streamId: sid,
           anchor: anchor as ThreadPassAnchor,
           events,
+          lines,
           trustTier: originSummary,
           completeness: sRow.health,
           sourceLabel: sid,
@@ -5548,15 +5549,26 @@ export class ThreadPassService {
       }
       const originEvents = originEventLines.join('\n');
 
-      let latestNextActions: string[] = [];
+      let latestRecRecord: ReconciliationRecord | undefined;
       for (const line of originLines) {
         if (line.kind === 'control' && line.payload.type === 'core:reconciliation_record') {
-          latestNextActions = (line.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record.next_actions ?? [];
+          latestRecRecord = (line.payload as Extract<CoreControlPayload, { type: 'core:reconciliation_record' }>).record;
         }
       }
+      const latestNextActions = latestRecRecord?.next_actions ?? [];
+      const latestAdoptedItems = latestRecRecord?.adopted_items ?? [];
+      const latestPartialItems = latestRecRecord?.partial_items ?? [];
+      const latestExcludedItems = latestRecRecord?.excluded_items ?? [];
+      const latestConflicts = latestRecRecord?.conflicts ?? [];
 
       const scopedBody = [
         `Origin summary: ${sourceAnchor.summary ?? '(none)'}`,
+        latestAdoptedItems.length > 0 ? `Origin adopted_items (${latestAdoptedItems.length}):\n- ${latestAdoptedItems.join('\n- ')}` : '',
+        latestPartialItems.length > 0 ? `Origin partial_items (${latestPartialItems.length}):\n- ${latestPartialItems.join('\n- ')}` : '',
+        latestExcludedItems.length > 0 ? `Origin excluded_items (${latestExcludedItems.length}):\n- ${latestExcludedItems.join('\n- ')}` : '',
+        latestConflicts.length > 0
+          ? `Origin conflicts (${latestConflicts.length}):\n${latestConflicts.map((c) => `- [${c.kind} | confirmed=${c.human_confirmed}] ${c.topic}: ${c.resolution || '(unresolved)'}`).join('\n')}`
+          : '',
         latestNextActions.length > 0 ? `Origin next_actions:\n- ${latestNextActions.join('\n- ')}` : '',
         originEvents ? `Recent checkpoint events:\n${originEvents}` : '',
       ]

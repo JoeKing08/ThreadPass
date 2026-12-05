@@ -176,6 +176,7 @@ export interface ReconcileSourceInput {
   streamId: string;
   anchor: ThreadPassAnchor;
   events: ThreadPassEventRecord[];
+  lines?: readonly ThreadPassShardLine[];
   trustTier: ReferenceOriginSummary;
   completeness: string;
   sourceLabel?: string;
@@ -845,8 +846,42 @@ export function packReconcileEnvelope(params: {
       );
     }
 
+    const latestRec = src.lines ? findLatestReconciliationRecord(src.lines) : undefined;
+    const priorRecLines: string[] = [];
+    if (latestRec) {
+      const rec = latestRec.record;
+      priorRecLines.push(
+        `[PRIOR_RECONCILIATION_RECORD] reconciliation_id=${rec.reconciliation_id} | origin=${formatOriginLabel(latestRec.trustTier)}`,
+        `input_sources: ${rec.input_sources.map((s) => `${s.lineage_id}@${s.anchor_id}`).join(', ') || '(none)'}`,
+      );
+      if (rec.adopted_items.length > 0) {
+        priorRecLines.push(`adopted_items (${rec.adopted_items.length}):`, ...rec.adopted_items.map((item) => `  - ${item}`));
+      }
+      if (rec.partial_items.length > 0) {
+        priorRecLines.push(`partial_items (${rec.partial_items.length}):`, ...rec.partial_items.map((item) => `  - ${item}`));
+      }
+      if (rec.excluded_items.length > 0) {
+        priorRecLines.push(`excluded_items (${rec.excluded_items.length}):`, ...rec.excluded_items.map((item) => `  - ${item}`));
+      }
+      if (rec.provenance_only_refs.length > 0) {
+        priorRecLines.push(`provenance_only_refs (${rec.provenance_only_refs.length}):`, ...rec.provenance_only_refs.map((ref) => `  - ${ref}`));
+      }
+      if (rec.conflicts.length > 0) {
+        priorRecLines.push(
+          `conflicts (${rec.conflicts.length}):`,
+          ...rec.conflicts.map(
+            (c) => `  - [${c.kind} | confirmed=${c.human_confirmed}] ${c.topic}: ${c.resolution || '(unresolved)'}`,
+          ),
+        );
+      }
+      if (rec.next_actions && rec.next_actions.length > 0) {
+        priorRecLines.push(`next_actions (${rec.next_actions.length}):`, ...rec.next_actions.map((a) => `  - ${a}`));
+      }
+    }
+
     const combined = [
       `anchor_id=${src.anchor.anchor_id} | summary=${src.anchor.summary ?? '(none)'} | completeness=${src.completeness}`,
+      ...(priorRecLines.length > 0 ? [priorRecLines.join('\n')] : []),
       recentLines.join('\n'),
     ].join('\n');
 
