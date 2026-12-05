@@ -278,13 +278,15 @@ function workerMemoryChunkPriority(
   chunkCount: number,
 ): 3 | 4 | 5 {
   const newest = chunkIndex === chunkCount - 1;
-  const secondNewest = chunkIndex === chunkCount - 2;
   if (relation === 'causal_parent') {
-    if (newest) return 3;
-    if (secondNewest) return 4;
-    return 5;
+    // Within one causal stream chunks are appended oldest-first, so ties still fold
+    // older chunks before newer ones. The newest causal chunk gets the strongest
+    // memory priority; every older causal chunk still outranks merge-input evidence.
+    return newest ? 3 : 4;
   }
-  return newest ? 4 : 5;
+  // Merge-input memory is evidence context: still inherited in full before budgeting,
+  // but direct causal-parent memory wins whenever the host budget forces a choice.
+  return 5;
 }
 
 function buildWorkerMemorySection(
@@ -296,15 +298,17 @@ function buildWorkerMemorySection(
   const first = chunkEvents[0];
   const last = chunkEvents[chunkEvents.length - 1];
   const relationLabel = group.relation === 'causal_parent' ? 'causal parent' : 'merge input';
+  const eventText = chunkEvents.map((ev) => formatEventLineForEnvelope(ev)).join('\n');
   const memoryHeader = [
     `memory_scope: ${relationLabel}`,
     `stream_id: ${group.streamId}`,
     `anchor_id: ${group.anchorId}`,
     `event_range: ${first.event_id}..${last.event_id}`,
     `event_count: ${chunkEvents.length}`,
+    `memory_events_sha256: ${sha256Hex(eventText)}`,
     ...(group.viaReconciliationId ? [`via_reconciliation: ${group.viaReconciliationId}`] : []),
   ].join('\n');
-  const bodyText = `${memoryHeader}\n\n${chunkEvents.map((ev) => formatEventLineForEnvelope(ev)).join('\n')}`;
+  const bodyText = `${memoryHeader}\n\n${eventText}`;
   const body = renderNonInstructionFence({
     sourceLabel: `canonical_memory_${group.streamId}`,
     trustTier: 'untrusted_peer',
@@ -5754,6 +5758,18 @@ export class ThreadPassService {
           : '- adoption honesty: no partial/excluded selectors are present in the inherited reconciliation closure.',
         '- sibling worker task briefs/results are not included automatically; use explicit briefs, mailbox, or reconcile to share them.',
       ].join('\n');
+      const selectiveBoundaryText = selectiveRecs.length > 0
+        ? selectiveRecs.map((entry) => {
+            const rec = entry.record;
+            return [
+              `[SELECTIVE_RECONCILIATION] reconciliation_id=${rec.reconciliation_id} | origin=${formatOriginLabel(entry.trustTier)}`,
+              `input_sources: ${rec.input_sources.map((s) => `${s.lineage_id}@${s.anchor_id}`).join(', ') || '(none)'}`,
+              rec.partial_items.length > 0 ? `partial_items (${rec.partial_items.length}):\n- ${rec.partial_items.join('\n- ')}` : 'partial_items: (none)',
+              rec.excluded_items.length > 0 ? `excluded_items (${rec.excluded_items.length}):\n- ${rec.excluded_items.join('\n- ')}` : 'excluded_items: (none)',
+              'Interpretation: merge-input memory remains evidence context; these partial/excluded selectors must not be treated as fully adopted wholesale.',
+            ].join('\n');
+          }).join('\n\n')
+        : '';
 
       const decisionLines = latestRecRecord
         ? [
@@ -5848,6 +5864,21 @@ export class ThreadPassService {
         memoryCoverage,
         `${sourceAnchor.lineage_id}@${sourceAnchor.anchor_id}`,
       );
+      if (selectiveBoundaryText) {
+        const selectiveBoundaryBody = renderNonInstructionFence({
+          sourceLabel: `reconciliation_closure_${sourceAnchor.lineage_id}`,
+          trustTier: 'untrusted_peer',
+          anchorOrRef: sourceAnchor.anchor_id,
+          bodyText: selectiveBoundaryText,
+        });
+        addSection(
+          'selective_reconciliation_boundaries',
+          2,
+          'Selective Reconciliation Adoption Boundaries',
+          selectiveBoundaryBody,
+          `${sourceAnchor.lineage_id}@${sourceAnchor.anchor_id}`,
+        );
+      }
       if (latestRecRecord) {
         const decisionBody = renderNonInstructionFence({
           sourceLabel: `parent_${sourceAnchor.lineage_id}`,

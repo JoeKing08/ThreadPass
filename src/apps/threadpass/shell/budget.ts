@@ -396,10 +396,10 @@ function trimBodySafely(body: string, pointerRef: string): string {
 
 /**
  * Applies `effective_context_budget > completeness_floor` rule, deduplicates identical
- * content blocks across multi-root sources by `content_hash`, trims verbose priority-3
- * bodies fairly before folding lower-priority sections deterministically, fails closed
- * if priority-1 core exceeds total budget, and splits into line-aware `Part i/N` chunks
- * when exceeding `per_turn_input_limit`.
+ * content blocks across multi-root sources by `content_hash`, folds lower-priority
+ * sections before compressing newer/higher-priority memory, fails closed if priority-1
+ * core exceeds total budget, and splits into line-aware `Part i/N` chunks when exceeding
+ * `per_turn_input_limit`.
  */
 export function packBudgetedEnvelope(
   envelopeId: string,
