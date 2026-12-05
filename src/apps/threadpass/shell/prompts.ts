@@ -195,7 +195,7 @@ export interface ParsedReconcileReceipt {
   parse_warning?: string;
 }
 
-function formatEventLineForEnvelope(e: ThreadPassEventRecord): string {
+export function formatEventLineForEnvelope(e: ThreadPassEventRecord): string {
   const p = e.payload;
   const originTag = `origin=${formatOriginLabel(e.trust_tier)}`;
   if (p.type === 'threadpass:human_message') {

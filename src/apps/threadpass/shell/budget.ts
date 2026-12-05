@@ -471,7 +471,25 @@ export function packBudgetedEnvelope(
 
   let full = renderAll(working);
 
-  // Fair middle-trim pass on verbose priority-3 sections before dropping whole sources
+  // Lower-priority history/memory is sacrificed before compressing newer or higher-priority
+  // memory. This ordering is especially important for worker dispatch: old canonical-memory
+  // chunks must disappear before the newest inherited memory is trimmed.
+  for (const prio of [5, 4] as const) {
+    if (estimateTotalTokensWithChunkOverhead(full) <= budget.effective_context_budget) {
+      break;
+    }
+    for (const sec of working) {
+      if (sec.priority !== prio) continue;
+      if (estimateTotalTokensWithChunkOverhead(full) <= budget.effective_context_budget) break;
+      folded.push(sec.key);
+      sec.body = `[FOLDED_FOR_BUDGET: pointer=${sec.pointer_ref ?? sec.key}; original_sha256=${sec.content_hash.slice(0, 16)}; run \`thp peek\` or inspect full bundle if needed]`;
+      full = renderAll(working);
+    }
+  }
+
+  // Fair middle-trim pass on verbose priority-3 sections only after lower-priority sections
+  // have already been folded. This preserves the newest memory preferentially while still
+  // avoiding whole-section loss when partial compression is sufficient.
   if (estimateTotalTokensWithChunkOverhead(full) > budget.effective_context_budget) {
     const trimCandidates = working
       .filter((s) => s.priority === 3 && s.body.length > 2400)
@@ -490,8 +508,8 @@ export function packBudgetedEnvelope(
     }
   }
 
-  // Deterministic folding from priority 5 down to 3 until within effective_context_budget
-  for (const prio of [5, 4, 3] as const) {
+  // Deterministic folding from priority 3 down to 2 until within effective_context_budget.
+  for (const prio of [3, 2] as const) {
     if (estimateTotalTokensWithChunkOverhead(full) <= budget.effective_context_budget) {
       break;
     }

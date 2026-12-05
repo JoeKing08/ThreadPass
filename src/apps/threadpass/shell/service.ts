@@ -61,7 +61,8 @@ import { getSpaceProfile, listSpaceProfiles, mirrorSpaceThroughConfiguredProfile
 import { issueTrustTransition, loadTrustedAdminRoots, readTrustEvidence, trustDomainId, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from '../../../profile/local-offline/trust-evidence.js';
 import {
   DEFAULT_HOST_BUDGET,
-  splitMarkdownIntoEnvelopeParts,
+  packBudgetedEnvelope,
+  type BudgetedSection,
   type HostBudgetSpec,
   type PackedEnvelopeResult,
 } from './budget.js';
@@ -75,6 +76,7 @@ import {
 } from './ir.js';
 import {
   buildCurrentRoleBriefing,
+  formatEventLineForEnvelope,
   formatLineageDagSection,
   formatTranscriptLocatorsSection,
   generateBatchId,
@@ -212,6 +214,111 @@ function validateForkBriefsShape(briefs: readonly ForkBriefShape[], label: strin
       seen.add(item.workerStreamId);
     }
   }
+}
+
+interface WorkerMemoryReconciliation {
+  record: ReconciliationRecord;
+  trustTier: TrustTier;
+}
+
+interface WorkerMemoryGroup {
+  relation: 'causal_parent' | 'merge_input';
+  streamId: string;
+  anchorId: string;
+  depth: number;
+  viaReconciliationId?: string;
+  events: ThreadPassEventRecord[];
+  reconciliations: WorkerMemoryReconciliation[];
+}
+
+const WORKER_MEMORY_CHUNK_CHARS = 2000;
+
+function reconciliationEntriesFromLines(lines: readonly ThreadPassShardLine[]): WorkerMemoryReconciliation[] {
+  const out: WorkerMemoryReconciliation[] = [];
+  for (const line of lines) {
+    if (line.kind !== 'control' || line.payload.type !== 'core:reconciliation_record') continue;
+    const record = line.payload.record;
+    let trustTier: TrustTier = 'untrusted_peer';
+    for (const ev of lines) {
+      if (
+        ev.kind === 'event' &&
+        ev.payload.type === 'threadpass:coordinator_inject' &&
+        ev.payload.conflict_manifest_ref === record.reconciliation_id
+      ) {
+        trustTier = ev.trust_tier;
+        break;
+      }
+    }
+    out.push({ record, trustTier });
+  }
+  return out;
+}
+
+function chunkWorkerMemoryEvents(events: readonly ThreadPassEventRecord[]): ThreadPassEventRecord[][] {
+  const chunks: ThreadPassEventRecord[][] = [];
+  let current: ThreadPassEventRecord[] = [];
+  let currentChars = 0;
+  for (const ev of events) {
+    const lineLength = formatEventLineForEnvelope(ev).length + 1;
+    if (current.length > 0 && currentChars + lineLength > WORKER_MEMORY_CHUNK_CHARS) {
+      chunks.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(ev);
+    currentChars += lineLength;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+function workerMemoryChunkPriority(
+  relation: WorkerMemoryGroup['relation'],
+  chunkIndex: number,
+  chunkCount: number,
+): 3 | 4 | 5 {
+  const newest = chunkIndex === chunkCount - 1;
+  const secondNewest = chunkIndex === chunkCount - 2;
+  if (relation === 'causal_parent') {
+    if (newest) return 3;
+    if (secondNewest) return 4;
+    return 5;
+  }
+  return newest ? 4 : 5;
+}
+
+function buildWorkerMemorySection(
+  group: WorkerMemoryGroup,
+  chunkEvents: readonly ThreadPassEventRecord[],
+  chunkIndex: number,
+  chunkCount: number,
+): BudgetedSection {
+  const first = chunkEvents[0];
+  const last = chunkEvents[chunkEvents.length - 1];
+  const relationLabel = group.relation === 'causal_parent' ? 'causal parent' : 'merge input';
+  const memoryHeader = [
+    `memory_scope: ${relationLabel}`,
+    `stream_id: ${group.streamId}`,
+    `anchor_id: ${group.anchorId}`,
+    `event_range: ${first.event_id}..${last.event_id}`,
+    `event_count: ${chunkEvents.length}`,
+    ...(group.viaReconciliationId ? [`via_reconciliation: ${group.viaReconciliationId}`] : []),
+  ].join('\n');
+  const bodyText = `${memoryHeader}\n\n${chunkEvents.map((ev) => formatEventLineForEnvelope(ev)).join('\n')}`;
+  const body = renderNonInstructionFence({
+    sourceLabel: `canonical_memory_${group.streamId}`,
+    trustTier: 'untrusted_peer',
+    anchorOrRef: `${group.streamId}@${group.anchorId}`,
+    bodyText,
+  });
+  return {
+    key: `memory_${group.relation}_${group.streamId}_${chunkIndex + 1}`,
+    priority: workerMemoryChunkPriority(group.relation, chunkIndex, chunkCount),
+    title: `Canonical Memory: ${relationLabel} ${group.streamId} (part ${chunkIndex + 1}/${chunkCount})`,
+    body,
+    content_hash: sha256Hex(body),
+    pointer_ref: `${group.streamId}:${first.event_id}..${last.event_id}`,
+  };
 }
 
 /** Canonical dispatch-plan section embedded in relay signing documents (spec §4.0.7):
@@ -566,6 +673,103 @@ export class ThreadPassService {
       out.push(r.sanitized);
     }
     return { items: out, redactedCount };
+  }
+
+  private readCommittedLinesThroughAnchor(
+    projectId: string,
+    threadId: string,
+    streamId: string,
+    anchorId: string,
+  ): ThreadPassShardLine[] {
+    const lines = this.engine.readCommittedLineageLines(projectId, threadId, streamId) as ThreadPassShardLine[];
+    const anchorIndex = lines.findIndex(
+      (line) =>
+        line.kind === 'control' &&
+        line.payload.type === 'core:anchor' &&
+        line.payload.anchor.anchor_id === anchorId,
+    );
+    if (anchorIndex < 0) {
+      throw new Error(
+        `Cannot inherit worker memory from ${streamId}@${anchorId}: committed anchor control is missing or unfinalized`,
+      );
+    }
+    return lines.slice(0, anchorIndex + 1);
+  }
+
+  private collectWorkerMemoryGroups(
+    projectId: string,
+    threadId: string,
+    sourceAnchor: LineageAnchor,
+  ): WorkerMemoryGroup[] {
+    const store = this.engine.openExistingStore(projectId, threadId);
+    try {
+      const queue: Array<{
+        anchor: LineageAnchor;
+        relation: WorkerMemoryGroup['relation'];
+        depth: number;
+        viaReconciliationId?: string;
+      }> = [{ anchor: sourceAnchor, relation: 'causal_parent', depth: 0 }];
+      const visitedAnchors = new Set<string>();
+      const seenEventIds = new Set<string>();
+      const groups: WorkerMemoryGroup[] = [];
+
+      while (queue.length > 0) {
+        const item = queue.shift()!;
+        if (visitedAnchors.has(item.anchor.anchor_id)) continue;
+        visitedAnchors.add(item.anchor.anchor_id);
+        const lines = this.readCommittedLinesThroughAnchor(
+          projectId,
+          threadId,
+          item.anchor.lineage_id,
+          item.anchor.anchor_id,
+        );
+        const events = lines.filter((l): l is ThreadPassEventRecord => l.kind === 'event');
+        const freshEvents: ThreadPassEventRecord[] = [];
+        for (const ev of events) {
+          if (seenEventIds.has(ev.event_id)) continue;
+          seenEventIds.add(ev.event_id);
+          freshEvents.push(ev);
+        }
+        const reconciliations = reconciliationEntriesFromLines(lines);
+        if (item.depth === 0 || freshEvents.length > 0) {
+          groups.push({
+            relation: item.relation,
+            streamId: item.anchor.lineage_id,
+            anchorId: item.anchor.anchor_id,
+            depth: item.depth,
+            ...(item.viaReconciliationId ? { viaReconciliationId: item.viaReconciliationId } : {}),
+            events: freshEvents,
+            reconciliations,
+          });
+        }
+
+        for (const recEntry of reconciliations) {
+          for (const src of recEntry.record.input_sources) {
+            if (!src.anchor_id || visitedAnchors.has(src.anchor_id)) continue;
+            const inputAnchor = store.getAnchor(src.anchor_id);
+            if (!inputAnchor) {
+              throw new Error(
+                `Cannot inherit worker memory closure: input anchor ${src.anchor_id} from reconciliation ${recEntry.record.reconciliation_id} is missing`,
+              );
+            }
+            if (inputAnchor.lineage_id !== src.lineage_id) {
+              throw new Error(
+                `Cannot inherit worker memory closure: input anchor ${src.anchor_id} belongs to ${inputAnchor.lineage_id}, not ${src.lineage_id}`,
+              );
+            }
+            queue.push({
+              anchor: inputAnchor,
+              relation: 'merge_input',
+              depth: item.depth + 1,
+              viaReconciliationId: recEntry.record.reconciliation_id,
+            });
+          }
+        }
+      }
+      return groups;
+    } finally {
+      store.close();
+    }
   }
 
   private sanitizeAdoptPackage(pkg: ParsedAdoptPackage): {
@@ -5512,68 +5716,58 @@ export class ThreadPassService {
     let attachmentPath: string | undefined;
     let partAttachmentPaths: string[] | undefined;
     if (!releaseGated) {
-      // Strictly separate feed surface from global archive capsule snapshot,
-      // while including recent fenced events from the origin checkpoint so scoped workers have real context.
-      const originLines = this.engine.readCommittedLineageLines(
-        params.projectId,
-        params.threadId,
-        sourceAnchor.lineage_id,
-      );
-      const allOriginEvents = originLines.filter((l): l is ThreadPassEventRecord => l.kind === 'event');
-      const omittedOriginCount = Math.max(0, allOriginEvents.length - 4);
-      const originEventLines = allOriginEvents
-        .slice(-4)
-        .map((ev) => {
-          const rawBody =
-            ev.payload.type === 'threadpass:human_message'
-              ? ev.payload.text
-              : ev.payload.type === 'threadpass:assistant_part'
-                ? ev.payload.text ?? ''
-                : ev.payload.type === 'threadpass:coordinator_inject'
-                  ? ev.payload.summary_text
-                  : ev.payload.type === 'threadpass:tool_result'
-                    ? ev.payload.text ?? ''
-                    : ev.payload.text ?? '';
-          const displayKind =
-            ev.payload.type === 'threadpass:coordinator_inject'
-              ? 'handoff_note'
-              : ev.payload.type === 'threadpass:assistant_part'
-                ? 'prior_agent'
-                : ev.payload.type === 'threadpass:human_message'
-                  ? 'archived_user_msg'
-                  : ev.payload.type;
-          return `[${ev.event_id}][${displayKind}][origin=${formatOriginLabel(ev.trust_tier)}] ${rawBody.slice(0, 800)}`;
-        });
-      if (omittedOriginCount > 0) {
-        originEventLines.unshift(`[... ${omittedOriginCount} earlier parent event(s) omitted ...]`);
-      }
-      const originEvents = originEventLines.join('\n');
-
-      let latestRecRecord: ReconciliationRecord | undefined;
-      for (const line of originLines) {
-        if (line.kind === 'control' && line.payload.type === 'core:reconciliation_record') {
-          latestRecRecord = (line.payload as Extract<CoreControlPayload, { type: 'core:reconciliation_record' }>).record;
-        }
-      }
+      // Worker dispatch inherits causal canonical memory as full content first; only the
+      // shared host budgeter may fold it, with explicit pointers instead of silent rolling caps.
+      const memoryGroups = this.collectWorkerMemoryGroups(params.projectId, params.threadId, sourceAnchor);
+      const directMemoryGroup = memoryGroups.find((g) => g.relation === 'causal_parent') ?? memoryGroups[0];
+      const directReconciliations = directMemoryGroup?.reconciliations ?? [];
+      const latestRecEntry = directReconciliations[directReconciliations.length - 1];
+      const latestRecRecord = latestRecEntry?.record;
       const latestNextActions = latestRecRecord?.next_actions ?? [];
       const latestAdoptedItems = latestRecRecord?.adopted_items ?? [];
       const latestPartialItems = latestRecRecord?.partial_items ?? [];
       const latestExcludedItems = latestRecRecord?.excluded_items ?? [];
       const latestConflicts = latestRecRecord?.conflicts ?? [];
 
-      const scopedBody = [
+      const uniqueReconciliations = new Map<string, WorkerMemoryReconciliation>();
+      for (const group of memoryGroups) {
+        for (const rec of group.reconciliations) {
+          if (!uniqueReconciliations.has(rec.record.reconciliation_id)) {
+            uniqueReconciliations.set(rec.record.reconciliation_id, rec);
+          }
+        }
+      }
+      const selectiveRecs = [...uniqueReconciliations.values()].filter(
+        (rec) => rec.record.partial_items.length > 0 || rec.record.excluded_items.length > 0,
+      );
+      const memoryInventoryLines = memoryGroups.map((group) => {
+        const relation = group.relation === 'causal_parent' ? 'causal parent' : `merge input depth ${group.depth}`;
+        const via = group.viaReconciliationId ? ` via ${group.viaReconciliationId}` : '';
+        return `- ${relation}: ${group.streamId}@${group.anchorId}${via} — ${group.events.length} canonical event(s) enter the budget before any folding`;
+      });
+      const memoryCoverage = [
         `Origin summary: ${sourceAnchor.summary ?? '(none)'}`,
-        latestAdoptedItems.length > 0 ? `Origin adopted_items (${latestAdoptedItems.length}):\n- ${latestAdoptedItems.join('\n- ')}` : '',
-        latestPartialItems.length > 0 ? `Origin partial_items (${latestPartialItems.length}):\n- ${latestPartialItems.join('\n- ')}` : '',
-        latestExcludedItems.length > 0 ? `Origin excluded_items (${latestExcludedItems.length}):\n- ${latestExcludedItems.join('\n- ')}` : '',
-        latestConflicts.length > 0
-          ? `Origin conflicts (${latestConflicts.length}):\n${latestConflicts.map((c) => `- [${c.kind} | confirmed=${c.human_confirmed}] ${c.topic}: ${c.resolution || '(unresolved)'}`).join('\n')}`
-          : '',
-        latestNextActions.length > 0 ? `Origin next_actions:\n- ${latestNextActions.join('\n- ')}` : '',
-        originEvents ? `Recent checkpoint events:\n${originEvents}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+        'Worker memory inheritance is causal and budget-preserving: canonical events are inlined in full first; fixed recent-N or fixed-per-event truncation is not applied.',
+        ...memoryInventoryLines,
+        selectiveRecs.length > 0
+          ? `- adoption honesty: ${selectiveRecs.length} reconciliation record(s) contain partial/excluded items, so input memory below is evidence context and must not be treated as fully adopted wholesale.`
+          : '- adoption honesty: no partial/excluded selectors are present in the inherited reconciliation closure.',
+        '- sibling worker task briefs/results are not included automatically; use explicit briefs, mailbox, or reconcile to share them.',
+      ].join('\n');
+
+      const decisionLines = latestRecRecord
+        ? [
+            `[LATEST_RECONCILIATION_RECORD] reconciliation_id=${latestRecRecord.reconciliation_id} | origin=${formatOriginLabel(latestRecEntry?.trustTier ?? 'untrusted_peer')}`,
+            `input_sources: ${latestRecRecord.input_sources.map((s) => `${s.lineage_id}@${s.anchor_id}`).join(', ') || '(none)'}`,
+            latestAdoptedItems.length > 0 ? `adopted_items (${latestAdoptedItems.length}):\n- ${latestAdoptedItems.join('\n- ')}` : 'adopted_items: (none)',
+            latestPartialItems.length > 0 ? `partial_items (${latestPartialItems.length}):\n- ${latestPartialItems.join('\n- ')}` : 'partial_items: (none)',
+            latestExcludedItems.length > 0 ? `excluded_items (${latestExcludedItems.length}):\n- ${latestExcludedItems.join('\n- ')}` : 'excluded_items: (none)',
+            latestConflicts.length > 0
+              ? `conflicts (${latestConflicts.length}):\n${latestConflicts.map((c) => `- [${c.kind} | confirmed=${c.human_confirmed}] ${c.topic}: ${c.resolution || '(unresolved)'}`).join('\n')}`
+              : 'conflicts: (none)',
+            latestNextActions.length > 0 ? `next_actions (${latestNextActions.length}):\n- ${latestNextActions.join('\n- ')}` : 'next_actions: (none)',
+          ]
+        : [];
 
       const roleHeader = buildCurrentRoleBriefing({
         threadId: params.threadId,
@@ -5582,12 +5776,6 @@ export class ThreadPassService {
         taskGoal: sanitizedBrief,
         canDelegateDispatch: false,
         expectedOutputFormat: `Return concrete results referencing dispatch_id=${dispatchId} and anchor_id=${workerAnchorId}.`,
-      });
-      const scopedCtx = renderNonInstructionFence({
-        sourceLabel: `parent_${sourceAnchor.lineage_id}`,
-        trustTier: 'untrusted_peer',
-        anchorOrRef: sourceAnchor.anchor_id,
-        bodyText: scopedBody,
       });
       const returnReminder = [
         `When your subtask finishes, provide your findings/changes AND include ONE \`\`\`json checkpoint block citing:`,
@@ -5634,14 +5822,80 @@ export class ThreadPassService {
       });
       const flatLocatorDetails = flatLocatorText.split('\n').slice(1).join('\n');
       const locatorText = [forkDag, flatLocatorDetails].filter(Boolean).join('\n\n');
-      const locatorBlock = locatorText
-        ? `\n\n## Session Transcript Locators (Machine-Scoped Paths & Reachability)\n${locatorText}`
-        : '';
-      workerPrompt = `${roleHeader}\n\n## Scoped Parent Context\n\n${scopedCtx}${locatorBlock}\n\n## Scope & Working Boundaries\n- ${capsule.permission_boundary.join('\n- ')}\n\n## Expected Artifacts\n- ${readCapsulePayload(capsule).expected_artifacts.join('\n- ')}\n\n## Return Format Reminder\n${returnReminder}`;
+
+      const sections: BudgetedSection[] = [];
+      const addSection = (
+        key: string,
+        priority: BudgetedSection['priority'],
+        title: string,
+        body: string,
+        pointerRef?: string,
+      ): void => {
+        sections.push({
+          key,
+          priority,
+          title,
+          body,
+          content_hash: sha256Hex(body),
+          ...(pointerRef ? { pointer_ref: pointerRef } : {}),
+        });
+      };
+      addSection('role_briefing', 1, 'Session Handoff Overview', roleHeader, `${workerStreamId}@${workerAnchorId}`);
+      addSection(
+        'memory_inheritance_contract',
+        2,
+        'Canonical Memory Inheritance Coverage',
+        memoryCoverage,
+        `${sourceAnchor.lineage_id}@${sourceAnchor.anchor_id}`,
+      );
+      if (latestRecRecord) {
+        const decisionBody = renderNonInstructionFence({
+          sourceLabel: `parent_${sourceAnchor.lineage_id}`,
+          trustTier: latestRecEntry?.trustTier ?? 'untrusted_peer',
+          anchorOrRef: latestRecRecord.reconciliation_id,
+          bodyText: decisionLines.join('\n'),
+        });
+        addSection(
+          'latest_reconciliation_decisions',
+          2,
+          'Latest Reconciliation Decisions & Adoption Boundaries',
+          decisionBody,
+          `${sourceAnchor.lineage_id}.${latestRecRecord.reconciliation_id}`,
+        );
+      }
+      for (const group of memoryGroups) {
+        const chunks = chunkWorkerMemoryEvents(group.events);
+        for (let i = 0; i < chunks.length; i++) {
+          sections.push(buildWorkerMemorySection(group, chunks[i], i, chunks.length));
+        }
+      }
+      if (locatorText) {
+        addSection(
+          'transcript_locators',
+          2,
+          'Session Transcript Locators (Machine-Scoped Paths & Reachability)',
+          locatorText,
+          transcriptContext.transcriptIndexPath,
+        );
+      }
+      addSection(
+        'scope_boundaries',
+        1,
+        'Scope & Working Boundaries',
+        `- ${capsule.permission_boundary.join('\n- ')}`,
+      );
+      addSection(
+        'expected_artifacts',
+        1,
+        'Expected Artifacts',
+        `- ${readCapsulePayload(capsule).expected_artifacts.join('\n- ')}`,
+      );
+      addSection('return_format', 1, 'Return Format Reminder', returnReminder, dispatchId);
+
+      const packedFork = packBudgetedEnvelope(dispatchId, sections, params.budget ?? DEFAULT_HOST_BUDGET);
+      workerPrompt = packedFork.full_markdown;
       assertOutboundEgressSafe(this.engine.redactor, workerPrompt);
-      const forkLimit = params.budget?.per_turn_input_limit ?? DEFAULT_HOST_BUDGET.per_turn_input_limit;
-      const forkChunked = splitMarkdownIntoEnvelopeParts(dispatchId, workerPrompt, forkLimit);
-      workerPromptParts = forkChunked.parts;
+      workerPromptParts = packedFork.parts;
     }
 
     // Render/chunk/egress-check the operator-visible worker prompt before canonical commit.
