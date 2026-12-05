@@ -39,7 +39,7 @@ estimated_tokens = ceil(cjk_chars * 1.6 + non_cjk_chars * 0.4 + 32)
 **裁决优先级：`effective_context_budget > 完整性下限 > 详细历史原文`**
 
 1. **内容去重**：按各段 `content_hash` 去重，重复段记录至 `deduplicated_sections`，避免同一上下文反复占用预算。
-2. **按优先级确定性折叠**：当总长度超出 `effective_context_budget` 时，按 `priority` 从低到高（`5 → 4 → 3 → 2`）依次将详细段落折叠为紧凑指针引用（`pointer_ref`，提示可通过 `thp peek` 或索引文件查阅），并将被折叠段名记入 `folded_sections`。
+2. **按优先级确定性折叠**：当总长度超出 `effective_context_budget` 时，按 `priority` 从低到高（`5 → 4 → 3 → 2`）依次将详细段落折叠为紧凑指针引用（`pointer_ref`，提示可通过 `thp peek` 或索引文件查阅），并将被折叠段名记入 `folded_sections`。低优先级记忆/历史段必须先折叠；只有低优先级段折完仍超预算时，才允许裁切或折叠较高优先级段，禁止为了保留低优先级全文而牺牲较新/较高优先级记忆。
 3. **底线拒收（`fail-closed`）**：`priority = 1` 的核心要素段永不静默截断；若仅保留 `priority = 1` 仍超出 `effective_context_budget`，直接抛出 `BudgetExceededError`。
 4. **分片不绕过总预算**：当总长度符合 `effective_context_budget`、但超过 `per_turn_input_limit` 时，才触发多片拆分；分片只解决单次输入限制，不通过分片绕过总窗口上限。
 5. **分派记忆继承不适用固定滚动窗口**：`fork` / `relay` 派生 worker 时，因果父流及合并输入的 canonical memory 必须先按完整内容进入预算裁决；禁止把“固定最近 N 条”或“每条固定截断若干字符”当作默认记忆策略。确需压缩时，只能由本文件的统一预算器按确定性优先级折叠/裁切，并保留精确范围、哈希与指针。
