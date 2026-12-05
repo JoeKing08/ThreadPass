@@ -747,8 +747,10 @@ export class ThreadPassService {
           });
         }
 
+        const mergeInputAnchorIds = new Set<string>();
         for (const recEntry of reconciliations) {
           for (const src of recEntry.record.input_sources) {
+            if (src.anchor_id) mergeInputAnchorIds.add(src.anchor_id);
             if (!src.anchor_id || visitedAnchors.has(src.anchor_id)) continue;
             const inputAnchor = store.getAnchor(src.anchor_id);
             if (!inputAnchor) {
@@ -768,6 +770,36 @@ export class ThreadPassService {
               viaReconciliationId: recEntry.record.reconciliation_id,
             });
           }
+        }
+
+        // Fork lineage is causal memory inheritance too. Same-lineage parent anchors are
+        // already covered by reading through the current anchor; cross-lineage parents
+        // must be traversed explicitly so nested workers do not lose ancestor memory.
+        // Merge-source parents are intentionally left to the reconciliation-input walk
+        // above so they keep their evidence-only merge_input label.
+        const parentAnchorIds = new Set<string>(item.anchor.parents);
+        for (const line of lines) {
+          if (line.kind === 'control' && line.payload.type === 'core:anchor') {
+            for (const parentAnchorId of line.payload.anchor.parents) {
+              parentAnchorIds.add(parentAnchorId);
+            }
+          }
+        }
+        for (const parentAnchorId of parentAnchorIds) {
+          if (visitedAnchors.has(parentAnchorId) || mergeInputAnchorIds.has(parentAnchorId)) continue;
+          const parentAnchor = store.getAnchor(parentAnchorId);
+          if (!parentAnchor) {
+            throw new Error(
+              `Cannot inherit worker memory closure: parent anchor ${parentAnchorId} of ${item.anchor.anchor_id} is missing`,
+            );
+          }
+          if (parentAnchor.lineage_id === item.anchor.lineage_id) continue;
+          queue.push({
+            anchor: parentAnchor,
+            relation: item.relation,
+            depth: item.depth + 1,
+            ...(item.viaReconciliationId ? { viaReconciliationId: item.viaReconciliationId } : {}),
+          });
         }
       }
       return groups;

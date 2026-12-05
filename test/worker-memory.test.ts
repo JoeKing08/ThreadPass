@@ -279,3 +279,40 @@ test('atomic fanout gives every sibling worker the same inherited causal memory'
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('nested worker fork inherits ancestor causal memory across lineage parents', () => {
+  const home = homeOf('nested-fork');
+  try {
+    const svc = initSvc(home);
+    svc.ingestReply({
+      ...P,
+      streamId: 'main',
+      rawText: 'assistant: root_lineage_memory_token',
+    });
+    const w1 = svc.forkDispatch({ ...P, taskBrief: 'first worker' });
+    svc.ingestReply({
+      ...P,
+      streamId: w1.worker_stream_id,
+      rawText: 'assistant: w1_own_memory_token',
+    });
+    const grantParams = {
+      ...P,
+      granteeStreamId: w1.worker_stream_id,
+      maxTotalSpawns: 1,
+    };
+    const grantDesc = svc.describeGrantIssueOperation(grantParams);
+    svc.issueDispatchGrant({
+      ...grantParams,
+      operationProof: svc.issueConfirmationProofForTrustedChannel(grantDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+    });
+    const w2 = svc.forkDispatch({
+      ...P,
+      originStreamId: w1.worker_stream_id,
+      taskBrief: 'second generation worker',
+    });
+    assert.ok(w2.worker_prompt?.includes('w1_own_memory_token'), 'nested worker must inherit direct parent memory');
+    assert.ok(w2.worker_prompt?.includes('root_lineage_memory_token'), 'nested worker must inherit ancestor root memory through fork parent edges');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

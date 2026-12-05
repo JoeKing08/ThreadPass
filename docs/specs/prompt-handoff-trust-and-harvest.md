@@ -129,7 +129,7 @@ export interface ConfirmationProof {
 
 `fork` 与 `relay` fan-out 派生出的 `scoped_worker` 是因果父流/合并节点派生出的工作分身，不是只领一张孤立任务书的外部人。派发信封必须以“尽可能保留”为原则继承 canonical memory：
 
-1. **继承对象以因果为准**：单→多分裂至少继承直接因果父流截至 `source_anchor_id` 的全部已提交 canonical event memory；多→多复合手势在合并后分裂时，除合并目标流自身记忆外，还必须继承该合并节点 `input_dependency` 指向的来源流记忆闭包。递归展开必须按流与事件去重；`partial_items` / `excluded_items` 涉及的记忆不得伪装成已完整并入。
+1. **继承对象以因果为准**：单→多分裂至少继承直接因果父流截至 `source_anchor_id` 的全部已提交 canonical event memory；嵌套 worker 还必须沿已提交 anchor 的跨 lineage `parents` fork 边回溯祖先流记忆，不能因为 worker 自身继续 checkpoint 而只继承当前头锚点所在流。多→多复合手势在合并后分裂时，除合并目标流自身记忆外，还必须继承该合并节点 `input_dependency` 指向的来源流记忆闭包。递归展开必须按流与事件去重；`partial_items` / `excluded_items` 涉及的记忆不得伪装成已完整并入。
 2. **禁止固定滚动窗口冒充记忆继承**：不得把“最近 N 条事件”或“每条固定截断若干字符”作为 worker 默认记忆策略。预算允许时必须完整内联事件正文；只有统一宿主预算不足时才允许压缩，且压缩规则必须来自 `completeness-floor-and-host-budget.md` 的同一裁决器。
 3. **新近优先、旧块先折**：canonical memory 应按确定性序号/时间分块进入预算裁决；越新的记忆保留优先级越高，越旧的块越先折叠。直接因果父流记忆的保留优先级必须高于 merge-input 证据记忆；merge-input 内部仍按块龄先旧后新折叠。折叠不是删除：必须留下精确事件范围、内容哈希与 `thp peek` / transcript 指针，使 worker 能明确知道自己缺哪段记忆。
 4. **合并来源必须透明**：多→多 fan-out 的信封必须分清哪些记忆来自合并目标流、哪些来自各输入来源流；不得把机械并集摘要误写成智力综合，也不得让 worker 误以为 sibling worker 的任务书或结果自动可见。sibling worker 之间默认互不继承，除非任务书、mailbox 或后续 reconcile 显式提供。
