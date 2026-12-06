@@ -47,7 +47,7 @@ test('Web /api/relay compound gesture: prepare then ceremony commit fans out wor
     assert.ok(html.includes('id="outMechanical"'), 'out card direct mechanical merge checkbox present');
     assert.ok(html.includes('doOutCommit'), 'out card commit-step handler present');
     assert.ok(!html.includes('id="relayDraft"'), 'standalone relay panel removed');
-    assert.ok(html.includes('actAsMain 在复合手势中显式拒绝'), 'actAsMain rejection guidance present');
+    assert.ok(html.includes('合并并派发模式不支持 actAsMain'), 'actAsMain rejection guidance present');
 
     const items = [
       { source_label: 'ra', raw_text: 'assistant: RA evidence' },

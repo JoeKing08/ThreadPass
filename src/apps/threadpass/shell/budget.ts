@@ -394,6 +394,18 @@ function trimBodySafely(body: string, pointerRef: string): string {
   return `${body.slice(0, headEnd)}${marker}${body.slice(tailStart)}`;
 }
 
+function foldRecoveryInstruction(pointerRef: string): string {
+  const range = pointerRef.match(/^([^:\s]+):([^:\s]+)\.\.([^:\s]+)$/);
+  if (range) {
+    return `run \`thp peek --stream ${range[1]} --from-event ${range[2]} --to-event ${range[3]}\``;
+  }
+  return `run \`thp peek\` or inspect full bundle if needed`;
+}
+
+function foldedBody(sec: BudgetedSection): string {
+  return `[FOLDED_FOR_BUDGET: pointer=${sec.pointer_ref ?? sec.key}; original_sha256=${sec.content_hash}; ${foldRecoveryInstruction(sec.pointer_ref ?? sec.key)}]`;
+}
+
 /**
  * Applies `effective_context_budget > completeness_floor` rule, deduplicates identical
  * content blocks across multi-root sources by `content_hash`, folds lower-priority
@@ -482,7 +494,7 @@ export function packBudgetedEnvelope(
       if (sec.priority !== prio) continue;
       if (estimateTotalTokensWithChunkOverhead(full) <= budget.effective_context_budget) break;
       folded.push(sec.key);
-      sec.body = `[FOLDED_FOR_BUDGET: pointer=${sec.pointer_ref ?? sec.key}; original_sha256=${sec.content_hash}; run \`thp peek\` or inspect full bundle if needed]`;
+      sec.body = foldedBody(sec);
       full = renderAll(working);
     }
   }
@@ -517,7 +529,7 @@ export function packBudgetedEnvelope(
       if (sec.priority !== prio) continue;
       if (estimateTotalTokensWithChunkOverhead(full) <= budget.effective_context_budget) break;
       folded.push(sec.key);
-      sec.body = `[FOLDED_FOR_BUDGET: pointer=${sec.pointer_ref ?? sec.key}; original_sha256=${sec.content_hash}; run \`thp peek\` or inspect full bundle if needed]`;
+      sec.body = foldedBody(sec);
       full = renderAll(working);
     }
   }

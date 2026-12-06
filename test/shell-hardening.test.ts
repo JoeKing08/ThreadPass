@@ -42,7 +42,7 @@ test('multi-adopt batch mode fail-closes the ceremony checkbox instead of silent
   // regression lock: the multi-adopt branch must reject a checked saveConfirm rather than
   // proceeding with silently degraded trust tiers (batch ceremony proofs are not yet wired)
   const webSrc = fs.readFileSync(new URL('../../src/apps/threadpass/shell/web.ts', import.meta.url), 'utf8');
-  const guardIdx = webSrc.indexOf('多收编模式下 Stream/Source/Host/Base-Anchor/信封/确认授权字段无意义');
+  const guardIdx = webSrc.indexOf('批量导入模式不使用 Stream / Source / Host / Base-Anchor / 信封字段');
   assert.ok(guardIdx > 0, 'multi-adopt shape guard must exist and mention the ceremony field');
   const guardLine = webSrc.slice(Math.max(0, guardIdx - 600), guardIdx);
   assert.ok(
@@ -50,7 +50,7 @@ test('multi-adopt batch mode fail-closes the ceremony checkbox instead of silent
     'saveConfirm checkbox must be part of the fail-closed condition — silently ignoring it degrades batch-adopted evidence trust tier without operator consent',
   );
   assert.ok(
-    webSrc.includes('批量人证仪式尚未接线'),
+    webSrc.includes('批量导入暂不支持逐条本人授权确认'),
     'error copy must honestly state why the rejection happens and name the unwired batch ceremony',
   );
 });

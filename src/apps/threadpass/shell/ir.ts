@@ -47,6 +47,7 @@ export interface ParsedAdoptPackage {
   remote_uri?: string;
   claimed_user_quotes: string[];
   decisions_made: string[];
+  pitfalls_and_lessons: string[];
   files_and_artifacts: string[];
   open_questions: string[];
   summary_text: string;
@@ -135,6 +136,8 @@ export const ADOPT_CONTINUATION_KEYS: readonly string[] = [
   'recent_turns',
   'claimed_user_quotes',
   'decisions_made',
+  'pitfalls_and_lessons',
+  'errors_and_pitfalls',
   'files_and_artifacts',
   'open_questions',
   'pending_tasks',
@@ -557,9 +560,11 @@ export function normalizeOptionalMetaString(value: unknown): string | undefined 
     lower === 'unknown' ||
     lower === 'unset' ||
     lower === 'undefined' ||
-    lower.startsWith('optional-') ||
-    lower.includes('if-known') ||
-    lower.includes('placeholder')
+    lower === 'placeholder' ||
+    lower === '<placeholder>' ||
+    lower === 'if-known' ||
+    lower === 'optional-host-session-id-if-known' ||
+    /^optional-(host-session-id|transcript-file-path|machine-hostname|machine-fingerprint|cloud-provider|remote-uri)-if-known$/.test(lower)
   ) {
     return undefined;
   }
@@ -571,7 +576,10 @@ export function normalizeHostSessionId(value: unknown): string | undefined {
 }
 
 function normalizeStringArray(val: unknown): string[] {
-  if (!Array.isArray(val)) return [];
+  if (!Array.isArray(val)) {
+    if (val === null || val === undefined) return [];
+    return normalizeStringArray([val]);
+  }
   const out: string[] = [];
   for (const item of val) {
     if (typeof item === 'string') {
@@ -610,9 +618,15 @@ function normalizeStringArray(val: unknown): string[] {
 export const TEMPLATE_PLACEHOLDER_TEXTS: ReadonlySet<string> = new Set([
   '...',
   'Concise summary of problem statement, architecture/conclusions reached, and current progress',
+  'Detailed handoff summary of problem context, architecture/conclusions, completed vs remaining work, and active state (prefer thoroughness over brevity)',
+  'Locked decision + rationale (so the next AI does not re-litigate settled choices)',
+  'Failed attempts, bug root causes, environment quirks, or rejected designs + why (so the next AI avoids repeating them)',
+  'Detailed progress summary since base_anchor_id, active state, and exact verification status',
+  'Failed attempts, bug root causes, or rejected designs from this phase + why',
   'Locked decision + short rationale (so the next AI does not re-litigate settled choices)',
   'Exact file path, symbol, commit SHA, or verified test/command result observed in this chat',
   'Key verbatim user constraints or acceptance criteria from this chat',
+  'Verbatim user instructions, preferences, or explicit do-NOT rules from this phase',
   'Exact remaining tasks in priority order',
   'Hard blockers or failing checks',
   'Unresolved design questions needing coordinator/human decision',
@@ -684,6 +698,8 @@ export function parseExternalConversationInput(
     const seenQuotes = new Set<string>();
     const decisionsMade: string[] = [];
     const seenDecisions = new Set<string>();
+    const pitfallsAndLessons: string[] = [];
+    const seenPitfalls = new Set<string>();
     const filesAndArtifacts: string[] = [];
     const seenFiles = new Set<string>();
     const openQuestions: string[] = [];
@@ -705,8 +721,14 @@ export function parseExternalConversationInput(
       if (obj.handoff_mode === 'evidence_based') {
         mode = 'evidence_based';
       }
-      if (!resolvedLabel && typeof obj.source_label === 'string' && obj.source_label.trim()) {
-        resolvedLabel = obj.source_label.trim();
+      if (typeof obj.source_label === 'string' && obj.source_label.trim()) {
+        const partLabel = obj.source_label.trim();
+        if (resolvedLabel && resolvedLabel !== partLabel) {
+          throw new IncompleteMultipartOutputError(
+            `Conflicting source_label across multipart output (${resolvedLabel} vs ${partLabel})`,
+          );
+        }
+        resolvedLabel ??= partLabel;
       }
       const partBaseAnchor = normalizeOptionalMetaString(obj.base_anchor_id);
       if (partBaseAnchor) {
@@ -718,7 +740,12 @@ export function parseExternalConversationInput(
         baseAnchorId = partBaseAnchor;
       }
       const partEpoch = obj.host_window_epoch;
-      if (typeof partEpoch === 'number' && Number.isInteger(partEpoch) && partEpoch >= 0) {
+      if (partEpoch !== undefined && partEpoch !== null) {
+        if (typeof partEpoch !== 'number' || !Number.isInteger(partEpoch) || partEpoch < 0) {
+          throw new IncompleteMultipartOutputError(
+            `Invalid host_window_epoch in multipart output (expected integer >= 0, got ${JSON.stringify(partEpoch)})`,
+          );
+        }
         if (hostWindowEpoch !== undefined && hostWindowEpoch !== partEpoch) {
           throw new IncompleteMultipartOutputError(
             `Conflicting host_window_epoch across multipart output (${hostWindowEpoch} vs ${partEpoch})`,
@@ -726,38 +753,58 @@ export function parseExternalConversationInput(
         }
         hostWindowEpoch = partEpoch;
       }
-      hostSessionId ??= normalizeHostSessionId(obj.host_session_id);
-      transcriptFilePath ??= normalizeOptionalMetaString(obj.transcript_file_path);
+      const mergeContinuationScalar = <T extends string>(
+        fieldName: string,
+        current: T | undefined,
+        value: unknown,
+        normalize: (input: unknown) => T | undefined = normalizeOptionalMetaString as (input: unknown) => T | undefined,
+      ): T | undefined => {
+        const normalized = normalize(value);
+        if (!normalized) return current;
+        if (current && current !== normalized) {
+          throw new IncompleteMultipartOutputError(
+            `Conflicting ${fieldName} across multipart output (${current} vs ${normalized})`,
+          );
+        }
+        return current ?? normalized;
+      };
+      hostSessionId = mergeContinuationScalar('host_session_id', hostSessionId, obj.host_session_id, normalizeHostSessionId);
+      transcriptFilePath = mergeContinuationScalar('transcript_file_path', transcriptFilePath, obj.transcript_file_path);
       if (typeof obj.transcript_file_path === 'string' && hasUnsafeControlChars(obj.transcript_file_path.trim())) {
         parseWarnings.push('Dropped transcript_file_path containing control characters (newlines are never valid in a path).');
       }
-      if (transcriptPathOrigin === undefined) {
-        const rawOrigin = normalizeOptionalMetaString(obj.transcript_path_origin);
-        if (rawOrigin) {
-          if (rawOrigin === 'operator_verified') {
-            parseWarnings.push(
-              'Model output cannot self-assign transcript_path_origin=operator_verified; downgraded to model_reported.',
-            );
-            transcriptPathOrigin = 'model_reported';
-          } else if (
-            rawOrigin === 'system_prompt_provided' ||
-            rawOrigin === 'model_probed' ||
-            rawOrigin === 'unknown_null' ||
-            rawOrigin === 'model_reported'
-          ) {
-            transcriptPathOrigin = rawOrigin;
-          } else {
-            parseWarnings.push(
-              `Unrecognized transcript_path_origin (${rawOrigin}); downgraded to model_reported.`,
-            );
-            transcriptPathOrigin = 'model_reported';
-          }
+      const rawOrigin = normalizeOptionalMetaString(obj.transcript_path_origin);
+      if (rawOrigin) {
+        let partOrigin: HostTranscriptSourceOrigin;
+        if (rawOrigin === 'operator_verified') {
+          parseWarnings.push(
+            'Model output cannot self-assign transcript_path_origin=operator_verified; downgraded to model_reported.',
+          );
+          partOrigin = 'model_reported';
+        } else if (
+          rawOrigin === 'system_prompt_provided' ||
+          rawOrigin === 'model_probed' ||
+          rawOrigin === 'unknown_null' ||
+          rawOrigin === 'model_reported'
+        ) {
+          partOrigin = rawOrigin;
+        } else {
+          parseWarnings.push(
+            `Unrecognized transcript_path_origin (${rawOrigin}); downgraded to model_reported.`,
+          );
+          partOrigin = 'model_reported';
         }
+        if (transcriptPathOrigin && transcriptPathOrigin !== partOrigin) {
+          throw new IncompleteMultipartOutputError(
+            `Conflicting transcript_path_origin across multipart output (${transcriptPathOrigin} vs ${partOrigin})`,
+          );
+        }
+        transcriptPathOrigin ??= partOrigin;
       }
-      machineHostname ??= normalizeOptionalMetaString(obj.machine_hostname);
-      machineFingerprint ??= normalizeOptionalMetaString(obj.machine_fingerprint);
-      cloudProvider ??= normalizeOptionalMetaString(obj.cloud_provider);
-      remoteUri ??= normalizeOptionalMetaString(obj.remote_uri);
+      machineHostname = mergeContinuationScalar('machine_hostname', machineHostname, obj.machine_hostname);
+      machineFingerprint = mergeContinuationScalar('machine_fingerprint', machineFingerprint, obj.machine_fingerprint);
+      cloudProvider = mergeContinuationScalar('cloud_provider', cloudProvider, obj.cloud_provider);
+      remoteUri = mergeContinuationScalar('remote_uri', remoteUri, obj.remote_uri);
 
       const rawSummary = String(obj.summary_text ?? obj.summary ?? '').trim();
       if (rawSummary && !isPlaceholderEcho(rawSummary) && !seenSummaries.has(rawSummary)) {
@@ -767,13 +814,29 @@ export function parseExternalConversationInput(
 
       if (Array.isArray(obj.recent_turns)) {
         for (let idx = 0; idx < obj.recent_turns.length; idx++) {
-          const t = obj.recent_turns[idx] as Record<string, unknown>;
-          const role: ParsedTurnMessage['role'] =
-            t?.role === 'user' || t?.role === 'assistant' || t?.role === 'tool'
-              ? t.role
-              : 'assistant';
-          const text = String(t?.text ?? t?.content ?? '');
-          const sourceRef = String(t?.source_ref ?? `turn_${turns.length + 1}`);
+          const rawTurn = obj.recent_turns[idx] as unknown;
+          let role: ParsedTurnMessage['role'] = 'assistant';
+          let text = '';
+          let sourceRef = `turn_${turns.length + 1}`;
+          if (typeof rawTurn === 'string') {
+            text = rawTurn;
+          } else if (isPlainObject(rawTurn)) {
+            role =
+              rawTurn.role === 'user' || rawTurn.role === 'assistant' || rawTurn.role === 'tool'
+                ? rawTurn.role
+                : 'assistant';
+            text = String(rawTurn.text ?? rawTurn.content ?? '');
+            if (rawTurn.source_ref !== undefined && rawTurn.source_ref !== null) {
+              sourceRef = String(rawTurn.source_ref);
+            }
+          } else if (rawTurn !== null && rawTurn !== undefined) {
+            parseWarnings.push(`Dropped recent_turns[${idx}] with unsupported non-object shape.`);
+            continue;
+          }
+          if (!text.trim()) {
+            parseWarnings.push(`Dropped recent_turns[${idx}] because it carried no text/content.`);
+            continue;
+          }
           const dedupKey = `${role}|${sourceRef}|${text}`;
           if (!isPlaceholderEcho(text) && !seenTurnKeys.has(dedupKey)) {
             seenTurnKeys.add(dedupKey);
@@ -784,6 +847,8 @@ export function parseExternalConversationInput(
 
       dedupPush(claimedUserQuotes, seenQuotes, normalizeStringArray(obj.claimed_user_quotes));
       dedupPush(decisionsMade, seenDecisions, normalizeStringArray(obj.decisions_made));
+      dedupPush(pitfallsAndLessons, seenPitfalls, normalizeStringArray(obj.pitfalls_and_lessons));
+      dedupPush(pitfallsAndLessons, seenPitfalls, normalizeStringArray(obj.errors_and_pitfalls));
       dedupPush(filesAndArtifacts, seenFiles, normalizeStringArray(obj.files_and_artifacts));
       dedupPush(openQuestions, seenQuestions, normalizeStringArray(obj.open_questions));
       dedupPush(pendingTasks, seenTasks, normalizeStringArray(obj.pending_tasks));
@@ -853,6 +918,7 @@ export function parseExternalConversationInput(
       remote_uri: remoteUri,
       claimed_user_quotes: claimedUserQuotes,
       decisions_made: decisionsMade,
+      pitfalls_and_lessons: pitfallsAndLessons,
       files_and_artifacts: filesAndArtifacts,
       open_questions: openQuestions,
       summary_text: summaries.join('\n\n'),
@@ -930,6 +996,7 @@ export function parseExternalConversationInput(
     recent_turns: recent.length > 0 ? recent : [{ role: 'assistant', text: trimmed, source_ref: 'raw_1' }],
     claimed_user_quotes: turns.filter((t) => t.role === 'user').map((t) => t.text.slice(0, 240)),
     decisions_made: [],
+    pitfalls_and_lessons: [],
     files_and_artifacts: [],
     open_questions: [],
     summary_text: summaryFallback,
@@ -968,6 +1035,7 @@ export function buildEventsFromAdoptedPackage(params: {
   let seq = params.startSeq ?? 1;
   const events: ThreadPassEventRecord[] = [];
   const inputRefs: string[] = [];
+  const inputRoles = new Map<string, ParsedTurnMessage['role']>();
   const outputRefs: string[] = [];
 
   const scopePrefix = params.turnScopeSeed ? `${params.turnScopeSeed}|` : '';
@@ -1015,12 +1083,16 @@ export function buildEventsFromAdoptedPackage(params: {
       outputRefs.push(eventId);
     } else {
       inputRefs.push(eventId);
+      inputRoles.set(eventId, t.role);
     }
   }
 
   const stateSections: string[] = [];
   if (params.pkg.decisions_made.length > 0) {
     stateSections.push(`- Decisions Made:\n  - ${params.pkg.decisions_made.join('\n  - ')}`);
+  }
+  if (params.pkg.pitfalls_and_lessons.length > 0) {
+    stateSections.push(`- Pitfalls & Rejected Approaches:\n  - ${params.pkg.pitfalls_and_lessons.join('\n  - ')}`);
   }
   if (params.pkg.files_and_artifacts.length > 0) {
     stateSections.push(`- Files & Artifacts:\n  - ${params.pkg.files_and_artifacts.join('\n  - ')}`);
@@ -1090,6 +1162,7 @@ export function buildEventsFromAdoptedPackage(params: {
       },
     });
     inputRefs.push(errEventId);
+    inputRoles.set(errEventId, 'tool');
   }
 
   const invocation: InvocationRecord = {
@@ -1103,7 +1176,7 @@ export function buildEventsFromAdoptedPackage(params: {
     input_scope: params.pkg.mode === 'evidence_based' ? 'partial' : 'inferred',
     input_projection: inputRefs.map((id, idx) => ({
       source_event_id: id,
-      projected_role: 'user',
+      projected_role: inputRoles.get(id) ?? 'user',
       modality: 'text',
       order_index: idx,
       transform: 'verbatim',

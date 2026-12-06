@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { reconcileAuthorizationContent } from '../src/apps/threadpass/shell/trust.js';
+import { buildEventsFromAdoptedPackage, parseExternalConversationInput } from '../src/apps/threadpass/shell/ir.js';
+import { renderAdoptExtractPrompt, renderCheckpointPrompt } from '../src/apps/threadpass/shell/prompts.js';
 import { threadpassEngineOptions } from '../src/apps/threadpass/registry.js';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 
@@ -460,8 +462,8 @@ test('atomic fanout gives every sibling worker the same inherited causal memory'
     }
     const firstPrompt = batch.workers[0].worker_prompt ?? '';
     const secondPrompt = batch.workers[1].worker_prompt ?? '';
-    assert.ok(!firstPrompt.includes('worker two') || firstPrompt.includes('sibling worker task briefs/results are not included automatically'));
-    assert.ok(!secondPrompt.includes('worker one') || secondPrompt.includes('sibling worker task briefs/results are not included automatically'));
+    assert.equal(firstPrompt.includes('worker two'), false, 'sibling one must not see sibling two task brief');
+    assert.equal(secondPrompt.includes('worker one'), false, 'sibling two must not see sibling one task brief');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -647,6 +649,219 @@ test('diamond topology keeps dual-reachable root memory classified as causal par
       !rootMainBlocks.some((block) => block.startsWith('memory_scope: merge input') || block.includes('via_reconciliation:')),
       'dual-reachable causal root memory must not be downgraded to merge-input evidence',
     );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('adopt-extract and checkpoint prompts require pitfalls_and_lessons without Concise hints', () => {
+  const adoptPrompt = renderAdoptExtractPrompt('sample_ai');
+  const ckptPrompt = renderCheckpointPrompt({
+    threadId: 't_mem',
+    streamId: 'main',
+    anchorId: 'anc_1234',
+    role: 'main_coordinator',
+    recentEventIds: ['evt_1'],
+  });
+  assert.ok(adoptPrompt.includes('"pitfalls_and_lessons"'));
+  assert.ok(ckptPrompt.includes('"pitfalls_and_lessons"'));
+  assert.ok(ckptPrompt.includes('"claimed_user_quotes"'));
+  assert.equal(/\bConcise summary\b/i.test(adoptPrompt), false);
+
+  const parsed = parseExternalConversationInput(
+    JSON.stringify({
+      threadpass_handoff: true,
+      handoff_mode: 'model_authored',
+      source_label: 'sample_ai',
+      summary_text: 'Full detail preserved across compaction.',
+      decisions_made: ['Use UTF-8 without BOM'],
+      pitfalls_and_lessons: ['Do not use Set-Content UTF8 because it emits a BOM that breaks JSON.parse'],
+      files_and_artifacts: ['src/apps/threadpass/shell/prompts.ts'],
+      claimed_user_quotes: ['Never bypass confirmation'],
+      recent_turns: [{ role: 'assistant', text: 'Verified build', source_ref: 'turn_1' }],
+      pending_tasks: [],
+      blockers: [],
+      open_questions: [],
+      tool_errors: [],
+    }),
+    'sample_ai',
+  );
+  assert.deepEqual(parsed.pitfalls_and_lessons, [
+    'Do not use Set-Content UTF8 because it emits a BOM that breaks JSON.parse',
+  ]);
+  const built = buildEventsFromAdoptedPackage({
+    streamId: 'adopt_sample',
+    txnId: 'txn_sample',
+    pkg: parsed,
+    trustTier: 'unverified_import',
+    provenance: {
+      capture_origin: 'thp_adopt',
+      verification_method: 'model_reported',
+      source_event_ref: 'sample',
+      adapter_version: 'test',
+    },
+  });
+  const stateEvent = built.events.find((ev) => {
+    const payload = ev.payload as { type?: string; text?: string };
+    return payload.type === 'threadpass:assistant_part' && (payload.text ?? '').includes('[STRUCTURED_HANDOFF_STATE]');
+  });
+  assert.ok(stateEvent);
+  const stateText = String((stateEvent.payload as { text?: string }).text ?? '');
+  assert.ok(stateText.includes('Pitfalls & Rejected Approaches:'));
+  assert.ok(stateText.includes('emits a BOM'));
+});
+
+test('packReconcile retains more than 8 events per source and folds older chunks first under tight budget', () => {
+  const home = homeOf('rec-full');
+  try {
+    const svc = initSvc(home);
+    const makeSource = (label: string, prefix: string) =>
+      svc.adoptExternal({
+        ...P,
+        sourceLabel: label,
+        rawText: JSON.stringify({
+          threadpass_handoff: true,
+          handoff_mode: 'model_authored',
+          source_label: label,
+          summary_text: `${label} summary`,
+          recent_turns: Array.from({ length: 12 }, (_, idx) => ({
+            role: 'assistant',
+            text: `${prefix}-${idx}-${'R'.repeat(320)}`,
+            source_ref: `turn_${idx}`,
+          })),
+        }),
+      });
+    const a = makeSource('src_a', 'rec-alpha');
+    const b = makeSource('src_b', 'rec-beta');
+
+    const fullPack = svc.packReconcile({
+      ...P,
+      sourceStreamIds: [a.stream_id, b.stream_id],
+      budget: {
+        effective_context_budget: 80000,
+        per_turn_input_limit: 80000,
+        budget_confidence: 'heuristic',
+        supports_attachments: true,
+      },
+    });
+    assert.equal(fullPack.full_markdown.includes('earlier event(s) omitted'), false);
+    for (let idx = 0; idx < 12; idx++) {
+      assert.ok(fullPack.full_markdown.includes(`rec-alpha-${idx}-`), `reconcile pack must retain alpha-${idx}`);
+      assert.ok(fullPack.full_markdown.includes(`rec-beta-${idx}-`), `reconcile pack must retain beta-${idx}`);
+    }
+
+    const tightPack = svc.packReconcile({
+      ...P,
+      sourceStreamIds: [a.stream_id, b.stream_id],
+      budget: {
+        effective_context_budget: 4500,
+        per_turn_input_limit: 4500,
+        budget_confidence: 'heuristic',
+        supports_attachments: true,
+      },
+    });
+    assert.ok(tightPack.folded_sections.some((k) => k.includes('_older_')), `expected older reconcile chunks to fold first: ${tightPack.folded_sections.join(',')}`);
+    assert.ok(tightPack.full_markdown.includes('rec-alpha-11-'), 'newest alpha event must be retained');
+    assert.ok(tightPack.full_markdown.includes('rec-beta-11-'), 'newest beta event must be retained');
+    assert.equal(tightPack.full_markdown.includes('rec-alpha-0-'), false, 'oldest alpha chunk must fold under tight budget');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('packHandoff retains more than 8 events and inherits upstream reconciliation decisions and memory on forked streams', () => {
+  const home = homeOf('handoff-full');
+  try {
+    const svc = initSvc(home);
+    const a = svc.adoptExternal({
+      ...P,
+      sourceLabel: 'src_alpha',
+      rawText: 'assistant: upstream_alpha_handoff_token',
+    });
+    const b = svc.adoptExternal({
+      ...P,
+      sourceLabel: 'src_beta',
+      rawText: 'assistant: upstream_beta_handoff_token',
+    });
+    const pack = svc.packReconcile({ ...P, sourceStreamIds: [a.stream_id, b.stream_id] });
+    const rawReceipt = JSON.stringify({
+      reconciliation_receipt: true,
+      pack_envelope_id: pack.envelope_id,
+      adopted_items: [`${a.stream_id}: locked architectural rule alpha`],
+      partial_items: [],
+      excluded_items: [],
+      provenance_only_refs: [],
+      conflicts: [],
+      synthesis_summary: 'Merged alpha and beta into main.',
+      next_actions: ['Execute downstream branch work'],
+    });
+    const proof = svc.issueConfirmationProofForTrustedChannel(
+      reconcileAuthorizationContent(rawReceipt, undefined, undefined),
+      'accept_import',
+      'local_cli',
+    );
+    svc.commitReconcile({
+      ...P,
+      sourceStreamIds: [a.stream_id, b.stream_id],
+      packEnvelopeId: pack.envelope_id,
+      receiptRawText: rawReceipt,
+      confirmationProof: proof,
+    });
+
+    for (let idx = 0; idx < 10; idx++) {
+      svc.ingestReply({
+        ...P,
+        streamId: 'main',
+        rawText: `assistant: main-event-${idx}-${'H'.repeat(420)}`,
+      });
+    }
+
+    const mainHandoff = svc.packHandoff({
+      ...P,
+      streamId: 'main',
+      budget: {
+        effective_context_budget: 80000,
+        per_turn_input_limit: 80000,
+        budget_confidence: 'heuristic',
+        supports_attachments: true,
+      },
+    });
+    assert.equal(mainHandoff.full_markdown.includes('earlier event(s) omitted'), false);
+    for (let idx = 0; idx < 10; idx++) {
+      assert.ok(mainHandoff.full_markdown.includes(`main-event-${idx}-`), `main handoff must retain event ${idx}`);
+    }
+    assert.ok(mainHandoff.full_markdown.includes('upstream_alpha_handoff_token'));
+    assert.ok(mainHandoff.full_markdown.includes('upstream_beta_handoff_token'));
+
+    const tightMainHandoff = svc.packHandoff({
+      ...P,
+      streamId: 'main',
+      budget: {
+        effective_context_budget: 4500,
+        per_turn_input_limit: 4500,
+        budget_confidence: 'heuristic',
+        supports_attachments: true,
+      },
+    });
+    assert.ok(tightMainHandoff.full_markdown.includes('FOLDED_FOR_BUDGET'));
+    assert.ok(tightMainHandoff.full_markdown.includes('main-event-9-'), 'newest stream event must survive tight budget');
+    assert.equal(tightMainHandoff.full_markdown.includes('main-event-0-'), false, 'oldest stream chunk must fold first');
+
+    const wrk = svc.forkDispatch({ ...P, workerStreamId: 'wrk_handoff', taskBrief: 'work downstream' });
+    const wrkHandoff = svc.packHandoff({
+      ...P,
+      streamId: wrk.worker_stream_id,
+      budget: {
+        effective_context_budget: 80000,
+        per_turn_input_limit: 80000,
+        budget_confidence: 'heuristic',
+        supports_attachments: true,
+      },
+    });
+    assert.ok(wrkHandoff.full_markdown.includes('Inherited Upstream Reconciliation Decisions & Next Actions'));
+    assert.ok(wrkHandoff.full_markdown.includes('locked architectural rule alpha'));
+    assert.ok(wrkHandoff.full_markdown.includes('main-event-0-'), 'child stream handoff must inherit full parent causal memory');
+    assert.ok(wrkHandoff.full_markdown.includes('upstream_alpha_handoff_token'), 'child stream handoff must inherit upstream merge memory');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

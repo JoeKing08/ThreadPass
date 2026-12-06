@@ -148,7 +148,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   harvest: ['project', 'thread', 'stream', 'roots', 'max-events', 'host'],
   'native-resume plan': ['project', 'thread', 'stream', 'anchor', 'target', 'write-file', 'host-version-fingerprint'],
   'native-resume write': ['project', 'thread', 'stream', 'anchor', 'target', 'write-file', 'host-version-fingerprint', 'authorize'],
-  peek: ['project', 'thread', 'stream'],
+  peek: ['project', 'thread', 'stream', 'from-event', 'to-event'],
   locate: ['project', 'thread', 'stream', 'roots', 'dry-run'],
   fsck: ['project', 'thread', 'rebuild'],
   'sync export': ['project', 'thread', 'out'],
@@ -444,9 +444,9 @@ function printHelp(): void {
   console.log(`ThreadPass CLI (thp) — Pure Node.js local-offline kernel & prompt shell
 
 Usage:
-  thp projects                       只读枚举本机所有项目（分层导航，spec §prompt-handoff）
-  thp threads --project <id>         只读枚举项目的线程列表
-  thp streams --project <id> --thread <id>  只读枚举线程的流列表（is_main 标记主流）
+  thp projects                       列出本机所有项目
+  thp threads --project <id>         列出指定项目下的所有线程
+  thp streams --project <id> --thread <id>  列出指定线程下的所有会话流（is_main 标记主线）
   thp init --project <id> [--thread <id>] [--main <stream>] [--workspace <dir>] [--summary <text>] [--authorize] [--host-session-id <id>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--upload-transcript <path>]
   thp status --project <id> --thread <id>
   thp prompt adopt-extract [--source <label>]
@@ -464,7 +464,7 @@ Usage:
   --brief-json schema (repeatable): {"taskBrief":"...","workspaceDir":"...","permissionBoundary":["..."],"expectedArtifacts":["..."],"grantId":"...","workerStreamId":"..."}; --workspace is the batch fallback when a brief omits workspaceDir.
   thp relay prepare --project <id> --thread <id> [--item <label>=<file_or_dir>...] [--source s1,s2,...] [--absorb] [briefs...] [--target-stream <id>] [--new-target-stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp relay commit --project <id> --thread <id> --pack <envelope_id> [briefs...] [--target-stream <id>] [--new-target-stream <id>] --authorize [--goal <text>] [--require-disaster-redundant] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
-    两段式直接合并/汇总再拆分：prepare 校验输入、按需原子入库野生文件并生成确定性合并草稿；commit 原样签名落账并按 briefs 拆分出子流（不传 brief 则只合流；混合 --item 与 --source 时并集入包；单源机械吸收需传 --absorb；不支持 --act-as-main）。
+    两步完成直接合并或合并后再派发：prepare 先校验输入、按需批量导入外部文件并生成合并草稿；commit 由本人确认原样保存并按 briefs 派发子流（不传 brief 则只合并；同时传 --item 与 --source 时一起并入；单流吸收需传 --absorb；不支持 --act-as-main）。
   thp decide --project <id> --thread <id> --decision <branch_abandoned|result_accepted|result_rejected> --stream <id> [--reason <text>] --authorize   # 支线结案（废弃或驳回后不可再并入）
   thp abdicate --project <id> --thread <id> --to <successor_stream> [--reason <text>] --authorize                                                     # 切换主线（把 Main 权限移交给指定流，原流保留）
   thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
@@ -477,7 +477,7 @@ Usage:
   thp harvest --project <id> --thread <id> --stream <id> [--roots <dir1>${path.delimiter}<dir2>...] [--max-events <n>] [--host <product>]
   thp native-resume plan --project <id> --thread <id> --stream <id> --anchor <id> --target <path> --write-file <path> --host-version-fingerprint <fp>
   thp native-resume write --project <id> --thread <id> --stream <id> --anchor <id> --target <path> --write-file <path> --host-version-fingerprint <fp> --authorize
-  thp peek --project <id> --thread <id> --stream <id>
+  thp peek --project <id> --thread <id> --stream <id> [--from-event <id>] [--to-event <id>]
   thp locate --project <id> --thread <id> [--stream <id>] [--roots <dir1>${path.delimiter}<dir2>...] [--dry-run]
   thp fsck --project <id> --thread <id> [--rebuild]
   thp sync export --project <id> --thread <id> --out <dir>
@@ -1321,6 +1321,10 @@ async function main(): Promise<void> {
       reqFlag(flags, 'project'),
       reqFlag(flags, 'thread'),
       reqFlag(flags, 'stream'),
+      {
+        ...(strFlag(flags, 'from-event') ? { fromEventId: strFlag(flags, 'from-event')! } : {}),
+        ...(strFlag(flags, 'to-event') ? { toEventId: strFlag(flags, 'to-event')! } : {}),
+      },
     );
     console.log(JSON.stringify(out, null, 2));
     return;

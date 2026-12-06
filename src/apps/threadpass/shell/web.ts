@@ -454,12 +454,12 @@ function renderHtmlPage(
       <div style="flex:1; min-width:200px;"><label>本轮目标说明（可选；在合并/复合模式下作为 mainGoal）</label><input id="outGoal" type="text" /></div>
     </div>
     <div style="margin-top:8px;" data-shapes="dispatch compound">
-      <label style="display:block;">子任务列表（每行独立配置工作区/权限/产物。actAsMain 在复合手势中显式拒绝，如需该权限请用下方高级区单次派发）</label>
+      <label style="display:block;">子任务列表（每行独立配置工作区/权限/产物。合并并派发模式不支持 actAsMain，如需该权限请用下方高级区单次派发）</label>
       <div id="briefRows"></div>
       <button type="button" class="sec" style="font-size:12px;padding:5px 10px;" onclick="addBriefRow()">＋ 添加任务</button>
     </div>
     <label data-shapes="dispatch" style="display:flex;align-items:center;gap:6px;margin:6px 0 0;color:var(--fg);">
-      <input id="outConfirmBriefs" type="checkbox" /> 逐份审阅并签发任务书授权凭证（human_authority；复合手势不逐份签发——人证在确认仪式统一绑定）
+      <input id="outConfirmBriefs" type="checkbox" /> 逐份审阅并签发任务书授权凭证（human_authority；合并并派发模式会在最终确认时统一绑定，无需逐份勾选）
     </label>
     <details class="adv" style="margin-top:8px;">
       <summary>高级参数（预算 / 附件 / 迁移与分裂选项）</summary>
@@ -476,16 +476,16 @@ function renderHtmlPage(
     </details>
     <div class="row" style="margin-top:8px;">
       <button onclick="runUiAction('outOut', doOut)">生成 / ① 生成合并草稿</button>
-      <span style="font-size:12px;color:var(--muted);align-self:center;">机械合并与复合手势为两段式：先草稿预览，再确认仪式执行</span>
+      <span style="font-size:12px;color:var(--muted);align-self:center;">直接合并与合并并派发分两步：先预览草稿，再由本人确认执行</span>
     </div>
     <div id="outDraftArea" style="display:none;margin-top:8px;">
-      <label style="display:block;">合并草稿预览（机械并集，只读——确认时逐字校验，不得编辑）</label>
+      <label style="display:block;">合并草稿预览（系统自动汇总，只读，确认时按原样校验）</label>
       <textarea id="outDraft" rows="10" style="width:100%;" readonly></textarea>
       <div id="outMergeConflicts" style="margin-top:4px;font-size:12px;"></div>
       <div id="outMergeShape" style="margin-top:4px;font-size:12px;color:var(--muted);"></div>
       <div class="row" style="margin-top:8px;">
-        <button onclick="runUiAction('outOut', doOutCommit)">② 确认并执行（人证仪式）</button>
-        <span style="font-size:12px;color:var(--muted);align-self:center;">仪式不省略：草稿内容经 WebAuthn/确认码绑定；若后续派发失败，会明确提示合并已保存，避免重复合并</span>
+        <button onclick="runUiAction('outOut', doOutCommit)">② 确认并执行</button>
+        <span style="font-size:12px;color:var(--muted);align-self:center;">确认步骤不可省略：草稿内容经 WebAuthn/确认码绑定；若后续派发失败，会明确提示合并已保存，避免重复合并</span>
       </div>
     </div>
     <pre id="outOut" style="margin-top:8px;"></pre>
@@ -560,7 +560,7 @@ function renderHtmlPage(
     </div>
     <div class="row" style="margin-top:6px;">
       <div style="flex:1; min-width:170px;"><label>目标流（留空默认 Main）</label><input id="recTargetStream" type="text" list="streamIdsList" placeholder="strm_d" /></div>
-      <div style="flex:1; min-width:170px;"><label>创世新流（与目标流互斥）</label><input id="recNewTargetStream" type="text" placeholder="strm_j" /></div>
+      <div style="flex:1; min-width:170px;"><label>全新目标流（与目标流互斥）</label><input id="recNewTargetStream" type="text" placeholder="strm_j" /></div>
       <label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--fg);align-self:end;"><input id="recAbsorb" type="checkbox" /> 单源吸收 absorb</label>
     </div>
     <div class="row" style="margin-top:8px; gap:12px;">
@@ -784,6 +784,8 @@ function renderHtmlPage(
     <h3>B. 只读流明细查阅 (Peek)</h3>
     <div class="row">
       <div style="flex:1;"><label>Stream ID</label><input id="peekStream" type="text" list="streamIdsList" placeholder="选择或输入 stream_id" /></div>
+      <div style="flex:1;"><label>起始事件 ID（可选）</label><input id="peekFromEvent" type="text" placeholder="evt_..." /></div>
+      <div style="flex:1;"><label>结束事件 ID（可选）</label><input id="peekToEvent" type="text" placeholder="evt_..." /></div>
       <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('fsckOut', doPeek)">查看详情</button></div>
     </div>
 
@@ -1596,7 +1598,7 @@ async function packReconcile() {
   const writePartAttachments = Boolean(document.getElementById('recWriteParts').checked);
   const recTarget = valOrUndef('recTargetStream');
   const recNewTarget = valOrUndef('recNewTargetStream');
-  if (recTarget && recNewTarget) throw new Error('目标流与创世新流互斥——二选一');
+  if (recTarget && recNewTarget) throw new Error('目标流与全新目标流互斥——二选一');
   const res = await api('/api/reconcile/pack', {
     projectId,
     threadId,
@@ -1659,7 +1661,7 @@ async function commitReconcile() {
   const upload = await readOptionalUpload('recUploadFile');
   const recTargetC = valOrUndef('recTargetStream');
   const recNewTargetC = valOrUndef('recNewTargetStream');
-  if (recTargetC && recNewTargetC) throw new Error('目标流与创世新流互斥——二选一');
+  if (recTargetC && recNewTargetC) throw new Error('目标流与全新目标流互斥——二选一');
   const res = await api('/api/reconcile/commit', {
     projectId, threadId, sourceStreamIds: selected, receiptRawText, packEnvelopeId,
     confirmedConflictTopics, confirmAllConflicts, workspaceDir, ...authFields,
@@ -1882,7 +1884,9 @@ async function runGc() {
 async function doPeek() {
   const { projectId, threadId } = getIds();
   const streamId = document.getElementById('peekStream').value.trim();
-  const res = await api('/api/peek', { projectId, threadId, streamId });
+  const fromEventId = valOrUndef('peekFromEvent');
+  const toEventId = valOrUndef('peekToEvent');
+  const res = await api('/api/peek', { projectId, threadId, streamId, fromEventId, toEventId });
   document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
 }
 
@@ -2156,7 +2160,7 @@ async function doOut() {
     if (goal) body.goal = goal;
     if (shape === 'migrate') {
       const hostSessionId = valOrUndef('outHostSess');
-      if (!hostSessionId) throw new Error('迁移形状：必须填写新宿主窗口 ID');
+      if (!hostSessionId) throw new Error('迁移模式：必须填写新宿主窗口 ID');
       const desc = await api('/api/handoff/migrate/describe', { projectId: projectId, threadId: threadId, streamId: streamId, hostSessionId: hostSessionId });
       const authFields = await prepareWebAuthChallenge(desc.confirmation_text);
       body.migrateToHostSessionId = hostSessionId;
@@ -2170,7 +2174,7 @@ async function doOut() {
 
   if (shape === 'dispatch') {
     const rows = collectBriefRows();
-    if (rows.length === 0) throw new Error('分裂派发形状：至少需要一份任务书');
+    if (rows.length === 0) throw new Error('派发子任务模式：至少需要填写一份任务书');
     const confirmBriefs = Boolean(document.getElementById('outConfirmBriefs').checked);
     const briefs = [];
     for (const b of rows) {
@@ -2193,7 +2197,7 @@ async function doOut() {
 
   if (shape === 'merge' || shape === 'compound') {
     const sources = (valOrUndef('outSources') || '').split(',').map(function(x){return x.trim();}).filter(Boolean);
-    if (sources.length === 0) throw new Error((shape === 'merge' ? '合并' : '复合手势') + '形状：必须填写合并来源流');
+    if (sources.length === 0) throw new Error((shape === 'merge' ? '合并' : '合并并派发') + '模式：必须填写合并来源流');
     const absorb = Boolean(document.getElementById('outAbsorb').checked);
     if (shape === 'merge') {
       const mechanical = Boolean(document.getElementById('outMechanical').checked);
@@ -2224,7 +2228,7 @@ async function doOut() {
     let briefs = [];
     if (shape === 'compound') {
       const rows = collectBriefRows();
-      if (rows.length === 0) throw new Error('复合手势形状：至少需要一份下游任务书——纯合并请改用「合并」形状');
+      if (rows.length === 0) throw new Error('合并并派发模式：至少需要一份下游任务书；仅合并请改选「合并」模式');
       briefs = rows.map(function(b) { const c = Object.assign({}, b); if (!c.workspaceDir && ws) c.workspaceDir = ws; return c; });
     }
     const tgtRelay = readOutTargetInputs();
@@ -2253,7 +2257,7 @@ async function doOut() {
     cdiv.textContent = '';
     const span = document.createElement('span');
     span.style.color = 'var(--muted)';
-    span.textContent = '机械并集不做语义冲突裁决，确认仪式后生效。';
+    span.textContent = '自动汇总不做语义冲突裁决，点击下方按钮确认后生效。';
     cdiv.appendChild(span);
     document.getElementById('outDraftArea').style.display = 'block';
     document.getElementById('outOut').textContent = JSON.stringify({
@@ -2264,13 +2268,13 @@ async function doOut() {
     }, null, 2);
     const mergeTargetLabel = valOrUndef('outNewTargetStream') || valOrUndef('outTargetStream') || 'Main';
     const shapeHint = briefs.length > 0 ? ('多→多：合并进 ' + mergeTargetLabel + ' 并派发 ' + briefs.length + ' 个子任务') : ('多→单 纯合并：仅合并进 ' + mergeTargetLabel + '（merge 终态）');
-    document.getElementById('outMergeShape').textContent = '当前形状：' + shapeHint + '（草稿按内容确定性生成，确认时逐字校验）';
+    document.getElementById('outMergeShape').textContent = '当前模式：' + shapeHint + '（草稿按内容自动生成，确认时按原样校验）';
     showAlert('合并草稿已生成（' + shapeHint + '），请审阅后点 ② 确认执行', 'ok');
     await refreshStatus();
     return;
   }
 
-  throw new Error('未知形状：' + shape);
+  throw new Error('不支持的操作模式：' + shape);
 }
 
 function renderOutResult(res, shapeLabel) {
@@ -2285,7 +2289,7 @@ function renderOutResult(res, shapeLabel) {
   }
   document.getElementById('outOut').textContent = JSON.stringify(payload, null, 2).slice(0, 6000);
   const shapeNames = { handoff: '续聊交棒', merge: '合并信封', dispatch: '分裂 fan-out' };
-  showAlert('已执行：' + shapeLabel + '（服务端形状 ' + (shapeNames[shape] || shape) + '）', 'ok');
+  showAlert('已执行：' + shapeLabel + '（' + (shapeNames[shape] || shape) + '）', 'ok');
   refreshStatus();
 }
 
@@ -2307,12 +2311,12 @@ async function doSave() {
   if (isReceipt) {
     if (files.length > 1) throw new Error('回执模式：一次只能选一个回执文件（或粘贴全文到文本框）');
     if (independent) throw new Error('回执模式与多收编模式互斥——两者只能勾选一个');
-    if (valOrUndef('saveStream') || valOrUndef('saveSource') || valOrUndef('saveHostSess') || valOrUndef('saveBaseAnchor') || document.getElementById('saveForeignCanonical').checked) throw new Error('回执模式下 Stream/Source/Host/Base-Anchor 字段无意义且会被静默忽略——形状参数不得静默吞没，请清空这些字段');
+    if (valOrUndef('saveStream') || valOrUndef('saveSource') || valOrUndef('saveHostSess') || valOrUndef('saveBaseAnchor') || document.getElementById('saveForeignCanonical').checked) throw new Error('合并回执模式不使用 Stream / Source / Host / Base-Anchor 字段，请先清空这些字段再提交');
     // 小A round-2 尾项: receipt files are legal input — read the chosen file as the receipt
     // text instead of forcing copy-paste; the textarea remains the paste path.
     let receiptText = document.getElementById('saveText').value;
     if (files.length === 1) {
-      if (receiptText.trim()) throw new Error('回执模式：文件与粘贴文本二选一，同时给出会被静默吞没其一——请清空其一');
+      if (receiptText.trim()) throw new Error('合并回执模式：上传文件和粘贴文本只能二选一，请清空其中一项');
       receiptText = await files[0].text();
     }
     if (!receiptText.trim()) throw new Error('回执模式：请把合并回执全文粘贴到文本框或选择回执文件');
@@ -2349,7 +2353,7 @@ async function doSave() {
   if (independent) {
     if (files.length === 0) throw new Error('多收编模式：请至少选择一个文件');
     if (document.getElementById('saveText').value.trim()) throw new Error('多收编模式与粘贴文本互斥——每文件独立收编，文本框内容会被静默忽略；请清空文本框');
-    if (valOrUndef('saveStream') || valOrUndef('saveSource') || valOrUndef('saveHostSess') || valOrUndef('saveBaseAnchor') || valOrUndef('saveReceiptPack') || valOrUndef('saveReceiptSources') || valOrUndef('saveReceiptTopics') || document.getElementById('saveReceiptConfirmAll').checked || document.getElementById('saveForeignCanonical').checked || document.getElementById('saveConfirm').checked) throw new Error('多收编模式下 Stream/Source/Host/Base-Anchor/信封/确认授权字段无意义且会被静默忽略——形状参数不得静默吞没，请清空这些字段（批量人证仪式尚未接线：勾选授权凭证无法对每份来源逐一签署，故 fail-closed 拒绝而非静默降级信任级——需要人证收编请逐份走单收编）');
+    if (valOrUndef('saveStream') || valOrUndef('saveSource') || valOrUndef('saveHostSess') || valOrUndef('saveBaseAnchor') || valOrUndef('saveReceiptPack') || valOrUndef('saveReceiptSources') || valOrUndef('saveReceiptTopics') || document.getElementById('saveReceiptConfirmAll').checked || document.getElementById('saveForeignCanonical').checked || document.getElementById('saveConfirm').checked) throw new Error('批量导入模式不使用 Stream / Source / Host / Base-Anchor / 信封字段，请先清空；同时批量导入暂不支持逐条本人授权确认，如需签名授权请取消勾选后逐份单条导入');
     // 原子批量收编（spec §4.6）：一次服务端调用单事务提交——任一失败全部零写入，
     // 不再有逐个 fetch 落半成品的窗口（小A review 刺2）
     const batchItems = [];
@@ -2409,10 +2413,10 @@ async function doSaveFromHost() {
   const { projectId, threadId } = getIds();
   const streamId = valOrUndef('saveHostStream');
   if (!streamId) throw new Error('从宿主拉取需要指定 Stream ID');
-  if (document.getElementById('saveText').value.trim()) throw new Error('从宿主拉取与粘贴文本互斥——拉取形状从宿主存储读取，文本框内容会被静默忽略；请清空文本框或改用「存入」');
-  if ((document.getElementById('saveFiles').files || []).length > 0) throw new Error('从宿主拉取与文件输入互斥——拉取形状从宿主存储读取，文件选择会被静默忽略；请清空文件选择或改用「存入」');
-  if (document.getElementById('saveIsReceipt').checked) throw new Error('从宿主拉取与回执模式互斥——回执是 reconcile commit 的收尾形状，拉取是 harvest 形状；请取消回执勾选');
-  if (document.getElementById('saveIndependent').checked) throw new Error('从宿主拉取与多收编模式互斥——多收编针对文件输入，拉取形状无文件可收编；请取消勾选');
+  if (document.getElementById('saveText').value.trim()) throw new Error('从本机日志拉取不会读取粘贴文本框里的内容，请先清空文本框或改点「存入」');
+  if ((document.getElementById('saveFiles').files || []).length > 0) throw new Error('从本机日志拉取不会读取已选文件，请先清空文件选择或改点「存入」');
+  if (document.getElementById('saveIsReceipt').checked) throw new Error('从本机日志拉取与「这是合并回执」互斥，请先取消勾选合并回执');
+  if (document.getElementById('saveIndependent').checked) throw new Error('从本机日志拉取与「每个文件作为独立来源」互斥，请先取消勾选');
   const res = await api('/api/save', {
     projectId, threadId,
     fromHost: true,
@@ -2481,7 +2485,7 @@ let outPrepared = null;
 function readOutTargetInputs() {
   const t = valOrUndef('outTargetStream');
   const n = valOrUndef('outNewTargetStream');
-  if (t && n) throw new Error('合并目标流与创世新流互斥——二选一或都留空（默认 Main）');
+  if (t && n) throw new Error('合并目标流与全新目标流互斥——二选一或都留空（默认 Main）');
   return { targetStreamId: t, newTargetStreamId: n };
 }
 
@@ -3638,9 +3642,25 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/peek') {
-          rejectUnknownShapeKeys('/api/peek', new Set(['projectId', 'threadId', 'streamId']));
+          rejectUnknownShapeKeys('/api/peek', new Set(['projectId', 'threadId', 'streamId', 'fromEventId', 'toEventId']));
           const streamId = reqBodyStr(body, 'streamId');
-          const lines = svc.peekStream(reqBodyStr(body, 'projectId'), reqBodyStr(body, 'threadId'), streamId);
+          const optionalStr = (name: string): string | undefined => {
+            const value = body[name];
+            if (value === undefined || value === null) return undefined;
+            if (typeof value !== 'string') throw new Error(`${name} must be a string`);
+            const trimmed = value.trim();
+            return trimmed ? trimmed : undefined;
+          };
+          const fromEventId = optionalStr('fromEventId');
+          const toEventId = optionalStr('toEventId');
+          const lines = svc.peekStream(
+            reqBodyStr(body, 'projectId'),
+            reqBodyStr(body, 'threadId'),
+            streamId,
+            fromEventId || toEventId
+              ? { ...(fromEventId ? { fromEventId } : {}), ...(toEventId ? { toEventId } : {}) }
+              : undefined,
+          );
           sendJson(res, 200, { stream_id: streamId, count: lines.length, lines });
           return;
         }
@@ -4453,6 +4473,9 @@ export async function startThreadPassWeb(
       idleTimer.unref();
     }
   };
+
+  server.keepAliveTimeout = 60_000;
+  server.headersTimeout = 65_000;
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
