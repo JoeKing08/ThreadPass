@@ -209,6 +209,71 @@ test('tight budget folds older merge-input chunks before newer evidence across i
   }
 });
 
+test('same-stream merge-input chunks follow canonical order when timestamps tie', () => {
+  const home = homeOf('merge-canonical-order');
+  try {
+    let mono = 0n;
+    const clock = {
+      clockDomainId: () => 'test-domain',
+      bootEpoch: () => 'test-boot',
+      monotonicNs: () => (mono += 1_000_000n),
+      wallIso: () => '2026-01-01T00:00:00.000Z',
+    };
+    const svc = new ThreadPassService({ homeDir: home, clock });
+    svc.initThread({ ...P, mainStreamId: 'main' });
+    svc.ingestReply({ ...P, streamId: 'main', rawText: 'assistant: causal_keep_token' });
+    const ext = svc.adoptExternal({
+      ...P,
+      sourceLabel: 'ai_same_time',
+      rawText: `assistant: canonical_older_token ${'o'.repeat(1400)}`,
+    });
+    svc.ingestReply({
+      ...P,
+      streamId: ext.stream_id,
+      rawText: `assistant: canonical_newer_token ${'n'.repeat(1400)}`,
+    });
+    const sourceStreamIds = [ext.stream_id];
+    const pack = svc.packReconcile({ ...P, sourceStreamIds, allowSingleSourceAbsorb: true });
+    const rawReceipt = [
+      '```json',
+      JSON.stringify({
+        reconciliation_receipt: true,
+        adopted_items: sourceStreamIds.map((id) => `${id}: merged evidence`),
+        partial_items: [],
+        excluded_items: [],
+        provenance_only_refs: [],
+        conflicts: [],
+        synthesis_summary: 'canonical order test synthesis.',
+        next_actions: [],
+      }),
+      '```',
+    ].join('\n');
+    const proof = svc.issueConfirmationProofForTrustedChannel(
+      reconcileAuthorizationContent(rawReceipt, undefined, undefined),
+      'accept_import',
+      'local_cli',
+    );
+    svc.commitReconcile({
+      ...P,
+      sourceStreamIds,
+      packEnvelopeId: pack.envelope_id,
+      receiptRawText: rawReceipt,
+      confirmationProof: proof,
+    });
+    const forked = svc.forkDispatch({
+      ...P,
+      workerStreamId: 'wrk_canonical_order',
+      taskBrief: 'inspect canonical memory ordering',
+      budget: { effective_context_budget: 3600, per_turn_input_limit: 24000, budget_confidence: 'heuristic', supports_attachments: true },
+    });
+    const prompt = forked.worker_prompt ?? '';
+    assert.ok(prompt.includes('canonical_newer_token'), 'canonical-newer same-stream memory must survive wall-clock ties');
+    assert.ok(!prompt.includes('canonical_older_token'), 'canonical-older same-stream memory must fold first even when timestamps tie');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('fork exposes partial and excluded merge-adoption boundaries instead of treating input memory as wholesale adoption', () => {
   const home = homeOf('selective');
   try {

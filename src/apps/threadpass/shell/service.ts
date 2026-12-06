@@ -327,14 +327,23 @@ function compareEventAge(a: ThreadPassEventRecord, b: ThreadPassEventRecord): nu
   return a.event_id.localeCompare(b.event_id);
 }
 
-/** Merge-input evidence folds oldest-first across the whole input closure, not merely
- * within whichever stream happened to be enumerated first. Causal memory keeps its
- * existing traversal order and always precedes merge evidence in the envelope. */
+/** Merge-input evidence folds oldest-first by deterministic ordering across the input
+ * closure. Within a stream canonical seq/chunk order wins; across independent streams
+ * created_at is only an untrusted deterministic heuristic, never causal truth. Causal
+ * memory keeps its traversal order and always precedes merge evidence in the envelope. */
 function compareWorkerMemoryChunksForEnvelope(a: WorkerMemoryChunkInput, b: WorkerMemoryChunkInput): number {
   if (a.group.relation !== b.group.relation) {
     return a.group.relation === 'causal_parent' ? -1 : 1;
   }
   if (a.group.relation !== 'merge_input') return 0;
+  if (a.group.streamId === b.group.streamId) {
+    if (a.group.anchorId === b.group.anchorId && a.chunkIndex !== b.chunkIndex) {
+      return a.chunkIndex - b.chunkIndex;
+    }
+    const aSeq = Math.max(...a.chunkEvents.map((ev) => ev.seq));
+    const bSeq = Math.max(...b.chunkEvents.map((ev) => ev.seq));
+    if (aSeq !== bSeq) return aSeq - bSeq;
+  }
   const newestDiff = compareEventAge(
     a.chunkEvents[a.chunkEvents.length - 1],
     b.chunkEvents[b.chunkEvents.length - 1],
@@ -629,6 +638,10 @@ export interface TranscriptInputOptions {
 function selectorMentionsStream(entry: string, streamId: string): boolean {
   const escaped = streamId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(^|[^a-z0-9_-])${escaped}([^a-z0-9_-]|$)`, 'i').test(entry);
+}
+
+function selectorOwnedByStream(entry: string, streamId: string): boolean {
+  return entry.trimStart().toLowerCase().startsWith(`${streamId.toLowerCase()}:`);
 }
 
 function defaultAdoptStreamId(label: string, rawText: string): string {
@@ -5975,7 +5988,7 @@ export class ThreadPassService {
       for (const entry of selectiveRecs) {
         const selectors = [...entry.record.partial_items, ...entry.record.excluded_items];
         for (const src of entry.record.input_sources) {
-          if (selectors.some((item) => selectorMentionsStream(item, src.lineage_id))) {
+          if (selectors.some((item) => selectorOwnedByStream(item, src.lineage_id))) {
             selectiveStreamIds.add(src.lineage_id);
           }
         }
@@ -6298,6 +6311,16 @@ export class ThreadPassService {
 
     const capturedSpecs: TransactionSpec[] = [];
     const capturedWorkers: Array<ReturnType<ThreadPassService['forkDispatch']>> = [];
+    const batchStore = this.engine.openExistingStore(params.projectId, params.threadId);
+    let batchSourceAnchorId = params.sourceAnchorId;
+    try {
+      const threadRow = batchStore.getSpace(params.threadId);
+      const originStreamId = params.originStreamId ?? threadRow?.coordinator_lineage_id;
+      const originStream = originStreamId ? batchStore.getLineage(originStreamId) : undefined;
+      batchSourceAnchorId ??= originStream?.head_anchor_id ?? undefined;
+    } finally {
+      batchStore.close();
+    }
     const workerMemoryCache: {
       sourceAnchorId?: string;
       groups?: WorkerMemoryGroup[];
@@ -6316,7 +6339,7 @@ export class ThreadPassService {
         threadId: params.threadId,
         ...((params as { compoundRelayAuthorized?: boolean }).compoundRelayAuthorized === true ? { compoundRelayAuthorized: true } : {}),
         ...(params.originStreamId ? { originStreamId: params.originStreamId } : {}),
-        ...(params.sourceAnchorId ? { sourceAnchorId: params.sourceAnchorId } : {}),
+        ...(batchSourceAnchorId && !(item as { originStreamId?: string }).originStreamId ? { sourceAnchorId: batchSourceAnchorId } : {}),
         ...item,
         requireDisasterRedundant: false,
         ...(params.budget ? { budget: params.budget } : {}),
