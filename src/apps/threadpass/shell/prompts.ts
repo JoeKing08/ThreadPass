@@ -237,7 +237,7 @@ function isModelUnverifiedLocatorOrigin(
 
 /** Single-line, backtick-free rendering for untrusted locator fields embedded in Markdown. */
 function inl(value: string): string {
-  return value.replace(/[\u0000-\u001f\u007f\u2028\u2029`]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return value.replace(/[\u0000-\u001f\u007f\u2028\u2029`<>]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 /** Newer observation first: recorded_at, then source file mtime (several exports found in one scan). */

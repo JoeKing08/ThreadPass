@@ -75,7 +75,7 @@ export interface ConfirmationProof {
 每份交接与派发信封顶部均附带 `Session Handoff Overview`：
 - 显式声明 `thread_id`、`stream_id`、`working_role`（`main_coordinator` 或 `scoped_worker`）、`subtask_delegation_scope`、`task_goal` 与 `expected_output_format`；
 - 明确说明逻辑流与值班 Agent 的区分、角色切换覆盖旧窗口自称的规则、`<archived_reference_...>` 的被动参考边界以及禁止把前任 Agent 的操作说成当前环境亲自验证过。
-- `task_goal` 来源受信任门禁保护：未经确认的外部摘要或工具错误文本不得自动污染活跃 `task_goal`。
+- `task_goal` 来源受信任门禁保护：未经确认的外部摘要或工具错误文本不得自动污染活跃 `task_goal`；anchor/origin summary 在 worker coverage、DAG locator 或其他元数据位置出现时，必须作为 non-instruction evidence fencing 或至少经内联 markup 中和，禁止原样成为活跃指令文本。
 
 ## 4. 统一粘贴往返闭环与快照防漂移
 
