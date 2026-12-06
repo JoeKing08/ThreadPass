@@ -738,8 +738,23 @@ test('partial/excluded selectors referencing no input source fail closed — gar
       /references no input source lineage/,
       'a partial_items entry naming nothing real must be rejected — it permanently exempts the sources from the vacuous-merge guard',
     );
-    // honest selector referencing the input source commits fine
-    const honestReceipt = makeReceipt({ partial_items: [`${streams.a}: 只采信了第一轮结论，余量待续`] });
+    // A non-prefix mention is not machine attribution even when it names a real input stream.
+    const mentionOnlyReceipt = makeReceipt({ partial_items: [`note mentioning ${streams.a}: deferred detail`] });
+    const proofMentionOnly = svc.issueConfirmationProofForTrustedChannel(mentionOnlyReceipt, 'accept_import', 'local_cli');
+    assert.throws(
+      () => svc.commitReconcile({
+        projectId: 'proj_mx', threadId: 'thr_mx',
+        sourceStreamIds: [streams.a, streams.b],
+        receiptRawText: mentionOnlyReceipt,
+        packEnvelopeId: pack1.envelope_id,
+        confirmationProof: proofMentionOnly,
+      }),
+      /must start \(after leading whitespace\) with a real input source prefix/,
+      'a selector that only mentions a stream later in the text must not be accepted as machine attribution',
+    );
+
+    // honest selector prefixed by the owning input source commits fine, even with leading whitespace
+    const honestReceipt = makeReceipt({ partial_items: [`  ${streams.a}: 只采信了第一轮结论，余量待续`] });
     const proofOk = svc.issueConfirmationProofForTrustedChannel(honestReceipt, 'accept_import', 'local_cli');
     svc.commitReconcile({
       projectId: 'proj_mx', threadId: 'thr_mx',
@@ -765,7 +780,7 @@ test('partial-adoption exemption is per-source: fully adopted siblings of a part
     });
     const receipt = makeReceipt({
       adopted_items: [`${streams.b}: fully adopted`],
-      partial_items: [`${streams.a}: remainder pending`],
+      partial_items: [`${streams.a}: remainder pending; do not treat ${streams.b}: as partial`],
     });
     const proof = svc.issueConfirmationProofForTrustedChannel(receipt, 'accept_import', 'local_cli');
     svc.commitReconcile({

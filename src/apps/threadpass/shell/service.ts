@@ -632,16 +632,16 @@ export interface TranscriptInputOptions {
 }
 
 
-// xiaoA round-2 刺2: substring matching (`entry.includes(sid)`) mis-fires on prefix-related
-// stream ids — strm_d vs strm_d_prime, wrk_1 vs wrk_10 — wrongly crediting/exempting the shorter
-// sibling. Stream ids are [a-z0-9_-]; a mention counts only at a non-id-character boundary.
-function selectorMentionsStream(entry: string, streamId: string): boolean {
-  const escaped = streamId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(^|[^a-z0-9_-])${escaped}([^a-z0-9_-]|$)`, 'i').test(entry);
+// Selector ownership is machine-attributable only through the required `<stream_id>:` prefix
+// (after leading whitespace). Later mentions are selector payload text and must not change
+// vacuous-merge exemptions or worker-memory selective labels.
+function selectorOwnerStreamId(entry: string, streamIds: readonly string[]): string | undefined {
+  const trimmed = entry.trimStart();
+  return streamIds.find((streamId) => trimmed.startsWith(`${streamId}:`));
 }
 
 function selectorOwnedByStream(entry: string, streamId: string): boolean {
-  return entry.trimStart().toLowerCase().startsWith(`${streamId.toLowerCase()}:`);
+  return selectorOwnerStreamId(entry, [streamId]) === streamId;
 }
 
 function defaultAdoptStreamId(label: string, rawText: string): string {
@@ -4053,10 +4053,12 @@ export class ThreadPassService {
                 // expand, or the record-level exemption over-exempts them (probe: fully-adopted
                 // source re-merged vacuously because a sibling was partial).
                 const exemptedLineages = new Set<string>();
+                const inputLineageIds = (rec.input_sources ?? [])
+                  .map((src) => src.lineage_id)
+                  .filter((lineageId): lineageId is string => Boolean(lineageId));
                 for (const entry of [...(rec.partial_items ?? []), ...(rec.excluded_items ?? [])]) {
-                  for (const src of rec.input_sources ?? []) {
-                    if (src.lineage_id && selectorMentionsStream(entry, src.lineage_id)) exemptedLineages.add(src.lineage_id);
-                  }
+                  const ownerLineageId = selectorOwnerStreamId(entry, inputLineageIds);
+                  if (ownerLineageId) exemptedLineages.add(ownerLineageId);
                 }
                 for (const src of rec.input_sources ?? []) {
                   if (src.lineage_id && exemptedLineages.has(src.lineage_id)) continue;
@@ -4244,7 +4246,7 @@ export class ThreadPassService {
     // sources from the vacuous-merge guard — so a garbage entry is a zero-cost guard bypass
     // (xaudit8 r2 probe: bogus item id -> zero-increment re-merge packed). The system cannot
     // verify free-text selectors against source content, but it CAN enforce the minimal honest
-    // shape: every selector must reference at least one input source lineage of this merge.
+    // shape: every selector must be prefixed by the owning input source lineage as `<stream_id>:`.
     const sanitizedProvenanceRefs = this.sanitizeTextList(parsed.provenance_only_refs).items;
     const sanitizedNextActions = this.sanitizeTextList(parsed.next_actions).items;
 
@@ -4518,13 +4520,15 @@ export class ThreadPassService {
 
     // xaudit8 r2 selector honesty, validated against the EFFECTIVE input sources (xiaoA round-2
     // 刺1: validating params.sourceStreamIds before loadedPack resolution rejected every legal
-    // commit that omits --sources — the pack supplies the source list in that flow).
+    // commit that omits --sources — the pack supplies the source list in that flow). Attribution
+    // is prefix-only: a later mention of another stream is evidence text, not machine ownership.
+    const inputLineageIds = inputSources.map((src) => src.lineage_id);
     for (const [fieldName, entries] of [['partial_items', sanitizedPartial], ['excluded_items', sanitizedExcluded]] as const) {
       for (const entry of entries) {
-        const referencesInput = inputSources.some((src) => selectorMentionsStream(entry, src.lineage_id));
-        if (!referencesInput) {
+        const ownerLineageId = selectorOwnerStreamId(entry, inputLineageIds);
+        if (!ownerLineageId) {
           throw new Error(
-            `${fieldName} entry "${entry.slice(0, 80)}" references no input source lineage of this merge — a selector that names nothing real would silently exempt the sources from the vacuous-merge guard (spec matrix: partial requires a precise selector). Reference the source stream id in the selector, or drop the entry`,
+            `${fieldName} entry "${entry.slice(0, 80)}" references no input source lineage of this merge as a machine-attributable selector — every partial/excluded entry must start (after leading whitespace) with a real input source prefix exactly like "<stream_id>:"; otherwise it would silently exempt sources from the vacuous-merge guard (spec matrix: partial requires a precise selector). Use the owning source stream id as the prefix, or drop the entry`,
           );
         }
       }
