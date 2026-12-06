@@ -231,6 +231,24 @@ interface WorkerMemoryGroup {
   reconciliations: WorkerMemoryReconciliation[];
 }
 
+interface LineageDagInputData {
+  projectId: string;
+  threadId: string;
+  mainStreamId: string;
+  targetStreamIds: readonly string[];
+  anchors: LineageAnchor[];
+  linesByStream: Map<string, readonly LineageShardLine[]>;
+}
+
+interface DisasterStatusData {
+  state: DisasterRecoveryState;
+  evidence_id?: string;
+  invalid_reasons: string[];
+  gaps: string[];
+  evidence_count: number;
+  source_txn_closure_digest: string;
+}
+
 const WORKER_MEMORY_CHUNK_CHARS = 2000;
 
 function reconciliationEntriesFromLines(lines: readonly ThreadPassShardLine[]): WorkerMemoryReconciliation[] {
@@ -294,6 +312,7 @@ function buildWorkerMemorySection(
   chunkEvents: readonly ThreadPassEventRecord[],
   chunkIndex: number,
   chunkCount: number,
+  selectiveAdoption: boolean,
 ): BudgetedSection {
   const first = chunkEvents[0];
   const last = chunkEvents[chunkEvents.length - 1];
@@ -306,6 +325,7 @@ function buildWorkerMemorySection(
     `event_range: ${first.event_id}..${last.event_id}`,
     `event_count: ${chunkEvents.length}`,
     `memory_events_sha256: ${sha256Hex(eventText)}`,
+    ...(selectiveAdoption ? ['adoption_boundary: partial/excluded selectors present; evidence only, not fully adopted'] : []),
     ...(group.viaReconciliationId ? [`via_reconciliation: ${group.viaReconciliationId}`] : []),
   ].join('\n');
   const bodyText = `${memoryHeader}\n\n${eventText}`;
@@ -684,27 +704,60 @@ export class ThreadPassService {
     threadId: string,
     streamId: string,
     anchorId: string,
+    lineageLinesCache?: Map<string, ThreadPassShardLine[]>,
   ): ThreadPassShardLine[] {
-    const lines = this.engine.readCommittedLineageLines(projectId, threadId, streamId) as ThreadPassShardLine[];
-    const anchorIndex = lines.findIndex(
-      (line) =>
-        line.kind === 'control' &&
-        line.payload.type === 'core:anchor' &&
-        line.payload.anchor.anchor_id === anchorId,
-    );
-    if (anchorIndex < 0) {
+    const cacheKey = `${projectId}\0${threadId}\0${streamId}`;
+    let lines = lineageLinesCache?.get(cacheKey);
+    if (!lines) {
+      if (lineageLinesCache) {
+        const allKey = `${projectId}\0${threadId}\0*`;
+        let allLines = lineageLinesCache.get(allKey);
+        if (!allLines) {
+          allLines = this.engine.readCommittedLineageLines(projectId, threadId) as ThreadPassShardLine[];
+          lineageLinesCache.set(allKey, allLines);
+        }
+        lines = allLines.filter((line) => line.lineage_id === streamId);
+        lineageLinesCache.set(cacheKey, lines);
+      } else {
+        lines = this.engine.readCommittedLineageLines(projectId, threadId, streamId) as ThreadPassShardLine[];
+      }
+    }
+    const anchorLines = new Map<string, ThreadPassShardLine & { kind: 'control' }>();
+    for (const line of lines) {
+      if (line.kind === 'control' && line.payload.type === 'core:anchor') {
+        anchorLines.set(line.payload.anchor.anchor_id, line);
+      }
+    }
+    if (!anchorLines.has(anchorId)) {
       throw new Error(
         `Cannot inherit worker memory from ${streamId}@${anchorId}: committed anchor control is missing or unfinalized`,
       );
     }
-    return lines.slice(0, anchorIndex + 1);
+
+    const includedTxns = new Set<string>();
+    const visitedAnchors = new Set<string>();
+    const stack = [anchorId];
+    while (stack.length > 0) {
+      const currentAnchorId = stack.pop()!;
+      if (visitedAnchors.has(currentAnchorId)) continue;
+      visitedAnchors.add(currentAnchorId);
+      const anchorLine = anchorLines.get(currentAnchorId);
+      if (!anchorLine) continue;
+      includedTxns.add(anchorLine.commit_txn_id);
+      if (anchorLine.payload.type === 'core:anchor') {
+        stack.push(...anchorLine.payload.anchor.parents);
+      }
+    }
+    return lines.filter((line) => includedTxns.has(line.commit_txn_id));
   }
 
   private collectWorkerMemoryGroups(
     projectId: string,
     threadId: string,
     sourceAnchor: LineageAnchor,
+    sharedLineageLinesCache?: Map<string, ThreadPassShardLine[]>,
   ): WorkerMemoryGroup[] {
+    const lineageLinesCache = sharedLineageLinesCache ?? new Map<string, ThreadPassShardLine[]>();
     const store = this.engine.openExistingStore(projectId, threadId);
     try {
       interface PendingWorkerMemoryItem {
@@ -718,7 +771,18 @@ export class ThreadPassService {
       const seenEventIds = new Set<string>();
       const groups: WorkerMemoryGroup[] = [];
       const groupsByAnchor = new Map<string, WorkerMemoryGroup>();
+      const queueVersions = new Map<string, number>();
+      const causalQueue: Array<PendingWorkerMemoryItem & { version: number }> = [];
+      const mergeQueue: Array<PendingWorkerMemoryItem & { version: number }> = [];
+      let causalOffset = 0;
+      let mergeOffset = 0;
 
+      const pushQueue = (item: PendingWorkerMemoryItem): void => {
+        const id = item.anchor.anchor_id;
+        const version = (queueVersions.get(id) ?? 0) + 1;
+        queueVersions.set(id, version);
+        (item.relation === 'causal_parent' ? causalQueue : mergeQueue).push({ ...item, version });
+      };
       const enqueue = (item: PendingWorkerMemoryItem): void => {
         const id = item.anchor.anchor_id;
         const processed = processedRelations.get(id);
@@ -727,29 +791,47 @@ export class ThreadPassService {
         const existing = pending.get(id);
         if (!existing) {
           pending.set(id, item);
+          pushQueue(item);
           return;
         }
         if (existing.relation === 'merge_input' && item.relation === 'causal_parent') {
           pending.set(id, item);
+          pushQueue(item);
           return;
         }
         if (existing.relation === item.relation && item.depth < existing.depth) {
           pending.set(id, item);
+          pushQueue(item);
         }
+      };
+      const popPreferred = (): PendingWorkerMemoryItem | undefined => {
+        const popFrom = (
+          queue: Array<PendingWorkerMemoryItem & { version: number }>,
+          relation: WorkerMemoryGroup['relation'],
+        ): PendingWorkerMemoryItem | undefined => {
+          let offset = relation === 'causal_parent' ? causalOffset : mergeOffset;
+          while (offset < queue.length) {
+            const candidate = queue[offset++];
+            const current = pending.get(candidate.anchor.anchor_id);
+            if (!current) continue;
+            if (current.relation !== relation) continue;
+            if (queueVersions.get(candidate.anchor.anchor_id) !== candidate.version) continue;
+            pending.delete(candidate.anchor.anchor_id);
+            if (relation === 'causal_parent') causalOffset = offset;
+            else mergeOffset = offset;
+            return current;
+          }
+          if (relation === 'causal_parent') causalOffset = offset;
+          else mergeOffset = offset;
+          return undefined;
+        };
+        return popFrom(causalQueue, 'causal_parent') ?? popFrom(mergeQueue, 'merge_input');
       };
       enqueue({ anchor: sourceAnchor, relation: 'causal_parent', depth: 0 });
 
       while (pending.size > 0) {
-        let selectedKey: string | undefined;
-        for (const [key, item] of pending) {
-          if (item.relation === 'causal_parent') {
-            selectedKey = key;
-            break;
-          }
-        }
-        selectedKey ??= pending.keys().next().value as string;
-        const item = pending.get(selectedKey)!;
-        pending.delete(selectedKey);
+        const item = popPreferred();
+        if (!item) throw new Error('worker memory traversal queue desynchronized');
 
         const alreadyProcessed = processedRelations.get(item.anchor.anchor_id);
         if (alreadyProcessed === 'causal_parent') continue;
@@ -761,6 +843,7 @@ export class ThreadPassService {
           threadId,
           item.anchor.lineage_id,
           item.anchor.anchor_id,
+          lineageLinesCache,
         );
         const events = lines.filter((l): l is ThreadPassEventRecord => l.kind === 'event');
         const freshEvents: ThreadPassEventRecord[] = [];
@@ -1166,14 +1249,7 @@ export class ThreadPassService {
     threadId: string,
     mainStreamId: string,
     targetStreamIds: readonly string[],
-  ): {
-    projectId: string;
-    threadId: string;
-    mainStreamId: string;
-    targetStreamIds: readonly string[];
-    anchors: LineageAnchor[];
-    linesByStream: Map<string, readonly LineageShardLine[]>;
-  } {
+  ): LineageDagInputData {
     const store = this.engine.openExistingStore(projectId, threadId);
     let anchors: LineageAnchor[];
     let streamIds: string[];
@@ -5490,6 +5566,14 @@ export class ThreadPassService {
     transactionExecutor?: TransactionExecutor;
     /** Internal forkBatch linearization offset for journal/capsule coordinator epochs. */
     coordinatorEpochOffset?: number;
+    /** Internal forkBatch memory cache; valid only while the batch has not committed new transactions. */
+    workerMemoryCache?: {
+      sourceAnchorId?: string;
+      groups?: WorkerMemoryGroup[];
+      lineageLines?: Map<string, ThreadPassShardLine[]>;
+      dagInput?: LineageDagInputData;
+      disasterStatus?: DisasterStatusData;
+    };
   } & TranscriptInputOptions): {
     dispatch_id: string;
     worker_stream_id: string;
@@ -5783,7 +5867,11 @@ export class ThreadPassService {
 
     // Release Gate is evidence-derived before this fork creates any new transaction;
     // the gate has no caller self-certification path.
-    const disasterStatus = this.getDisasterStatus(params.projectId, params.threadId);
+    let disasterStatus = params.workerMemoryCache?.disasterStatus;
+    if (!disasterStatus) {
+      disasterStatus = this.getDisasterStatus(params.projectId, params.threadId);
+      if (params.workerMemoryCache) params.workerMemoryCache.disasterStatus = disasterStatus;
+    }
     const durabilityState = disasterStatus.state;
     const releaseGated =
       Boolean(params.requireDisasterRedundant) && durabilityState !== 'disaster_redundant';
@@ -5803,7 +5891,23 @@ export class ThreadPassService {
     if (!releaseGated) {
       // Worker dispatch inherits causal canonical memory as full content first; only the
       // shared host budgeter may fold it, with explicit pointers instead of silent rolling caps.
-      const memoryGroups = this.collectWorkerMemoryGroups(params.projectId, params.threadId, sourceAnchor);
+      const memoryCache = params.workerMemoryCache;
+      if (memoryCache && !memoryCache.lineageLines) memoryCache.lineageLines = new Map<string, ThreadPassShardLine[]>();
+      let memoryGroups: WorkerMemoryGroup[];
+      if (memoryCache?.sourceAnchorId === sourceAnchor.anchor_id && memoryCache.groups) {
+        memoryGroups = memoryCache.groups;
+      } else {
+        memoryGroups = this.collectWorkerMemoryGroups(
+          params.projectId,
+          params.threadId,
+          sourceAnchor,
+          memoryCache?.lineageLines,
+        );
+        if (memoryCache) {
+          memoryCache.sourceAnchorId = sourceAnchor.anchor_id;
+          memoryCache.groups = memoryGroups;
+        }
+      }
       const directMemoryGroup = memoryGroups.find((g) => g.relation === 'causal_parent') ?? memoryGroups[0];
       const directReconciliations = directMemoryGroup?.reconciliations ?? [];
       const latestRecEntry = directReconciliations[directReconciliations.length - 1];
@@ -5825,10 +5929,18 @@ export class ThreadPassService {
       const selectiveRecs = [...uniqueReconciliations.values()].filter(
         (rec) => rec.record.partial_items.length > 0 || rec.record.excluded_items.length > 0,
       );
+      const selectiveStreamIds = new Set<string>();
+      for (const entry of selectiveRecs) {
+        for (const item of [...entry.record.partial_items, ...entry.record.excluded_items]) {
+          const streamId = item.split(':', 1)[0]?.trim();
+          if (streamId) selectiveStreamIds.add(streamId);
+        }
+      }
       const memoryInventoryLines = memoryGroups.map((group) => {
         const relation = group.relation === 'causal_parent' ? 'causal parent' : `merge input depth ${group.depth}`;
         const via = group.viaReconciliationId ? ` via ${group.viaReconciliationId}` : '';
-        return `- ${relation}: ${group.streamId}@${group.anchorId}${via} — ${group.events.length} canonical event(s) enter the budget before any folding`;
+        const selective = selectiveStreamIds.has(group.streamId) ? ' — selective evidence, not fully adopted' : '';
+        return `- ${relation}: ${group.streamId}@${group.anchorId}${via} — ${group.events.length} canonical event(s) enter the budget before any folding${selective}`;
       });
       const memoryCoverage = [
         `Origin summary: ${sourceAnchor.summary ?? '(none)'}`,
@@ -5888,12 +6000,22 @@ export class ThreadPassService {
               context: transcriptContext,
             })
           : '';
-      const forkDagInput = this.getLineageDagInput(
-        params.projectId,
-        params.threadId,
-        threadRow.coordinator_lineage_id,
-        [workerStreamId, sourceAnchor.lineage_id],
-      );
+      let baseDagInput = memoryCache?.dagInput;
+      if (!baseDagInput) {
+        baseDagInput = this.getLineageDagInput(
+          params.projectId,
+          params.threadId,
+          threadRow.coordinator_lineage_id,
+          [workerStreamId, sourceAnchor.lineage_id],
+        );
+        if (memoryCache) memoryCache.dagInput = baseDagInput;
+      }
+      const forkDagInput: LineageDagInputData = {
+        ...baseDagInput,
+        targetStreamIds: [workerStreamId, sourceAnchor.lineage_id],
+        anchors: [...baseDagInput.anchors],
+        linesByStream: new Map(baseDagInput.linesByStream),
+      };
       // The transaction is intentionally not committed yet in both single-fork and batch-capture
       // modes. Render the exact pre-committed worker stage in the prompt DAG; these synthetic rows
       // are prompt-only and are never substituted for canonical transaction evidence.
@@ -5978,7 +6100,7 @@ export class ThreadPassService {
       for (const group of memoryGroups) {
         const chunks = chunkWorkerMemoryEvents(group.events);
         for (let i = 0; i < chunks.length; i++) {
-          sections.push(buildWorkerMemorySection(group, chunks[i], i, chunks.length));
+          sections.push(buildWorkerMemorySection(group, chunks[i], i, chunks.length, selectiveStreamIds.has(group.streamId)));
         }
       }
       if (locatorText) {
@@ -6111,7 +6233,8 @@ export class ThreadPassService {
       throw new Error('fork batch requires at least one task brief');
     }
     validateForkBriefsShape(params.briefs, 'fork batch');
-    const durabilityState = this.getDisasterStatus(params.projectId, params.threadId).state;
+    const batchDisasterStatus = this.getDisasterStatus(params.projectId, params.threadId);
+    const durabilityState = batchDisasterStatus.state;
     if (params.requireDisasterRedundant && durabilityState !== 'disaster_redundant') {
       throw new Error(
         `Release Gate closed for fork batch: durability state is ${durabilityState}, not disaster_redundant — verify a disaster replica first; the entire batch was rejected before any write`,
@@ -6120,6 +6243,13 @@ export class ThreadPassService {
 
     const capturedSpecs: TransactionSpec[] = [];
     const capturedWorkers: Array<ReturnType<ThreadPassService['forkDispatch']>> = [];
+    const workerMemoryCache: {
+      sourceAnchorId?: string;
+      groups?: WorkerMemoryGroup[];
+      lineageLines?: Map<string, ThreadPassShardLine[]>;
+      dagInput?: LineageDagInputData;
+      disasterStatus?: DisasterStatusData;
+    } = { disasterStatus: batchDisasterStatus };
     for (const item of params.briefs) {
       let captured: TransactionSpec | undefined;
       const captureExecutor: TransactionExecutor = (spec) => {
@@ -6139,6 +6269,7 @@ export class ThreadPassService {
         writePartAttachments: false,
         transactionExecutor: captureExecutor,
         coordinatorEpochOffset: capturedSpecs.length,
+        workerMemoryCache,
       });
       if (!captured) throw new Error(`fork batch brief ${JSON.stringify(item.taskBrief.slice(0, 80))} did not produce a transaction spec`);
       capturedSpecs.push(captured);
@@ -7366,14 +7497,7 @@ export class ThreadPassService {
   }
 
   /** Derives durability state solely from committed, internally verifiable evidence. */
-  getDisasterStatus(projectId: string, threadId: string): {
-    state: DisasterRecoveryState;
-    evidence_id?: string;
-    invalid_reasons: string[];
-    gaps: string[];
-    evidence_count: number;
-    source_txn_closure_digest: string;
-  } {
+  getDisasterStatus(projectId: string, threadId: string): DisasterStatusData {
     assertSafeIdentifier('project_id', projectId);
     assertSafeIdentifier('thread_id', threadId);
     const layout = this.engine.getLayout(projectId, threadId);

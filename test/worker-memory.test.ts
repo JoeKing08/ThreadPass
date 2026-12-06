@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { reconcileAuthorizationContent } from '../src/apps/threadpass/shell/trust.js';
+import { threadpassEngineOptions } from '../src/apps/threadpass/registry.js';
+import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-worker-memory-${label}-`));
@@ -115,6 +117,8 @@ test('tight host budget folds older memory chunks before trimming newest inherit
       },
     });
     assert.ok(forked.worker_prompt?.includes('FOLDED_FOR_BUDGET'), 'tight budget must leave explicit folded-memory pointers');
+    const foldedHash = forked.worker_prompt?.match(/original_sha256=([0-9a-f]{16,64})/)?.[1];
+    assert.equal(foldedHash?.length, 64, 'folded memory must retain the full content hash for auditability');
     assert.ok(forked.worker_prompt?.includes('budget-memory-7'), 'newest causal memory must be retained preferentially');
     assert.ok(!forked.worker_prompt?.includes('budget-memory-0'), 'oldest memory chunk should fold before newest memory is sacrificed');
   } finally {
@@ -173,6 +177,7 @@ test('fork exposes partial and excluded merge-adoption boundaries instead of tre
     assert.ok(forked.worker_prompt?.includes('excluded beta fact'));
     assert.ok(forked.worker_prompt?.includes('selective_alpha_memory_token'));
     assert.ok(forked.worker_prompt?.includes('selective_beta_memory_token'));
+    assert.ok(forked.worker_prompt?.includes('adoption_boundary: partial/excluded selectors present; evidence only, not fully adopted'));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -275,6 +280,90 @@ test('atomic fanout gives every sibling worker the same inherited causal memory'
     const secondPrompt = batch.workers[1].worker_prompt ?? '';
     assert.ok(!firstPrompt.includes('worker two') || firstPrompt.includes('sibling worker task briefs/results are not included automatically'));
     assert.ok(!secondPrompt.includes('worker one') || secondPrompt.includes('sibling worker task briefs/results are not included automatically'));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('anchor cutoff excludes divergent sibling branch memory', () => {
+  const homeA = homeOf('cutoff-a');
+  const homeB = homeOf('cutoff-b');
+  try {
+    const svcA = new ThreadPassService({ homeDir: homeA });
+    svcA.initThread({ ...P, mainStreamId: 'main' });
+    const layoutA = svcA.engine.getLayout(P.projectId, P.threadId);
+    const layoutB = new LocalOfflineEngine(threadpassEngineOptions({ homeDir: homeB })).getLayout(P.projectId, P.threadId);
+    fs.mkdirSync(path.dirname(layoutB.rootDir), { recursive: true });
+    fs.cpSync(layoutA.rootDir, layoutB.rootDir, { recursive: true });
+    const svcB = new ThreadPassService({ homeDir: homeB });
+    const pinParams = {
+      projectId: P.projectId,
+      deviceId: svcB.engine.identity.device_id,
+      publicKeySpkiB64: svcB.engine.identity.public_key_spki_b64,
+    };
+    const pinDesc = svcA.describeDevicePinOperation(pinParams);
+    svcA.pinDeviceKey(
+      pinParams.projectId,
+      pinParams.deviceId,
+      pinParams.publicKeySpkiB64,
+      undefined,
+      svcA.issueConfirmationProofForTrustedChannel(pinDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+    );
+
+    svcA.ingestReply({ ...P, streamId: 'main', rawText: 'assistant: ALPHA_BRANCH_TOKEN' });
+    const beta = svcB.ingestReply({ ...P, streamId: 'main', rawText: 'assistant: BETA_BRANCH_TOKEN' });
+    const whitelistB = svcB.engine.collectSyncableWhitelist(P.projectId, P.threadId);
+    for (const rel of whitelistB.files) {
+      const src = path.join(layoutB.rootDir, ...rel.split('/'));
+      const dst = path.join(layoutA.rootDir, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      if (!fs.existsSync(dst)) fs.copyFileSync(src, dst);
+    }
+    const fsck = svcA.runFsck(P.projectId, P.threadId, { rebuildSqlite: true });
+    assert.equal(fsck.stream_health.main, 'divergent_heads');
+
+    const reader = svcA as unknown as {
+      readCommittedLinesThroughAnchor(projectId: string, threadId: string, streamId: string, anchorId: string): Array<unknown>;
+    };
+    const lines = reader.readCommittedLinesThroughAnchor(P.projectId, P.threadId, 'main', beta.anchor_id);
+    const text = JSON.stringify(lines);
+    assert.ok(text.includes('BETA_BRANCH_TOKEN'), 'beta branch memory must remain visible through beta anchor');
+    assert.ok(!text.includes('ALPHA_BRANCH_TOKEN'), 'alpha sibling branch memory must not leak into beta anchor cutoff');
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('atomic fanout reuses memory inheritance reads instead of scaling per worker', () => {
+  const home = homeOf('batch-cache');
+  try {
+    const svc = initSvc(home);
+    svc.ingestReply({
+      ...P,
+      streamId: 'main',
+      rawText: 'assistant: shared_cache_memory_token',
+    });
+    const originalRead = svc.engine.readCommittedLineageLines.bind(svc.engine);
+    let lineageReads = 0;
+    svc.engine.readCommittedLineageLines = ((...args: Parameters<typeof svc.engine.readCommittedLineageLines>) => {
+      lineageReads += 1;
+      return originalRead(...args);
+    }) as typeof svc.engine.readCommittedLineageLines;
+    try {
+      const batch = svc.forkBatch({
+        ...P,
+        briefs: Array.from({ length: 5 }, (_, i) => ({ taskBrief: `cache worker ${i}` })),
+      });
+      assert.equal(batch.workers.length, 5);
+      assert.ok(batch.workers.every((worker) => worker.worker_prompt?.includes('shared_cache_memory_token')));
+      assert.ok(
+        lineageReads <= 4,
+        `5-worker fanout must reuse pre-batch memory/DAG/durability reads instead of multiplying full-thread scans per worker; got ${lineageReads}`,
+      );
+    } finally {
+      svc.engine.readCommittedLineageLines = originalRead;
+    }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

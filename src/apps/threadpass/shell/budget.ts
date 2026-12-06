@@ -482,7 +482,7 @@ export function packBudgetedEnvelope(
       if (sec.priority !== prio) continue;
       if (estimateTotalTokensWithChunkOverhead(full) <= budget.effective_context_budget) break;
       folded.push(sec.key);
-      sec.body = `[FOLDED_FOR_BUDGET: pointer=${sec.pointer_ref ?? sec.key}; original_sha256=${sec.content_hash.slice(0, 16)}; run \`thp peek\` or inspect full bundle if needed]`;
+      sec.body = `[FOLDED_FOR_BUDGET: pointer=${sec.pointer_ref ?? sec.key}; original_sha256=${sec.content_hash}; run \`thp peek\` or inspect full bundle if needed]`;
       full = renderAll(working);
     }
   }
@@ -517,7 +517,7 @@ export function packBudgetedEnvelope(
       if (sec.priority !== prio) continue;
       if (estimateTotalTokensWithChunkOverhead(full) <= budget.effective_context_budget) break;
       folded.push(sec.key);
-      sec.body = `[FOLDED_FOR_BUDGET: pointer=${sec.pointer_ref ?? sec.key}; original_sha256=${sec.content_hash.slice(0, 16)}; run \`thp peek\` or inspect full bundle if needed]`;
+      sec.body = `[FOLDED_FOR_BUDGET: pointer=${sec.pointer_ref ?? sec.key}; original_sha256=${sec.content_hash}; run \`thp peek\` or inspect full bundle if needed]`;
       full = renderAll(working);
     }
   }
