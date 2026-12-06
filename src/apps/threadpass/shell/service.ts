@@ -707,20 +707,55 @@ export class ThreadPassService {
   ): WorkerMemoryGroup[] {
     const store = this.engine.openExistingStore(projectId, threadId);
     try {
-      const queue: Array<{
+      interface PendingWorkerMemoryItem {
         anchor: LineageAnchor;
         relation: WorkerMemoryGroup['relation'];
         depth: number;
         viaReconciliationId?: string;
-      }> = [{ anchor: sourceAnchor, relation: 'causal_parent', depth: 0 }];
-      const visitedAnchors = new Set<string>();
+      }
+      const pending = new Map<string, PendingWorkerMemoryItem>();
+      const processedRelations = new Map<string, WorkerMemoryGroup['relation']>();
       const seenEventIds = new Set<string>();
       const groups: WorkerMemoryGroup[] = [];
+      const groupsByAnchor = new Map<string, WorkerMemoryGroup>();
 
-      while (queue.length > 0) {
-        const item = queue.shift()!;
-        if (visitedAnchors.has(item.anchor.anchor_id)) continue;
-        visitedAnchors.add(item.anchor.anchor_id);
+      const enqueue = (item: PendingWorkerMemoryItem): void => {
+        const id = item.anchor.anchor_id;
+        const processed = processedRelations.get(id);
+        if (processed === 'causal_parent') return;
+        if (processed === 'merge_input' && item.relation === 'merge_input') return;
+        const existing = pending.get(id);
+        if (!existing) {
+          pending.set(id, item);
+          return;
+        }
+        if (existing.relation === 'merge_input' && item.relation === 'causal_parent') {
+          pending.set(id, item);
+          return;
+        }
+        if (existing.relation === item.relation && item.depth < existing.depth) {
+          pending.set(id, item);
+        }
+      };
+      enqueue({ anchor: sourceAnchor, relation: 'causal_parent', depth: 0 });
+
+      while (pending.size > 0) {
+        let selectedKey: string | undefined;
+        for (const [key, item] of pending) {
+          if (item.relation === 'causal_parent') {
+            selectedKey = key;
+            break;
+          }
+        }
+        selectedKey ??= pending.keys().next().value as string;
+        const item = pending.get(selectedKey)!;
+        pending.delete(selectedKey);
+
+        const alreadyProcessed = processedRelations.get(item.anchor.anchor_id);
+        if (alreadyProcessed === 'causal_parent') continue;
+        if (alreadyProcessed === 'merge_input' && item.relation === 'merge_input') continue;
+        processedRelations.set(item.anchor.anchor_id, item.relation);
+
         const lines = this.readCommittedLinesThroughAnchor(
           projectId,
           threadId,
@@ -735,8 +770,14 @@ export class ThreadPassService {
           freshEvents.push(ev);
         }
         const reconciliations = reconciliationEntriesFromLines(lines);
-        if (item.depth === 0 || freshEvents.length > 0) {
-          groups.push({
+        const existingGroup = groupsByAnchor.get(item.anchor.anchor_id);
+        if (existingGroup) {
+          existingGroup.relation = item.relation;
+          existingGroup.depth = item.depth;
+          delete existingGroup.viaReconciliationId;
+          if (item.viaReconciliationId) existingGroup.viaReconciliationId = item.viaReconciliationId;
+        } else if (item.depth === 0 || freshEvents.length > 0) {
+          const group: WorkerMemoryGroup = {
             relation: item.relation,
             streamId: item.anchor.lineage_id,
             anchorId: item.anchor.anchor_id,
@@ -744,14 +785,18 @@ export class ThreadPassService {
             ...(item.viaReconciliationId ? { viaReconciliationId: item.viaReconciliationId } : {}),
             events: freshEvents,
             reconciliations,
-          });
+          };
+          groups.push(group);
+          groupsByAnchor.set(item.anchor.anchor_id, group);
         }
 
-        const mergeInputAnchorIds = new Set<string>();
+        const mergeParentEdges = new Set<string>();
         for (const recEntry of reconciliations) {
           for (const src of recEntry.record.input_sources) {
-            if (src.anchor_id) mergeInputAnchorIds.add(src.anchor_id);
-            if (!src.anchor_id || visitedAnchors.has(src.anchor_id)) continue;
+            if (src.anchor_id) {
+              mergeParentEdges.add(`${recEntry.record.output_anchor_id}->${src.anchor_id}`);
+            }
+            if (!src.anchor_id) continue;
             const inputAnchor = store.getAnchor(src.anchor_id);
             if (!inputAnchor) {
               throw new Error(
@@ -763,7 +808,7 @@ export class ThreadPassService {
                 `Cannot inherit worker memory closure: input anchor ${src.anchor_id} belongs to ${inputAnchor.lineage_id}, not ${src.lineage_id}`,
               );
             }
-            queue.push({
+            enqueue({
               anchor: inputAnchor,
               relation: 'merge_input',
               depth: item.depth + 1,
@@ -775,18 +820,22 @@ export class ThreadPassService {
         // Fork lineage is causal memory inheritance too. Same-lineage parent anchors are
         // already covered by reading through the current anchor; cross-lineage parents
         // must be traversed explicitly so nested workers do not lose ancestor memory.
-        // Merge-source parents are intentionally left to the reconciliation-input walk
-        // above so they keep their evidence-only merge_input label.
-        const parentAnchorIds = new Set<string>(item.anchor.parents);
+        // Only exact merge-output->input edges are excluded here; if the same anchor is
+        // also reachable through a fork edge, causal traversal must still be allowed to win.
+        const parentEdges = new Map<string, string>();
+        const addParentEdges = (fromAnchorId: string, parents: readonly string[]): void => {
+          for (const parentAnchorId of parents) {
+            const edgeKey = `${fromAnchorId}->${parentAnchorId}`;
+            if (!mergeParentEdges.has(edgeKey)) parentEdges.set(edgeKey, parentAnchorId);
+          }
+        };
+        addParentEdges(item.anchor.anchor_id, item.anchor.parents);
         for (const line of lines) {
           if (line.kind === 'control' && line.payload.type === 'core:anchor') {
-            for (const parentAnchorId of line.payload.anchor.parents) {
-              parentAnchorIds.add(parentAnchorId);
-            }
+            addParentEdges(line.payload.anchor.anchor_id, line.payload.anchor.parents);
           }
         }
-        for (const parentAnchorId of parentAnchorIds) {
-          if (visitedAnchors.has(parentAnchorId) || mergeInputAnchorIds.has(parentAnchorId)) continue;
+        for (const parentAnchorId of new Set(parentEdges.values())) {
           const parentAnchor = store.getAnchor(parentAnchorId);
           if (!parentAnchor) {
             throw new Error(
@@ -794,7 +843,7 @@ export class ThreadPassService {
             );
           }
           if (parentAnchor.lineage_id === item.anchor.lineage_id) continue;
-          queue.push({
+          enqueue({
             anchor: parentAnchor,
             relation: item.relation,
             depth: item.depth + 1,

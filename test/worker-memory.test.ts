@@ -316,3 +316,67 @@ test('nested worker fork inherits ancestor causal memory across lineage parents'
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('diamond topology keeps dual-reachable root memory classified as causal parent', () => {
+  const home = homeOf('diamond');
+  try {
+    const svc = initSvc(home);
+    const grantOne = (streamId: string) => {
+      const grantParams = { ...P, granteeStreamId: streamId, maxTotalSpawns: 1 };
+      const grantDesc = svc.describeGrantIssueOperation(grantParams);
+      svc.issueDispatchGrant({
+        ...grantParams,
+        operationProof: svc.issueConfirmationProofForTrustedChannel(grantDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+      });
+    };
+    svc.ingestReply({
+      ...P,
+      streamId: 'main',
+      rawText: 'assistant: diamond_root_memory_token',
+    });
+    const a = svc.forkDispatch({ ...P, workerStreamId: 'wa', taskBrief: 'worker A' });
+    grantOne(a.worker_stream_id);
+    const b = svc.forkDispatch({ ...P, originStreamId: a.worker_stream_id, workerStreamId: 'wb', taskBrief: 'worker B' });
+    const x = svc.forkDispatch({ ...P, workerStreamId: 'wx', taskBrief: 'worker X' });
+
+    const prep = svc.relayPrepare({
+      ...P,
+      sourceStreamIds: [x.worker_stream_id],
+      targetStreamId: b.worker_stream_id,
+      allowSingleSourceAbsorb: true,
+      briefs: [],
+    });
+    const proof = svc.issueConfirmationProofForTrustedChannel(
+      reconcileAuthorizationContent(prep.signing_content, undefined, undefined),
+      'accept_import',
+      'local_cli',
+    );
+    svc.relayCommit({
+      ...P,
+      packEnvelopeId: prep.pack.envelope_id as string,
+      sourceStreamIds: prep.source_stream_ids,
+      receiptRawText: prep.receipt_draft,
+      confirmationProof: proof,
+      briefs: [],
+    });
+
+    grantOne(b.worker_stream_id);
+    const c = svc.forkDispatch({ ...P, originStreamId: b.worker_stream_id, workerStreamId: 'wc', taskBrief: 'worker C' });
+    const prompt = c.worker_prompt ?? '';
+    const memoryBlocks = prompt.split('memory_scope: ').slice(1).map((tail) => `memory_scope: ${tail}`);
+    const rootMainBlocks = memoryBlocks.filter((block) =>
+      block.includes('stream_id: main\n') && block.includes('diamond_root_memory_token'),
+    );
+    assert.ok(rootMainBlocks.length > 0, 'root memory from main must be present in nested worker prompt');
+    assert.ok(
+      rootMainBlocks.some((block) => block.startsWith('memory_scope: causal parent')),
+      `root main memory must prefer causal-parent classification; blocks: ${rootMainBlocks.map((b) => b.slice(0, 180)).join(' | ')}`,
+    );
+    assert.ok(
+      !rootMainBlocks.some((block) => block.startsWith('memory_scope: merge input') || block.includes('via_reconciliation:')),
+      'dual-reachable causal root memory must not be downgraded to merge-input evidence',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
