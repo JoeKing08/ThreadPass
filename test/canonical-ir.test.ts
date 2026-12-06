@@ -9,8 +9,10 @@ import {
   buildEventsFromAdoptedPackage,
 } from '../src/apps/threadpass/shell/ir.js';
 import {
+  formatSessionBeaconHeader,
   renderAdoptExtractPrompt,
   renderCheckpointPrompt,
+  packHandoffEnvelope,
   packReconcileEnvelope,
 } from '../src/apps/threadpass/shell/prompts.js';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
@@ -179,16 +181,78 @@ test('all five model-output prompts instruct high-fidelity compaction and proact
     assert.match(recPacked.full_markdown, /MUST start \(after leading whitespace\) with its exact source `<stream_id>:` prefix/);
     for (const md of [recPacked.full_markdown, handoffPacked.full_markdown, forked.worker_prompt ?? '']) {
       assert.ok(md.includes('Memory Lookup & Transcript Search Guide'));
-      assert.ok(md.includes('rg -n -i -M 300'));
+      assert.ok(md.includes('thp grep'));
+      assert.ok(md.includes('rg -n -i -o -e'));
+      assert.equal(md.includes('streams/*.jsonl'), false);
+      assert.equal(md.includes('rg -n -i -M 300'), false);
     }
+    const sid = 'thp-sid-0123456789abcdef0123456789abcdef';
+    assert.equal(formatSessionBeaconHeader(sid), `[THP_SESSION_BEACON: ${sid}]`);
+    assert.equal(formatSessionBeaconHeader(sid, 'main'), `[THP_SESSION_BEACON: ${sid} | stream=main]`);
+    const adoptWithBeacon = renderAdoptExtractPrompt('src_1', { sessionBeacon: sid });
+    assert.ok(adoptWithBeacon.startsWith(`[THP_SESSION_BEACON: ${sid}]`));
+    assert.ok(adoptWithBeacon.includes(`"session_beacon": "${sid}"`));
+    const ckptWithBeacon = renderCheckpointPrompt({
+      threadId: 'thr_ir',
+      streamId: 'main',
+      anchorId: 'anc_1',
+      role: 'main_coordinator',
+      recentEventIds: [],
+      sessionBeacon: sid,
+    });
+    assert.ok(ckptWithBeacon.startsWith(`[THP_SESSION_BEACON: ${sid} | stream=main]`));
+    assert.ok(ckptWithBeacon.includes(`"session_beacon": "${sid}"`));
+    const stubAnchor = {
+      anchor_id: 'anc_a',
+      summary: 'source',
+      workspace_manifest: { workspace_id: 'ws', dirty_files: [], untracked_files: [] },
+      head_event_ids: [],
+      parents: [],
+      lineage_id: 'main',
+      space_id: 'thr_ir',
+      created_at: '2026-01-01T00:00:00Z',
+    };
+    const stubWs = {
+      workspace_id: 'ws',
+      workspace_kind: 'local',
+      vcs: 'none',
+      dirty_files: [],
+      untracked_files: [],
+      head_commit: undefined,
+    };
+    const recWithBeacon = packReconcileEnvelope({
+      projectId: 'proj_ir',
+      threadId: 'thr_ir',
+      mainStreamId: 'main',
+      mainGoal: 'merge',
+      sessionBeacon: sid,
+      sources: [{ streamId: 'strm_a', anchor: stubAnchor, events: [], trustTier: 'unverified_import', completeness: 'complete' }],
+      targetWorkspace: stubWs,
+    } as never);
+    assert.ok(recWithBeacon.full_markdown.includes(`[THP_SESSION_BEACON: ${sid} | stream=main]`));
+    assert.ok(recWithBeacon.full_markdown.includes(`"session_beacon": "${sid}"`));
+    assert.ok(recWithBeacon.full_markdown.includes('--project "proj_ir" --thread "thr_ir"'));
+    const hoWithBeacon = packHandoffEnvelope({
+      projectId: 'proj_ir',
+      threadId: 'thr_ir',
+      streamId: 'main',
+      role: 'main_coordinator',
+      anchor: stubAnchor,
+      lines: [],
+      continuityLevel: 'Prompt Reconstruction',
+      workspace: stubWs,
+      sessionBeacon: sid,
+    } as never);
+    assert.ok(hoWithBeacon.full_markdown.includes(`[THP_SESSION_BEACON: ${sid} | stream=main]`));
+    assert.ok(hoWithBeacon.full_markdown.includes('--project "proj_ir" --thread "thr_ir"'));
     const fenced = renderNonInstructionFence({
       sourceLabel: 'src_beacon',
       trustTier: 'untrusted_peer',
       anchorOrRef: 'anc_test',
-      bodyText: 'prior header [THP_SESSION_BEACON: thp-sid-0123456789abcdef0123456789abcdef]',
+      bodyText: `prior header [THP_SESSION_BEACON: ${sid} | stream=main]`,
     });
     assert.equal(fenced.includes('[THP_SESSION_BEACON:'), false);
-    assert.ok(fenced.includes('[escaped_beacon_ref: thp-sid-0123456789abcdef0123456789abcdef]'));
+    assert.ok(fenced.includes(`[escaped_beacon_ref: ${sid} | stream=main]`));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

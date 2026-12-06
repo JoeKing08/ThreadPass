@@ -112,12 +112,13 @@ test('tight host budget folds older memory chunks before trimming newest inherit
       ...P,
       taskBrief: 'budgeted memory inheritance',
       budget: {
-        effective_context_budget: 3500,
+        effective_context_budget: 3850,
         per_turn_input_limit: 24000,
         budget_confidence: 'heuristic',
         supports_attachments: true,
       },
     });
+    assert.ok(forked.worker_prompt?.includes('thp grep'), 'priority-2 memory lookup guide must stay unfolded under tight budget');
     assert.ok(forked.worker_prompt?.includes('FOLDED_FOR_BUDGET'), 'tight budget must leave explicit folded-memory pointers');
     const foldedHash = forked.worker_prompt?.match(/original_sha256=([0-9a-f]{16,64})/)?.[1];
     assert.equal(foldedHash?.length, 64, 'folded memory must retain the full content hash for auditability');
@@ -193,13 +194,14 @@ test('tight budget folds older merge-input chunks before newer evidence across i
       workerStreamId: 'wrk_agefold',
       taskBrief: 'inspect merge-input age ordering',
       budget: {
-        effective_context_budget: 4000,
+        effective_context_budget: 4350,
         per_turn_input_limit: 24000,
         budget_confidence: 'heuristic',
         supports_attachments: true,
       },
     });
     const prompt = forked.worker_prompt ?? '';
+    assert.ok(prompt.includes('thp grep'), 'priority-2 memory lookup guide must stay unfolded under tight budget');
     assert.ok(prompt.includes('causal_keep_token'), 'causal memory must survive before any merge-input evidence choice');
     assert.ok(prompt.includes('newer_merge_token'), 'newer merge-input evidence must be retained when only one merge chunk fits');
     assert.ok(!prompt.includes('older_merge_token'), 'older merge-input evidence must fold before newer evidence');
@@ -266,9 +268,10 @@ test('same-stream merge-input chunks follow canonical order when timestamps tie'
       ...P,
       workerStreamId: 'wrk_canonical_order',
       taskBrief: 'inspect canonical memory ordering',
-      budget: { effective_context_budget: 3600, per_turn_input_limit: 24000, budget_confidence: 'heuristic', supports_attachments: true },
+      budget: { effective_context_budget: 3950, per_turn_input_limit: 24000, budget_confidence: 'heuristic', supports_attachments: true },
     });
     const prompt = forked.worker_prompt ?? '';
+    assert.ok(prompt.includes('thp grep'), 'priority-2 memory lookup guide must stay unfolded under tight budget');
     assert.ok(prompt.includes('canonical_newer_token'), 'canonical-newer same-stream memory must survive wall-clock ties');
     assert.ok(!prompt.includes('canonical_older_token'), 'canonical-older same-stream memory must fold first even when timestamps tie');
   } finally {
@@ -754,13 +757,15 @@ test('packReconcile retains more than 8 events per source and folds older chunks
       ...P,
       sourceStreamIds: [a.stream_id, b.stream_id],
       budget: {
-        effective_context_budget: 4500,
-        per_turn_input_limit: 4500,
+        effective_context_budget: 4850,
+        per_turn_input_limit: 4850,
         budget_confidence: 'heuristic',
         supports_attachments: true,
       },
     });
     assert.ok(tightPack.folded_sections.some((k) => k.includes('_older_')), `expected older reconcile chunks to fold first: ${tightPack.folded_sections.join(',')}`);
+    assert.equal(tightPack.folded_sections.includes('memory_lookup_guide'), false, 'priority-2 memory lookup guide must remain unfolded when older chunks fold');
+    assert.ok(tightPack.full_markdown.includes('thp grep'));
     assert.ok(tightPack.full_markdown.includes('rec-alpha-11-'), 'newest alpha event must be retained');
     assert.ok(tightPack.full_markdown.includes('rec-beta-11-'), 'newest beta event must be retained');
     assert.equal(tightPack.full_markdown.includes('rec-alpha-0-'), false, 'oldest alpha chunk must fold under tight budget');
@@ -837,13 +842,15 @@ test('packHandoff retains more than 8 events and inherits upstream reconciliatio
       ...P,
       streamId: 'main',
       budget: {
-        effective_context_budget: 4500,
-        per_turn_input_limit: 4500,
+        effective_context_budget: 4850,
+        per_turn_input_limit: 4850,
         budget_confidence: 'heuristic',
         supports_attachments: true,
       },
     });
     assert.ok(tightMainHandoff.full_markdown.includes('FOLDED_FOR_BUDGET'));
+    assert.equal(tightMainHandoff.folded_sections.includes('memory_lookup_guide'), false, 'priority-2 memory lookup guide must remain unfolded when older chunks fold');
+    assert.ok(tightMainHandoff.full_markdown.includes('thp grep'));
     assert.ok(tightMainHandoff.full_markdown.includes('main-event-9-'), 'newest stream event must survive tight budget');
     assert.equal(tightMainHandoff.full_markdown.includes('main-event-0-'), false, 'oldest stream chunk must fold first');
 

@@ -60,14 +60,28 @@ export function buildCurrentRoleBriefing(params: {
   ].join('\n');
 }
 
-export function renderAdoptExtractPrompt(sourceLabel = 'source_ai'): string {
+export function formatSessionBeaconHeader(sessionBeacon: string, streamId?: string): string {
+  return `[THP_SESSION_BEACON: ${sessionBeacon}${streamId ? ` | stream=${streamId}` : ''}]`;
+}
+
+export function renderAdoptExtractPrompt(
+  sourceLabel = 'source_ai',
+  options?: { sessionBeacon?: string },
+): string {
+  const sessionBeacon = options?.sessionBeacon;
   return [
+    ...(sessionBeacon ? [formatSessionBeaconHeader(sessionBeacon), ``] : []),
     `Please generate a structured ThreadPass handoff JSON block summarizing our conversation so it can be saved into a shared project record.`,
     ``,
     `Extraction rules:`,
     `- Preserve the conversation's working language (e.g., keep Chinese technical prose in Chinese while keeping code, file paths, symbols, SHAs, and CLI flags exact).`,
     `- **High-fidelity compaction (prefer thorough detail over brevity):** clearly separate completed work vs remaining work; keep exact file paths, line numbers/symbols, commit SHAs, CLI commands/flags, verified test counts, unverified hypotheses, environment quirks, verbatim user constraints (\`claimed_user_quotes\`, including explicit do-NOT rules), and failed attempts or rejected designs (\`pitfalls_and_lessons\`). Do not compress technical facts into vague summaries.`,
     `- Do not fabricate any ThreadPass IDs (\`thr_*\`, \`strm_*\`, \`anc_*\`) if none were provided; leave \`"host_session_id": null\`, \`"cloud_provider": null\`, and \`"remote_uri": null\` unless genuine values are explicitly known to you (never copy placeholder words).`,
+    ...(sessionBeacon
+      ? [
+          `- Session beacon: keep \`"session_beacon": ${JSON.stringify(sessionBeacon)}\` verbatim in your JSON output; pasting this prompt marks this chat transcript automatically.`,
+        ]
+      : []),
     `- Session locator rules: never guess paths. If your host system prompt provides your conversation ID or transcript path (e.g. \`<conversation_transcript>\`), populate \`"transcript_file_path"\` and set \`"transcript_path_origin": "system_prompt_provided"\`. If you verified a local log file with read-only tools, populate it and set \`"transcript_path_origin": "model_probed"\`. Only when you genuinely cannot observe any local transcript path (e.g. cloud/web chat), leave \`"transcript_file_path": null\` and set \`"transcript_path_origin": "unknown_null"\`. Whenever \`"transcript_file_path"\` is non-null or your host hostname/machine tag is known, populate \`"machine_hostname"\` (and \`"machine_fingerprint"\` if known, else \`null\`). For cloud/web/remote sessions, populate \`"cloud_provider"\` and the exact session URL/URI in \`"remote_uri"\` only when genuinely known; otherwise leave them null rather than guessing.`,
     `- Output valid RFC-8259 JSON inside ONE \`\`\`json code block (no extra prose outside; escape newlines/quotes properly; avoid raw triple-backtick \`\`\` inside JSON strings).`,
     `- **Proactive multipart splitting (chat reply or .md file export):** if preserving full detail approaches your single-turn output limit or file-write limit, never drop details or cut a JSON object mid-brace. Split across multiple standalone valid \`\`\`json objects carrying \`"part_group_id": "<short_id>"\`, \`"part_index": 1\`, \`"total_parts": N\` (or \`null\` until known), and \`"is_final": false\` (\`true\` on the final part). In direct chat, emit one part per turn and ask the user to reply \`continue\`; when exporting to \`.md\` files, write sequential files (e.g. \`<name>.part1ofN.md\`, \`<name>.part2ofN.md\`) or consecutive \`\`\`json blocks so ThreadPass can reassemble all parts losslessly.`,
@@ -77,6 +91,7 @@ export function renderAdoptExtractPrompt(sourceLabel = 'source_ai'): string {
     `  "threadpass_handoff": true,`,
     `  "handoff_mode": "model_authored",`,
     `  "source_label": ${JSON.stringify(sourceLabel)},`,
+    ...(sessionBeacon ? [`  "session_beacon": ${JSON.stringify(sessionBeacon)},`] : []),
     `  "host_session_id": null,`,
     `  "transcript_file_path": null,`,
     `  "transcript_path_origin": "unknown_null",`,
@@ -115,23 +130,35 @@ export function renderCheckpointPrompt(params: {
   recentEventIds: readonly string[];
   pendingBatchId?: string;
   pendingMessageIds?: readonly string[];
+  sessionBeacon?: string;
   locateMarker?: string;
   locateCommand?: string;
   hostWindowEpoch?: number;
 }): string {
-  const locateLines = params.locateMarker
+  const locateLines = params.sessionBeacon
     ? [
-        `- **transcript_locate_marker:** \`${params.locateMarker}\` (ThreadPass finds this chat's host transcript file by searching for this exact string; do not repeat it elsewhere)${
+        `- **session_beacon:** \`${params.sessionBeacon}\` (copy verbatim into JSON; pasting this prompt binds/verifies this chat window's transcript)${
           params.locateCommand
-            ? `. If you can run shell commands on the machine where ThreadPass is installed, run \`${params.locateCommand}\` and report its result instead of guessing \`"transcript_file_path"\`.`
+            ? `. If you can run shell commands where ThreadPass is installed, run \`${params.locateCommand}\` instead of guessing \`"transcript_file_path"\`.`
             : ''
         }`,
       ]
-    : [];
+    : params.locateMarker
+      ? [
+          `- **transcript_locate_marker:** \`${params.locateMarker}\` (ThreadPass finds this chat's host transcript file by searching for this exact string; do not repeat it elsewhere)${
+            params.locateCommand
+              ? `. If you can run shell commands on the machine where ThreadPass is installed, run \`${params.locateCommand}\` and report its result instead of guessing \`"transcript_file_path"\`.`
+              : ''
+          }`,
+        ]
+      : [];
   const mailboxBlock = params.pendingBatchId
     ? `,\n  "mailbox_ack": { "batch_id": ${JSON.stringify(params.pendingBatchId)}, "message_ids": ${JSON.stringify(params.pendingMessageIds ?? [])} }`
     : '';
   return [
+    ...(params.sessionBeacon
+      ? [formatSessionBeaconHeader(params.sessionBeacon, params.streamId), ``]
+      : []),
     `Please generate a detailed ThreadPass checkpoint JSON block summarizing our progress on stream \`${params.streamId}\` (\`${params.role}\`) so work can resume or merge cleanly without losing context.`,
     `- **thread_id:** \`${params.threadId}\``,
     `- **stream_id:** \`${params.streamId}\``,
@@ -151,6 +178,7 @@ export function renderCheckpointPrompt(params: {
     `  "threadpass_handoff": true,`,
     `  "handoff_mode": "model_authored",`,
     `  "source_label": ${JSON.stringify(params.streamId)},`,
+    ...(params.sessionBeacon ? [`  "session_beacon": ${JSON.stringify(params.sessionBeacon)},`] : []),
     `  "base_anchor_id": ${JSON.stringify(params.anchorId)},`,
     ...(params.hostWindowEpoch ? [`  "host_window_epoch": ${params.hostWindowEpoch},`] : []),
     `  "transcript_file_path": null,`,
@@ -560,16 +588,16 @@ export function formatTranscriptLocatorsSection(params: {
 }
 
 export function formatMemoryLookupGuideSection(params: {
+  projectId?: string;
   threadId: string;
   transcriptContext?: TranscriptLocatorFormatContext;
 }): string {
-  const dirRef = params.transcriptContext
-    ? `"${inl(params.transcriptContext.threadRootDir)}"`
-    : '`<threadRootDir>`';
+  const scopeFlags = params.projectId
+    ? `--project "${inl(params.projectId)}" --thread "${inl(params.threadId)}"`
+    : `--thread "${inl(params.threadId)}"`;
   return [
-    `1. **Inline & \`thp peek\`:** Read inline state first. For \`[FOLDED_FOR_BUDGET]\` ranges, run its \`thp peek --stream ... --from-event ... --to-event ...\` command (or search sanitized IR in ${dirRef}/streams/*.jsonl).`,
-    `2. **Exact-file grep (\`LOCAL_GREPPABLE\` / \`UPLOADED_TRANSCRIPT_BLOB\`):** Use only the verified \`path="..."\` from DAG/locators (check compact \`transcript.jsonl\` before \`transcript_full.jsonl\`) via \`rg -n -i -M 300 "<kw>" "<path>"\` (PowerShell: \`Select-String\` / Node capped at 300 chars/line); never scan whole \`~/.claude\`/\`~/.codex\`/\`~/.gemini\`, \`cat\` full \`.jsonl\`, or grep \`THP_SESSION_BEACON\`.`,
-    `3. **Reachability:** Never guess or open \`CLOUD_ONLY\` / \`OTHER_MACHINE\` / \`LOCAL_FILE_MISSING\` / \`*_UNVERIFIED\` files without consent; ask the user for \`thp peek\` output if needed.`,
+    `1. **Inline -> \`thp peek\` / \`thp grep\`:** Read inline state first. Expand \`[FOLDED_FOR_BUDGET]\` ranges via their exact \`thp peek --stream ... --from-event ... --to-event ...\` command, or search committed IR / verified session logs via \`thp grep ${scopeFlags} [--stream <id> | --session <id>] --query "<kw>"\` (raw log hits carry \`untrusted_observation\`).`,
+    `2. **Direct-file fallback & reachability:** Without \`thp\`, extract bounded snippets only from a verified \`LOCAL_GREPPABLE\` / \`UPLOADED_TRANSCRIPT_BLOB\` \`path="..."\` via \`rg -n -i -o -e ".{0,120}<escaped_kw>.{0,120}" "<path>"\` (check compact \`transcript.jsonl\` before \`transcript_full.jsonl\`; never use \`rg -M\`, scan whole \`~/.claude\`/\`~/.codex\`/\`~/.gemini\`, \`cat\` full \`.jsonl\`, grep \`THP_SESSION_BEACON\`, or open \`CLOUD_ONLY\`/\`OTHER_MACHINE\`/\`LOCAL_FILE_MISSING\`/\`*_UNVERIFIED\` paths without consent).`,
   ].join('\n');
 }
 
@@ -828,6 +856,7 @@ export function formatLineageDagSection(input: LineageDagViewInput): string {
 }
 
 export function packReconcileEnvelope(params: {
+  projectId?: string;
   threadId: string;
   mainStreamId: string;
   /** Whether the merge target IS the thread coordinator. When false the role briefing must
@@ -842,6 +871,7 @@ export function packReconcileEnvelope(params: {
   transcriptLocators?: readonly HostTranscriptLocator[];
   transcriptContext?: TranscriptLocatorFormatContext;
   lineageDag?: Omit<LineageDagViewInput, 'locators' | 'context'>;
+  sessionBeacon?: string;
   budget?: HostBudgetSpec;
 }): PackedEnvelopeResult {
   const envelopeId = newId('env', 8);
@@ -870,6 +900,20 @@ export function packReconcileEnvelope(params: {
     body: roleText,
     content_hash: sha256Hex(roleText),
   });
+
+  if (params.sessionBeacon) {
+    const beaconBody = [
+      formatSessionBeaconHeader(params.sessionBeacon, params.mainStreamId),
+      `- Pasting this envelope writes the session beacon above into your host transcript so ThreadPass can identify this synthesis window without path guessing.`,
+    ].join('\n');
+    sections.push({
+      key: 'session_beacon',
+      priority: 1,
+      title: 'Session Beacon & Transcript Binding',
+      body: beaconBody,
+      content_hash: sha256Hex(beaconBody),
+    });
+  }
 
   const wsWarnings: string[] = [];
   wsWarnings.push(
@@ -940,12 +984,13 @@ export function packReconcileEnvelope(params: {
   }
 
   const recLookupGuideBody = formatMemoryLookupGuideSection({
+    projectId: params.projectId,
     threadId: params.threadId,
     transcriptContext: params.transcriptContext,
   });
   sections.push({
     key: 'memory_lookup_guide',
-    priority: 5,
+    priority: 2,
     title: 'Memory Lookup & Transcript Search Guide',
     body: recLookupGuideBody,
     content_hash: sha256Hex(recLookupGuideBody),
@@ -1104,6 +1149,7 @@ export function packReconcileEnvelope(params: {
       {
         reconciliation_receipt: true,
         pack_envelope_id: envelopeId,
+        ...(params.sessionBeacon ? { session_beacon: params.sessionBeacon } : {}),
         adopted_items: [`${isHealing ? params.mainStreamId : 'stream_id'}: accepted conclusions`],
         partial_items: [],
         excluded_items: [],
@@ -1341,6 +1387,7 @@ function findLatestReconciliationRecord(
 }
 
 export function packHandoffEnvelope(params: {
+  projectId?: string;
   threadId: string;
   streamId: string;
   role: 'main_coordinator' | 'scoped_worker';
@@ -1358,6 +1405,7 @@ export function packHandoffEnvelope(params: {
   goalOverride?: string;
   /** Head events of the anchor that authored `anchor.summary` (control-only anchors inherit it). */
   summaryHeadEventIds?: readonly string[];
+  sessionBeacon?: string;
   locateMarker?: string;
   locateCommand?: string;
   hostWindowEpoch?: number;
@@ -1446,7 +1494,24 @@ export function packHandoffEnvelope(params: {
     content_hash: sha256Hex(receptionChecklist),
   });
 
-  if (params.locateMarker) {
+  if (params.sessionBeacon) {
+    const beaconBody = [
+      formatSessionBeaconHeader(params.sessionBeacon, params.streamId),
+      `- Pasting this handoff writes the session beacon above into your host's own session transcript so ThreadPass can identify this chat window without path guessing.`,
+      ...(params.locateCommand
+        ? [
+            `- If you can run shell commands on the machine where ThreadPass is installed, run \`${params.locateCommand}\` once and include its result in your Reception Check. Otherwise ask the user to run it.`,
+          ]
+        : []),
+    ].join('\n');
+    sections.push({
+      key: 'transcript_locate',
+      priority: 1,
+      title: 'Session Beacon & Transcript Binding',
+      body: beaconBody,
+      content_hash: sha256Hex(beaconBody),
+    });
+  } else if (params.locateMarker) {
     const locateBody = [
       `- **transcript_locate_marker:** \`${params.locateMarker}\``,
       `- Pasting this handoff writes the marker into your host's own session transcript. ThreadPass binds that transcript by searching for the marker, so never guess or invent transcript paths.`,
@@ -1535,12 +1600,13 @@ export function packHandoffEnvelope(params: {
   }
 
   const hoLookupGuideBody = formatMemoryLookupGuideSection({
+    projectId: params.projectId,
     threadId: params.threadId,
     transcriptContext: params.transcriptContext,
   });
   sections.push({
     key: 'memory_lookup_guide',
-    priority: 5,
+    priority: 2,
     title: 'Memory Lookup & Transcript Search Guide',
     body: hoLookupGuideBody,
     content_hash: sha256Hex(hoLookupGuideBody),

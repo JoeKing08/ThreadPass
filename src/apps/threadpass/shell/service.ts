@@ -4236,6 +4236,7 @@ export class ThreadPassService {
       [targetStreamId, ...sources.map((s) => s.streamId)],
     );
     const packed = packReconcileEnvelope({
+      projectId: params.projectId,
       threadId: params.threadId,
       mainStreamId: targetStreamId,
       mergeTargetIsCoordinator: targetStreamId === threadRow.coordinator_lineage_id,
@@ -5391,6 +5392,7 @@ export class ThreadPassService {
       [coordinatorStreamId, targetStreamId],
     );
     const packed = packHandoffEnvelope({
+      projectId: params.projectId,
       threadId: params.threadId,
       streamId: targetStreamId,
       role: isMain ? 'main_coordinator' : 'scoped_worker',
@@ -6294,9 +6296,9 @@ export class ThreadPassService {
       }
       addSection(
         'memory_lookup_guide',
-        5,
+        2,
         'Memory Lookup & Transcript Search Guide',
-        formatMemoryLookupGuideSection({ threadId: params.threadId, transcriptContext }),
+        formatMemoryLookupGuideSection({ projectId: params.projectId, threadId: params.threadId, transcriptContext }),
         'transcript-index.json',
       );
       sections.push(
