@@ -14,6 +14,7 @@ import {
   packReconcileEnvelope,
 } from '../src/apps/threadpass/shell/prompts.js';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { renderNonInstructionFence } from '../src/apps/threadpass/shell/trust.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 
 function multipart(parts: Array<Record<string, unknown>>): string {
@@ -176,6 +177,18 @@ test('all five model-output prompts instruct high-fidelity compaction and proact
     assert.match(ckptPrompt, /"remote_uri": null/);
     assert.match(ckptPrompt, /"claimed_user_quotes"/);
     assert.match(recPacked.full_markdown, /MUST start \(after leading whitespace\) with its exact source `<stream_id>:` prefix/);
+    for (const md of [recPacked.full_markdown, handoffPacked.full_markdown, forked.worker_prompt ?? '']) {
+      assert.ok(md.includes('Memory Lookup & Transcript Search Guide'));
+      assert.ok(md.includes('rg -n -i -M 300'));
+    }
+    const fenced = renderNonInstructionFence({
+      sourceLabel: 'src_beacon',
+      trustTier: 'untrusted_peer',
+      anchorOrRef: 'anc_test',
+      bodyText: 'prior header [THP_SESSION_BEACON: thp-sid-0123456789abcdef0123456789abcdef]',
+    });
+    assert.equal(fenced.includes('[THP_SESSION_BEACON:'), false);
+    assert.ok(fenced.includes('[escaped_beacon_ref: thp-sid-0123456789abcdef0123456789abcdef]'));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

@@ -322,6 +322,10 @@ export function renderNonInstructionFence(params: {
     .replace(
       /<<<\s*\/?\s*(?:UNTRUSTED_DATA|END_UNTRUSTED|SYSTEM|INSTRUCTION|NON_EXECUTABLE_PART_PAYLOAD|END_PART_PAYLOAD)[^>]*>>>/gi,
       '[escaped_marker]',
+    )
+    .replace(
+      /\[\s*THP_SESSION_BEACON\s*:\s*([^\]]+)\]/gi,
+      (_m, id: string) => `[escaped_beacon_ref: ${id.trim()}]`,
     );
   return [
     `<${tagName} source="${sanitizeXmlAttr(params.sourceLabel, 50)}" origin="${formatOriginLabel(params.trustTier)}" ref="${sanitizeXmlAttr(params.anchorOrRef, 48)}">`,

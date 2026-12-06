@@ -78,6 +78,7 @@ import {
   buildCurrentRoleBriefing,
   formatEventLineForEnvelope,
   formatLineageDagSection,
+  formatMemoryLookupGuideSection,
   formatTranscriptLocatorsSection,
   generateBatchId,
   packHandoffEnvelope,
@@ -6162,12 +6163,12 @@ export class ThreadPassService {
           anchorOrRef: `${sourceAnchor.lineage_id}@${sourceAnchor.anchor_id}`,
           bodyText: sourceAnchor.summary ?? '(none)',
         }),
-        'Worker memory inheritance is causal and budget-preserving: canonical events are inlined in full first; fixed recent-N or fixed-per-event truncation is not applied.',
+        'Inheritance: full causal events enter budget first (no fixed N-event/char cap).',
         ...memoryInventoryLines,
         selectiveRecs.length > 0
-          ? `- adoption honesty: ${selectiveRecs.length} reconciliation record(s) contain partial/excluded items, so input memory below is evidence context and must not be treated as fully adopted wholesale.`
-          : '- adoption honesty: no partial/excluded selectors are present in the inherited reconciliation closure.',
-        '- sibling worker task briefs/results are not included automatically; use explicit briefs, mailbox, or reconcile to share them.',
+          ? `- adoption: ${selectiveRecs.length} reconciliation record(s) have partial/excluded items (evidence only, not wholesale adopted).`
+          : '- adoption: no partial/excluded selectors in reconciliation closure.',
+        '- sibling worker task briefs/results are not included automatically (share via briefs/mailbox/reconcile).',
       ].join('\n');
 
       const decisionLines = latestRecEntry ? formatReconciliationDecisionLines(latestRecEntry) : [];
@@ -6291,6 +6292,13 @@ export class ThreadPassService {
           `${sourceAnchor.lineage_id}.${latestRecRecord.reconciliation_id}`,
         );
       }
+      addSection(
+        'memory_lookup_guide',
+        5,
+        'Memory Lookup & Transcript Search Guide',
+        formatMemoryLookupGuideSection({ threadId: params.threadId, transcriptContext }),
+        'transcript-index.json',
+      );
       sections.push(
         ...buildWorkerMemoryChunkSections({
           groups: memoryGroups,
