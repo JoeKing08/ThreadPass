@@ -122,29 +122,60 @@ export interface HostDescriptor {
 - **防越权声明**：模型 JSON 无论如何声明 `operator_verified`，入库解析一律降级为 `model_reported` 并告警。
 - **强制机器归属**：每条定位符入库均打上 `recorded_by_machine_fingerprint`、`recorded_by_hostname` 与 `recorded_by_device_id`；操作者提供的输入严格拒绝控制字符与 Markdown 注入换行。
 
-## 3. 会话身份与位置分离（`thp locate` 协议）
+## 3. 三层正交会话身份与唯一信标协议（Session Beacon & `thp locate`）
 
-为解决云电脑换机、目录迁移、路径变化或跨设备同步导致路径失效的问题，ThreadPass 将“是否同一会话文件”与“当前位于哪台机器哪个路径”彻底解耦：
+为彻底解决同流多窗口撞车、DAG 引用误污染、野生会话缺路标，以及换机/换格式导致内容前缀哈希失效的问题，ThreadPass 采用**工作流（Stream）— 会话窗口（Session Beacon）— 原生别名与位置（Native Ref & Locator）**三层正交身份模型，并严格限定在应用壳层（`Application Shell`）演进，零改动 `Pure Core` 与 SQLite DDL：
 
-### 3.1 确定性定位标记
+### 3.1 三层正交身份模型与无感红线
 
-- `transcriptLocateMarker(projectId, threadId, streamId)` 生成按命名空间、空间、谱系隔离的确定性标记：
-  `thp-loc-<sha256("threadpass-locate|projectId|threadId|streamId").slice(0, 20)>`。
-- `handoff pack` 与 `prompt checkpoint` 自动将该标记与对应 `thp locate` 命令嵌入 Prompt；用户粘贴进宿主窗口后，宿主自身的转录文件必然落盘该标记。
+| 层级 | 核心标识 | 粒度与不变性 | 职责边界 |
+| --- | --- | --- | --- |
+| **1. 工作流身份** | `stream_id`（如 `main`、`sub_a`） | ThreadPass 内部逻辑分支 | 一条流可先后由多个 AI 会话窗口接力；一个窗口也可在不同阶段参与多条流（按锚点阶段关联，不强行锁死 1:1）。 |
+| **2. 会话实例身份** | `session_beacon`（`thp-sid-<32hex>`） | **单个具体 AI 聊天窗口**；128-bit CSPRNG 随机签发，永久不变 | ThreadPass 主动签发，不从聊天内容计算；跨双日志（`transcript.jsonl` / `transcript_full.jsonl`）、`.md` 导出、异机拷贝与网页重复导出保持同一身份。 |
+| **3. 原生别名与物理位置** | `HostNativeSessionRef` + `HostTranscriptLocator` | 同一会话下 `1..N` 个平台别名与存储位置 | 记录 `{ provider, host_kind, scope_hint?, native_session_id }` 防跨平台 ID 撞车，及磁盘路径、上传切片 Blob 或云端 URL。 |
 
-### 3.2 扫描与前缀稳定身份（`session_file_id`）
+- **非授权红线（防过度防御）**：信标只是身份与定位线索，**不是**安全授权凭证；签发、复制、粘贴、扫描、副本归并与克隆消歧全程 **0 额外人工确认弹窗、0 WebAuthn 签名步骤**，任何冲突仅诚实标注状态并列候选，绝不阻断 `save` / `adopt` / `ingest` / `reconcile` / `out` 正常流转。
 
-`thp locate` 扫描本机默认已知目录（`~/.claude/projects`、`~/.codex/sessions`、`~/.codex/archived_sessions`、`~/.gemini`、`~/.grok`）以及 `THREADPASS_TRANSCRIPT_ROOTS` 或 `--roots` 指定的目录（支持 `~` 展开，跳过 `node_modules` / `.git`，受单文件 256 MiB 与扫描数 20,000 上限保护，采用 1 MiB 流式分块读取）：
+### 3.2 注入语法与三重防串味防线
 
-1. **精确跳过自身产物**：ThreadPass 为每份外发信封、分片与 checkpoint prompt 登记内容哈希台账；`thp locate` 仅跳过与台账哈希精确匹配的文件，不依赖文件头字样等启发式规则，避免误伤开头恰好是粘贴 prompt 的真实转录日志。
-2. **前缀稳定 `session_file_id`**：命中首个标记后，对“文件开头至首个标记末尾”的字节前缀计算 SHA-256 派生 `session_file_id`。只要宿主继续向该文件追加后续对话，前缀不变，`session_file_id` 保持恒定（标记恰好跨 1 MiB 读取块边界时同样正确计算）。
-3. **跨机器/换路径追踪**：同一 `session_file_id` 在新路径或新机器被重新定位时，追加新的位置观察记录；打包信封时，同一 `session_file_id` 优先展示当前机器可读的最新位置，旧观察诚实标注为 `SUPERSEDED_LOCATION`。
-4. **网页 AI 账号级导出切片**：遇到 ChatGPT / Claude.ai 等账号级导出 JSON（包含大量无关对话）时，`thp locate` 仅抽取包含当前流标记的单条对话，经全量流式脱敏后以内容寻址 Blob 归档（以平台对话 ID 作为 `session_file_id`，重新导出后仍识别为同一会话）。
+1. **唯一合法的归属声明框**：仅在发给目标窗口自身粘贴的 Prompt 元数据区输出独立单行：
+   `[THP_SESSION_BEACON: thp-sid-<32hex>]`（不要求模型理解、复述或维护）。
+2. **引用与列表只印裸 ID**：在谱系 DAG、定位符表、折叠占位符与查忆指南中引用任何窗口时，只印裸 `thp-sid-<32hex>`（严禁附带 `[THP_SESSION_BEACON:` 前缀，也不再在 DAG 中印上游流 `locate_marker`）。
+3. **归档脱敏与工具块排除（防查忆自污染）**：`renderNonInstructionFence` 自动将进入历史摘录围栏的任何 `[THP_SESSION_BEACON: thp-sid-...]` 转义为 `[escaped_beacon_ref: thp-sid-...]`；同时日志扫描器严格排除 `tool_call` / `tool_use` / `tool_result` / `function_response` 等工具块（包含外层 `role: "user"` 包裹的 `tool_result`），确保接手 AI 读取或搜索旧窗口日志时不会污染自身会话身份。
+
+### 3.3 各入口签发与复用规则
+
+- **`handoff pack` / `handoff migrate`**：默认签发新 `thp-sid-<32hex>`（`handoff pack` 支持可选 `--reuse-session` 供同窗口重贴）；`migrate` 同时关联目标 `host_session_id`。
+- **`fork` / `fork batch` / `relay` 派发**：为每个新建 worker 子流分别签发独立的 `thp-sid-<32hex>` 并随派发事务写入初始定位线索。
+- **`reconcile pack`**：签发新 `thp-sid-<32hex>` 记入 `ReconcilePackManifest.synthesizer_beacon`；`reconcile commit` 时关联该合成窗口，并支持可选参数将其设为目标流当前活跃窗口。
+- **`prompt checkpoint`**：优先查询目标流当前活跃已绑定（`bound`）的 `thp-sid-<32hex>` 并原样复用；仅当该流从未绑定过任何会话信标时新签补齐。
+- **`prompt adopt-extract`**：顶部注入新签声明框并在 JSON 模板预填 `"session_beacon": "thp-sid-..."` 供辅助核对（不作为唯一绑定证据）；Web 端每次点击复制按钮自动刷新新信标，CLI 支持 `--count <N>` 一次生成多份独立信标模板。
+
+### 3.4 四态轻量生命周期（不脏正式谱系）
+
+1. **`issued`（已签发待观测）**：`prompt` / `pack` 等只读命令生成文本时仅追加写入本机旁路台账 `<homeDir>/issued-beacons.jsonl`，不写谱系事务；即使操作者生成后未发送，正式账本零幽灵记录。
+2. **`model_echoed`（模型回传线索）**：`save` / `adopt` / `ingest` / `reconcile commit` 解析到模型 JSON 中的 `"session_beacon"` 时记入定位符。
+3. **`bound`（原档核实绑定）**：`thp locate`、`save --from-host`、`harvest`、上传切片或显式 `--transcript-file` 在真实人类输入消息中核实命中且无跨原生会话冲突时升级为 `bound`。
+4. **`ambiguous_cloned`（克隆或多重归属冲突）**：同一声明框在多个不兼容原生会话中命中时标为 `ambiguous_cloned` 并保留所有候选，供人工与 AI 并行参考。
+
+### 3.5 扫描校验、副本 vs 克隆消歧与防“一词多贴”自愈
+
+`thp locate` 扫描本机默认已知目录（`~/.claude/projects`、`~/.codex/sessions`、`~/.codex/archived_sessions`、`~/.gemini`、`~/.grok`）以及 `THREADPASS_TRANSCRIPT_ROOTS` / `--roots` 目录（支持 `~` 展开，跳过 `node_modules` / `.git`，单文件 256 MiB / 总文件数 20,000 上限，1 MiB 分块流式扫描）：
+
+1. **精确跳过自身产物**：命中 `emitted-artifacts` 内容哈希台账的 ThreadPass 自身外发信封与附件直接跳过。
+2. **分级声明校验**：
+   - 已知结构化日志（Claude Code / Codex / Gemini CLI / Antigravity `.jsonl` 及 ChatGPT / Claude 网页导出 JSON）：仅当独立声明 `[THP_SESSION_BEACON: thp-sid-<32hex>]` 出现在**真实人类文本输入块**（`role` 为 `user`/`human`，且非 `tool_result` / `tool_use` / `function_response` 等工具块）中时判定为命中（`beacon_match_mode = 'user_turn_verified'`），并提取 `HostNativeSessionRef`；
+   - 未知纯文本（`.txt` / `.md`）：仅匹配行首独立声明框 `^\[THP_SESSION_BEACON: thp-sid-[0-9a-f]{32}\]$`（避免误认 `rg -n` 回显），标 `beacon_match_mode = 'raw_text_pattern'`。
+3. **副本（Replica）vs 克隆（Clone）消歧**：
+   - 双方均有 `HostNativeSessionRef`：`(provider, host_kind, native_session_id)` 相同（如精简与完整双日志、异机备份、网页重复导出）→ 归并到同一个 `session_beacon` 下，当前机器最可读副本为首选位置，其余标 `SUPERSEDED_LOCATION` 或 `COMPANION_VIEW`；原生 ID 不同（如全文复制粘贴进新建窗口）→ 保留原窗口为主记录、克隆窗口标为 `ambiguous_cloned` 并列展示（后续可通过 `--new-session-beacon` 分家）；
+   - 无原生 ID 的纯文本：回退对比文件开头至首个声明框末尾的前缀哈希（`sfid_` 算法）——前缀一致归为同一会话追加副本，不一致标 `ambiguous_cloned`。
+4. **防“一词多贴”自愈**：若检测到来自同一 `adopt_extract` 模板的信标 `thp-sid-A` 在同一线程被 `save` / `adopt` 到多条不同 `stream_id`，不报错拦截，而是把原串存入 `pasted_beacon_hint`，并为当前流派生确定性独立 `session_beacon = "thp-sid-" + sha256("adopt-split|" + pasted_beacon + "|" + stream_id).slice(0, 32)`；`thp locate` 同时检索两者并按 `(cloud_provider, host_session_id / remote_uri)` 对号入座。
+5. **网页账号级导出与旧数据回退**：账号级导出 JSON（如 `conversations.json`）仅抽取命中目标信标（或旧流 `thp-loc-*`）的单条对话，脱敏归档为独立 Blob 并记录原生 `conversation_id`；没有任何新信标的旧流无缝回退扫描 `thp-loc-<20hex>` 与前缀稳定 `sfid_<32hex>`。
 
 ## 4. 动态可达性标注与投影
 
-打包 `reconcile` / `handoff` / `fork` 信封时，`formatTranscriptLocatorsSection` 依据当前执行环境的 `machine_fingerprint`、`hostname`、`device_id` 与本地文件存在性动态标注每条定位符状态：
-- `LOCAL_GREPPABLE` / `LOCAL_FILE_MISSING` / `OTHER_MACHINE` / `SUPERSEDED_LOCATION`
+打包 `reconcile` / `handoff` / `fork` 信封时，`formatTranscriptLocatorsSection` 依据当前执行环境的 `machine_fingerprint`、`hostname`、`device_id` 与本地文件存在性动态标注每条定位符状态，并优先按 `session_beacon`（旧记录回退 `session_file_id`）聚合同一会话的多副本位置：
+- `LOCAL_GREPPABLE` / `LOCAL_FILE_MISSING` / `OTHER_MACHINE` / `SUPERSEDED_LOCATION` / `COMPANION_VIEW` / `AMBIGUOUS_CLONED`
 - `UPLOADED_TRANSCRIPT_BLOB` / `UPLOADED_BLOB_MISSING`
 - `CLOUD_ONLY / NO_LOCAL_FILE`
 - `SYSTEM_PROMPT_PATH_UNVERIFIED` / `MODEL_PROBED_PATH_UNVERIFIED` / `MODEL_REPORTED_PATH_UNVERIFIED`

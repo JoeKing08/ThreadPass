@@ -11,7 +11,7 @@
 2. **谱系锚点与阶段摘要**：当前 `stream_id @ anchor_id` 及最新核准摘要（`summary`）。
 3. **近期错误与阻断项**：近期未解决的工具错误（`tool_result` 中 `is_error = true`）与显式冲突清单（单条超长报错在核心底线段展示有界预览并指向下方完整事件记忆块，不靠固定字数硬截断丢弃正文）。
 4. **工作区状态与漂移告警**：`WorkspaceManifest` 摘要（`workspace_kind`、`vcs`、`branch`、`head_commit`、脏文件/未跟踪文件数量及跨工作区漂移提示）。
-5. **输出契约与追踪标记**：要求模型回传的 JSON 结构模板、活跃窗口 `host_window_epoch`（如有）及会话定位标记 `thp-loc-<20hex>`。
+5. **输出契约与追踪标记**：要求模型回传的 JSON 结构模板、活跃窗口 `host_window_epoch`（如有）及当前窗口唯一会话信标 `[THP_SESSION_BEACON: thp-sid-<32hex>]`（旧流兼容 `thp-loc-<20hex>`）。
 
 ## 2. 三尺度计量与保守 Token 估算
 

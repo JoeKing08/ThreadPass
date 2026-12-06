@@ -51,8 +51,8 @@
 - **多片输出重组（`assembleMultipartObjects`）**：当模型单轮输出受限时，允许拆分输出多个独立合法 JSON 片段，每个片段携带 `part_group_id`、`part_index`、`total_parts`（或 `null`）与 `is_final`。
   - 重组器强制校验单组上限（最多 64 片、总计不超过 4 MiB）、片号连续性与 `is_final` 终结完整性；缺片、重复冲突片或未终结组一律抛出 `IncompleteMultipartOutputError`（`fail-closed`）。
   - 直接粘贴、CLI 重复 `--file` 与 Web 多 `.md` 上传共用同一重组管道。
-  - 跨片标量身份/定位字段（`source_label`、`host_session_id`、`transcript_file_path`、`transcript_path_origin`、`machine_hostname`、`machine_fingerprint`、`cloud_provider`、`remote_uri`、`base_anchor_id`、`host_window_epoch`、`mailbox_ack.batch_id`）必须一致，冲突时抛出 `IncompleteMultipartOutputError`；`host_window_epoch` 若出现则必须是非负整数。
-  - `remote_uri` 仅在明确知道云端/远端会话地址时填写，未知时保持 `null`。
+  - 跨片标量身份/定位字段（`source_label`、`session_beacon`、`host_session_id`、`transcript_file_path`、`transcript_path_origin`、`machine_hostname`、`machine_fingerprint`、`cloud_provider`、`remote_uri`、`base_anchor_id`、`host_window_epoch`、`mailbox_ack.batch_id`）必须一致，冲突时抛出 `IncompleteMultipartOutputError`；`host_window_epoch` 若出现则必须是非负整数。
+  - `remote_uri` 仅在明确知道云端/远端会话地址时填写，未知时保持 `null`；结构化收编/存档包可选附带 `"session_beacon"`（`thp-sid-<32hex>`）供回传辅助核对，写前统一校验与脱敏。
   - 结构化列表字段以数组为规范形式，兼容单字符串/对象输入。
 - **结构化教训与坑点字段（`pitfalls_and_lessons`）**：结构化 `model_authored` 交接与存档包除 `decisions_made`、`files_and_artifacts`、`claimed_user_quotes`、`pending_tasks`、`blockers`、`open_questions`、`tool_errors` 外，还支持 `pitfalls_and_lessons`（兼容别名 `errors_and_pitfalls`），用于留存试错踩坑、已否决方案与根因教训，写入前统一走脱敏；该字段串行化写入 `[STRUCTURED_HANDOFF_STATE]` 的 `Pitfalls & Rejected Approaches` 小节，并登记在 `ADOPT_CONTINUATION_KEYS` 与 `TEMPLATE_PLACEHOLDER_TEXTS` 中，旧版包省略该字段时默认为空数组 `[]` 保持既有兼容性。
 - **原始对话兜底（`Evidence Recovery`）**：当输入不包含结构化交棒 JSON（例如直接粘贴原始聊天记录）时，回退到确定性文本切片与角色启发式解析，并诚实标注 `handoff_mode = 'evidence_based'`、`trust_tier = 'unverified_import'`。

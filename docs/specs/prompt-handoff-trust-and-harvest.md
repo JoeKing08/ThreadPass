@@ -63,7 +63,7 @@ export interface ConfirmationProof {
 
 ```xml
 <archived_reference_<8hex> source="..." origin="..." ref="...">
-...（正文内嵌套的同类标签与伪系统边界标记均转义为 [escaped_tag] / [escaped_marker]）...
+...（正文内嵌套的同类标签与伪系统边界标记均转义为 [escaped_tag] / [escaped_marker]；正文内旧的 [THP_SESSION_BEACON: ...] 声明框转义为 [escaped_beacon_ref: ...]）...
 </archived_reference_<8hex>>
 ```
 
@@ -121,8 +121,8 @@ export interface ConfirmationProof {
 ## 4.1 面向 AI 的压缩谱系 DAG 视图
 
 `reconcile pack`、`handoff pack` 与 `fork` 信封应向接手 AI 渲染按阶段压缩的谱系 DAG（`lineage_dag_locators` 段），而非仅有扁平定位符清单：
-1. **阶段合并规则**：同一流上连续、无分叉无合并且宿主窗口未切换的相邻锚点合并为一个阶段块（`anc_first..anc_last`）；分叉点、合并点、宿主窗口迁移处必须切块，保证拓扑与会话文件边界清晰。锚点所属窗口身份优先采信 certified 的 host binding/migration 控制事务，定位符证据仅用于未绑定窗口的补全。
-2. **每块必带信息**：`stage_id`（流+锚点范围）、父块拓扑、角色标签、可达性标签（含机器名/指纹/云端 provider）、**证据位置**（verified 本地路径或上传 Blob 路径内联印出；模型未验证路径永不打印、仅保留警告）、`session_file_id`、流级 `locate_marker` 与一句话摘要。所有字段继续走内联转义防 Markdown 注入。
+1. **阶段合并规则**：同一流上连续、无分叉无合并且宿主窗口未切换的相邻锚点合并为一个阶段块（`anc_first..anc_last`）；分叉点、合并点、宿主窗口迁移或活跃 `session_beacon` 切换处必须切块，保证拓扑与会话窗口边界清晰。锚点所属窗口身份按优先级采信：`certified host_binding / host_window_migration` > `locator.session_beacon` > 历史兼容 `locator.host_session_id / session_file_id`。
+2. **每块必带信息**：`stage_id`（流+锚点范围）、父块拓扑、角色标签、`session=thp-sid-<32hex>` 裸会话身份（旧流兼容回退 `session_file_id`）、可达性标签（含机器名/指纹/云端 provider）、**证据位置**（verified 本地路径或上传 Blob 路径内联印出；模型未验证路径永不打印、仅保留警告）与一句话摘要。所有字段继续走内联转义防 Markdown 注入，严禁在 DAG 阶段块内输出 `[THP_SESSION_BEACON:` 声明框前缀或上游流 `locate_marker`。
 3. **预算折叠是优先级选择而非滚动窗口**：内联块数有上限，超出部分按"当前目标流 > main 路径 > 含云端/上传线索 > 时间"排名保留，被折块折叠为一行并附精确指针；存储层（`lineage.json`/`transcript-index.json`/分片）永远完整，任何久远节点均可由 AI 按指针自行追查，裁剪只决定"什么零成本内联"，从不决定"什么可查"。
 4. **与扁平定位符清单的关系**：扁平清单继续保留——它是 superseded 位置追踪、同会话多路径记录与导出来源细节的唯一信封载体，与 DAG 视图互补而非重复。
 
@@ -135,6 +135,15 @@ export interface ConfirmationProof {
 3. **新近优先、旧块先折**：事件按流内 `seq` 顺序分块进入预算器，绝不用墙上时间 `created_at` 颠倒同一条流内的真实先后顺序。当预算吃紧需要取舍时，先折纯合并输入证据（`priority = 5`；不同独立流之间没有统一因果时钟，`created_at` 只作为确定性排序参考，平局依次按时间字符串、事件 ID、流名、锚点与块号打破，既不代表真实因果先后，也不提升任何信任等级），再折因果祖先记忆与当前/目标流较早历史块（`priority = 4`），尽量保住当前流与各合并源的最新块（`priority = 3`）。任何被折叠的块都不是静默删除，必须留下精确事件起止范围、内容哈希与 `thp peek` / 会话文件指针。
 4. **来源透明与同批分叉共享快照**：信封必须分清哪些记忆来自目标/当前流、哪些来自因果父流、哪些来自各合并输入流；不把机械拼合写成 AI 综合裁决，并明确告知子流“同批兄弟分支的任务书和结果不会自动互相可见（需要分享请走任务书、信箱或后续合并）”。一次批量拆分多个子流时，共源兄弟分支共用预先收集好的同一份记忆闭包快照，不按分支个数重复扫盘。
 5. **定位符只是查档补充**：谱系 DAG、定位符表与 `thp peek` 用来查完整原档，不能当作默认省略正文的借口；遇到异机、云端、缺失或未经人工核实的日志路径时，必须如实标明不可直读或存在缺口，不假装已经交接到位。
+
+## 4.3 全提示词按需查忆（Peek / Grep）操作规程
+
+所有向外投喂上下文的交接与派发信封（`handoff pack`、`fork` / `relay` worker、`reconcile pack`）均应在定位线索旁附带简洁可执行的 **`Memory Lookup & Transcript Search Guide`**，教导接手 AI 按以下三级阶梯补查历史记忆、同时避免把巨型 `.jsonl` 单行打爆上下文或扫出无关结果：
+
+1. **第 1 级（零工具成本优先读内联）**：先完整阅读信封内已附带的决策、`pitfalls_and_lessons`、未折叠事件块与谱系 DAG 摘要；内联足够时禁止盲目扫盘。
+2. **第 2 级（折叠区间走 `thp peek` 查干净脱敏账本）**：遇 `[FOLDED_FOR_BUDGET]` 占位符时，优先按占位符给出的精确命令执行 `thp peek --stream <id> --from-event <start> --to-event <end>`（需要跨流按词搜已归档记录时优先检索 `<threadRootDir>/streams/*.jsonl`），不先翻庞大原始宿主日志。
+3. **第 3 级（深挖单场对话原生全文按唯一路径限宽 grep）**：确需查找未进入结构化摘要的原始对话细节时，从 DAG 或 `transcript-index.json` 中取出对应 `session=thp-sid-...` 的确切 `LOCAL_GREPPABLE` / `UPLOADED_TRANSCRIPT_BLOB` 文件路径**只查单文件**——严禁全盘扫 `~/.claude` / `~/.codex` / `~/.gemini` 目录、严禁整文件 `cat`、严禁以 `[THP_SESSION_BEACON:` 声明框作关键词检索；命令行必须先限宽再取行（POSIX 用 `rg -n -i -M 300 "<keyword>" "<exact_path>"`，Windows PowerShell 用 `Select-String` 或流式 `node -e` 截断每行至 300 字符），若同窗口同时存有精简 `transcript.jsonl` 与完整 `transcript_full.jsonl`，先查精简版定位行号再按需读完整版对应行。
+4. **跨环境与安全护栏**：无本地 Shell 的网页/云端窗口，或遇到 `CLOUD_ONLY`、`OTHER_MACHINE`、`LOCAL_FILE_MISSING` 时，明确向用户索要对应 `thp peek` 输出，禁止脑补缺失原话；标为 `*_UNVERIFIED` 的路径未经用户明确同意严禁打开或 grep。
 
 ## 5. `thp web` 本机临时交互台安全与功能齐平契约
 

@@ -72,7 +72,7 @@ interface HostExtensionDescriptor {
 ### 3.3 增量正确性
 
 - 事件去重依赖 `event_fingerprints` 与稳定 source fingerprint，不依赖文件路径或游标唯一性。
-- 宿主重写/压缩/轮转日志时，按 `session_file_id` 与内容前缀识别同一会话；无法识别时创建新 source observation，不得覆盖旧历史。
+- 宿主重写/压缩/轮转日志时，优先按 `session_beacon`（`thp-sid-<32hex>`）与带命名空间原生会话 ID 识别同一会话（历史记录回退 `session_file_id` 与内容前缀）；无法识别时创建新 source observation，不得覆盖旧历史。
 - 对账号级导出，空洞检测以平台 conversation/message ID 与分页 token 为准；不得把“本次导出不含”解释为“远端已删除”。
 - 采集中断后重新执行必须幂等；不得以补扫为由重复追加同一事件。
 
