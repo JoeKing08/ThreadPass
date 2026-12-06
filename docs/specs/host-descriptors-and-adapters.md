@@ -124,7 +124,7 @@ export interface HostDescriptor {
 
 ## 3. 三层正交会话身份与唯一信标协议（Session Beacon & `thp locate`）
 
-为彻底解决同流多窗口撞车、DAG 引用误污染、野生会话缺路标，以及换机/换格式导致内容前缀哈希失效的问题，ThreadPass 采用**工作流（Stream）— 会话窗口（Session Beacon）— 原生别名与位置（Native Ref & Locator）**三层正交身份模型，并严格限定在应用壳层（`Application Shell`）演进，零改动 `Pure Core` 与 SQLite DDL：
+为彻底解决同流多窗口撞车、DAG 引用误污染、野生会话缺路标，以及换机/换格式导致内容前缀哈希失效的问题，ThreadPass 采用**工作流（Stream）— 会话窗口（Session Beacon）— 原生别名与位置（Native ID & Locator）**三层正交身份模型，并严格限定在应用壳层（`Application Shell`）演进，零改动 `Pure Core` 与 SQLite DDL：
 
 ### 3.1 三层正交身份模型与无感红线
 
@@ -132,45 +132,42 @@ export interface HostDescriptor {
 | --- | --- | --- | --- |
 | **1. 工作流身份** | `stream_id`（如 `main`、`sub_a`） | ThreadPass 内部逻辑分支 | 一条流可先后由多个 AI 会话窗口接力；一个窗口也可在不同阶段参与多条流（按锚点阶段关联，不强行锁死 1:1）。 |
 | **2. 会话实例身份** | `session_beacon`（`thp-sid-<32hex>`） | **单个具体 AI 聊天窗口**；128-bit CSPRNG 随机签发，永久不变 | ThreadPass 主动签发，不从聊天内容计算；跨双日志（`transcript.jsonl` / `transcript_full.jsonl`）、`.md` 导出、异机拷贝与网页重复导出保持同一身份。 |
-| **3. 原生别名与物理位置** | `HostNativeSessionRef` + `HostTranscriptLocator` | 同一会话下 `1..N` 个平台别名与存储位置 | 记录 `{ provider, host_kind, scope_hint?, native_session_id }` 防跨平台 ID 撞车，及磁盘路径、上传切片 Blob 或云端 URL。 |
+| **3. 原生别名与物理位置** | `HostTranscriptLocator`（内嵌原生别名 `{ provider, host_kind, native_session_id }` + 物理定位） | 同一会话下 `1..N` 个平台别名与存储位置 | 在 `HostTranscriptLocator` 内直接记录 `{ provider, host_kind, native_session_id }`、`machine_fingerprint` 及磁盘路径、上传切片 Blob 或云端 URL（不额外引入多层嵌套评分模型或账号/工作区强拆结构）。 |
 
 - **非授权红线（防过度防御）**：信标只是身份与定位线索，**不是**安全授权凭证；签发、复制、粘贴、扫描、副本归并与克隆消歧全程 **0 额外人工确认弹窗、0 WebAuthn 签名步骤**，任何冲突仅诚实标注状态并列候选，绝不阻断 `save` / `adopt` / `ingest` / `reconcile` / `out` 正常流转。
 
 ### 3.2 注入语法与三重防串味防线
 
-1. **唯一合法的归属声明框**：仅在发给目标窗口自身粘贴的 Prompt 元数据区输出独立单行：
-   `[THP_SESSION_BEACON: thp-sid-<32hex>]`（不要求模型理解、复述或维护）。
+1. **唯一合法的归属声明框**：仅在发给目标窗口自身粘贴的 Prompt 元数据区输出独立单行（不要求模型理解、复述或维护）：
+   - 已有目标流（`handoff` / `reconcile` / `fork` / `checkpoint`）：`[THP_SESSION_BEACON: thp-sid-<32hex> | stream=<stream_id>]`；
+   - 尚未建流的野生提取（`prompt adopt-extract`）：`[THP_SESSION_BEACON: thp-sid-<32hex>]`。
 2. **引用与列表只印裸 ID**：在谱系 DAG、定位符表、折叠占位符与查忆指南中引用任何窗口时，只印裸 `thp-sid-<32hex>`（严禁附带 `[THP_SESSION_BEACON:` 前缀，也不再在 DAG 中印上游流 `locate_marker`）。
-3. **归档脱敏与工具块排除（防查忆自污染）**：`renderNonInstructionFence` 自动将进入历史摘录围栏的任何 `[THP_SESSION_BEACON: thp-sid-...]` 转义为 `[escaped_beacon_ref: thp-sid-...]`；同时日志扫描器严格排除 `tool_call` / `tool_use` / `tool_result` / `function_response` 等工具块（包含外层 `role: "user"` 包裹的 `tool_result`），确保接手 AI 读取或搜索旧窗口日志时不会污染自身会话身份。
+3. **归档脱敏与工具块排除（防查忆自污染）**：`renderNonInstructionFence` 自动将进入历史摘录围栏的任何 `[THP_SESSION_BEACON: thp-sid-...]` 转义为 `[escaped_beacon_ref: thp-sid-...]`；同时日志扫描器严格排除 `tool_call` / `tool_use` / `function_response` 等工具块（包含外层 `role: "user"` 包裹的 `tool_result`），确保接手 AI 读取或搜索旧窗口日志时不会污染自身会话身份。
 
-### 3.3 各入口签发与复用规则
+### 3.3 零旁路台账、签发规则与来源复用
 
-- **`handoff pack` / `handoff migrate`**：默认签发新 `thp-sid-<32hex>`（`handoff pack` 支持可选 `--reuse-session` 供同窗口重贴）；`migrate` 同时关联目标 `host_session_id`。
-- **`fork` / `fork batch` / `relay` 派发**：为每个新建 worker 子流分别签发独立的 `thp-sid-<32hex>` 并随派发事务写入初始定位线索。
-- **`reconcile pack`**：签发新 `thp-sid-<32hex>` 记入 `ReconcilePackManifest.synthesizer_beacon`；`reconcile commit` 时关联该合成窗口，并支持可选参数将其设为目标流当前活跃窗口。
-- **`prompt checkpoint`**：优先查询目标流当前活跃已绑定（`bound`）的 `thp-sid-<32hex>` 并原样复用；仅当该流从未绑定过任何会话信标时新签补齐。
-- **`prompt adopt-extract`**：顶部注入新签声明框并在 JSON 模板预填 `"session_beacon": "thp-sid-..."` 供辅助核对（不作为唯一绑定证据）；Web 端每次点击复制按钮自动刷新新信标，CLI 支持 `--count <N>` 一次生成多份独立信标模板。
+不引入额外 `issued-beacons.jsonl` 旁路台账与独立四态状态机：
+- **只读生成不落盘**：`handoff pack`、`reconcile pack`、`prompt adopt-extract`、`prompt checkpoint` 等只读入口按需现场签发/复用 `thp-sid-<32hex>`，仅写入外发 Prompt（以及既有 `emitted-artifacts` 内容哈希表），不修改谱系或旁路文件；用户未发送直接丢弃时库内零幽灵状态。一旦用户粘贴发送，Prompt 自身携带的 `[THP_SESSION_BEACON: thp-sid-<32hex> | stream=<stream_id>]` 写入宿主日志，即使在 `ingest` 前直接运行 `thp locate` 也能凭其中的 `stream=<stream_id>` 直接对号入座。
+- **各入口签发与复用规则**：
+  - **`handoff pack` / `handoff migrate`**：默认签发新 `thp-sid-<32hex>`（`handoff pack` 支持可选 `--reuse-session` 供同窗口重贴）；`migrate` 同时关联目标 `host_session_id`。
+  - **`fork` / `fork batch` / `relay` 派发**：为每个新建 worker 子流分别签发独立的 `thp-sid-<32hex>` 并随派发事务写入初始定位线索。
+  - **`reconcile pack`**：签发新 `thp-sid-<32hex>` 记入 `ReconcilePackManifest.synthesizer_beacon`；`reconcile commit` 时关联该合成窗口，并支持可选参数将其设为目标流当前活跃窗口。
+  - **`prompt checkpoint`**：优先查询目标流当前活跃定位符的 `session_beacon` 并原样复用；仅当该流从未关联任何会话信标时新签补齐。
+  - **`prompt adopt-extract`**：顶部注入新签声明框并在 JSON 模板预填 `"session_beacon": "thp-sid-..."` 供辅助核对（不作为唯一绑定证据）；Web 端每次点击复制按钮自动刷新新信标，CLI 支持 `--count <N>` 一次生成多份独立信标模板。
+- **状态直接复用 `locator_origin`**：模型 JSON 回传的 `session_beacon` 记为 `locator_origin = 'model_reported'`；经 `thp locate`、`save --from-host`、`harvest`、上传切片或显式 `--transcript-file` 在真实人类输入消息中核实且无跨原生会话冲突时，即升级为 `operator_verified`；遇冲突时标为 `AMBIGUOUS_CLONED`。
 
-### 3.4 四态轻量生命周期（不脏正式谱系）
-
-1. **`issued`（已签发待观测）**：`prompt` / `pack` 等只读命令生成文本时仅追加写入本机旁路台账 `<homeDir>/issued-beacons.jsonl`，不写谱系事务；即使操作者生成后未发送，正式账本零幽灵记录。
-2. **`model_echoed`（模型回传线索）**：`save` / `adopt` / `ingest` / `reconcile commit` 解析到模型 JSON 中的 `"session_beacon"` 时记入定位符。
-3. **`bound`（原档核实绑定）**：`thp locate`、`save --from-host`、`harvest`、上传切片或显式 `--transcript-file` 在真实人类输入消息中核实命中且无跨原生会话冲突时升级为 `bound`。
-4. **`ambiguous_cloned`（克隆或多重归属冲突）**：同一声明框在多个不兼容原生会话中命中时标为 `ambiguous_cloned` 并保留所有候选，供人工与 AI 并行参考。
-
-### 3.5 扫描校验、副本 vs 克隆消歧与防“一词多贴”自愈
+### 3.4 扫描校验与统一副本/冲突消歧
 
 `thp locate` 扫描本机默认已知目录（`~/.claude/projects`、`~/.codex/sessions`、`~/.codex/archived_sessions`、`~/.gemini`、`~/.grok`）以及 `THREADPASS_TRANSCRIPT_ROOTS` / `--roots` 目录（支持 `~` 展开，跳过 `node_modules` / `.git`，单文件 256 MiB / 总文件数 20,000 上限，1 MiB 分块流式扫描）：
 
 1. **精确跳过自身产物**：命中 `emitted-artifacts` 内容哈希台账的 ThreadPass 自身外发信封与附件直接跳过。
 2. **分级声明校验**：
-   - 已知结构化日志（Claude Code / Codex / Gemini CLI / Antigravity `.jsonl` 及 ChatGPT / Claude 网页导出 JSON）：仅当独立声明 `[THP_SESSION_BEACON: thp-sid-<32hex>]` 出现在**真实人类文本输入块**（`role` 为 `user`/`human`，且非 `tool_result` / `tool_use` / `function_response` 等工具块）中时判定为命中（`beacon_match_mode = 'user_turn_verified'`），并提取 `HostNativeSessionRef`；
-   - 未知纯文本（`.txt` / `.md`）：仅匹配行首独立声明框 `^\[THP_SESSION_BEACON: thp-sid-[0-9a-f]{32}\]$`（避免误认 `rg -n` 回显），标 `beacon_match_mode = 'raw_text_pattern'`。
-3. **副本（Replica）vs 克隆（Clone）消歧**：
-   - 双方均有 `HostNativeSessionRef`：`(provider, host_kind, native_session_id)` 相同（如精简与完整双日志、异机备份、网页重复导出）→ 归并到同一个 `session_beacon` 下，当前机器最可读副本为首选位置，其余标 `SUPERSEDED_LOCATION` 或 `COMPANION_VIEW`；原生 ID 不同（如全文复制粘贴进新建窗口）→ 保留原窗口为主记录、克隆窗口标为 `ambiguous_cloned` 并列展示（后续可通过 `--new-session-beacon` 分家）；
-   - 无原生 ID 的纯文本：回退对比文件开头至首个声明框末尾的前缀哈希（`sfid_` 算法）——前缀一致归为同一会话追加副本，不一致标 `ambiguous_cloned`。
-4. **防“一词多贴”自愈**：若检测到来自同一 `adopt_extract` 模板的信标 `thp-sid-A` 在同一线程被 `save` / `adopt` 到多条不同 `stream_id`，不报错拦截，而是把原串存入 `pasted_beacon_hint`，并为当前流派生确定性独立 `session_beacon = "thp-sid-" + sha256("adopt-split|" + pasted_beacon + "|" + stream_id).slice(0, 32)`；`thp locate` 同时检索两者并按 `(cloud_provider, host_session_id / remote_uri)` 对号入座。
-5. **网页账号级导出与旧数据回退**：账号级导出 JSON（如 `conversations.json`）仅抽取命中目标信标（或旧流 `thp-loc-*`）的单条对话，脱敏归档为独立 Blob 并记录原生 `conversation_id`；没有任何新信标的旧流无缝回退扫描 `thp-loc-<20hex>` 与前缀稳定 `sfid_<32hex>`。
+   - 已知结构化日志（Claude Code / Codex / Gemini CLI / Antigravity `.jsonl` 及 ChatGPT / Claude 网页导出 JSON）：仅当独立声明 `[THP_SESSION_BEACON: thp-sid-<32hex>(?:\s*\|\s*stream=[^\]]+)?]` 出现在**真实人类文本输入块**（`role` 为 `user`/`human`，且非 `tool_result` / `tool_use` / `function_response` 等工具块）中时判定为命中（`beacon_match_mode = 'user_turn_verified'`），并提取 `{ provider, host_kind, native_session_id }`；
+   - 未知纯文本（`.txt` / `.md`）：仅匹配行首独立声明框 `^\[THP_SESSION_BEACON: thp-sid-[0-9a-f]{32}(?:\s*\|\s*stream=[^\]]+)?\]$`（避免误认 `rg -n` 回显），标 `beacon_match_mode = 'raw_text_pattern'`。
+3. **副本合并与克隆/一词多贴统一消歧**（不再维护 `adopt-split` 派生哈希或 `pasted_beacon_hint`）：
+   - **同原生会话或同前缀 → 归并副本**：若命中同一个 `thp-sid` 的定位线索具备相同的 `{ provider, host_kind, native_session_id }`（或无原生 ID 的纯文本自文件开头至首个声明框末尾的前缀哈希一致），认定为同一会话窗口的物理副本（双日志、异机备份、网页重复导出），归并到同一 `session_beacon` 下，保留当前机器最可读副本为主路径，其余标 `SUPERSEDED_LOCATION` 或 `COMPANION_VIEW`；
+   - **不同原生会话或前缀分叉 → 并列标 `AMBIGUOUS_CLONED`**：无论源于“同一份 `adopt-extract` 模板被误贴进多个野生窗口”还是“旧对话全文克隆进新窗口”，只要同一个 `thp-sid` 撞上不同的 `{ provider, native_session_id }`（或分叉的纯文本前缀），一律保持所有候选并列标注 `AMBIGUOUS_CLONED`（当已有对应原生 ID 时按原生 ID 对号入座），**绝不**静默覆盖已有活跃绑定，也**绝不**阻断 `save` / `adopt` / `out` 正常保存（需要彻底分家时可显式通过 `--new-session-beacon` 补签）。
+4. **网页账号级导出与旧数据回退**：账号级导出 JSON（如 `conversations.json`）仅抽取命中目标信标（或旧流 `thp-loc-*`）的单条对话，脱敏归档为独立 Blob 并记录原生 `conversation_id`；没有任何新信标的旧流无缝回退扫描 `thp-loc-<20hex>` 与前缀稳定 `sfid_<32hex>`。
 
 ## 4. 动态可达性标注与投影
 

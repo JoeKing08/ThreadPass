@@ -11,7 +11,7 @@
 2. **谱系锚点与阶段摘要**：当前 `stream_id @ anchor_id` 及最新核准摘要（`summary`）。
 3. **近期错误与阻断项**：近期未解决的工具错误（`tool_result` 中 `is_error = true`）与显式冲突清单（单条超长报错在核心底线段展示有界预览并指向下方完整事件记忆块，不靠固定字数硬截断丢弃正文）。
 4. **工作区状态与漂移告警**：`WorkspaceManifest` 摘要（`workspace_kind`、`vcs`、`branch`、`head_commit`、脏文件/未跟踪文件数量及跨工作区漂移提示）。
-5. **输出契约与追踪标记**：要求模型回传的 JSON 结构模板、活跃窗口 `host_window_epoch`（如有）及当前窗口唯一会话信标 `[THP_SESSION_BEACON: thp-sid-<32hex>]`（旧流兼容 `thp-loc-<20hex>`）。
+5. **输出契约与追踪标记**：要求模型回传的 JSON 结构模板、活跃窗口 `host_window_epoch`（如有）及当前窗口唯一会话信标 `[THP_SESSION_BEACON: thp-sid-<32hex> | stream=<stream_id>]`（兼容旧流 `thp-loc-<20hex>`）。
 
 ## 2. 三尺度计量与保守 Token 估算
 
@@ -39,7 +39,7 @@ estimated_tokens = ceil(cjk_chars * 1.6 + non_cjk_chars * 0.4 + 32)
 **裁决优先级：`effective_context_budget > 完整性下限 > 详细历史原文`**
 
 1. **内容去重**：按各段 `content_hash` 去重，重复段记录至 `deduplicated_sections`，避免同一上下文反复占用预算。
-2. **按优先级确定性折叠**：当总长度超出 `effective_context_budget` 时，按 `priority` 从低到高（`5 → 4 → 3 → 2`）依次将详细段落折叠为紧凑指针引用（`pointer_ref`，提示可通过 `thp peek` 或索引文件查阅），并将被折叠段名记入 `folded_sections`。低优先级记忆/历史段必须先折叠；只有低优先级段折完仍超预算时，才允许裁切或折叠较高优先级段，禁止为了保留低优先级全文而牺牲较新/较高优先级记忆。
+2. **按优先级确定性折叠**：当总长度超出 `effective_context_budget` 时，按 `priority` 从低到高（`5 → 4 → 3 → 2`）依次将详细段落折叠为紧凑指针引用（`pointer_ref`，提示可通过 `thp peek` / `thp grep` 或索引文件查阅），并将被折叠段名记入 `folded_sections`。低优先级记忆/历史段必须先折叠；`memory_lookup_guide` 置于 `priority = 2`，确保折叠出现时查忆指南仍优先保留不被折走；只有低优先级段折完仍超预算时，才允许裁切或折叠较高优先级段，禁止为了保留低优先级全文而牺牲较新/较高优先级记忆。
 3. **底线拒收（`fail-closed`）**：`priority = 1` 的核心要素段永不静默截断；若仅保留 `priority = 1` 仍超出 `effective_context_budget`，直接抛出 `BudgetExceededError`。
 4. **分片不绕过总预算**：当总长度符合 `effective_context_budget`、但超过 `per_turn_input_limit` 时，才触发多片拆分；分片只解决单次输入限制，不通过分片绕过总窗口上限。
 5. **三类交接出口统一取消固定滚动窗口**：无论续聊交棒（`handoff pack`）、多源合并（`reconcile pack`）还是派发子流（`fork` / `relay`），相关流及因果祖先/合并输入的已提交事件都必须先按完整正文分块进入统一预算器；禁止把“只保留最近 8 条事件”或“每条固定截断若干字符”当作默认策略。只有总长度超出 `effective_context_budget` 时，才由本文件的统一预算器按优先级折叠或裁切，并保留精确范围、哈希与指针。

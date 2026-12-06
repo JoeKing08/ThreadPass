@@ -136,14 +136,18 @@ export interface ConfirmationProof {
 4. **来源透明与同批分叉共享快照**：信封必须分清哪些记忆来自目标/当前流、哪些来自因果父流、哪些来自各合并输入流；不把机械拼合写成 AI 综合裁决，并明确告知子流“同批兄弟分支的任务书和结果不会自动互相可见（需要分享请走任务书、信箱或后续合并）”。一次批量拆分多个子流时，共源兄弟分支共用预先收集好的同一份记忆闭包快照，不按分支个数重复扫盘。
 5. **定位符只是查档补充**：谱系 DAG、定位符表与 `thp peek` 用来查完整原档，不能当作默认省略正文的借口；遇到异机、云端、缺失或未经人工核实的日志路径时，必须如实标明不可直读或存在缺口，不假装已经交接到位。
 
-## 4.3 全提示词按需查忆（Peek / Grep）操作规程
+## 4.3 全提示词按需查忆与轻量检索规程（`thp peek` / `thp grep`）
 
-所有向外投喂上下文的交接与派发信封（`handoff pack`、`fork` / `relay` worker、`reconcile pack`）均应在定位线索旁附带简洁可执行的 **`Memory Lookup & Transcript Search Guide`**，教导接手 AI 按以下三级阶梯补查历史记忆、同时避免把巨型 `.jsonl` 单行打爆上下文或扫出无关结果：
+所有向外投喂上下文的交接与派发信封（`handoff pack`、`fork` / `relay` worker、`reconcile pack`；不包含往外提取摘要的 `adopt-extract` 与 `checkpoint`）均应在 `priority = 2`（高于 `priority = 3..5` 事件记忆块，确保预算吃紧出现 `[FOLDED_FOR_BUDGET]` 时指南本身不被最先折叠）附带紧凑的 **`Memory Lookup & Transcript Search Guide`**，教导接手 AI 按以下阶梯补查记忆：
 
 1. **第 1 级（零工具成本优先读内联）**：先完整阅读信封内已附带的决策、`pitfalls_and_lessons`、未折叠事件块与谱系 DAG 摘要；内联足够时禁止盲目扫盘。
-2. **第 2 级（折叠区间走 `thp peek` 查干净脱敏账本）**：遇 `[FOLDED_FOR_BUDGET]` 占位符时，优先按占位符给出的精确命令执行 `thp peek --stream <id> --from-event <start> --to-event <end>`（需要跨流按词搜已归档记录时优先检索 `<threadRootDir>/streams/*.jsonl`），不先翻庞大原始宿主日志。
-3. **第 3 级（深挖单场对话原生全文按唯一路径限宽 grep）**：确需查找未进入结构化摘要的原始对话细节时，从 DAG 或 `transcript-index.json` 中取出对应 `session=thp-sid-...` 的确切 `LOCAL_GREPPABLE` / `UPLOADED_TRANSCRIPT_BLOB` 文件路径**只查单文件**——严禁全盘扫 `~/.claude` / `~/.codex` / `~/.gemini` 目录、严禁整文件 `cat`、严禁以 `[THP_SESSION_BEACON:` 声明框作关键词检索；命令行必须先限宽再取行（POSIX 用 `rg -n -i -M 300 "<keyword>" "<exact_path>"`，Windows PowerShell 用 `Select-String` 或流式 `node -e` 截断每行至 300 字符），若同窗口同时存有精简 `transcript.jsonl` 与完整 `transcript_full.jsonl`，先查精简版定位行号再按需读完整版对应行。
-4. **跨环境与安全护栏**：无本地 Shell 的网页/云端窗口，或遇到 `CLOUD_ONLY`、`OTHER_MACHINE`、`LOCAL_FILE_MISSING` 时，明确向用户索要对应 `thp peek` 输出，禁止脑补缺失原话；标为 `*_UNVERIFIED` 的路径未经用户明确同意严禁打开或 grep。
+2. **第 2 级（统一只读 CLI `thp peek` / `thp grep`）**：
+   - 遇 `[FOLDED_FOR_BUDGET]` 占位符时，直接执行占位符给出的 `thp peek --stream <id> --from-event <start> --to-event <end>` 拉取规范事件全文；
+   - 按关键词检索时，使用单个轻量只读命令 `thp grep --project <P> --thread <T> [--stream <S> | --session <thp-sid>] --query "<text>" [--max-hits <N>]`（Web 端提供等价只读 `POST /api/grep`，零状态修改、零额外确认步骤）：
+     - 查规范已提交记忆（默认或指定 `--stream <S>`）时，在 ThreadPass 规范事件流上做固定字符串大小写不敏感匹配，内部封装 `history/committed/<lineage_id>/*.jsonl` 物理分片（**严禁**在提示词中硬编码不存在的 `streams/*.jsonl` 或底层分片路径），返回带 `stream_id`、`event_id` 与真实 `trust_tier` 的有界片段；
+     - 查已核验原生转录或上传归档（指定 `--session <thp-sid>`）时，仅读取对应已核验 `LOCAL_GREPPABLE` / `UPLOADED_TRANSCRIPT_BLOB` 文件（双日志优先读精简 `transcript.jsonl` 再按需核对 `transcript_full.jsonl`），解析对话正文并自动跳过巨型工具输出/base64，返回命中位置前后约 150 字符的上下文片段，且固定标注 `trust_tier = 'untrusted_observation'`。
+3. **第 3 级（无 `thp` CLI 时的单文件切片兜底）**：当本机无 `thp` 可执行文件但手头有已核验 `LOCAL_GREPPABLE` / `UPLOADED_TRANSCRIPT_BLOB` 的精确 `path="..."` 时，仅对该单个文件执行有界片段截取——如 `rg -n -i -o -e ".{0,120}<escaped_kw>.{0,120}" "<exact_path>"` 或流式 Node/PowerShell 子串切片；**严禁**使用 `rg -M`（`--max-columns` 会静默丢弃整行超长 `.jsonl` 匹配），严禁全盘扫 `~/.claude` / `~/.codex` / `~/.gemini`、整文件 `cat` 或检索 `[THP_SESSION_BEACON:` 声明框。
+4. **第 4 级（跨环境与未验证路径护栏）**：无本地 Shell 的网页/云端窗口，或遇到 `CLOUD_ONLY`、`OTHER_MACHINE`、`LOCAL_FILE_MISSING` 时，明确向用户索要对应 `thp peek` / `thp grep` 输出，禁止脑补缺失原话；标为 `*_UNVERIFIED` 的路径未经用户明确同意严禁打开或检索。
 
 ## 5. `thp web` 本机临时交互台安全与功能齐平契约
 
@@ -155,4 +159,4 @@ export interface ConfirmationProof {
    - WebAuthn 注册与验证使用 `attestationType: none`：它证明“已注册 credential 的持有者完成了 user verification”，**不**声称证明具体 authenticator 硬件型号或平台身份。
    - 首次注册是明确的本机 TOFU（trust-on-first-use）边界；已有 credential 后追加新 Passkey 必须先用既有 Passkey 完成一次绑定 `webauthn_credential_register` 操作的确认挑战；轮换流程是先注册新 credential，再通过本机 shell 的 credential lifecycle 面板用确认挑战吊销旧 credential。丢失所有 Passkey 时，运维恢复路径是删除/重建 `<homeDir>/webauthn-credentials.json` 并重新执行首次注册。
    - credential store 的所有注册/断言 counter 更新与吊销都必须经过 `<homeDir>/webauthn-credentials.json.lock` 跨进程互斥锁和原子 rename 写入；不得直接半增量改写 JSON 文件。过期 registration/confirmation challenge 必须定期修剪且只能一次性消费。
-5. **全量功能齐平**：与 `thp` CLI 保持参数级齐平，完整覆盖 `init` / `status` / `adopt` / `save` / `reconcile`（含 `batch-pack` 与 `--heal-divergence`）/ `handoff` / `ingest` / `fork` / `decide` / `abdicate` / `mailbox` / `grant` / `lifecycle` / `recover` / `harvest` / `host` / `native-resume` / `disaster` / `migrate` / `profile` / `sync` / `peek` / `gc` / `device` / `fsck` 及双向 `.md` 完整/分片导入导出；内联脚本中所有 DOM 引用必须可静态解析到已定义元素。Web 治理按钮（分叉修复打包、支线结案、切换主线）必须准确读取嵌套的 `status.thread` 字段，渲染结构化结果并刷新页面状态，禁止 DOM 标签错配或静默吞掉返回结果。
+5. **全量功能齐平**：与 `thp` CLI 保持参数级齐平，完整覆盖 `init` / `status` / `adopt` / `save` / `reconcile`（含 `batch-pack` 与 `--heal-divergence`）/ `handoff` / `ingest` / `fork` / `decide` / `abdicate` / `mailbox` / `grant` / `lifecycle` / `recover` / `harvest` / `host` / `native-resume` / `disaster` / `migrate` / `profile` / `sync` / `peek` / `grep` / `gc` / `device` / `fsck` 及双向 `.md` 完整/分片导入导出；内联脚本中所有 DOM 引用必须可静态解析到已定义元素。Web 治理按钮（分叉修复打包、支线结案、切换主线）必须准确读取嵌套的 `status.thread` 字段，渲染结构化结果并刷新页面状态，禁止 DOM 标签错配或静默吞掉返回结果。
