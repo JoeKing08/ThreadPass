@@ -307,6 +307,48 @@ function workerMemoryChunkPriority(
   return 5;
 }
 
+interface WorkerMemoryChunkInput {
+  group: WorkerMemoryGroup;
+  chunkEvents: ThreadPassEventRecord[];
+  chunkIndex: number;
+  chunkCount: number;
+}
+
+function eventTimeMs(ev: ThreadPassEventRecord): number {
+  const parsed = Date.parse(ev.created_at);
+  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+
+function compareEventAge(a: ThreadPassEventRecord, b: ThreadPassEventRecord): number {
+  const timeDiff = eventTimeMs(a) - eventTimeMs(b);
+  if (timeDiff !== 0) return timeDiff;
+  const createdDiff = a.created_at.localeCompare(b.created_at);
+  if (createdDiff !== 0) return createdDiff;
+  return a.event_id.localeCompare(b.event_id);
+}
+
+/** Merge-input evidence folds oldest-first across the whole input closure, not merely
+ * within whichever stream happened to be enumerated first. Causal memory keeps its
+ * existing traversal order and always precedes merge evidence in the envelope. */
+function compareWorkerMemoryChunksForEnvelope(a: WorkerMemoryChunkInput, b: WorkerMemoryChunkInput): number {
+  if (a.group.relation !== b.group.relation) {
+    return a.group.relation === 'causal_parent' ? -1 : 1;
+  }
+  if (a.group.relation !== 'merge_input') return 0;
+  const newestDiff = compareEventAge(
+    a.chunkEvents[a.chunkEvents.length - 1],
+    b.chunkEvents[b.chunkEvents.length - 1],
+  );
+  if (newestDiff !== 0) return newestDiff;
+  const oldestDiff = compareEventAge(a.chunkEvents[0], b.chunkEvents[0]);
+  if (oldestDiff !== 0) return oldestDiff;
+  const streamDiff = a.group.streamId.localeCompare(b.group.streamId);
+  if (streamDiff !== 0) return streamDiff;
+  const anchorDiff = a.group.anchorId.localeCompare(b.group.anchorId);
+  if (anchorDiff !== 0) return anchorDiff;
+  return a.chunkIndex - b.chunkIndex;
+}
+
 function buildWorkerMemorySection(
   group: WorkerMemoryGroup,
   chunkEvents: readonly ThreadPassEventRecord[],
@@ -5931,9 +5973,11 @@ export class ThreadPassService {
       );
       const selectiveStreamIds = new Set<string>();
       for (const entry of selectiveRecs) {
-        for (const item of [...entry.record.partial_items, ...entry.record.excluded_items]) {
-          const streamId = item.split(':', 1)[0]?.trim();
-          if (streamId) selectiveStreamIds.add(streamId);
+        const selectors = [...entry.record.partial_items, ...entry.record.excluded_items];
+        for (const src of entry.record.input_sources) {
+          if (selectors.some((item) => selectorMentionsStream(item, src.lineage_id))) {
+            selectiveStreamIds.add(src.lineage_id);
+          }
         }
       }
       const memoryInventoryLines = memoryGroups.map((group) => {
@@ -6097,11 +6141,22 @@ export class ThreadPassService {
           `${sourceAnchor.lineage_id}.${latestRecRecord.reconciliation_id}`,
         );
       }
+      const memoryChunkInputs: WorkerMemoryChunkInput[] = [];
       for (const group of memoryGroups) {
         const chunks = chunkWorkerMemoryEvents(group.events);
         for (let i = 0; i < chunks.length; i++) {
-          sections.push(buildWorkerMemorySection(group, chunks[i], i, chunks.length, selectiveStreamIds.has(group.streamId)));
+          memoryChunkInputs.push({ group, chunkEvents: chunks[i], chunkIndex: i, chunkCount: chunks.length });
         }
+      }
+      memoryChunkInputs.sort(compareWorkerMemoryChunksForEnvelope);
+      for (const chunkInput of memoryChunkInputs) {
+        sections.push(buildWorkerMemorySection(
+          chunkInput.group,
+          chunkInput.chunkEvents,
+          chunkInput.chunkIndex,
+          chunkInput.chunkCount,
+          selectiveStreamIds.has(chunkInput.group.streamId),
+        ));
       }
       if (locatorText) {
         addSection(

@@ -126,6 +126,89 @@ test('tight host budget folds older memory chunks before trimming newest inherit
   }
 });
 
+test('tight budget folds older merge-input chunks before newer evidence across input streams', () => {
+  const home = homeOf('merge-age-fold');
+  try {
+    let wallMs = Date.parse('2026-01-01T00:00:00.000Z');
+    let mono = 0n;
+    const clock = {
+      clockDomainId: () => 'test-domain',
+      bootEpoch: () => 'test-boot',
+      monotonicNs: () => (mono += 1_000_000n),
+      wallIso: () => new Date(wallMs).toISOString(),
+    };
+    const svc = new ThreadPassService({ homeDir: home, clock });
+    svc.initThread({ ...P, mainStreamId: 'main' });
+    wallMs += 1_000;
+    svc.ingestReply({ ...P, streamId: 'main', rawText: 'assistant: causal_keep_token' });
+    wallMs += 1_000;
+    const older = svc.adoptExternal({
+      ...P,
+      sourceLabel: 'ai_old',
+      rawText: `assistant: older_merge_token ${'o'.repeat(1400)}`,
+    });
+    wallMs += 10_000;
+    const newer = svc.adoptExternal({
+      ...P,
+      sourceLabel: 'ai_new',
+      rawText: `assistant: newer_merge_token ${'n'.repeat(1400)}`,
+    });
+    wallMs += 10_000;
+
+    // Deliberately enumerate the newer input first. Folding must still choose by evidence age,
+    // not by traversal/enumeration order.
+    const sourceStreamIds = [newer.stream_id, older.stream_id];
+    const pack = svc.packReconcile({ ...P, sourceStreamIds });
+    const rawReceipt = [
+      '```json',
+      JSON.stringify({
+        reconciliation_receipt: true,
+        adopted_items: sourceStreamIds.map((id) => `${id}: merged evidence`),
+        partial_items: [],
+        excluded_items: [],
+        provenance_only_refs: [],
+        conflicts: [],
+        synthesis_summary: 'merge age fold test synthesis.',
+        next_actions: [],
+      }),
+      '```',
+    ].join('\n');
+    const proof = svc.issueConfirmationProofForTrustedChannel(
+      reconcileAuthorizationContent(rawReceipt, undefined, undefined),
+      'accept_import',
+      'local_cli',
+    );
+    svc.commitReconcile({
+      ...P,
+      sourceStreamIds,
+      packEnvelopeId: pack.envelope_id,
+      receiptRawText: rawReceipt,
+      confirmationProof: proof,
+    });
+
+    const forked = svc.forkDispatch({
+      ...P,
+      workerStreamId: 'wrk_agefold',
+      taskBrief: 'inspect merge-input age ordering',
+      budget: {
+        effective_context_budget: 4000,
+        per_turn_input_limit: 24000,
+        budget_confidence: 'heuristic',
+        supports_attachments: true,
+      },
+    });
+    const prompt = forked.worker_prompt ?? '';
+    assert.ok(prompt.includes('causal_keep_token'), 'causal memory must survive before any merge-input evidence choice');
+    assert.ok(prompt.includes('newer_merge_token'), 'newer merge-input evidence must be retained when only one merge chunk fits');
+    assert.ok(!prompt.includes('older_merge_token'), 'older merge-input evidence must fold before newer evidence');
+    const foldLines = prompt.split('\n').filter((line) => line.includes('FOLDED_FOR_BUDGET'));
+    assert.ok(foldLines.some((line) => line.includes(`pointer=${older.stream_id}:`)), 'fold placeholder must point at the older input stream');
+    assert.ok(!foldLines.some((line) => line.includes(`pointer=${newer.stream_id}:`)), 'newer input stream must not fold before the older one');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('fork exposes partial and excluded merge-adoption boundaries instead of treating input memory as wholesale adoption', () => {
   const home = homeOf('selective');
   try {
