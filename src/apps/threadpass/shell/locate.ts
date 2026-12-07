@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { sha256Hex } from '../../../core/canonical.js';
 
 const UNSAFE_CONTROL_CHARS = /[\u0000-\u001f\u007f\u2028\u2029]/;
@@ -296,8 +297,136 @@ export function scanTranscriptRootsForMarker(params: {
 
 
 export const SESSION_BEACON_RE = /^thp-sid-[0-9a-f]{32}$/;
-const BEACON_DECLARATION_RE = /\[THP_SESSION_BEACON:\s*(thp-sid-[0-9a-f]{32})((?:\s*\|\s*[a-z_]+=[^\]\s|]+)*)\s*\]/g;
 const LINE_ANCHORED_BEACON_RE = /^\[THP_SESSION_BEACON:\s*(thp-sid-[0-9a-f]{32})((?:\s*\|\s*[a-z_]+=[^\]\s|]+)*)\s*\]$/;
+const DEFAULT_MAX_JSON_PARSE_BYTES = 32 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 64 * 1024;
+const MAX_STREAM_LINE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Streams a UTF-8 text file line-by-line using a fixed 64 KiB read buffer so large logs
+ * are never loaded wholesale into memory. Callback returns `false` to stop reading early.
+ */
+function forEachFileLineSync(
+  filePath: string,
+  onLine: (line: string, lineNo: number) => boolean | void,
+  options?: { maxLineBytes?: number; onNormalizedChunk?: (normalizedChunk: string) => void },
+): void {
+  const maxLineBytes = options?.maxLineBytes ?? MAX_STREAM_LINE_BYTES;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    const decoder = new StringDecoder('utf8');
+    let carry = '';
+    let lineNo = 0;
+    let stopped = false;
+    while (!stopped) {
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      const decoded = decoder.write(buf.subarray(0, bytesRead));
+      if (options?.onNormalizedChunk) {
+        options.onNormalizedChunk(decoded.replace(/\r\n?/g, '\n'));
+      }
+      let start = 0;
+      for (let i = 0; i < decoded.length; i++) {
+        if (decoded.charCodeAt(i) === 10) {
+          let segment = decoded.slice(start, i);
+          if (segment.endsWith('\r')) segment = segment.slice(0, -1);
+          const fullLine = carry + segment;
+          carry = '';
+          lineNo += 1;
+          if (onLine(fullLine, lineNo) === false) {
+            stopped = true;
+            break;
+          }
+          start = i + 1;
+        }
+      }
+      if (!stopped && start < decoded.length) {
+        const tail = decoded.slice(start);
+        if (carry.length + tail.length <= maxLineBytes) {
+          carry += tail;
+        } else {
+          // Bound oversized single-line payloads (e.g. giant base64) while preserving prefix
+          carry = (carry + tail).slice(0, maxLineBytes);
+        }
+      }
+    }
+    if (!stopped) {
+      const rest = decoder.end();
+      if (rest && options?.onNormalizedChunk) {
+        options.onNormalizedChunk(rest.replace(/\r\n?/g, '\n'));
+      }
+      let finalLine = carry + rest;
+      if (finalLine.endsWith('\r')) finalLine = finalLine.slice(0, -1);
+      if (finalLine.length > 0) {
+        lineNo += 1;
+        onLine(finalLine, lineNo);
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Computes the same SHA-256 as `emittedArtifactSha256` (CRLF->LF normalized) in streaming 64 KiB chunks.
+ */
+function streamNormalizedSha256(filePath: string): string {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    const decoder = new StringDecoder('utf8');
+    let prevCR = false;
+    let atStart = true;
+    let pendingWs = '';
+    const feedNormalized = (norm: string) => {
+      let s = norm;
+      if (atStart) {
+        s = s.replace(/^\uFEFF/, '');
+        const trimmedStart = s.trimStart();
+        if (trimmedStart.length === 0) return;
+        atStart = false;
+        s = trimmedStart;
+      }
+      const trimmedEnd = s.trimEnd();
+      if (trimmedEnd.length === 0) {
+        pendingWs += s;
+        return;
+      }
+      const trailingWs = s.slice(trimmedEnd.length);
+      if (pendingWs.length > 0) {
+        hash.update(pendingWs, 'utf8');
+        pendingWs = '';
+      }
+      hash.update(trimmedEnd, 'utf8');
+      pendingWs = trailingWs;
+    };
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      let chunk = decoder.write(buf.subarray(0, n));
+      if (prevCR) {
+        chunk = '\r' + chunk;
+        prevCR = false;
+      }
+      if (chunk.endsWith('\r')) {
+        prevCR = true;
+        chunk = chunk.slice(0, -1);
+      }
+      if (chunk.length > 0) {
+        feedNormalized(chunk.replace(/\r\n/g, '\n'));
+      }
+    }
+    const tail = (prevCR ? '\r' : '') + decoder.end();
+    if (tail.length > 0) {
+      feedNormalized(tail.replace(/\r\n/g, '\n'));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
+}
 
 export function mintSessionBeacon(): string {
   return `thp-sid-${crypto.randomBytes(16).toString('hex')}`;
@@ -337,17 +466,41 @@ export function parseSessionBeaconDeclarations(text: string): SessionBeaconDecla
   const out: SessionBeaconDeclaration[] = [];
   const seen = new Set<string>();
   const inferredThread = THREAD_ID_META_RE.exec(text)?.[1]?.trim();
-  BEACON_DECLARATION_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = BEACON_DECLARATION_RE.exec(text)) !== null) {
-    const beacon = m[1];
-    const quals = parseBeaconQualifiers(m[2]);
-    const thread_id = quals.thread_id ?? inferredThread;
-    const key = `${beacon}|${quals.stream_id ?? ''}|${thread_id ?? ''}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push({ session_beacon: beacon, ...(quals.stream_id ? { stream_id: quals.stream_id } : {}), ...(thread_id ? { thread_id } : {}) });
+  const lines = text.split(/\r?\n/);
+  // Only accept standalone line-anchored declarations in the leading header zone of a human message
+  // (blank lines and optional top Markdown envelope headings like `## Session Handoff Overview` may precede it).
+  // Once normal prose, quotes, or fenced code starts, any subsequent `[THP_SESSION_BEACON: ...]` is treated
+  // as quoted/referenced text rather than this window's own identity declaration.
+  let inHeaderZone = true;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~') || trimmed.startsWith('>')) {
+      inHeaderZone = false;
+      break;
     }
+    const m = LINE_ANCHORED_BEACON_RE.exec(trimmed);
+    if (m) {
+      if (!inHeaderZone) break;
+      const beacon = m[1];
+      const quals = parseBeaconQualifiers(m[2]);
+      const thread_id = quals.thread_id ?? inferredThread;
+      const key = `${beacon}|${quals.stream_id ?? ''}|${thread_id ?? ''}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({
+          session_beacon: beacon,
+          ...(quals.stream_id ? { stream_id: quals.stream_id } : {}),
+          ...(thread_id ? { thread_id } : {}),
+        });
+      }
+      continue;
+    }
+    if (/^#{1,3}\s+/.test(trimmed)) {
+      continue;
+    }
+    inHeaderZone = false;
+    break;
   }
   return out;
 }
@@ -360,8 +513,10 @@ export interface NativeSessionIdentity {
 }
 
 export function strongNativeIdentityKey(id: NativeSessionIdentity | undefined): string | undefined {
-  if (!id || !id.provider || !id.host_kind || !id.native_session_id) return undefined;
-  return `${id.provider}|${id.host_kind}|${id.account_scope ?? ''}|${id.native_session_id}`;
+  // Require all 4 identity tuple fields (including non-empty account_scope) before auto-merging as a physical replica;
+  // two records both missing account_scope do NOT prove they belong to the same account/tenant.
+  if (!id || !id.provider || !id.host_kind || !id.account_scope || !id.native_session_id) return undefined;
+  return `${id.provider}|${id.host_kind}|${id.account_scope}|${id.native_session_id}`;
 }
 
 export interface SessionBeaconFileMatch {
@@ -636,8 +791,7 @@ export function locateTranscriptFilesByBeacon(params: {
       try {
         const quick = scanFile(full, probeBuf);
         if (!quick) continue;
-        const rawText = fs.readFileSync(full, 'utf8');
-        if (params.isEmittedArtifact?.(emittedArtifactSha256(rawText))) {
+        if (params.isEmittedArtifact && params.isEmittedArtifact(streamNormalizedSha256(full))) {
           skippedBundles.push(full);
           continue;
         }
@@ -645,21 +799,33 @@ export function locateTranscriptFilesByBeacon(params: {
         const fileMtime = st.mtime.toISOString();
 
         if (ext === '.jsonl' || ext === '.ndjson') {
-          const parsedRecords: Record<string, unknown>[] = [];
           const foundStreamsByBeacon = new Map<string, Set<string>>();
           const allBeaconsInFile = new Set<string>();
-          for (const line of rawText.split(/\r?\n/)) {
+          let nativeSessionId: string | undefined;
+          let nativeAccountScope: string | undefined;
+          forEachFileLineSync(full, (line) => {
             const trimmed = line.trim();
-            if (!trimmed) continue;
+            if (!trimmed) return;
             let obj: unknown;
             try {
               obj = JSON.parse(trimmed);
             } catch {
-              continue;
+              return;
             }
-            if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+            if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
             const rec = obj as Record<string, unknown>;
-            parsedRecords.push(rec);
+            if (!nativeSessionId) {
+              nativeSessionId = pickString(rec, ['sessionId', 'session_id', 'conversation_id', 'thread_id', 'chat_id']);
+              if (!nativeSessionId && rec.payload && typeof rec.payload === 'object' && !Array.isArray(rec.payload)) {
+                nativeSessionId = pickString(rec.payload as Record<string, unknown>, ['sessionId', 'session_id', 'id', 'thread_id']);
+              }
+            }
+            if (!nativeAccountScope) {
+              nativeAccountScope = pickString(rec, ['account_scope', 'accountId', 'account_id', 'tenant_id', 'org_id']);
+              if (!nativeAccountScope && rec.payload && typeof rec.payload === 'object' && !Array.isArray(rec.payload)) {
+                nativeAccountScope = pickString(rec.payload as Record<string, unknown>, ['account_scope', 'accountId', 'account_id', 'tenant_id', 'org_id']);
+              }
+            }
             const humanTexts = extractHumanTextFromRecord(rec);
             for (const ht of humanTexts) {
               for (const decl of parseSessionBeaconDeclarations(ht)) {
@@ -670,9 +836,17 @@ export function locateTranscriptFilesByBeacon(params: {
                 foundStreamsByBeacon.set(decl.session_beacon, set);
               }
             }
-          }
+          });
           if (foundStreamsByBeacon.size === 0) continue;
-          const nativeId = extractNativeIdentityFromJsonl(full, parsedRecords);
+          const info = inferProviderAndKind(full);
+          const nativeId: NativeSessionIdentity | undefined = nativeSessionId
+            ? {
+                provider: info.provider,
+                host_kind: info.host_kind,
+                ...(nativeAccountScope ? { account_scope: nativeAccountScope } : {}),
+                native_session_id: nativeSessionId,
+              }
+            : undefined;
           const ambiguousMulti = allBeaconsInFile.size > 1;
           for (const [beacon, streamSet] of foundStreamsByBeacon.entries()) {
             const beaconHit = scanFile(full, Buffer.from(beacon, 'utf8'));
@@ -693,6 +867,8 @@ export function locateTranscriptFilesByBeacon(params: {
         }
 
         if (ext === '.json') {
+          if (st.size > DEFAULT_MAX_JSON_PARSE_BYTES) continue;
+          const rawText = fs.readFileSync(full, 'utf8');
           const info = inferProviderAndKind(full);
           const accountConvs = extractMarkedConversations(rawText, '[THP_SESSION_BEACON:');
           if (accountConvs !== null) {
@@ -791,26 +967,35 @@ export function locateTranscriptFilesByBeacon(params: {
           continue;
         }
 
-        // Plain text (.md / .txt / .log): line-anchored declaration only, stays raw_text_pattern
-        const inferredThread = THREAD_ID_META_RE.exec(rawText)?.[1]?.trim();
+        // Plain text (.md / .txt / .log): streaming line-anchored declaration only, stays raw_text_pattern
+        let inferredThread: string | undefined;
+        const rawDecls: SessionBeaconDeclaration[] = [];
+        forEachFileLineSync(full, (line) => {
+          if (!inferredThread) {
+            const tm = THREAD_ID_META_RE.exec(line);
+            if (tm?.[1]) inferredThread = tm[1].trim();
+          }
+          const m = LINE_ANCHORED_BEACON_RE.exec(line.trim());
+          if (!m) return;
+          const quals = parseBeaconQualifiers(m[2]);
+          rawDecls.push({
+            session_beacon: m[1],
+            ...(quals.stream_id ? { stream_id: quals.stream_id } : {}),
+            ...(quals.thread_id ? { thread_id: quals.thread_id } : {}),
+          });
+        });
         const foundStreamsByBeacon = new Map<string, Set<string>>();
         const allBeaconsInFile = new Set<string>();
-        for (const line of rawText.split(/\r?\n/)) {
-          const m = LINE_ANCHORED_BEACON_RE.exec(line.trim());
-          if (!m) continue;
-          const beacon = m[1];
-          const quals = parseBeaconQualifiers(m[2]);
-          const threadId = quals.thread_id ?? inferredThread;
+        for (const d of rawDecls) {
           const decl: SessionBeaconDeclaration = {
-            session_beacon: beacon,
-            ...(quals.stream_id ? { stream_id: quals.stream_id } : {}),
-            ...(threadId ? { thread_id: threadId } : {}),
+            ...d,
+            ...(d.thread_id ?? inferredThread ? { thread_id: d.thread_id ?? inferredThread } : {}),
           };
-          allBeaconsInFile.add(beacon);
+          allBeaconsInFile.add(decl.session_beacon);
           if (!declarationQualifies(decl)) continue;
-          const set = foundStreamsByBeacon.get(beacon) ?? new Set<string>();
+          const set = foundStreamsByBeacon.get(decl.session_beacon) ?? new Set<string>();
           if (decl.stream_id) set.add(decl.stream_id);
-          foundStreamsByBeacon.set(beacon, set);
+          foundStreamsByBeacon.set(decl.session_beacon, set);
         }
         if (foundStreamsByBeacon.size === 0) continue;
         const ambiguousMulti = allBeaconsInFile.size > 1;
@@ -916,22 +1101,21 @@ export function grepRawTranscriptFile(params: {
   query: string;
   maxSnippetChars?: number;
   filenameHint?: string;
+  /** Optional incremental callback; return `false` to stop streaming immediately. */
+  onHit?: (hit: RawTranscriptSnippetHit) => boolean | void;
 }): RawTranscriptSnippetHit[] {
   const queryLower = params.query.toLowerCase();
   const maxSnippetChars = Math.max(60, Math.min(params.maxSnippetChars ?? 300, 1000));
-  const raw = fs.readFileSync(params.filePath, 'utf8');
   const ext = path.extname(params.filePath).toLowerCase();
   const hintExt = params.filenameHint ? path.extname(params.filenameHint).toLowerCase() : '';
   const isStructuredExt =
     ext === '.jsonl' || ext === '.ndjson' || hintExt === '.jsonl' || hintExt === '.ndjson';
-  const lines = raw.split(/\r?\n/);
   const hits: RawTranscriptSnippetHit[] = [];
   let messageIndex = 0;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+  forEachFileLineSync(params.filePath, (line, lineNo) => {
     const trimmed = line.trim();
-    if (!trimmed) continue;
+    if (!trimmed) return;
     let searchable = line;
     if (isStructuredExt || trimmed.startsWith('{')) {
       try {
@@ -944,10 +1128,16 @@ export function grepRawTranscriptFile(params: {
       }
     }
     const snippet = buildBoundedSnippet(searchable, queryLower, maxSnippetChars);
-    if (snippet) {
-      hits.push({ message_index: messageIndex, line_no: i + 1, snippet });
-    }
+    const curIndex = messageIndex;
     messageIndex += 1;
-  }
+    if (snippet) {
+      const hit: RawTranscriptSnippetHit = { message_index: curIndex, line_no: lineNo, snippet };
+      if (params.onHit) {
+        return params.onHit(hit);
+      }
+      hits.push(hit);
+    }
+    return;
+  });
   return hits;
 }

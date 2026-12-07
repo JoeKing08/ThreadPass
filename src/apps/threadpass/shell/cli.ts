@@ -6,7 +6,7 @@ import { sha256Hex } from '../../../core/canonical.js';
 import { loadTrustedDeviceKeys } from '../../../profile/local-offline/crypto-keys.js';
 import { splitRootList } from './locate.js';
 import { DEFAULT_HOST_BUDGET, type HostBudgetSpec } from './budget.js';
-import { buildMechanicalUnionReceiptDraft, serializeShellError, ThreadPassService, type TranscriptInputOptions } from './service.js';
+import { buildMechanicalUnionReceiptDraft, GREP_DEFAULTS, serializeShellError, ThreadPassService, type TranscriptInputOptions } from './service.js';
 import { canonicalDispatchBriefText } from './operation-auth.js';
 import { normalizeConfirmationText, reconcileAuthorizationContent } from './trust.js';
 import { startThreadPassWeb } from './web.js';
@@ -1244,9 +1244,9 @@ async function main(): Promise<void> {
       streamId: strFlag(flags, 'stream'),
       sessionBeacon: strFlag(flags, 'session'),
       query: reqFlag(flags, 'query'),
-      maxHits: intFlag(flags, 'max-hits', 1),
-      maxOutputBytes: intFlag(flags, 'max-output-bytes', 512),
-      maxSnippetChars: intFlag(flags, 'max-snippet-chars', 60),
+      maxHits: intFlag(flags, 'max-hits', GREP_DEFAULTS.minMaxHits),
+      maxOutputBytes: intFlag(flags, 'max-output-bytes', GREP_DEFAULTS.minOutputBytes),
+      maxSnippetChars: intFlag(flags, 'max-snippet-chars', GREP_DEFAULTS.minSnippetChars),
       cursor: strFlag(flags, 'cursor'),
     });
     console.log(JSON.stringify(out, null, 2));

@@ -944,3 +944,222 @@ test('Review Fix #4 & #5: extensionless jsonl blob skips tool_result, no duplica
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('GPT Round-2 Fixes #1-#3: quoted beacons rejected, native_id required for operator_verified, missing account_scope not auto-merged', () => {
+  const home = tmp('g2');
+  const scanDir = tmp('g2-logs');
+  const svc = makeService(home);
+  try {
+    svc.initThread({ projectId: 'proj_g2', threadId: 'thr_g2', mainStreamId: 'strm_main', summary: 'GPT R2' });
+    fs.mkdirSync(scanDir, { recursive: true });
+
+    // 1. User message quoting another beacon after prose or inline or in fenced code MUST NOT match
+    const quotedBeacon = mintSessionBeacon();
+    const quotedFile = path.join(scanDir, 'quoted.jsonl');
+    fs.writeFileSync(
+      quotedFile,
+      [
+        JSON.stringify({ sessionId: 'nat-quoted', account_scope: 'acct_q', role: 'user', content: `我在旧会话里找到这个标记：\n${formatSessionBeaconHeader(quotedBeacon, 'strm_main')}` }),
+        JSON.stringify({ sessionId: 'nat-quoted', account_scope: 'acct_q', role: 'user', content: `Inline ref: ${formatSessionBeaconHeader(quotedBeacon, 'strm_main')}` }),
+        JSON.stringify({ sessionId: 'nat-quoted', account_scope: 'acct_q', role: 'user', content: '```\n' + formatSessionBeaconHeader(quotedBeacon, 'strm_main') + '\n```' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const qRes = svc.locateTranscript({
+      projectId: 'proj_g2',
+      threadId: 'thr_g2',
+      streamId: 'strm_main',
+      sessionBeacon: quotedBeacon,
+      roots: [scanDir],
+      dryRun: true,
+    });
+    assert.equal(qRes.beacon_matches?.length ?? 0, 0, 'quoted/inline/fenced beacons in user messages must be ignored');
+
+    // 2. Structured JSONL without native_session_id MUST NOT upgrade to operator_verified
+    const noNativeBeacon = mintSessionBeacon();
+    const noNativeFile = path.join(scanDir, 'no_native.jsonl');
+    fs.writeFileSync(
+      noNativeFile,
+      `${JSON.stringify({ role: 'user', content: `${formatSessionBeaconHeader(noNativeBeacon, 'strm_main')}\nNo sessionId field` })}\n`,
+      'utf8',
+    );
+    const nnRes = svc.locateTranscript({
+      projectId: 'proj_g2',
+      threadId: 'thr_g2',
+      streamId: 'strm_main',
+      sessionBeacon: noNativeBeacon,
+      roots: [scanDir],
+      dryRun: true,
+    });
+    assert.equal(nnRes.beacon_matches?.length, 1);
+    assert.equal(nnRes.beacon_matches![0].match_mode, 'user_turn_verified');
+    assert.equal(nnRes.beacon_matches![0].locator_origin, 'model_reported', 'JSONL without native_session_id must not auto-upgrade to operator_verified');
+
+    // 3. Missing account_scope on both files MUST NOT auto-merge as strong replica
+    const noScopeBeacon = mintSessionBeacon();
+    fs.writeFileSync(
+      path.join(scanDir, 'ns_a.jsonl'),
+      `${JSON.stringify({ sessionId: 'same-id-no-scope', role: 'user', content: `${formatSessionBeaconHeader(noScopeBeacon, 'strm_main')}\nFile A` })}\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(scanDir, 'ns_b.jsonl'),
+      `${JSON.stringify({ sessionId: 'same-id-no-scope', role: 'user', content: `${formatSessionBeaconHeader(noScopeBeacon, 'strm_main')}\nFile B` })}\n`,
+      'utf8',
+    );
+    const nsRes = svc.locateTranscript({
+      projectId: 'proj_g2',
+      threadId: 'thr_g2',
+      streamId: 'strm_main',
+      sessionBeacon: noScopeBeacon,
+      roots: [scanDir],
+      dryRun: true,
+    });
+    assert.equal(nsRes.beacon_matches?.length, 2);
+    assert.ok(nsRes.beacon_matches!.every((m) => m.conflict_status === 'ambiguous_cloned'), 'missing account_scope must not auto-merge into replica');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(scanDir, { recursive: true, force: true });
+  }
+});
+
+test('GPT Round-2 Fixes #4-#7: conflicted beacon excluded from default reuse, invalid stream= never falls back, bound/versioned cursor & total response maxOutputBytes', () => {
+  const home = tmp('g2b');
+  const scanDir = tmp('g2b-logs');
+  const svc = makeService(home);
+  try {
+    svc.initThread({ projectId: 'proj_g2b', threadId: 'thr_g2b', mainStreamId: 'strm_main', summary: 'GPT R2B' });
+    fs.mkdirSync(scanDir, { recursive: true });
+
+    // 4. Invalid declared stream= MUST NOT silently fall back to requested strm_main
+    const invalidStreamBeacon = mintSessionBeacon();
+    fs.writeFileSync(
+      path.join(scanDir, 'invalid_stream.jsonl'),
+      `${JSON.stringify({ sessionId: 'nat-inv', account_scope: 'acct_1', role: 'user', content: `${formatSessionBeaconHeader(invalidStreamBeacon, 'ghost_stream')}\nGhost stream` })}\n`,
+      'utf8',
+    );
+    const invRes = svc.locateTranscript({
+      projectId: 'proj_g2b',
+      threadId: 'thr_g2b',
+      streamId: 'strm_main',
+      sessionBeacon: invalidStreamBeacon,
+      roots: [scanDir],
+    });
+    assert.equal(invRes.recorded, false, 'invalid stream= declaration must not silently record onto strm_main');
+    assert.deepEqual(invRes.beacon_matches?.[0].invalid_declared_streams, ['ghost_stream']);
+    assert.ok((invRes.warnings ?? []).some((w) => w.includes('ghost_stream')));
+
+    // 5. Conflicted (ambiguous_cloned) beacon MUST NOT be auto-reused by default checkpoint
+    const conflictBeacon = mintSessionBeacon();
+    fs.writeFileSync(
+      path.join(scanDir, 'clone_1.jsonl'),
+      `${JSON.stringify({ sessionId: 'nat-c1', account_scope: 'acct_1', role: 'user', content: `${formatSessionBeaconHeader(conflictBeacon, 'strm_main')}\nClone 1` })}\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(scanDir, 'clone_2.jsonl'),
+      `${JSON.stringify({ sessionId: 'nat-c2', account_scope: 'acct_1', role: 'user', content: `${formatSessionBeaconHeader(conflictBeacon, 'strm_main')}\nClone 2` })}\n`,
+      'utf8',
+    );
+    const cLoc = svc.locateTranscript({
+      projectId: 'proj_g2b',
+      threadId: 'thr_g2b',
+      streamId: 'strm_main',
+      sessionBeacon: conflictBeacon,
+      roots: [scanDir],
+    });
+    assert.equal(cLoc.recorded, true);
+    const ckpt = svc.getCheckpointPrompt('proj_g2b', 'thr_g2b', 'strm_main');
+    assert.notEqual(ckpt.session_beacon, conflictBeacon, 'default checkpoint must never reuse an ambiguous_cloned beacon');
+
+    // 6. Bound & versioned grep cursor + total serialized response <= maxOutputBytes
+    const st = svc.getStatus('proj_g2b', 'thr_g2b');
+    const headId = st.streams.find((s) => s.stream_id === 'strm_main')!.head_anchor_id!;
+    svc.ingestReply({
+      projectId: 'proj_g2b',
+      threadId: 'thr_g2b',
+      streamId: 'strm_main',
+      rawText: JSON.stringify({
+        threadpass_handoff: true,
+        handoff_mode: 'model_authored',
+        source_label: 'strm_main',
+        base_anchor_id: headId,
+        summary_text: 'Cursor and byte budget test',
+        recent_turns: [
+          { role: 'user', text: 'QUARTZ_TOKEN item 1 ' + 'x'.repeat(120), source_ref: 't1' },
+          { role: 'assistant', text: 'QUARTZ_TOKEN item 2 ' + 'y'.repeat(120), source_ref: 't2' },
+          { role: 'user', text: 'QUARTZ_TOKEN item 3 ' + 'z'.repeat(120), source_ref: 't3' },
+        ],
+      }),
+    });
+
+    const page1 = svc.grepMemory({
+      projectId: 'proj_g2b',
+      threadId: 'thr_g2b',
+      query: 'QUARTZ_TOKEN',
+      maxHits: 10,
+      maxOutputBytes: 600,
+    });
+    assert.equal(page1.truncated, true);
+    assert.ok(page1.next_cursor);
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(page1), 'utf8') <= 600,
+      `total grep response bytes (${Buffer.byteLength(JSON.stringify(page1), 'utf8')}) must not exceed maxOutputBytes (600)`,
+    );
+
+    // Mismatched query cursor MUST be rejected
+    assert.throws(
+      () =>
+        svc.grepMemory({
+          projectId: 'proj_g2b',
+          threadId: 'thr_g2b',
+          query: 'DIFFERENT_QUERY',
+          cursor: page1.next_cursor!,
+        }),
+      /does not match current query/,
+    );
+
+    // Mismatched scope cursor MUST be rejected
+    assert.throws(
+      () =>
+        svc.grepMemory({
+          projectId: 'proj_g2b',
+          threadId: 'thr_g2b',
+          streamId: 'strm_main',
+          query: 'QUARTZ_TOKEN',
+          cursor: page1.next_cursor!,
+        }),
+      /does not match current query/,
+    );
+
+    // Stale cursor after a new commit MUST be rejected
+    const st2 = svc.getStatus('proj_g2b', 'thr_g2b');
+    const headId2 = st2.streams.find((s) => s.stream_id === 'strm_main')!.head_anchor_id!;
+    svc.ingestReply({
+      projectId: 'proj_g2b',
+      threadId: 'thr_g2b',
+      streamId: 'strm_main',
+      rawText: JSON.stringify({
+        threadpass_handoff: true,
+        handoff_mode: 'model_authored',
+        source_label: 'strm_main',
+        base_anchor_id: headId2,
+        summary_text: 'Advance head to invalidate cursor',
+        recent_turns: [{ role: 'user', text: 'QUARTZ_TOKEN item 4', source_ref: 't4' }],
+      }),
+    });
+    assert.throws(
+      () =>
+        svc.grepMemory({
+          projectId: 'proj_g2b',
+          threadId: 'thr_g2b',
+          query: 'QUARTZ_TOKEN',
+          cursor: page1.next_cursor!,
+        }),
+      /Stale grep cursor/,
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(scanDir, { recursive: true, force: true });
+  }
+});

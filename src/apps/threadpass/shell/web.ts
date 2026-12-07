@@ -785,7 +785,9 @@ function renderHtmlPage(
       <div style="flex:2;"><label>关键词 Query（必填）</label><input id="grepQuery" type="text" placeholder="搜索规范事件或已核验原始会话..." /></div>
       <div style="flex:1;"><label>Stream ID（可选，与 Session 互斥）</label><input id="grepStream" type="text" list="streamIdsList" placeholder="留空搜整个 Thread" /></div>
       <div style="flex:1;"><label>Session Beacon（可选，只搜该会话原文）</label><input id="grepSession" type="text" placeholder="thp-sid-..." /></div>
-      <div style="width:100px;"><label>Max Hits</label><input id="grepMaxHits" type="text" value="20" /></div>
+      <div style="width:90px;"><label>Max Hits</label><input id="grepMaxHits" type="text" value="20" /></div>
+      <div style="width:110px;"><label>Max Bytes</label><input id="grepMaxOutputBytes" type="text" value="16384" /></div>
+      <div style="width:110px;"><label>Snippet Chars</label><input id="grepMaxSnippetChars" type="text" value="300" /></div>
       <div style="flex:1;"><label>Cursor（翻页游标，可选）</label><input id="grepCursor" type="text" placeholder="next_cursor" /></div>
       <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('fsckOut', doGrep)">检索记忆</button></div>
     </div>
@@ -1782,8 +1784,12 @@ async function doGrep() {
   const sessionBeacon = valOrUndef('grepSession');
   const maxHitsRaw = document.getElementById('grepMaxHits').value.trim();
   const maxHits = maxHitsRaw === '' ? undefined : Number(maxHitsRaw);
+  const maxOutputBytesRaw = document.getElementById('grepMaxOutputBytes').value.trim();
+  const maxOutputBytes = maxOutputBytesRaw === '' ? undefined : Number(maxOutputBytesRaw);
+  const maxSnippetCharsRaw = document.getElementById('grepMaxSnippetChars').value.trim();
+  const maxSnippetChars = maxSnippetCharsRaw === '' ? undefined : Number(maxSnippetCharsRaw);
   const cursor = valOrUndef('grepCursor');
-  const res = await api('/api/grep', { projectId, threadId, query, streamId, sessionBeacon, maxHits, cursor });
+  const res = await api('/api/grep', { projectId, threadId, query, streamId, sessionBeacon, maxHits, maxOutputBytes, maxSnippetChars, cursor });
   document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
   if (res.next_cursor) document.getElementById('grepCursor').value = res.next_cursor;
 }

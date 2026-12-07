@@ -44,7 +44,7 @@ Core 与 Profile 统一使用以下命名，不引入任何具体应用词汇：
 ```ts
 export type ConsistencyPolicy = 'monotonic' | 'certified' | 'provisional' | 'escrow';
 export type LatencyTier = 'sync' | 'async_bounded';
-export type ArbiterKind = 'human' | 'owner_lease' | 'quorum' | 'deterministic_rule';
+export type ArbiterKind = 'external_authority' | 'owner_lease' | 'quorum' | 'deterministic_rule' | 'human'; // Core 使用 external_authority；human 仅保留为应用层兼容别名
 
 export interface OperationPolicy {
   policy: ConsistencyPolicy;

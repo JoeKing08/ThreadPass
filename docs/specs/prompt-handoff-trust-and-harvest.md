@@ -156,5 +156,7 @@ export interface ConfirmationProof {
 1. **仅监听本机回环**：强制绑定 `127.0.0.1` 随机空闲端口，禁止监听 `0.0.0.0`。
 2. **高熵 Token 与请求头校验**：每次启动生成 256-bit 随机会话 Token，强制校验 `Host` 与 `Origin` 防 CSRF 与 DNS Rebinding；前端渲染禁止使用 `innerHTML` 防 XSS。
 3. **按需唤起、用完即退**：随终端退出或显式关闭结束，不驻留后台守护进程，不持有独立状态权威。
-4. **本机一次性挑战确认边界**：`/api/confirm/prepare`（`local_challenge` 模式；保留 `legacy_test` 兼容别名）签发短生命周期、一次性且强绑定 `(content_sha256, purpose)` 的确认挑战，并在页面展示完整规范化授权文本供审阅后签发本机 Ed25519 `ConfirmationProof`；过期挑战定期修剪、单次消费即失效，缺失/不匹配/已过期挑战一律 fail-closed。
+4. **本机一次性挑战确认边界（替代原 WebAuthn 后的明确安全模型）**：`/api/confirm/prepare`（`local_challenge` 模式；保留 `legacy_test` 兼容别名）签发短生命周期、一次性且强绑定 `(content_sha256, purpose)` 的确认挑战，并在页面展示完整规范化授权文本供审阅后签发本机 Ed25519 `ConfirmationProof`；过期挑战定期修剪、单次消费即失效，缺失/不匹配/已过期挑战一律 fail-closed。安全分工显式界定如下：
+   - **本机人工审阅确认覆盖**：`init` / `adopt` / `ingest` / `reconcile` / `fork` / `decide` / `abdicate` / `migrate` / `native-resume write` 等本机单人工作流，用于防自动化误操作、防跨内容篡改与防跨空间重放；
+   - **不提供外部硬件认证承诺**：本机一次性挑战不声称等价于硬件 Passkey/FIDO2 持有证明，无法对抗已获得本机设备私钥读权限的恶意本地进程；需要硬件级强身份认证的多人/高敏部署须在外部接入硬件签名器或独立 KMS 仲裁者。
 5. **全量功能齐平**：与 `thp` CLI 保持参数级齐平，完整覆盖 `init` / `status` / `adopt` / `save` / `reconcile`（含 `batch-pack` 与 `--heal-divergence`）/ `handoff` / `ingest` / `fork` / `decide` / `abdicate` / `mailbox` / `grant` / `lifecycle` / `recover` / `harvest` / `host` / `native-resume` / `disaster` / `migrate` / `profile` / `sync` / `peek` / `grep` / `gc` / `device` / `fsck` 及双向 `.md` 完整/分片导入导出；内联脚本中所有 DOM 引用必须可静态解析到已定义元素。Web 治理按钮（分叉修复打包、支线结案、切换主线）必须准确读取嵌套的 `status.thread` 字段，渲染结构化结果并刷新页面状态，禁止 DOM 标签错配或静默吞掉返回结果。
