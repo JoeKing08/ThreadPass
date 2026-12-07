@@ -48,6 +48,7 @@ import {
   linkPreparedImmutable,
   probeHardLinkSupport,
   publishImmutable,
+  writeAllToFd,
 } from './acl-and-fs.js';
 import {
   loadOrCreateDeviceIdentity,
@@ -1686,7 +1687,7 @@ export class LocalOfflineEngine {
         const stagingPath = path.join(blobDir, digest);
         const fd = fs.openSync(stagingPath, 'w', 0o600);
         try {
-          fs.writeSync(fd, finalBytes);
+          writeAllToFd(fd, finalBytes);
           fs.fsyncSync(fd);
         } finally {
           fs.closeSync(fd);
@@ -1804,7 +1805,7 @@ export class LocalOfflineEngine {
       const stagingPath = path.join(histDir, `${sInput.lineage_id}.jsonl`);
       const fd = fs.openSync(stagingPath, 'w', 0o600);
       try {
-        fs.writeSync(fd, jsonl, 0, 'utf8');
+        writeAllToFd(fd, jsonl);
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
@@ -1844,7 +1845,7 @@ export class LocalOfflineEngine {
       const jStagingPath = path.join(layout.journalStagingDir, `${txnId}.jsonl`);
       const fd = fs.openSync(jStagingPath, 'w', 0o600);
       try {
-        fs.writeSync(fd, jJsonl, 0, 'utf8');
+        writeAllToFd(fd, jJsonl);
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
@@ -1888,7 +1889,7 @@ export class LocalOfflineEngine {
 
     const mFd = fs.openSync(ctx.staged_manifest_path, 'w', 0o600);
     try {
-      fs.writeSync(mFd, `${canonicalJson(fullManifest)}\n`, 0, 'utf8');
+      writeAllToFd(mFd, `${canonicalJson(fullManifest)}\n`);
       fs.fsyncSync(mFd);
     } finally {
       fs.closeSync(mFd);
@@ -2028,7 +2029,7 @@ export class LocalOfflineEngine {
       const intentPath = path.join(layout.txnsStagingDir, `${ctx.txn_id}.intent.json`);
       const fd = fs.openSync(intentPath, 'w', 0o600);
       try {
-        fs.writeSync(fd, `${canonicalJson(proof)}\n`, 0, 'utf8');
+        writeAllToFd(fd, `${canonicalJson(proof)}\n`);
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
@@ -2154,7 +2155,7 @@ export class LocalOfflineEngine {
     // Pre-write & fsync temporary certificate outside SQLite lock
     const fd = fs.openSync(tmpCertPath, 'w', 0o600);
     try {
-      fs.writeSync(fd, certBytes);
+      writeAllToFd(fd, certBytes);
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);

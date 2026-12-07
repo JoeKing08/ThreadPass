@@ -29,6 +29,17 @@ export interface PublishFaultHooks {
   afterLinkBeforeUnlink?: (tmpPath: string, targetPath: string) => void;
 }
 
+/** fs.writeSync may legally return after a partial write; durability-critical files must loop. */
+export function writeAllToFd(fd: number, content: Uint8Array | string): void {
+  const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+  let offset = 0;
+  while (offset < bytes.length) {
+    const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+    if (written <= 0) throw new Error(`writeSync made no progress after ${offset}/${bytes.length} bytes`);
+    offset += written;
+  }
+}
+
 /**
  * Enforces owner-exclusive permissions on sensitive storage directories/files.
  * POSIX: 0700 / 0600.
@@ -169,10 +180,7 @@ export function publishImmutable(
   const fd = fs.openSync(tmpPath, 'wx', 0o600);
   let fdClosed = false;
   try {
-    let offset = 0;
-    while (offset < bytes.length) {
-      offset += fs.writeSync(fd, bytes, offset, bytes.length - offset);
-    }
+    writeAllToFd(fd, bytes);
     if (faultHooks?.afterTempWriteBeforeFsync) {
       fs.closeSync(fd);
       fdClosed = true;

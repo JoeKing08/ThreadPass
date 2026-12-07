@@ -22,6 +22,7 @@ import {
 import {
   ImmutableTargetCorruptedError,
   publishImmutable,
+  writeAllToFd,
 } from '../src/profile/local-offline/acl-and-fs.js';
 import { loadOrCreateDeviceIdentity, loadTrustedDeviceKeys, signCommitIntentProof, updateTrustedDeviceKeyStatus } from '../src/profile/local-offline/crypto-keys.js';
 import {
@@ -115,6 +116,31 @@ test('PublishImmutable is idempotent on identical EEXIST and fails-closed on cor
     // Must NOT overwrite corrupted file
     assert.equal(fs.readFileSync(target, 'utf8'), '{"ok":false');
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('writeAllToFd retries partial fs.writeSync writes until the payload is complete', () => {
+  const tmp = makeTempHome('partial-write');
+  const target = path.join(tmp, 'payload.bin');
+  const payload = Buffer.from(Array.from({ length: 4096 }, (_, i) => String.fromCharCode(65 + (i % 26))).join(''));
+  const fd = fs.openSync(target, 'w', 0o600);
+  const mutableFs = fs as unknown as {
+    writeSync: (writeFd: number, buffer: Buffer, offset?: number, length?: number, position?: number | null) => number;
+  };
+  const originalWriteSync = mutableFs.writeSync;
+  let calls = 0;
+  mutableFs.writeSync = (writeFd, buffer, offset = 0, length = buffer.length - offset, position = null) => {
+    calls += 1;
+    return originalWriteSync(writeFd, buffer, offset, Math.min(11, length), position);
+  };
+  try {
+    writeAllToFd(fd, payload);
+    assert.ok(calls > 1, 'test must force multiple partial writes');
+    assert.equal(fs.readFileSync(target).equals(payload), true);
+  } finally {
+    mutableFs.writeSync = originalWriteSync;
+    fs.closeSync(fd);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

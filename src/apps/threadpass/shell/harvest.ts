@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sha256Hex } from '../../../core/canonical.js';
+import { writeAllToFd } from '../../../profile/local-offline/acl-and-fs.js';
 
 /**
  * Passive host-transcript harvest primitives. Read-only: harvest never modifies, locks or
@@ -206,7 +207,7 @@ export function saveHarvestCursors(filePath: string, cursors: Record<string, Har
   const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
   const fd = fs.openSync(tmp, 'wx', 0o600);
   try {
-    fs.writeSync(fd, JSON.stringify(cursors, null, 2));
+    writeAllToFd(fd, JSON.stringify(cursors, null, 2));
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fs.renameSync(tmp, filePath);

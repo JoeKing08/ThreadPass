@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sha256Hex } from '../../../core/canonical.js';
+import { writeAllToFd } from '../../../profile/local-offline/acl-and-fs.js';
 
 /**
  * Native Resume writeback primitives, per host-extensions-and-native-resume spec section 4.
@@ -61,7 +62,7 @@ export function createPreflightBackup(params: {
     try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
   };
   try {
-    fs.writeSync(fd, bytes);
+    writeAllToFd(fd, bytes);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fs.renameSync(tmp, backupPath);
@@ -103,7 +104,7 @@ export function atomicWriteFile(targetPath: string, bytes: Buffer | string): voi
   if (fd === undefined) throw new Error('Unable to allocate native-write temporary file');
 
   try {
-    fs.writeSync(fd, payload);
+    writeAllToFd(fd, payload);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
