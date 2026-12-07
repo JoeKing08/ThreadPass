@@ -24,6 +24,7 @@ export function canonicalDispatchBriefText(brief: {
   expectedArtifacts?: string[];
   grantId?: string;
   sessionBeacon?: string;
+  accountScope?: string;
 }): string {
   return canonicalJson({
     dispatch_brief_authorization: true,
@@ -34,6 +35,7 @@ export function canonicalDispatchBriefText(brief: {
     expected_artifacts: brief.expectedArtifacts === undefined ? null : [...brief.expectedArtifacts].sort(),
     grant_id: brief.grantId ?? '',
     session_beacon: brief.sessionBeacon ?? '',
+    account_scope: brief.accountScope ?? '',
   });
 }
 

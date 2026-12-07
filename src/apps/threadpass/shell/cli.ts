@@ -1128,6 +1128,7 @@ async function main(): Promise<void> {
           expectedArtifacts: undefined,
           grantId: strFlag(flags, 'grant'),
           sessionBeacon: strFlag(flags, 'session-beacon'),
+          accountScope: strFlag(flags, 'account-scope'),
         }),
       );
     }

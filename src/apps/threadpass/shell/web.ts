@@ -1933,7 +1933,8 @@ function canonicalBriefAuthText(brief) {
     permission_boundary: brief.permissionBoundary === undefined ? null : brief.permissionBoundary.slice().sort(),
     expected_artifacts: brief.expectedArtifacts === undefined ? null : brief.expectedArtifacts.slice().sort(),
     grant_id: brief.grantId || '',
-    session_beacon: brief.sessionBeacon || ''
+    session_beacon: brief.sessionBeacon || '',
+    account_scope: brief.accountScope || ''
   });
 }
 function addBriefRow(prefill, containerId) {
@@ -3329,6 +3330,7 @@ export async function startThreadPassWeb(
               expectedArtifacts,
               grantId,
               sessionBeacon,
+              accountScope: trimStr(body.accountScope),
             }),
           );
           const actAsMain = Boolean(body.actAsMain);

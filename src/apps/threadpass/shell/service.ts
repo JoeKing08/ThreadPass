@@ -6084,6 +6084,7 @@ export class ThreadPassService {
           expectedArtifacts: params.expectedArtifacts,
           grantId: params.grantId,
           sessionBeacon: params.sessionBeacon,
+          accountScope: params.accountScope,
         }),
       ),
     );

@@ -170,7 +170,7 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
-test('dispatch brief proofs bind explicit worker stream and session beacon routing fields', () => {
+test('dispatch brief proofs bind explicit worker stream, session beacon, and account scope routing fields', () => {
   const home = homeOf('brief-routing-proof');
   try {
     const { svc } = initSvc(home);
@@ -214,6 +214,29 @@ test('dispatch brief proofs bind explicit worker stream and session beacon routi
       confirmationProof: sign(beaconBrief),
     });
     assert.equal(tamperedBeacon.trust_tier, 'untrusted_peer', 'post-signing sessionBeacon tampering must not keep human_authority');
+
+    const accountBrief = {
+      taskBrief: 'account-sensitive task',
+      workerStreamId: 'wrk_account',
+      sessionBeacon: beaconA,
+      accountScope: 'acct_intended',
+    };
+    const exactAccount = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...accountBrief,
+      confirmationProof: sign(accountBrief),
+    });
+    assert.equal(exactAccount.trust_tier, 'human_authority', 'exactly matching account scope must accept the proof');
+    const tamperedAccount = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...accountBrief,
+      workerStreamId: 'wrk_account_tampered',
+      accountScope: 'acct_other',
+      confirmationProof: sign(accountBrief),
+    });
+    assert.equal(tamperedAccount.trust_tier, 'untrusted_peer', 'post-signing accountScope tampering must not keep human_authority');
 
     const autoBrief = { taskBrief: 'auto-generated worker task' };
     const auto = svc.forkDispatch({
@@ -571,6 +594,7 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       expectedArtifacts: ['收据', 'receipt'],
       grantId: 'grant✓',
       sessionBeacon: `thp-sid-${'c'.repeat(32)}`,
+      accountScope: '个人账号/淘宝 店',
     };
     assert.equal(
       vm.runInContext(`canonicalBriefAuthText(${JSON.stringify(unicodeSample)})`, browserCtx),
@@ -633,6 +657,27 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
     assert.deepEqual(atomicCapsule.permission_boundary, ['atomic_boundary']);
     assert.notEqual(atomicCapsule.target_workspace_id, 'ws_none');
     assert.ok(String((atomicFork.body as { worker_prompt?: string }).worker_prompt).includes('atomic_receipt'));
+
+    const accountAwareBrief = {
+      taskBrief: 'account scoped web fork',
+      workerStreamId: 'web_account_fork',
+      sessionBeacon: `thp-sid-${'d'.repeat(32)}`,
+      accountScope: 'web-account-a',
+    };
+    const accountPrep = await post('/api/confirm/prepare', {
+      contentText: canonicalDispatchBriefText(accountAwareBrief),
+      purpose: 'authorize_instruction',
+    });
+    assert.equal(accountPrep.status, 200);
+    const accountFork = await post('/api/fork', {
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...accountAwareBrief,
+      confirmChallengeId: accountPrep.body.challenge_id,
+      confirmContentSha256: accountPrep.body.content_sha256,
+    });
+    assert.equal(accountFork.status, 200, JSON.stringify(accountFork.body));
+    assert.equal(accountFork.body.trust_tier, 'human_authority', 'Web /api/fork must verify the exact account-scope-bound canonical proof');
 
     const grantParent = svc.forkDispatch({ projectId: 'p_out', threadId: 't_out', workerStreamId: 'web_grant_parent', taskBrief: 'web grant parent' });
     const grantParams = { projectId: 'p_out', threadId: 't_out', granteeStreamId: grantParent.worker_stream_id, maxTotalSpawns: 1 };
