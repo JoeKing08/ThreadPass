@@ -809,6 +809,23 @@ test('Windows exclusive ACL validation binds the sole ACE to the current user SI
     false,
     'directory validation must bind the inheritable ACE to the expected SID as well as its shape',
   );
+
+  const localAdminSid = 'S-1-5-21-1000-1000-1000-500';
+  assert.equal(
+    isOwnerExclusiveWindowsAcl(fileAcl('LA'), 'file', localAdminSid, ['LA']),
+    true,
+    'icacls SDDL may emit the LA alias for the local RID-500 administrator account',
+  );
+  assert.equal(
+    isOwnerExclusiveWindowsAcl(fileAcl('LA'), 'file', localAdminSid),
+    false,
+    'the LA alias must only count when the caller proves it aliases the expected local account',
+  );
+  assert.equal(
+    isOwnerExclusiveWindowsAcl(fileAcl('LG'), 'file', localAdminSid, ['LA']),
+    false,
+    'SDDL alias validation must remain exact rather than accepting unrelated aliases',
+  );
 });
 
 test('Windows exclusive ACL strips pre-existing non-owner entries instead of only adding the owner', { skip: process.platform !== 'win32' }, () => {

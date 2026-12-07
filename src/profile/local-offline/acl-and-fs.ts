@@ -16,10 +16,16 @@ interface WindowsAclSnapshot {
   entries: WindowsDaclEntry[];
 }
 
-let cachedWindowsUserSid: string | undefined;
+interface WindowsUserIdentity {
+  accountName: string;
+  sid: string;
+  isLocalMachineAccount: boolean;
+}
 
-function currentWindowsUserSid(): string {
-  if (cachedWindowsUserSid) return cachedWindowsUserSid;
+let cachedWindowsUserIdentity: WindowsUserIdentity | undefined;
+
+function currentWindowsUserIdentity(): WindowsUserIdentity {
+  if (cachedWindowsUserIdentity) return cachedWindowsUserIdentity;
   const out = execFileSync('whoami.exe', ['/user', '/fo', 'csv'], {
     encoding: 'utf8',
     timeout: 5_000,
@@ -30,8 +36,29 @@ function currentWindowsUserSid(): string {
   if (!match) {
     throw new Error('Unable to determine current Windows user for exclusive ACL.');
   }
-  cachedWindowsUserSid = match[2];
-  return cachedWindowsUserSid;
+  const accountName = match[1];
+  const accountDomain = accountName.split('\\')[0]?.toLowerCase();
+  cachedWindowsUserIdentity = {
+    accountName,
+    sid: match[2],
+    isLocalMachineAccount: accountDomain === os.hostname().toLowerCase(),
+  };
+  return cachedWindowsUserIdentity;
+}
+
+function windowsUserSidAliases(identity: WindowsUserIdentity): string[] {
+  const sid = identity.sid.toLowerCase();
+  const staticAliases: Record<string, string> = {
+    's-1-5-18': 'SY',
+    's-1-5-19': 'LS',
+    's-1-5-20': 'NS',
+  };
+  const staticAlias = staticAliases[sid];
+  if (staticAlias) return [staticAlias];
+  if (!identity.isLocalMachineAccount || !sid.startsWith('s-1-5-21-')) return [];
+  if (sid.endsWith('-500')) return ['LA'];
+  if (sid.endsWith('-501')) return ['LG'];
+  return [];
 }
 
 function readWindowsAclSnapshot(targetPath: string): WindowsAclSnapshot {
@@ -70,14 +97,17 @@ export function isOwnerExclusiveWindowsAcl(
   snapshot: WindowsAclSnapshot,
   kind: 'dir' | 'file',
   expectedSid: string,
+  expectedSidAliases: readonly string[] = [],
 ): boolean {
   if (!snapshot.protectedDacl || snapshot.entries.length !== 1) return false;
   const [entry] = snapshot.entries;
+  const expectedPrincipal = entry.principal.toLowerCase();
   return (
     entry.type === 'A' &&
     entry.rights === 'FA' &&
     entry.flags === (kind === 'dir' ? 'OICI' : '') &&
-    entry.principal.toLowerCase() === expectedSid.toLowerCase()
+    (expectedPrincipal === expectedSid.toLowerCase() ||
+      expectedSidAliases.some((alias) => expectedPrincipal === alias.toLowerCase()))
   );
 }
 
@@ -147,7 +177,9 @@ export function ensureExclusiveAcl(
     fs.mkdirSync(targetPath, { recursive: true });
   }
   if (process.platform === 'win32') {
-    const sid = currentWindowsUserSid();
+    const identity = currentWindowsUserIdentity();
+    const sid = identity.sid;
+    const sidAliases = windowsUserSidAliases(identity);
     const perm = kind === 'dir' ? `*${sid}:(OI)(CI)F` : `*${sid}:F`;
     const icacls = (args: string[]) => execFileSync('icacls', args, {
       stdio: 'pipe',
@@ -158,19 +190,19 @@ export function ensureExclusiveAcl(
     icacls([targetPath, '/grant:r', perm]);
 
     let snapshot = readWindowsAclSnapshot(targetPath);
-    if (!isOwnerExclusiveWindowsAcl(snapshot, kind, sid)) {
+    if (!isOwnerExclusiveWindowsAcl(snapshot, kind, sid, sidAliases)) {
       const nonConforming = snapshot.entries
-        .filter((entry) => !isOwnerExclusiveWindowsAcl({ protectedDacl: true, entries: [entry] }, kind, sid))
+        .filter((entry) => !isOwnerExclusiveWindowsAcl({ protectedDacl: true, entries: [entry] }, kind, sid, sidAliases))
         .map((entry) => entry.principal);
       removeWindowsAclPrincipals(targetPath, nonConforming);
       snapshot = readWindowsAclSnapshot(targetPath);
     }
-    if (!isOwnerExclusiveWindowsAcl(snapshot, kind, sid)) {
+    if (!isOwnerExclusiveWindowsAcl(snapshot, kind, sid, sidAliases)) {
       removeWindowsAclPrincipals(targetPath, snapshot.entries.map((entry) => entry.principal));
       icacls([targetPath, '/grant:r', perm]);
       snapshot = readWindowsAclSnapshot(targetPath);
     }
-    if (!isOwnerExclusiveWindowsAcl(snapshot, kind, sid)) {
+    if (!isOwnerExclusiveWindowsAcl(snapshot, kind, sid, sidAliases)) {
       throw new Error(`Windows ACL verification failed for ${targetPath}`);
     }
     return;
