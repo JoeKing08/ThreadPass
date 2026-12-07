@@ -1104,7 +1104,7 @@ export function grepRawTranscriptFile(params: {
   /** Optional incremental callback; return `false` to stop streaming immediately. */
   onHit?: (hit: RawTranscriptSnippetHit) => boolean | void;
 }): RawTranscriptSnippetHit[] {
-  const queryLower = params.query.toLowerCase();
+  const queryLower = params.query.replace(/\s+/g, ' ').trim().toLowerCase();
   const maxSnippetChars = Math.max(60, Math.min(params.maxSnippetChars ?? 300, 1000));
   const ext = path.extname(params.filePath).toLowerCase();
   const hintExt = params.filenameHint ? path.extname(params.filenameHint).toLowerCase() : '';

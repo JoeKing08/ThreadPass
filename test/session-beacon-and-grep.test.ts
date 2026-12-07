@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { resolveContainedThreadPath, ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
-import { isValidSessionBeacon, mintSessionBeacon } from '../src/apps/threadpass/shell/locate.js';
+import { grepRawTranscriptFile, isValidSessionBeacon, mintSessionBeacon } from '../src/apps/threadpass/shell/locate.js';
 import { parseExternalConversationInput } from '../src/apps/threadpass/shell/ir.js';
 import { formatSessionBeaconHeader } from '../src/apps/threadpass/shell/prompts.js';
 import { listTranscriptLocators } from '../src/apps/threadpass/projections.js';
@@ -1161,5 +1161,55 @@ test('GPT Round-2 Fixes #4-#7: conflicted beacon excluded from default reuse, in
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(scanDir, { recursive: true, force: true });
+  }
+});
+
+
+test('grep hardening: normalized whitespace needles, finite numeric limits, and contained thread paths', () => {
+  const home = tmp('grep-hardening');
+  try {
+    const svc = makeService(home);
+    const init = svc.initThread({ projectId: 'proj_gh', threadId: 'thr_gh', mainStreamId: 'strm_main' });
+    svc.ingestReply({
+      projectId: 'proj_gh',
+      threadId: 'thr_gh',
+      streamId: 'strm_main',
+      rawText: JSON.stringify({
+        threadpass_handoff: true,
+        handoff_mode: 'model_authored',
+        source_label: 'strm_main',
+        base_anchor_id: init.anchor_id,
+        summary_text: 'grep hardening fixture',
+        recent_turns: [{ role: 'user', text: 'alpha     beta gamma', source_ref: 'u1' }],
+      }),
+    });
+
+    const canonical = svc.grepMemory({ projectId: 'proj_gh', threadId: 'thr_gh', query: 'alpha   beta' });
+    assert.ok(canonical.hits.length > 0, 'whitespace in the query must use the same normalization as searchable text');
+
+    assert.throws(
+      () => svc.grepMemory({ projectId: 'proj_gh', threadId: 'thr_gh', query: 'alpha beta', maxHits: Number.NaN }),
+      /maxHits must be a finite number/,
+    );
+    assert.throws(
+      () => svc.grepMemory({ projectId: 'proj_gh', threadId: 'thr_gh', query: 'alpha beta', maxOutputBytes: Number.POSITIVE_INFINITY }),
+      /maxOutputBytes must be a finite number/,
+    );
+
+    const rawFile = path.join(home, 'raw.log');
+    fs.writeFileSync(rawFile, 'prefix alpha     beta gamma suffix\n');
+    const rawHits = grepRawTranscriptFile({ filePath: rawFile, query: 'alpha   beta' });
+    assert.equal(rawHits.length, 1, 'raw transcript grep must normalize query whitespace like its snippets');
+
+    const root = path.join(home, 'thread-root');
+    assert.equal(
+      resolveContainedThreadPath(root, 'blobs/objects/ab/cd'),
+      path.join(path.resolve(root), 'blobs', 'objects', 'ab', 'cd'),
+    );
+    for (const bad of ['../outside', 'blobs/../../outside', '/absolute/path', 'blobs\\..\\outside', '.']) {
+      assert.throws(() => resolveContainedThreadPath(root, bad), /thread-relative path|escapes thread root/);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

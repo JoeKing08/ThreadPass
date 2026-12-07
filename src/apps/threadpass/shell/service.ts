@@ -799,6 +799,45 @@ function headDiffersOnlyByLocatorAnchors(
   return false;
 }
 
+export function resolveContainedThreadPath(threadRootDir: string, rel: string): string {
+  if (!rel || rel.includes('\0') || rel.includes('\\') || path.posix.isAbsolute(rel)) {
+    throw new Error(`Invalid thread-relative path ${JSON.stringify(rel)}`);
+  }
+  const normalized = path.posix.normalize(rel);
+  if (
+    normalized === '.' ||
+    normalized === '..' ||
+    normalized.startsWith('../') ||
+    path.posix.isAbsolute(normalized)
+  ) {
+    throw new Error(`Invalid thread-relative path ${JSON.stringify(rel)}`);
+  }
+  const root = path.resolve(threadRootDir);
+  const resolved = path.resolve(root, ...normalized.split('/'));
+  const within = path.relative(root, resolved);
+  if (within === '' || within === '..' || within.startsWith(`..${path.sep}`) || path.isAbsolute(within)) {
+    throw new Error(`Thread-relative path escapes thread root: ${JSON.stringify(rel)}`);
+  }
+  return resolved;
+}
+
+function clampFiniteIntegerParam(
+  value: number | undefined,
+  fallback: number,
+  minValue: number,
+  maxValue: number,
+  label: string,
+): number {
+  if (value !== undefined && !Number.isFinite(value)) {
+    throw new Error(`${label} must be a finite number`);
+  }
+  return Math.min(Math.max(minValue, Math.floor(value ?? fallback)), maxValue);
+}
+
+function normalizeGrepNeedle(query: string): string {
+  return query.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
 export const GREP_DEFAULTS = {
   maxHits: 20,
   minMaxHits: 1,
@@ -1426,7 +1465,7 @@ export class ThreadPassService {
       threadRootDir: layout.rootDir,
       transcriptIndexPath: layout.transcriptIndexJsonPath,
       checkFileExists: (p: string) => fs.existsSync(p),
-      resolveThreadPath: (rel: string) => path.join(layout.rootDir, ...rel.split('/')),
+      resolveThreadPath: (rel: string) => resolveContainedThreadPath(layout.rootDir, rel),
     };
   }
 
@@ -7757,14 +7796,20 @@ export class ThreadPassService {
     if (!query) {
       throw new Error('grep query must be a non-empty string');
     }
-    const maxHits = Math.min(Math.max(GREP_DEFAULTS.minMaxHits, Math.floor(params.maxHits ?? GREP_DEFAULTS.maxHits)), GREP_DEFAULTS.maxMaxHits);
-    const maxOutputBytes = Math.min(
-      Math.max(GREP_DEFAULTS.minOutputBytes, Math.floor(params.maxOutputBytes ?? GREP_DEFAULTS.maxOutputBytes)),
+    const maxHits = clampFiniteIntegerParam(params.maxHits, GREP_DEFAULTS.maxHits, GREP_DEFAULTS.minMaxHits, GREP_DEFAULTS.maxMaxHits, 'maxHits');
+    const maxOutputBytes = clampFiniteIntegerParam(
+      params.maxOutputBytes,
+      GREP_DEFAULTS.maxOutputBytes,
+      GREP_DEFAULTS.minOutputBytes,
       GREP_DEFAULTS.maxMaxOutputBytes,
+      'maxOutputBytes',
     );
-    const maxSnippetChars = Math.min(
-      Math.max(GREP_DEFAULTS.minSnippetChars, Math.floor(params.maxSnippetChars ?? GREP_DEFAULTS.maxSnippetChars)),
+    const maxSnippetChars = clampFiniteIntegerParam(
+      params.maxSnippetChars,
+      GREP_DEFAULTS.maxSnippetChars,
+      GREP_DEFAULTS.minSnippetChars,
       GREP_DEFAULTS.maxMaxSnippetChars,
+      'maxSnippetChars',
     );
 
     const HISTORICAL_EVIDENCE_NOTE =
@@ -7876,7 +7921,7 @@ export class ThreadPassService {
       return { offer, finalize };
     };
 
-    const queryLower = query.toLowerCase();
+    const queryLower = normalizeGrepNeedle(query);
     const makeSnippet = (text: string): string | undefined => {
       const clean = text.replace(/\s+/g, ' ').trim();
       if (!clean) return undefined;
