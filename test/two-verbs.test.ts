@@ -483,7 +483,7 @@ test('CLI exposes thp out and thp fork batch with shape validation', () => {
     fs.mkdirSync(explicitWs);
     const configured = run([
       'fork', 'batch', '--project', 'p_out', '--thread', 't_out', '--workspace', fallbackWs,
-      '--brief-json', JSON.stringify({ taskBrief: 'uses fallback workspace', workerStreamId: 'cfg_fallback', permissionBoundary: ['read_only'], expectedArtifacts: ['fallback_receipt'] }),
+      '--brief-json', JSON.stringify({ taskBrief: 'uses fallback workspace', workerStreamId: 'cfg_fallback', permissionBoundary: ['read_only'], expectedArtifacts: ['fallback_receipt'], accountScope: 'cli_batch_acct' }),
       '--brief-json', JSON.stringify({ taskBrief: 'uses explicit workspace', workerStreamId: 'cfg_explicit', workspaceDir: explicitWs, permissionBoundary: ['explicit_boundary'], expectedArtifacts: ['explicit_receipt'], grantId: 'grant_cli_cfg' }),
     ]);
     assert.equal(configured.status, 0, configured.stderr);
@@ -615,6 +615,7 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       taskBrief: 'confirmed brief one',
       permissionBoundary: ['read_only_audit_boundary'],
       expectedArtifacts: ['audit_receipt'],
+      accountScope: 'web_batch_acct',
     });
     const prep = await post('/api/confirm/prepare', { contentText: briefOneAuthText, purpose: 'authorize_instruction' });
     assert.equal(prep.status, 200);
@@ -629,6 +630,7 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
           confirmContentSha256: prep.body.content_sha256,
           permissionBoundary: ['read_only_audit_boundary'],
           expectedArtifacts: ['audit_receipt'],
+          accountScope: 'web_batch_acct',
         },
         { taskBrief: 'unconfirmed brief two' },
       ],

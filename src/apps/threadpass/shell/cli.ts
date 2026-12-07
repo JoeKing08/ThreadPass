@@ -360,6 +360,7 @@ interface CliBriefSpec {
   permissionBoundary?: string[];
   expectedArtifacts?: string[];
   sessionBeacon?: string;
+  accountScope?: string;
 }
 
 function optionalBriefString(value: unknown, name: string, index: number): string | undefined {
@@ -389,7 +390,7 @@ function parseBriefJson(raw: string, index: number): CliBriefSpec {
     throw new Error(`--brief-json #${index} must be a JSON object`);
   }
   const rec = parsed as Record<string, unknown>;
-  const allowed = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'sessionBeacon']);
+  const allowed = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'sessionBeacon', 'accountScope']);
   const unknown = Object.keys(rec).filter((key) => !allowed.has(key));
   if (unknown.length > 0) {
     throw new Error(`--brief-json #${index} has unsupported field(s) ${unknown.join(', ')}; supported fields: ${[...allowed].join(', ')}`);
@@ -402,6 +403,7 @@ function parseBriefJson(raw: string, index: number): CliBriefSpec {
   const permissionBoundary = optionalBriefStringArray(rec.permissionBoundary, 'permissionBoundary', index);
   const expectedArtifacts = optionalBriefStringArray(rec.expectedArtifacts, 'expectedArtifacts', index);
   const sessionBeacon = optionalBriefString(rec.sessionBeacon, 'sessionBeacon', index);
+  const accountScope = optionalBriefString(rec.accountScope, 'accountScope', index);
   return {
     taskBrief,
     ...(workerStreamId ? { workerStreamId } : {}),
@@ -410,6 +412,7 @@ function parseBriefJson(raw: string, index: number): CliBriefSpec {
     ...(permissionBoundary ? { permissionBoundary } : {}),
     ...(expectedArtifacts ? { expectedArtifacts } : {}),
     ...(sessionBeacon ? { sessionBeacon } : {}),
+    ...(accountScope ? { accountScope } : {}),
   };
 }
 

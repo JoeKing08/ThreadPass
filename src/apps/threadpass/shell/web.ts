@@ -3580,7 +3580,7 @@ export async function startThreadPassWeb(
                 // per-brief unknown fields must fail closed — the relay endpoint validates its
                 // briefs this way while /api/out silently dropped them, an asymmetric swallow
                 // of shape parameters (xaudit5 r8)
-                const briefAllowedKeys = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'actAsMain', 'sessionBeacon', 'confirmChallengeId', 'confirmContentSha256']);
+                const briefAllowedKeys = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'actAsMain', 'sessionBeacon', 'accountScope', 'confirmChallengeId', 'confirmContentSha256']);
                 const briefUnknownKeys = Object.keys(rec).filter((k) => !briefAllowedKeys.has(k) && rec[k] !== undefined && rec[k] !== null && rec[k] !== '');
                 if (briefUnknownKeys.length > 0) {
                   throw new Error(`briefs #${briefIdx + 1} has unsupported field(s) ${briefUnknownKeys.join(', ')}; shape parameters must not be silently dropped — supported: ${[...briefAllowedKeys].join(', ')}`);
@@ -3612,6 +3612,7 @@ export async function startThreadPassWeb(
                 const permissionBoundary = stringArrayField('permissionBoundary');
                 const expectedArtifacts = stringArrayField('expectedArtifacts');
                 const sessionBeacon = optionalStringField('sessionBeacon');
+                const accountScope = optionalStringField('accountScope');
                 const effectiveWorkspace = workspaceDir ?? trimStr(body.workspaceDir);
                 const briefProof = rec.confirmChallengeId !== undefined
                   ? consumeWebChallengeProof(
@@ -3625,6 +3626,7 @@ export async function startThreadPassWeb(
                         expectedArtifacts,
                         grantId,
                         sessionBeacon,
+                        accountScope,
                       }),
                     )
                   : undefined;
@@ -3636,6 +3638,7 @@ export async function startThreadPassWeb(
                   ...(permissionBoundary ? { permissionBoundary } : {}),
                   ...(expectedArtifacts ? { expectedArtifacts } : {}),
                   ...(sessionBeacon ? { sessionBeacon } : {}),
+                  ...(accountScope ? { accountScope } : {}),
                   ...(rec.actAsMain !== undefined ? { actAsMain: rec.actAsMain } : {}),
                   ...(briefProof ? { confirmationProof: briefProof } : {}),
                 };
