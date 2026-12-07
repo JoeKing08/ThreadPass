@@ -17,7 +17,7 @@ import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { exportSyncPackage } from '../src/profile/local-offline/sync-package.js';
 import { SCHEMA_VERSION, type DurabilityEvidence, type LineageAnchor } from '../src/core/types.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
-import { ensureExclusiveAcl } from '../src/profile/local-offline/acl-and-fs.js';
+import { ensureExclusiveAcl, isOwnerExclusiveWindowsAcl } from '../src/profile/local-offline/acl-and-fs.js';
 
 const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
 
@@ -786,6 +786,29 @@ test('native write module: post-verify mismatch rolls back or reports unknown, n
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Windows exclusive ACL validation binds the sole ACE to the current user SID', () => {
+  const userSid = 'S-1-5-21-1000-1000-1000-1001';
+  const attackerSid = 'S-1-5-21-1000-1000-1000-1002';
+  const fileAcl = (principal: string) => ({
+    protectedDacl: true,
+    entries: [{ type: 'A', flags: '', rights: 'FA', principal }],
+  });
+  assert.equal(isOwnerExclusiveWindowsAcl(fileAcl(userSid), 'file', userSid), true);
+  assert.equal(
+    isOwnerExclusiveWindowsAcl(fileAcl(attackerSid), 'file', userSid),
+    false,
+    'a sole full-control ACE for another principal must never satisfy owner-exclusive validation',
+  );
+  assert.equal(
+    isOwnerExclusiveWindowsAcl({
+      protectedDacl: true,
+      entries: [{ type: 'A', flags: 'OICI', rights: 'FA', principal: attackerSid }],
+    }, 'dir', userSid),
+    false,
+    'directory validation must bind the inheritable ACE to the expected SID as well as its shape',
+  );
 });
 
 test('Windows exclusive ACL strips pre-existing non-owner entries instead of only adding the owner', { skip: process.platform !== 'win32' }, () => {

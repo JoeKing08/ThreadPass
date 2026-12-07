@@ -66,13 +66,18 @@ function readWindowsAclSnapshot(targetPath: string): WindowsAclSnapshot {
   }
 }
 
-function isOwnerExclusiveWindowsAcl(snapshot: WindowsAclSnapshot, kind: 'dir' | 'file'): boolean {
+export function isOwnerExclusiveWindowsAcl(
+  snapshot: WindowsAclSnapshot,
+  kind: 'dir' | 'file',
+  expectedSid: string,
+): boolean {
   if (!snapshot.protectedDacl || snapshot.entries.length !== 1) return false;
   const [entry] = snapshot.entries;
   return (
     entry.type === 'A' &&
     entry.rights === 'FA' &&
-    entry.flags === (kind === 'dir' ? 'OICI' : '')
+    entry.flags === (kind === 'dir' ? 'OICI' : '') &&
+    entry.principal.toLowerCase() === expectedSid.toLowerCase()
   );
 }
 
@@ -153,19 +158,19 @@ export function ensureExclusiveAcl(
     icacls([targetPath, '/grant:r', perm]);
 
     let snapshot = readWindowsAclSnapshot(targetPath);
-    if (!isOwnerExclusiveWindowsAcl(snapshot, kind)) {
+    if (!isOwnerExclusiveWindowsAcl(snapshot, kind, sid)) {
       const nonConforming = snapshot.entries
-        .filter((entry) => !isOwnerExclusiveWindowsAcl({ protectedDacl: true, entries: [entry] }, kind))
+        .filter((entry) => !isOwnerExclusiveWindowsAcl({ protectedDacl: true, entries: [entry] }, kind, sid))
         .map((entry) => entry.principal);
       removeWindowsAclPrincipals(targetPath, nonConforming);
       snapshot = readWindowsAclSnapshot(targetPath);
     }
-    if (!isOwnerExclusiveWindowsAcl(snapshot, kind)) {
+    if (!isOwnerExclusiveWindowsAcl(snapshot, kind, sid)) {
       removeWindowsAclPrincipals(targetPath, snapshot.entries.map((entry) => entry.principal));
       icacls([targetPath, '/grant:r', perm]);
       snapshot = readWindowsAclSnapshot(targetPath);
     }
-    if (!isOwnerExclusiveWindowsAcl(snapshot, kind)) {
+    if (!isOwnerExclusiveWindowsAcl(snapshot, kind, sid)) {
       throw new Error(`Windows ACL verification failed for ${targetPath}`);
     }
     return;
