@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sha256Hex } from '../../../core/canonical.js';
@@ -57,10 +58,10 @@ function extractText(content: unknown): string | undefined {
           // Tool calls are conversational content with real-world side effects; dropping them
           // would lose exactly the records that explain what the agent actually did.
           const input = obj.input === undefined ? '' : ` ${JSON.stringify(obj.input)}`;
-          parts.push(`[tool_use: ${String(obj.name ?? 'unknown')}]${input}`.slice(0, 4000));
+          parts.push(`[tool_use: ${String(obj.name ?? 'unknown')}]${input}`);
         } else if (obj.type === 'tool_result') {
           const inner = extractText(obj.content);
-          if (inner) parts.push(`[tool_result] ${inner}`.slice(0, 4000));
+          if (inner) parts.push(`[tool_result] ${inner}`);
         }
       }
     }
@@ -202,7 +203,16 @@ export function loadHarvestCursors(filePath: string): Record<string, HarvestCurs
 
 export function saveHarvestCursors(filePath: string, cursors: Record<string, HarvestCursor>): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(cursors, null, 2));
-  fs.renameSync(tmp, filePath);
+  const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    fs.writeSync(fd, JSON.stringify(cursors, null, 2));
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try { fs.closeSync(fd); } catch { /* already closed or best effort */ }
+    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    throw err;
+  }
 }

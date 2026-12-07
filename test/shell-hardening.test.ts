@@ -1453,6 +1453,19 @@ test('harvestIncremental cursor never advances past an unparseable host record',
     assert.ok(toolScan.turns[0].text.includes('important side effect'));
     assert.equal(toolScan.unparseable_lines, 0);
 
+    // Tool calls/results are evidence: long payloads must remain complete in the harvested
+    // canonical record instead of being silently cut at an implementation-specific 4000 chars.
+    const longToolFile = path.join(dir, 'tools-long.jsonl');
+    const longPayload = 'T'.repeat(4100) + 'LONG_TOOL_TAIL_MARKER';
+    fs.writeFileSync(longToolFile, [
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'exec', input: { cmd: longPayload } }] } }),
+      JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: longPayload }] } }),
+    ].join('\n') + '\n');
+    const longScan = harvestIncremental({ filePath: longToolFile, sessionFileId: 'sf_tools_long', cursorOffset: 0 });
+    assert.equal(longScan.turns.length, 2);
+    assert.ok(longScan.turns[0].text.includes('LONG_TOOL_TAIL_MARKER'), 'long tool_use input must not be silently truncated');
+    assert.ok(longScan.turns[1].text.includes('LONG_TOOL_TAIL_MARKER'), 'long tool_result content must not be silently truncated');
+
     const first = harvestIncremental({ filePath: file, sessionFileId: 'sf_gap', cursorOffset: 0 });
     assert.deepEqual(first.turns.map((t) => t.text), ['before-gap']);
     assert.equal(first.new_cursor_offset, 2, 'cursor must stop before the unrecognized JSON record, after ignorable heartbeat metadata');
