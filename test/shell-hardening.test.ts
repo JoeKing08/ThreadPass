@@ -17,6 +17,7 @@ import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { exportSyncPackage } from '../src/profile/local-offline/sync-package.js';
 import { SCHEMA_VERSION, type DurabilityEvidence, type LineageAnchor } from '../src/core/types.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
+import { ensureExclusiveAcl } from '../src/profile/local-offline/acl-and-fs.js';
 
 const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
 
@@ -781,6 +782,35 @@ test('native write module: post-verify mismatch rolls back or reports unknown, n
       assert.equal(fs.statSync(modeTarget).mode & 0o777, 0o640);
       assert.equal(fs.readFileSync(modeTarget, 'utf8'), 'mode-new\n');
       assert.equal(fs.readdirSync(dir).filter((n) => n.includes('.thp-native-write-')).length, 0);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Windows exclusive ACL strips pre-existing non-owner entries instead of only adding the owner', { skip: process.platform !== 'win32' }, () => {
+  const dir = makeTempHome('windows-acl');
+  const file = path.join(dir, 'device-key.json');
+  const fullControlDir = path.join(dir, 'shared-full-control');
+  fs.writeFileSync(file, 'secret', 'utf8');
+  fs.mkdirSync(fullControlDir);
+  try {
+    // SIDs avoid localized principal names. The regression is pre-existing explicit access:
+    // owner-only enforcement must remove it, not merely verify that the owner also appears.
+    assert.equal(spawnSync('icacls', [dir, '/grant', '*S-1-5-32-545:(OI)(CI)R'], { encoding: 'utf8' }).status, 0);
+    assert.equal(spawnSync('icacls', [file, '/grant', '*S-1-5-32-545:R'], { encoding: 'utf8' }).status, 0);
+    assert.equal(spawnSync('icacls', [fullControlDir, '/grant', '*S-1-5-32-545:(OI)(CI)F'], { encoding: 'utf8' }).status, 0);
+
+    ensureExclusiveAcl(dir, 'dir');
+    ensureExclusiveAcl(file, 'file');
+    ensureExclusiveAcl(fullControlDir, 'dir');
+    ensureExclusiveAcl(dir, 'dir');
+
+    for (const target of [dir, file, fullControlDir]) {
+      const acl = spawnSync('icacls', [target], { encoding: 'utf8' });
+      assert.equal(acl.status, 0, acl.stderr);
+      const aceLines = acl.stdout.split(/\r?\n/).filter((line) => line.includes(':('));
+      assert.equal(aceLines.length, 1, `expected exactly one owner ACE for ${target}:\n${acl.stdout}`);
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

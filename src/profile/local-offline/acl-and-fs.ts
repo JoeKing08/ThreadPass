@@ -1,7 +1,96 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { newId, sha256Hex } from '../../core/canonical.js';
+
+interface WindowsDaclEntry {
+  type: string;
+  flags: string;
+  rights: string;
+  principal: string;
+}
+
+interface WindowsAclSnapshot {
+  protectedDacl: boolean;
+  entries: WindowsDaclEntry[];
+}
+
+let cachedWindowsUserSid: string | undefined;
+
+function currentWindowsUserSid(): string {
+  if (cachedWindowsUserSid) return cachedWindowsUserSid;
+  const out = execFileSync('whoami.exe', ['/user', '/fo', 'csv'], {
+    encoding: 'utf8',
+    timeout: 5_000,
+    windowsHide: true,
+  });
+  const row = out.split(/\r?\n/).find((line) => line.startsWith('"') && /","S-1-/.test(line));
+  const match = row?.match(/^"([^"]+)","(S-1-[^"]+)"\s*$/);
+  if (!match) {
+    throw new Error('Unable to determine current Windows user for exclusive ACL.');
+  }
+  cachedWindowsUserSid = match[2];
+  return cachedWindowsUserSid;
+}
+
+function readWindowsAclSnapshot(targetPath: string): WindowsAclSnapshot {
+  const savePath = path.join(os.tmpdir(), `.thp-acl-${newId('acl', 8)}.tmp`);
+  try {
+    execFileSync('icacls', [targetPath, '/save', savePath], {
+      stdio: 'pipe',
+      timeout: 5_000,
+      windowsHide: true,
+    });
+    const text = fs.readFileSync(savePath, 'utf16le');
+    const descriptor = text.split(/\r?\n/).find((line) => line.startsWith('D:'));
+    if (!descriptor) throw new Error(`icacls save did not emit a DACL for ${targetPath}`);
+    const flags = descriptor.match(/^D:([A-Z]*)/)?.[1] ?? '';
+    const daclEnd = descriptor.indexOf('S:');
+    const daclText = descriptor.slice(0, daclEnd >= 0 ? daclEnd : undefined);
+    const entries: WindowsDaclEntry[] = [];
+    for (const match of daclText.matchAll(/\(([^()]*)\)/g)) {
+      const parts = match[1].split(';');
+      if (parts.length !== 6 || !parts[5]) {
+        throw new Error(`Unparseable Windows DACL entry for ${targetPath}: ${match[1]}`);
+      }
+      entries.push({ type: parts[0], flags: parts[1], rights: parts[2], principal: parts[5] });
+    }
+    return { protectedDacl: flags.includes('P'), entries };
+  } finally {
+    try {
+      fs.rmSync(savePath, { force: true });
+    } catch {
+      // best-effort metadata cleanup
+    }
+  }
+}
+
+function isOwnerExclusiveWindowsAcl(snapshot: WindowsAclSnapshot, kind: 'dir' | 'file'): boolean {
+  if (!snapshot.protectedDacl || snapshot.entries.length !== 1) return false;
+  const [entry] = snapshot.entries;
+  return (
+    entry.type === 'A' &&
+    entry.rights === 'FA' &&
+    entry.flags === (kind === 'dir' ? 'OICI' : '')
+  );
+}
+
+function removeWindowsAclPrincipals(targetPath: string, principals: Iterable<string>): void {
+  for (const principal of new Set(principals)) {
+    for (const mode of ['/remove:g', '/remove:d']) {
+      try {
+        execFileSync('icacls', [targetPath, mode, `*${principal}`], {
+          stdio: 'pipe',
+          timeout: 5_000,
+          windowsHide: true,
+        });
+      } catch {
+        // Final verification below is authoritative; continue removing the remaining principals.
+      }
+    }
+  }
+}
 
 export class ImmutableTargetCorruptedError extends Error {
   constructor(
@@ -53,26 +142,30 @@ export function ensureExclusiveAcl(
     fs.mkdirSync(targetPath, { recursive: true });
   }
   if (process.platform === 'win32') {
-    const userSpec = process.env.USERDOMAIN
-      ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}`
-      : process.env.USERNAME || '';
-    if (!userSpec) {
-      throw new Error('Unable to determine current Windows user for exclusive ACL.');
-    }
-    const grantPerm = kind === 'dir' ? `${userSpec}:(OI)(CI)F` : `${userSpec}:F`;
-    execFileSync(
-      'icacls',
-      [targetPath, '/inheritance:r', '/grant:r', grantPerm],
-      { stdio: 'pipe', windowsHide: true },
-    );
-    // Re-verify inheritance disabled and only expected principal present
-    const aclOut = execFileSync('icacls', [targetPath], {
-      encoding: 'utf8',
+    const sid = currentWindowsUserSid();
+    const perm = kind === 'dir' ? `*${sid}:(OI)(CI)F` : `*${sid}:F`;
+    const icacls = (args: string[]) => execFileSync('icacls', args, {
       stdio: 'pipe',
+      timeout: 5_000,
       windowsHide: true,
     });
-    const usernameLower = (process.env.USERNAME || '').toLowerCase();
-    if (!aclOut.toLowerCase().includes(usernameLower)) {
+    icacls([targetPath, '/inheritance:r']);
+    icacls([targetPath, '/grant:r', perm]);
+
+    let snapshot = readWindowsAclSnapshot(targetPath);
+    if (!isOwnerExclusiveWindowsAcl(snapshot, kind)) {
+      const nonConforming = snapshot.entries
+        .filter((entry) => !isOwnerExclusiveWindowsAcl({ protectedDacl: true, entries: [entry] }, kind))
+        .map((entry) => entry.principal);
+      removeWindowsAclPrincipals(targetPath, nonConforming);
+      snapshot = readWindowsAclSnapshot(targetPath);
+    }
+    if (!isOwnerExclusiveWindowsAcl(snapshot, kind)) {
+      removeWindowsAclPrincipals(targetPath, snapshot.entries.map((entry) => entry.principal));
+      icacls([targetPath, '/grant:r', perm]);
+      snapshot = readWindowsAclSnapshot(targetPath);
+    }
+    if (!isOwnerExclusiveWindowsAcl(snapshot, kind)) {
       throw new Error(`Windows ACL verification failed for ${targetPath}`);
     }
     return;
