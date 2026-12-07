@@ -1,7 +1,7 @@
 # ThreadPass 架构基线
 
 状态：面向长期维护的规范性架构基线。
-范围：本文档定义「业务无关的通用分布式状态与协调内核」及其首个参考应用薄壳「ThreadPass 跨宿主会话协同层（Reference Shell）」的架构权威、通用推演闭环、跨路径接缝原语与状态契约、双域事务与通用谱系 DAG 协议、信任来源模型、统一粘贴 Prompt 交互契约、确定性故障仿真门禁及系统不变量；并在内核内部显式划分**无偏向纯核心（Pure Core）**与**有偏向可插拔物理配置档（Pluggable Profile，首个默认落地为 `Local-Offline Profile`）**。各子系统的精确 Schema、状态机与契约测试由对应子系统规范定义。
+范围：本文档定义遵循**多态一致性架构（Poly-Consistency Architecture）**的「业务无关通用分布式状态与协调内核」及其首个参考应用薄壳「ThreadPass 跨宿主会话协同层（Reference Shell）」的架构权威、通用推演闭环、跨路径接缝原语与状态契约、双域事务与通用谱系 DAG 协议、信任来源模型、统一粘贴 Prompt 交互契约、确定性故障仿真门禁及系统不变量；并在内核内部显式划分**无偏向纯核心（Pure Core）**与**有偏向可插拔物理配置档（Pluggable Profile，首个默认落地为 `Local-Offline Profile`）**。各子系统的精确 Schema、状态机与契约测试由对应子系统规范定义。
 
 文档仅陈述必需的架构、权威、接口、状态转换、资源边界、故障行为与验收条件；现有代码盘点、宿主格式逆向笔记、分阶段实施里程碑与测试结果归入独立的路线图与验证记录。
 
@@ -57,7 +57,7 @@ ThreadPass 架构宪章分为三个规范性设计层级：
 为避免将“通用底层规律”混同为“脱离业务与物理约束的单一万能实现架构”，本基线明确以下**三层严格划分与命名层次**：
 
 1. **`Universal Distributed Systems Model`（通用分布式系统理论与架构推演模型）：** 跨领域通用，刻画任何分布式系统必然面对的八类基本约束与规律（计算实体、状态持有与复制、异步消息通信、时间与因果偏序、故障假设、一致性与协调边界、持久化与崩溃恢复、权限与信任来源），以及下文不预设 AP/CP/Raft/CRDT/单写者的六步可回退推演闭环。
-2. **`Pure Core`（事件型通用分布式状态与协调内核 / Event-Oriented Distributed State & Coordination Kernel）：** 提供可组合状态原语（不可变事件、三关系图、CALM/`I-Confluence` 守卫、`Capability + Escrow` 授权、三态信箱、跨路径接缝契约），适用于事件型、历史可追溯且允许异步分叉的状态协同系统（如会话协同、分布式工作流与事件协调、离线优先协作存储）；微秒级紧耦合系统（如 WaveVM、PASM 实时模拟）经 0.1.2.2 证明摊销 Profile 共用同一 Core 语义与记录格式，目标是成为架构选型无关的通用分布式框架（见 0.1.2）。
+2. **`Pure Core`（事件型通用分布式状态与协调内核 / Event-Oriented Distributed State & Coordination Kernel）：** 提供可组合状态原语（不可变事件、三关系图、CALM/`I-Confluence` 守卫、`Capability + Escrow` 授权、三态信箱、跨路径接缝契约），适用于事件型、历史可追溯且允许异步分叉的状态协同系统（如会话协同、分布式工作流与事件协调、离线优先协作存储）；微秒级紧耦合系统（如 WaveVM、PASM 实时模拟）经 0.1.2.2 证明摊销 Profile 共用同一 Core 语义与记录格式，落实**多态一致性架构（Poly-Consistency Architecture）**（见 0.1.2）。
 3. **具体实现架构与参考应用：** 由特定业务语义、延迟预算、连通前提与故障模型推导出的配置档（Profile）与具体应用实例（如 `ThreadPass` 参考应用薄壳，或经证明摊销 Profile 接入同一 Core 的低延迟内存目录系统（如 WaveVM））。
 
 **六步可回退迭代推演闭环：** 基于通用架构模型推演或演化任一分布式系统时，必须按以下六步闭环验证；若后一步选型违背第 1 步不变量，必须显式回退重选，不得以削弱安全性换取实现便利：
@@ -94,9 +94,9 @@ ThreadPass 架构宪章分为三个规范性设计层级：
 
 上述三类可选 Profile 的部署前提、事务映射、故障边界、迁移协议与验收门禁统一见 `docs/specs/alternative-profile-contracts.md`。
 
-### 0.1.2 架构选型无关的通用分布式框架：PACELC 可调策略空间与可插拔仲裁者
+### 0.1.2 多态一致性架构（Poly-Consistency Architecture）：PACELC 可调策略空间与可插拔仲裁者
 
-**目标陈述：** `Pure Core` 的目标是提供一套**架构选型无关的通用分布式框架**。传统分布式系统往往在起步阶段就必须全局选定一种固定骨架（例如选定强一致共识、无主 Gossip 或共享日志），该流派的长板与短板随之锁死在整个系统上，后续调整权衡通常意味着重写骨架与迁移数据。
+**范式定义与目标：** `Pure Core` 遵循**多态一致性架构（Poly-Consistency Architecture）**——一种架构选型无关的通用分布式范式。传统分布式系统往往在起步阶段就必须全局选定一种固定骨架（例如选定强一致共识、无主 Gossip 或共享日志），该流派的长板与短板随之锁死在整个系统上，后续调整权衡通常意味着重写骨架与迁移数据。
 
 本框架将“固定骨架选型”拆解为**按操作类 / 资源类可调的 PACELC 策略空间**（PACELC 完整涵盖分区期 `P → C/A` 与正常连通期 `E → L/C` 两个维度，天然包含 CAP）：
 - 同一套系统内，不同操作与资源可以独立调节分区侧重（`certified` 偏 C、`provisional` / `monotonic` 偏 A、`escrow` 预切额度）与连通期延迟档（`sync` 偏 C、`async_bounded` 偏 L），并按需组合仲裁者与传播通道；
@@ -198,7 +198,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 2. **Profile Conformance（端口一致性契约测试）：** 针对每个真实 Profile（如 `Local-Offline`、`Shared-Log`、`Online-Consensus`）的可执行契约测试集，直接验证其 `StoragePort` / `Sync/TransportPort` / `Coordination/ConsensusPort` 实现确实兑现 `Pure Core` 所依赖的原子性、Fencing Token 检查、Lease 语义与 `Transaction Finalization Certificate` 校验契约。
 3. **Profile Integration & Fault Injection（真实端到端故障测试）：** 在真实进程中断、半写落盘、文件缺片拷贝与跨机同步下验证端到端崩溃前滚与隔离恢复行为。
 
-默认 `Local-Offline Profile` 运行时基线统一为**最小化第三方运行时依赖的纯 Node.js 单包 CLI/库**；除 Web 端真人确认明确批准的服务端验证库 `@simplewebauthn/server` 外不得新增 runtime dependency，且该例外只允许出现在 ThreadPass 应用壳，不进入 `src/core/` 或 `src/profile/`（CLI 主命令统一为 `thp`，配套按需唤起、用完即退的临时本机 Web 交互入口 `thp web`，基于内置 `node:http` 与内嵌静态单页实现、不作为后台常驻守护进程，并与 CLI 保持**参数级全量功能齐平**，完整覆盖顶层两动词入口（`save` / `out`）及全部底层命令（`init` / `status` / `adopt` / `reconcile`〔含 `batch-pack`〕/ `handoff` / `ingest` / `fork`〔含 `batch`〕/ `mailbox` / `grant` / `lifecycle` / `recover` / `harvest` / `host` / `native-resume` / `profile` / `sync` / `disaster` / `migrate` / `peek` / `gc` / `device` / `fsck`） 以及双向 `.md` 完整/分片导入导出；包名与本机存储命名空间保持 `threadpass` / `~/.threadpass/`）：
+默认 `Local-Offline Profile` 运行时基线统一为**零第三方运行时依赖的纯 Node.js 单包 CLI/库**（`package.json` 的 `dependencies` 必须为空，核心、配置档与参考应用壳均保持零第三方运行时依赖；CLI 主命令统一为 `thp`，配套按需唤起、用完即退的临时本机 Web 交互入口 `thp web`，基于内置 `node:http` 与内嵌静态单页实现、不作为后台常驻守护进程，并与 CLI 保持**参数级全量功能齐平**，完整覆盖顶层两动词入口（`save` / `out`）及全部底层命令（`init` / `status` / `adopt` / `reconcile`〔含 `batch-pack`〕/ `handoff` / `ingest` / `fork`〔含 `batch`〕/ `mailbox` / `grant` / `lifecycle` / `recover` / `harvest` / `host` / `native-resume` / `profile` / `sync` / `disaster` / `migrate` / `peek` / `grep` / `gc` / `device` / `fsck`） 以及双向 `.md` 完整/分片导入导出；包名与本机存储命名空间保持 `threadpass` / `~/.threadpass/`）：
 - **支持与验证矩阵：** 最低支持版本为 **`Node.js 22.18.0`**；受支持 LTS 主线覆盖 **`22.x`、`24.x`、`26.x`**（优先围绕当前 **`Node.js 26 Active LTS`** 验证）；CI 须同时覆盖最低支持版本（`22.18.0`）与全部受支持 LTS 主线（`22.x`、`24.x`、`26.x`）的最新版本。源码使用 TypeScript 编写，发布前必须通过完整静态类型检查（`tsc --noEmit`）并交付标准编译产物。
 - **实验/演进 API 隔离：** 内置事务存储（`node:sqlite`）与内置压缩编解码（`node:zlib` 含 Zstandard 流原语）在部分受支持 Node 版本中仍存在实验或演进差异，二者必须封装在独立的基础设施抽象接口（`StateStore` / `CodecProvider`）之后，并配套跨上述全部受支持 LTS 版本的兼容性回归测试。持久化数据库表结构与历史归档格式严格独立于运行时内部实现细节，保证跨 Node 大版本长期可读。
 - **默认配置档架构禁区与可选外部工具：** 在当前默认 `Local-Offline Profile` 中，不得引入外部解释器形成双运行时栈，不得引入常驻后台守护进程、实时网络消息代理、外部数据库服务或自建模型推理运行时（该限制属于默认离线配置档边界，而非对 `Pure Core` 理论或其他可选 `Online-Consensus` / `Shared-Log` Profile 的封闭）。**Git 仅为可选外部增强工具，而非核心运行时前提**：在未安装 Git 或无代码仓库的场景（普通目录或纯对话）下，核心会话管理、事务归档、协调日志、脱敏与分片投喂须可完整运行。
@@ -501,7 +501,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 ### 5.1 统一粘贴 Prompt 往返主路径、按能力分派与双态诚实归档
 
 - **默认一等主路径（统一用户粘贴 Prompt 往返闭环）：** 无论源宿主或目标宿主是网页端、移动端、云端隔离沙盒还是本地客户端，`adopt`（收编）、`fork`（分开派活）、`reconcile`（多路合并裁决）、`handoff`（跨宿主续聊）与 `mailbox`（跨流消息捎带）均以**“生成结构化标准 Prompt → 用户粘贴入目标宿主 → 将宿主输出粘贴回 `thp` 完成脱敏解析与事务提交”**为默认通用一等闭环：
-  - **按需本机浏览器图形薄壳（`thp web` —— 解决大段剪贴板与交互体验痛点）：** 为彻底规避各操作系统终端对长中文 Markdown 粘贴、多片分片接力与换行符处理的限制，默认 `Local-Offline Profile` 提供随用随开、仅含已批准 WebAuthn 服务端依赖的本机临时 Web 交互层（`thp web`）：
+  - **按需本机浏览器图形薄壳（`thp web` —— 解决大段剪贴板与交互体验痛点）：** 为彻底规避各操作系统终端对长中文 Markdown 粘贴、多片分片接力与换行符处理的限制，默认 `Local-Offline Profile` 提供随用随开、零第三方运行时依赖的本机临时 Web 交互层（`thp web`）：
     - 基于浏览器原生大文本框、`navigator.clipboard` 一键剪贴板、分片步进复制（`Part 1/N`）、`.md` 附件拖拽导出、DAG/分叉冲突对比视图，以及 6.2 节哈希绑定人类确认凭证的一键原文审阅签发，并与 CLI 保持全量功能齐平（完整覆盖 `init` / `status` / `adopt` / `reconcile` / `handoff` / `ingest` / `fork` / `mailbox` / `grant` / `peek` / `gc` / `device` / `fsck`）；
     - **强制安全与非守护进程边界：** ① 仅绑定 `127.0.0.1` 随机空闲端口（不监听 `0.0.0.0`）；② 每次启动生成高熵一次性会话 Token 并严格校验 `Host` / `Origin` 请求头（防跨站请求与 DNS Rebinding）；③ 随终端关闭或页面空闲自动退出，不作为后台常驻守护进程；④ 零独立状态权威，全部读写 100% 经由 `Pure Core + Local-Offline Profile` 公开接口执行。
   - 当目标内容在 `effective_context_budget` 内、但超出 `per_turn_input_limit` 或单附件上限时，按**优先附件打包、退化为剪贴板分片接力**的梯度启用分片投喂协议：每片携带 `envelope_id`、`part_index / total_parts`、`part_hash`、参考围栏及“等待全部分片收齐后再开始执行”的协作约定（属面向异构/隔离宿主的交互协议约定，不替代第 6.2 节外部执行权限层对副作用的约束），终片携带整包清单哈希 `manifest_hash` 与任务触发指令；缺片或乱序须显式报错请求补发，且**半截中断的分片投喂不得伪装成已完成交接或收编的新规范状态**；
@@ -552,7 +552,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
    - `blob_manifest`：为每个外部 Blob 保存不可变的内容哈希、字节长度、扫描/脱敏状态、隔离级别及 `sync_policy`（如 `approved` / `local_only` / `unscannable_binary`）；该元数据须随引用它的会话分片或 Coordinator Journal 分片一同持久化，确保仅被 Journal 或胶囊引用的快照 Blob 也能独立完成同步策略与完整性校验，不能仅保存在可重建的 SQLite 索引中；
    - `workspace_manifest`：绑定独立 `workspace_id` 的工作区状态清单（详见 7.1 节）；
    - `compact_boundary`：标记上下文压缩分界点、交接包类型及覆盖事件范围；
-   - `anchor`：不可变规范检查点，记录 `anchor_id`、`stream_id`、Lineage 父锚点数组 `parents: anchor_id[]`、关联 `workspace_manifest` 与可选 `reconciliation_record_ref`。父节点数量只描述规范状态继承结构，不推断操作类型；根收编、单流推进及多源重协调的具体语义须由对应控制记录说明；
+   - `anchor`：不可变规范检查点，记录 `anchor_id`、`stream_id`、Lineage 父锚点数组 `parents: anchor_id[]`、关联 `workspace_manifest` 与可选 `merge_record_ref`（ThreadPass 实例化为重协调记录 ID）。父节点数量只描述规范状态继承结构，不推断操作类型；根收编、单流推进及多源重协调的具体语义须由对应控制记录说明；
    - `main_designation`：不可变记录某个 `thread_id` 将哪一个既有 `stream_id` 指定为该协作空间的 Main（`main_stream_id`）；它只授予该会话在本协作空间内的协调角色，不创建脱离 `stream_id` 的抽象身份，也不影响其他 `thread_id` 中的 Main；
    - `adopted_source_manifest`：记录一个新 Main 通过野生 `adopt` 收编的外部来源会话，逐项 pin 到完整来源身份（`project_id` / `thread_id` / `stream_id` / `anchor_id`）、祖先清单、数据完整性等级及不可变内容包/Blob 清单哈希；来源关系不移动、不改写原会话，不跟随原会话未来的新头，也不自动成为 `anchor.parents[]` 或授予新 Main 对原会话的控制权；
    - `cross_main_ref`：可选记录两个独立 Main 之间经显式操作建立的来源、消息、借阅或归并关联；该引用本身不是因果父边、Main 继任关系或协调权委派；
@@ -607,7 +607,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 信任分级原则：
 - `native_structured_role` 仅在对应宿主版本、采集通道及适配器解析规则均经过验证，且角色元数据来自可信原厂结构来源时成立；从模型生成文本或不可信导出片段中解析出的 `user` 字样不得满足此条件。
 - `local_cli_direct` 仅适用于用户在受信任 CLI 的交互式终端输入内容；由 Agent 工具调用、非交互管道、脚本参数或环境变量提供的文本不得自动获得真人来源证明。
-- 外部导入及 `init` / `fork` / `mailbox` / `ingest` 等流程中未经受控真人确认的文本（`initThread --summary`、`forkDispatch --task`、`sendMailboxMessage --text` 及无签发凭证的 `ingest` / `adopt` 均默认归为 `unverified_import` 或 `untrusted_peer`，且服务层 `ingestReply` 禁止接受调用方自报 `verificationMethod`），只有在用户通过本机受信任交互通道（CLI 仅允许真实 TTY 终端核对，`thp web` 需先经 `/api/confirm/prepare` 生成绑定内容哈希与 WebAuthn challenge 的一次性挑战，用户在可滚动审阅框中看到完整规范化授权文本后必须完成已注册 Passkey/WebAuthn 的 `user_verification` 真人手势，服务端验签通过后才签发）审阅**确切内容**并生成**由本地设备 Ed25519 私钥或共享 HMAC 密钥签发且未消费**的 `authorize_instruction` 确认凭证后，才可针对该确切内容授予 `human_authority`。已消费的 `nonce` 同时记入 Thread 级 `consumed_confirmation_nonces` 与设备级 `<homeDir>/confirmation-nonces.sqlite`（`BEGIN IMMEDIATE` + 主键原子占位），杜绝并发竞态及跨 Thread / Project 重放（注意恢复边界：`fsck --rebuild` 按单个 `thread_id` 执行，若全局 `confirmation-nonces.sqlite` 丢失，须对涉及的各个 `thread_id` 分别执行 `fsck --rebuild` 以回填全部历史凭证）。`ReconciliationConflict.human_confirmed` 仅由系统根据上述已核验授权凭证衍生并记录 `confirmation_proof_nonce`，模型自声明一律置 `false`。`accept_import` 只表示允许保存材料，不授予指令权威。凭证不得跨内容修改、跨目的或跨对象复用。
+- 外部导入及 `init` / `fork` / `mailbox` / `ingest` 等流程中未经受控真人确认的文本（`initThread --summary`、`forkDispatch --task`、`sendMailboxMessage --text` 及无签发凭证的 `ingest` / `adopt` 均默认归为 `unverified_import` 或 `untrusted_peer`，且服务层 `ingestReply` 禁止接受调用方自报 `verificationMethod`），只有在用户通过本机受信任交互通道（CLI 仅允许真实 TTY 终端核对，`thp web` 经 `/api/confirm/prepare` 生成绑定内容哈希与一次性挑战 ID 的本地挑战，用户在可滚动审阅框中看到完整规范化授权文本并确认后签发）审阅**确切内容**并生成**由本地设备 Ed25519 私钥或共享 HMAC 密钥签发且未消费**的 `authorize_instruction` 确认凭证后，才可针对该确切内容授予 `human_authority`。已消费的 `nonce` 同时记入 Thread 级 `consumed_confirmation_nonces` 与设备级 `<homeDir>/confirmation-nonces.sqlite`（`BEGIN IMMEDIATE` + 主键原子占位），杜绝并发竞态及跨 Thread / Project 重放（注意恢复边界：`fsck --rebuild` 按单个 `thread_id` 执行，若全局 `confirmation-nonces.sqlite` 丢失，须对涉及的各个 `thread_id` 分别执行 `fsck --rebuild` 以回填全部历史凭证）。`ReconciliationConflict.human_confirmed` 仅由系统根据上述已核验授权凭证衍生并记录 `confirmation_proof_nonce`，模型自声明一律置 `false`。`accept_import` 只表示允许保存材料，不授予指令权威。凭证不得跨内容修改、跨目的或跨对象复用。
 - 来源角色不可独立验证且未取得上述明确授权的外部导入历史降级为 **`unverified_import`**，不得自动继承当前系统的指令授权；
 - 模型撰写的交接单、模型转述的用户要求及跨流来信一律归为 **`untrusted_peer`**；工具返回与外部抓取内容归为 **`untrusted_observation`**；未知块归为 **`untrusted_unknown`**。除 `human_authority` 外的全部层级在注入目标 Prompt 时均须封装于显式非指令参考围栏内，禁止提升为系统指令或越权触发操作。
 - **参考围栏的职责边界：** 非指令参考围栏与信任分级标签仅用于模型上下文层的来源区分与参考隔离，不构成执行安全边界或沙箱；一切文件读写、凭证访问、网络外发与不可逆副作用权限**必须由模型之外的受控执行权限层 / 最小权限沙箱强制实施**，禁止仅依赖 Prompt 信任分级机制替代底层权限控制。
@@ -907,7 +907,7 @@ Coordinator Journal 是协作空间级的不可变协调事实日志，与 Main 
 2. **【`Pure Core` 业务无关状态机与默认 Profile 持久化】** 落地 `Pure Core` 的 Lineage / Input Dependency / Provenance 严格分离关系模型、CALM/`I-Confluence` 分层协调状态机（区分 `coordinator_designated`（ThreadPass 实例化为 `main_designated`）创世不可变唯一性、`result_receipt_recorded` 与目标流唯一权威 `Lifecycle Observations` vs `Lifecycle Projection`）、Capability + `Escrow` 配额切分与不可逆撤销链、抽象派发恢复快照接口（由应用壳实例化为 `Dispatch Recovery Capsule`）、固定检查点外部来源 `adopt` 与防重入反查接口、抽象外部工作副本单一活跃绑定约束（由应用壳映射为 `host_session_id`）、多权威独立并存、不可恢复态恢复分支与迟到复活核对，以及默认 Profile 下的分片式不可变 Coordinator Journal（含局部 `coordinator_epoch`）、独立灾备包、Release Gate 与 `thp fsck` 四步验证及跨事务依赖闭包重建（含 `untrusted_unverified_txn` / `incomplete_unverified_txn` / `broken_dependency_closure` 隔离、`partial_blobs_local_only` 标注与冲突对账）。
 3. **【三层验证门禁】Core DST + 状态空间探索 / `Profile Conformance` / 真实故障集成：** 建立①可重放随机种子的 Core DST 与关键协议状态空间探索，②针对全部真实 `StoragePort` / `Sync/TransportPort` / `Coordination/ConsensusPort` 实现的 `Profile Conformance` 契约测试（验证不可变发布、Fencing 检查、时钟域/重启边界下的 Lease 与外部 `commit_intent_proof` 校验），以及③真实进程崩溃、缺片同步与全 Supported LTS（Node.js `22.18.0`、`22.x`、`24.x`、`26.x`）端到端故障集成测试；三层门禁全部达标前不得跨越至上层特性堆砌。
 4. **【内核】平行流只读借阅、三态异步信箱与介质无关离线同步：** 落地本机 `peek` 只读借阅、目标流唯一权威 `notify_receipt` 驱动的 `pending → offered → committed_receipt`（含高熵 `batch_id` 绑定防伪造）不可变异步信箱，以及基于已 Finalize `.manifest.json` + `.finalized.json` 白名单的介质无关离线备份同步（含 Git、可选建议性 `baton_handoff` 提示与可选外部原子 CAS 适配器）和 `blob_manifest.sync_policy` 门禁。
-5. **【应用薄壳 MVP】ThreadPass 统一粘贴 Prompt 往返闭环与 `thp web` 本机临时图形薄壳：** 落地带 `schema_version` 的 `event / invocation / control` 三层 IR 编解码、`input_scope` / `projection_fidelity` / `input_projection` 契约、来源证明链与哈希绑定的人类确认凭证、双层宿主有效预算与分片投喂协议、完整性下限与非指令隔离围栏（配合外部执行权限边界）、`Current Role Briefing` 认知角色简报与身份重框定、可选三态 `Workspace State Manifest`（`git_repo / plain_dir / none`），正式打通覆盖 `adopt / fork / reconcile / handoff / mailbox` 的统一粘贴闭环、直接粘贴原始对话触发的零模型 `Evidence Recovery` 兜底路径，以及仅含已批准 WebAuthn 服务端依赖、按需唤起/用完即退、并与 CLI 保持全量功能齐平的 `thp web` 本机临时浏览器交互层（`127.0.0.1` + 一次性 Token + 大文本框/一键剪贴板/附件拖拽/DAG 冲突对比/原文审阅签发/`grant`/`peek`/`gc`/`device` 运维面板）。
+5. **【应用薄壳 MVP】ThreadPass 统一粘贴 Prompt 往返闭环与 `thp web` 本机临时图形薄壳：** 落地带 `schema_version` 的 `event / invocation / control` 三层 IR 编解码、`input_scope` / `projection_fidelity` / `input_projection` 契约、来源证明链与哈希绑定的人类确认凭证、双层宿主有效预算与分片投喂协议、完整性下限与非指令隔离围栏（配合外部执行权限边界）、`Current Role Briefing` 认知角色简报与身份重框定、可选三态 `Workspace State Manifest`（`git_repo / plain_dir / none`），正式打通覆盖 `adopt / fork / reconcile / handoff / mailbox` 的统一粘贴闭环、直接粘贴原始对话触发的零模型 `Evidence Recovery` 兜底路径，以及零第三方运行时依赖、按需唤起/用完即退、并与 CLI 保持全量功能齐平的 `thp web` 本机临时浏览器交互层（`127.0.0.1` + 一次性 Token + 大文本框/一键剪贴板/附件拖拽/DAG 冲突对比/原文审阅签发/`grant`/`peek`/`grep`/`gc`/`device` 运维面板）。
 6. **【应用与内核协同】多来源重协调模型实证与契约固化：** 依据 `7.3.5` 与 `9.3` 节候选模型与场景反例矩阵（普通分叉、部分采纳、部分共享祖先、野生收编、含语义冲突的多路归并等），完成理论比较与场景契约测试并固化最终 `reconciliation_record` 归并契约。
 7. **【可选外挂】五维宿主描述符、本地原生日志 `harvest` 与只读旁路采集：** 落地结构化五维 `Host Descriptor` 路由框架、面向受支持本地客户端的增量日志 `harvest`（含空洞与轮转检测），以及遵循“只旁听不插嘴、只读不抢锁、事件驱动低频增量同步”原则的旁路采集外挂。
 8. **【可选外挂】本地原生投影直写与辅助交互层：** 在严格通过版本校验、CAS 事务、宿主预算预检与运行态锁冲突门禁的前提下，按需接入本地宿主 `Native Resume` 投影写入与轻量辅助交互界面。

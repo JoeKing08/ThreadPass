@@ -1,7 +1,7 @@
 # 通用分布式内核规范（Universal Distributed Kernel）
 
 归属层级：`Pure Core`（`src/core/`）。
-适用范围：定义业务无关、物理部署无关的通用分布式状态与协调内核，包括通用词汇、PACELC 一致性策略模型及可执行生命周期、跨路径接缝原语、抽象端口、`ArbiterPort`、应用记录类型注册契约、调用记录地位、通用投影冲突隔离及三层验证要求。
+适用范围：定义遵循**多态一致性架构（Poly-Consistency Architecture）**的业务无关、物理部署无关通用分布式状态与协调内核，包括通用词汇、PACELC 一致性策略模型及可执行生命周期、跨路径接缝原语、抽象端口、`ArbiterPort`、应用记录类型注册契约、调用记录地位、通用投影冲突隔离及三层验证要求。
 
 ## 1. 模块边界与依赖约束
 
@@ -184,7 +184,7 @@ export interface ArbiterPort<Evidence = unknown> {
 
 - `content_sha256` 必须覆盖操作者实际审阅的规范化授权文本；
 - `ConfirmationProof` 一次性消费，nonce 不得跨空间/命名空间重放；
-- CLI TTY 只能作为 trusted-channel capability；需要强密码学证据时必须绑定 WebAuthn assertion 或等价外部 authenticator 证据；
+- CLI TTY 与本机 Web 挑战确认属于 trusted-channel capability；如需更强外部硬件证明时，可按部署需求可选绑定外部 authenticator assertion 证据；
 - 人工证书不跨设备自动转移签名能力。
 
 ### 4.3 `OwnerLeaseArbiter`
@@ -195,7 +195,7 @@ export interface ArbiterPort<Evidence = unknown> {
 - 目标资源必须实际校验 fencing epoch；不支持 fencing 校验的介质不构成硬隔离；
 - lease 只在同一可信时钟域内本地有效，不是跨离线设备的全局锁；
 
-**单 owner 退化形式（隐式证书路径）**：仅当类型声明 `arbiter: owner_lease` 且 `latency: sync`、运行于单 owner 本地权威存储时，仲裁者与事务执行者是同一主体——此时 OwnerLease 证书以退化形式实现：事务自身的 commit intent 签名、fencing-epoch CAS 与 resource epoch claims 一致性校验共同构成该类型的证书验证内容，事务引擎在提交期执行这些校验即视为完成 certified 证书验证，不要求存在一份独立的 ArbitrationCertificate 记录。该退化形式仅在单 owner 本地时钟域内有效；跨设备/多主体场景必须改用显式证书路径（`requires_certificate` 或类型专属验证器），不得把单 owner 退化语义冒充为跨主体仲裁。声明 `arbiter: human`、`arbiter: quorum` 或 `arbiter: deterministic_rule` 的 certified 类型不得走该隐式路径：它们必须在注册时携带类型专属验证器，由验证器校验与该仲裁者相匹配的证书证据——human 仲裁的证书证据是绑定操作内容的有效人工确认凭证（ConfirmationProof），其密码学验证由提交期凭证机制完成，验证器至少强制凭证在场；无任何验证器的非 owner_lease certified 类型写入必须被拒。
+**单 owner 退化形式（隐式证书路径）**：仅当类型声明 `arbiter: owner_lease` 且 `latency: sync`、运行于单 owner 本地权威存储时，仲裁者与事务执行者是同一主体——此时 OwnerLease 证书以退化形式实现：事务自身的 commit intent 签名、fencing-epoch CAS 与 resource epoch claims 一致性校验共同构成该类型的证书验证内容，事务引擎在提交期执行这些校验即视为完成 certified 证书验证，不要求存在一份独立的 ArbitrationCertificate 记录。该退化形式仅在单 owner 本地时钟域内有效；跨设备/多主体场景必须改用显式证书路径（`requires_certificate` 或类型专属验证器），不得把单 owner 退化语义冒充为跨主体仲裁。声明 `arbiter: external_authority`、`arbiter: human`、`arbiter: quorum` 或 `arbiter: deterministic_rule` 的 certified 类型不得走该隐式路径：它们必须在注册时携带类型专属验证器，由验证器校验与该仲裁者相匹配的证书证据——external_authority/human 仲裁的证书证据是绑定操作内容的有效人工确认凭证（ConfirmationProof），其密码学验证由提交期凭证机制完成，验证器至少强制凭证在场；无任何验证器的非 owner_lease certified 类型写入必须被拒。
 - owner 更换必须形成可审计的 epoch 链；旧 owner 用旧 epoch 签发的证书在新 epoch 无效。
 
 ### 4.4 `QuorumArbiter`

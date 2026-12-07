@@ -132,9 +132,9 @@ export interface HostDescriptor {
 | --- | --- | --- | --- |
 | **1. 工作流身份** | `stream_id`（如 `main`、`sub_a`） | ThreadPass 内部逻辑分支 | 一条流可先后由多个 AI 会话窗口接力；一个窗口也可在不同阶段参与多条流（按锚点阶段关联，不强行锁死 1:1）。 |
 | **2. 会话实例身份** | `session_beacon`（`thp-sid-<32hex>`） | **单个具体 AI 聊天窗口**；128-bit CSPRNG 随机签发，永久不变 | ThreadPass 主动签发，不从聊天内容计算；跨双日志（`transcript.jsonl` / `transcript_full.jsonl`）、`.md` 导出、异机拷贝与网页重复导出保持同一身份。 |
-| **3. 原生别名与物理位置** | `HostTranscriptLocator`（内嵌原生别名 `{ provider, host_kind, native_session_id }` + 物理定位） | 同一会话下 `1..N` 个平台别名与存储位置 | 在 `HostTranscriptLocator` 内直接记录 `{ provider, host_kind, native_session_id }`、`machine_fingerprint` 及磁盘路径、上传切片 Blob 或云端 URL（不额外引入多层嵌套评分模型或账号/工作区强拆结构）。 |
+| **3. 原生别名与物理位置** | `HostTranscriptLocator`（内嵌原生别名 `{ provider, host_kind, account_scope?, native_session_id }` + 物理定位） | 同一会话下 `1..N` 个平台别名与存储位置 | 在 `HostTranscriptLocator` 内直接记录 `{ provider, host_kind, account_scope?, native_session_id }`、`machine_fingerprint` 及磁盘路径、上传切片 Blob 或云端 URL；`account_scope` 为可选脱敏账号/租户域标识，防止跨账号原生 ID 碰撞。 |
 
-- **非授权红线（防过度防御）**：信标只是身份与定位线索，**不是**安全授权凭证；签发、复制、粘贴、扫描、副本归并与克隆消歧全程 **0 额外人工确认弹窗、0 WebAuthn 签名步骤**，任何冲突仅诚实标注状态并列候选，绝不阻断 `save` / `adopt` / `ingest` / `reconcile` / `out` 正常流转。
+- **非授权红线（防过度防御）**：信标只是身份与定位线索，**不是**安全授权凭证；签发、复制、粘贴、扫描、副本归并与克隆消歧全程 **0 额外人工确认弹窗、0 签名/挑战确认步骤**，任何冲突仅诚实标注状态并列候选，绝不阻断 `save` / `adopt` / `ingest` / `reconcile` / `out` 正常流转。
 
 ### 3.2 注入语法与三重防串味防线
 
@@ -149,12 +149,13 @@ export interface HostDescriptor {
 不引入额外 `issued-beacons.jsonl` 旁路台账与独立四态状态机：
 - **只读生成不落盘**：`handoff pack`、`reconcile pack`、`prompt adopt-extract`、`prompt checkpoint` 等只读入口按需现场签发/复用 `thp-sid-<32hex>`，仅写入外发 Prompt（以及既有 `emitted-artifacts` 内容哈希表），不修改谱系或旁路文件；用户未发送直接丢弃时库内零幽灵状态。一旦用户粘贴发送，Prompt 自身携带的 `[THP_SESSION_BEACON: thp-sid-<32hex> | stream=<stream_id>]` 写入宿主日志，即使在 `ingest` 前直接运行 `thp locate` 也能凭其中的 `stream=<stream_id>` 直接对号入座。
 - **各入口签发与复用规则**：
-  - **`handoff pack` / `handoff migrate`**：默认签发新 `thp-sid-<32hex>`（`handoff pack` 支持可选 `--reuse-session` 供同窗口重贴）；`migrate` 同时关联目标 `host_session_id`。
-  - **`fork` / `fork batch` / `relay` 派发**：为每个新建 worker 子流分别签发独立的 `thp-sid-<32hex>` 并随派发事务写入初始定位线索。
-  - **`reconcile pack`**：签发新 `thp-sid-<32hex>` 记入 `ReconcilePackManifest.synthesizer_beacon`；`reconcile commit` 时关联该合成窗口，并支持可选参数将其设为目标流当前活跃窗口。
-  - **`prompt checkpoint`**：优先查询目标流当前活跃定位符的 `session_beacon` 并原样复用；仅当该流从未关联任何会话信标时新签补齐。
-  - **`prompt adopt-extract`**：顶部注入新签声明框并在 JSON 模板预填 `"session_beacon": "thp-sid-..."` 供辅助核对（不作为唯一绑定证据）；Web 端每次点击复制按钮自动刷新新信标，CLI 支持 `--count <N>` 一次生成多份独立信标模板。
-- **状态直接复用 `locator_origin`**：模型 JSON 回传的 `session_beacon` 记为 `locator_origin = 'model_reported'`；经 `thp locate`、`save --from-host`、`harvest`、上传切片或显式 `--transcript-file` 在真实人类输入消息中核实且无跨原生会话冲突时，即升级为 `operator_verified`；遇冲突时标为 `AMBIGUOUS_CLONED`。
+  - **显式目标信标语义（`--session-beacon`）**：`--session-beacon <thp-sid>` 明确指代**目标 Prompt 对应的会话窗口身份**（而非发起命令的窗口）；批量派发（`fork batch` / `relay`）支持每个 worker 任务书独立指定或各自新签 `sessionBeacon`。
+  - **`handoff pack` / `handoff migrate`**：默认签发新 `thp-sid-<32hex>`；传 `--session-beacon` 或 `--reuse-session` 时复用指定/当前流活跃信标；`migrate` 同时关联目标 `host_session_id`。
+  - **`fork` / `fork batch` / `relay` 派发**：为每个新建 worker 子流分别签发（或使用任务书显式指定的）独立 `thp-sid-<32hex>` 并嵌入对应 worker Prompt。
+  - **`reconcile pack`**：默认签发新 `thp-sid-<32hex>`（或复用 `--session-beacon`）记入 `ReconcilePackManifest.synthesizer_beacon`。
+  - **`prompt checkpoint`**：按优先级复用当前窗口信标：显式 `--session-beacon` > 目标流当前活跃定位符的 `session_beacon` > 同线程内匹配 `--host-session-id` 的已绑定 `session_beacon` > 新签补齐；同一窗口先后参与多条流时显式沿用原信标即可。
+  - **`prompt adopt-extract`**：顶部注入新签（或显式指定）声明框并在 JSON 模板预填 `"session_beacon": "thp-sid-..."` 供辅助核对。
+- **核心不变量与 `locator_origin` 边界**：**签发 ≠ 会话已存在；模型回传（`model_reported`）≠ 已核实绑定；仅纯文本匹配（`raw_text_pattern`）≠ 人类输入证明**。仅当结构化宿主原始日志中真实 `user`/`human` 角色消息（非助手回复、非工具结果、非引用摘录）命中有效声明并结合原生 ID 核验（或操作者显式提供 `--transcript-file`）时，才升级为 `operator_verified`；遇冲突时标为 `AMBIGUOUS_CLONED`。
 
 ### 3.4 扫描校验与统一副本/冲突消歧
 
@@ -164,9 +165,11 @@ export interface HostDescriptor {
 2. **分级声明校验**：
    - 已知结构化日志（Claude Code / Codex / Gemini CLI / Antigravity `.jsonl` 及 ChatGPT / Claude 网页导出 JSON）：仅当独立声明 `[THP_SESSION_BEACON: thp-sid-<32hex>(?:\s*\|\s*stream=[^\]]+)?]` 出现在**真实人类文本输入块**（`role` 为 `user`/`human`，且非 `tool_result` / `tool_use` / `function_response` 等工具块）中时判定为命中（`beacon_match_mode = 'user_turn_verified'`），并提取 `{ provider, host_kind, native_session_id }`；
    - 未知纯文本（`.txt` / `.md`）：仅匹配行首独立声明框 `^\[THP_SESSION_BEACON: thp-sid-[0-9a-f]{32}(?:\s*\|\s*stream=[^\]]+)?\]$`（避免误认 `rg -n` 回显），标 `beacon_match_mode = 'raw_text_pattern'`。
-3. **副本合并与克隆/一词多贴统一消歧**（不再维护 `adopt-split` 派生哈希或 `pasted_beacon_hint`）：
-   - **同原生会话或同前缀 → 归并副本**：若命中同一个 `thp-sid` 的定位线索具备相同的 `{ provider, host_kind, native_session_id }`（或无原生 ID 的纯文本自文件开头至首个声明框末尾的前缀哈希一致），认定为同一会话窗口的物理副本（双日志、异机备份、网页重复导出），归并到同一 `session_beacon` 下，保留当前机器最可读副本为主路径，其余标 `SUPERSEDED_LOCATION` 或 `COMPANION_VIEW`；
-   - **不同原生会话或前缀分叉 → 并列标 `AMBIGUOUS_CLONED`**：无论源于“同一份 `adopt-extract` 模板被误贴进多个野生窗口”还是“旧对话全文克隆进新窗口”，只要同一个 `thp-sid` 撞上不同的 `{ provider, native_session_id }`（或分叉的纯文本前缀），一律保持所有候选并列标注 `AMBIGUOUS_CLONED`（当已有对应原生 ID 时按原生 ID 对号入座），**绝不**静默覆盖已有活跃绑定，也**绝不**阻断 `save` / `adopt` / `out` 正常保存（需要彻底分家时可显式通过 `--new-session-beacon` 补签）。
+3. **副本合并、多流复用与冲突消歧**：
+   - **强证据自动归并副本**：仅当命中同一 `thp-sid` 的定位线索具备相同的 `{ provider, host_kind, account_scope, native_session_id }` 四元组时，才自动归并为同一会话窗口的物理副本（双日志、异机备份、网页重复导出），保留当前机器最可读副本为主路径，其余标 `SUPERSEDED_LOCATION` 或 `COMPANION_VIEW`；
+   - **无原生 ID 纯文本绝不自动合并**：仅凭纯文本自开头至声明框末尾的前缀哈希相同，**不能**证明同一窗口（两个独立窗口粘贴同一份初始 Prompt 时前缀完全一致）；无原生 ID 的多份纯文本候选一律并列保留并标 `AMBIGUOUS_CLONED`，绝不静默合并；
+   - **不同原生 ID / 不同 `account_scope` → 并列标 `AMBIGUOUS_CLONED`**：同一 `thp-sid` 撞上不同的 `{ provider, host_kind, account_scope, native_session_id }` 时保留全部候选，绝不静默覆盖既有绑定，也不阻断正常 `save` / `adopt` / `out`；
+   - **同文件多声明规则**：同一宿主日志内出现**相同 `thp-sid`、不同 `| stream=<S>`** 声明框属于合法的同窗口多流复用，按 `(session_beacon, stream_id)` 分别建立工作流关联，不构成冲突；同一文件内出现**不同 `thp-sid`** 时，除非宿主记录边界与原生 ID 明确分离（如账号级导出 JSON），否则保留歧义标记不盲目归并。
 4. **网页账号级导出与旧数据回退**：账号级导出 JSON（如 `conversations.json`）仅抽取命中目标信标（或旧流 `thp-loc-*`）的单条对话，脱敏归档为独立 Blob 并记录原生 `conversation_id`；没有任何新信标的旧流无缝回退扫描 `thp-loc-<20hex>` 与前缀稳定 `sfid_<32hex>`。
 
 ## 4. 动态可达性标注与投影

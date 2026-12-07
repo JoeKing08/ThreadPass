@@ -43,9 +43,9 @@ export interface ConfirmationProof {
 - **内容与用途强绑定**：签发凭证前由系统对实际待确认内容的规范化载荷计算 `content_sha256`，并绑定明确 `purpose`（`accept_import` 用于收编/归并/导入确认，`authorize_instruction` 用于授权指令与窗口迁移）。内容哈希或用途任一不匹配即拒签/降级。
 - **本机交互式两步确认**：
   - CLI（`--authorize`）要求在真实交互式终端展示目标摘要与哈希并等待人工确认，禁止静默绕过。
-  - `thp web` 通过 WebAuthn 绑定挑战签发凭证：`/api/confirm/prepare` 生成绑定内容哈希、挑战 ID 与服务端随机数的 WebAuthn challenge；用户在可滚动审阅框中看到完整规范化授权文本后，必须用已注册 Passkey 完成 `user_verification` 真人手势，`/api/confirm/verify` 服务端验签并更新 credential counter 后，才允许本机 Ed25519 设备私钥签发一次性 `ConfirmationProof`。未完成 WebAuthn 验签的 challenge 不得授权任何 mutation。WebAuthn 模式的 proof 必须携带 `ceremony_evidence_sha256`，该字段哈希绑定服务端收到的验证通过 assertion，并被设备签名/HMAC 覆盖；它用于审计关联，不假装 CLI TTY 或进程内调用本身能产生事后密码学真人证明。
+  - `thp web` 通过本机一次性挑战签发凭证：`/api/confirm/prepare` 生成绑定 `content_sha256`、挑战 ID 与操作目的短码的一次性挑战；用户在可滚动审阅框中核对完整规范化授权文本并点击确认后，由本机 Ed25519 设备私钥签发一次性 `ConfirmationProof`。缺失、过期、已消费或哈希不匹配的挑战不得授权任何 mutation。
 
-- **确认通道边界不得夸大**：`ConfirmationProof.channel` 是受信适配器写入的审计元数据，本身不是密码学证明。CLI TTY 的“人工输入 yes/code”无法被事后加密验证；进程内调用方若已能读取设备私钥，也总能绕过 JavaScript API 边界。因此服务层签发入口命名/文档必须明确它是 trusted-channel capability，而不是独立授权门禁。强证据只能来自 WebAuthn 这类外部 authenticator assertion 或其哈希绑定。
+- **确认通道边界不得夸大**：`ConfirmationProof.channel` 是受信适配器写入的审计元数据，本身不是独立密码学防绕过证明。CLI TTY 的“人工输入 yes/code”与 `thp web` 的本机一次性哈希挑战均属于受信任本机通道能力（local trusted-channel capability），旨在防止自动化/未审阅误操作与跨内容复用；若已能读取本机设备私钥的进程内调用方，原则上也可绕过前端边界。强外部硬件证明仅在使用外部 authenticator 签名拓展时可选接入。
 - **全局单次消费防重放**：提交事务时在 SQLite `BEGIN IMMEDIATE` 锁内同时写入空间级 `consumed_confirmation_nonces` 与设备级 `GlobalConfirmationNonceStore`（`<homeDir>/confirmation-nonces.sqlite`），任一重复 nonce 跨事务、跨空间或跨命名空间均原子阻断。
 - **冲突确认由系统派生**：`reconciliation_record` 中各冲突条目的 `human_confirmed` 字段不采信模型 JSON 自填的 `true`，仅当本机人工审阅流程显式确认该冲突主题并绑定有效 `ConfirmationProof` 时，才由系统置为 `true`。确认凭证的签名内容必须同时绑定回执原文与冲突确认选择（主题列表或 confirm-all 的确定性编码），使签名后任何对确认选择的篡改都因哈希失配被拒；确认语义默认为不确认任何冲突，仅显式指定主题或显式 confirm-all 才生效，不存在隐式的“整体确认即全部确认”。
 
@@ -138,25 +138,23 @@ export interface ConfirmationProof {
 
 ## 4.3 全提示词按需查忆与轻量检索规程（`thp peek` / `thp grep`）
 
-所有向外投喂上下文的交接与派发信封（`handoff pack`、`fork` / `relay` worker、`reconcile pack`；不包含往外提取摘要的 `adopt-extract` 与 `checkpoint`）均应在 `priority = 2`（高于 `priority = 3..5` 事件记忆块，确保预算吃紧出现 `[FOLDED_FOR_BUDGET]` 时指南本身不被最先折叠）附带紧凑的 **`Memory Lookup & Transcript Search Guide`**，教导接手 AI 按以下阶梯补查记忆：
+所有向外投喂上下文的交接与派发信封（`handoff pack`、`fork` / `relay` worker、`reconcile pack`）均应在 `priority = 2`（高于 `priority = 3..5` 事件记忆块，确保预算吃紧出现 `[FOLDED_FOR_BUDGET]` 时指南本身不被最先折叠）附带紧凑的 **`Memory Lookup & Transcript Search Guide`**；`checkpoint` 提示词附带 1 行简短查忆提示以便写总结前核对早期细节（`adopt-extract` 面向外部野生会话，不附完整查忆指南）。查忆阶梯与硬契约如下：
 
 1. **第 1 级（零工具成本优先读内联）**：先完整阅读信封内已附带的决策、`pitfalls_and_lessons`、未折叠事件块与谱系 DAG 摘要；内联足够时禁止盲目扫盘。
 2. **第 2 级（统一只读 CLI `thp peek` / `thp grep`）**：
    - 遇 `[FOLDED_FOR_BUDGET]` 占位符时，直接执行占位符给出的 `thp peek --stream <id> --from-event <start> --to-event <end>` 拉取规范事件全文；
-   - 按关键词检索时，使用单个轻量只读命令 `thp grep --project <P> --thread <T> [--stream <S> | --session <thp-sid>] --query "<text>" [--max-hits <N>]`（Web 端提供等价只读 `POST /api/grep`，零状态修改、零额外确认步骤）：
-     - 查规范已提交记忆（默认或指定 `--stream <S>`）时，在 ThreadPass 规范事件流上做固定字符串大小写不敏感匹配，内部封装 `history/committed/<lineage_id>/*.jsonl` 物理分片（**严禁**在提示词中硬编码不存在的 `streams/*.jsonl` 或底层分片路径），返回带 `stream_id`、`event_id` 与真实 `trust_tier` 的有界片段；
-     - 查已核验原生转录或上传归档（指定 `--session <thp-sid>`）时，仅读取对应已核验 `LOCAL_GREPPABLE` / `UPLOADED_TRANSCRIPT_BLOB` 文件（双日志优先读精简 `transcript.jsonl` 再按需核对 `transcript_full.jsonl`），解析对话正文并自动跳过巨型工具输出/base64，返回命中位置前后约 150 字符的上下文片段，且固定标注 `trust_tier = 'untrusted_observation'`。
+   - 按关键词检索时，使用单个轻量只读命令 `thp grep --project <P> --thread <T> [--stream <S> | --session <thp-sid>] --query "<text>" [--max-hits <N>] [--max-output-bytes <N>] [--cursor <CURSOR>]`（Web 端提供等价只读 `POST /api/grep`，零状态修改、零额外确认步骤）：
+     - **三种明确范围**：指定 `--stream <S>` 查该流的规范已提交事件；指定 `--session <thp-sid>` 查该信标对应的已核验原生转录或上传归档（仅查该会话本身，绝不顺着文本里提到的其他信标自动跨会话跳转）；**两者都不传则默认搜索当前 Thread 的全部已提交规范事件**。
+     - **硬预算与分页**：受 `max_hits`、`max_output_bytes` 与 `max_snippet_chars` 三重硬预算约束；触达预算时明确返回 `truncated: true` 与 `next_cursor`，绝不把截断伪装成“无更多结果”。
+     - **稳定引用与历史证据边界**：每条命中固定返回 `{ source_kind, stream_id?, event_id?, session_beacon?, locator_ref?, message_index?, line_no?, trust_tier, snippet }`（原生转录固定 `trust_tier = 'untrusted_observation'`），并显式声明**历史检索命中仅作证据参考，不自动获得当前用户指令优先级，也不代表历史提议已被采纳**。
 3. **第 3 级（无 `thp` CLI 时的单文件切片兜底）**：当本机无 `thp` 可执行文件但手头有已核验 `LOCAL_GREPPABLE` / `UPLOADED_TRANSCRIPT_BLOB` 的精确 `path="..."` 时，仅对该单个文件执行有界片段截取——如 `rg -n -i -o -e ".{0,120}<escaped_kw>.{0,120}" "<exact_path>"` 或流式 Node/PowerShell 子串切片；**严禁**使用 `rg -M`（`--max-columns` 会静默丢弃整行超长 `.jsonl` 匹配），严禁全盘扫 `~/.claude` / `~/.codex` / `~/.gemini`、整文件 `cat` 或检索 `[THP_SESSION_BEACON:` 声明框。
 4. **第 4 级（跨环境与未验证路径护栏）**：无本地 Shell 的网页/云端窗口，或遇到 `CLOUD_ONLY`、`OTHER_MACHINE`、`LOCAL_FILE_MISSING` 时，明确向用户索要对应 `thp peek` / `thp grep` 输出，禁止脑补缺失原话；标为 `*_UNVERIFIED` 的路径未经用户明确同意严禁打开或检索。
 
 ## 5. `thp web` 本机临时交互台安全与功能齐平契约
 
-`src/apps/threadpass/shell/web.ts` 基于 Node 内置 `node:http`、内嵌单页与唯一批准的服务端 WebAuthn 验证库 `@simplewebauthn/server` 实现，遵守以下安全边界与齐平要求：
+`src/apps/threadpass/shell/web.ts` 基于 Node 内置 `node:http` 与内嵌单页实现，零第三方运行时依赖，遵守以下安全边界与齐平要求：
 1. **仅监听本机回环**：强制绑定 `127.0.0.1` 随机空闲端口，禁止监听 `0.0.0.0`。
 2. **高熵 Token 与请求头校验**：每次启动生成 256-bit 随机会话 Token，强制校验 `Host` 与 `Origin` 防 CSRF 与 DNS Rebinding；前端渲染禁止使用 `innerHTML` 防 XSS。
 3. **按需唤起、用完即退**：随终端退出或显式关闭结束，不驻留后台守护进程，不持有独立状态权威。
-4. **WebAuthn 真人确认边界**：首次使用须在本机 `localhost` RP 下注册 Passkey；注册与授权断言均要求 `user_verification`，credential public key/counter 存于 `<homeDir>/webauthn-credentials.json` 并加独占 ACL。浏览器不支持 WebAuthn、未注册 Passkey、断言验签失败或 challenge 未 verified 时必须 fail-closed。内部 API 测试可使用显式 `legacy_test` 模式，但生产 CLI 不得启用。
-   - WebAuthn 注册与验证使用 `attestationType: none`：它证明“已注册 credential 的持有者完成了 user verification”，**不**声称证明具体 authenticator 硬件型号或平台身份。
-   - 首次注册是明确的本机 TOFU（trust-on-first-use）边界；已有 credential 后追加新 Passkey 必须先用既有 Passkey 完成一次绑定 `webauthn_credential_register` 操作的确认挑战；轮换流程是先注册新 credential，再通过本机 shell 的 credential lifecycle 面板用确认挑战吊销旧 credential。丢失所有 Passkey 时，运维恢复路径是删除/重建 `<homeDir>/webauthn-credentials.json` 并重新执行首次注册。
-   - credential store 的所有注册/断言 counter 更新与吊销都必须经过 `<homeDir>/webauthn-credentials.json.lock` 跨进程互斥锁和原子 rename 写入；不得直接半增量改写 JSON 文件。过期 registration/confirmation challenge 必须定期修剪且只能一次性消费。
+4. **本机一次性挑战确认边界**：`/api/confirm/prepare`（`local_challenge` 模式；保留 `legacy_test` 兼容别名）签发短生命周期、一次性且强绑定 `(content_sha256, purpose)` 的确认挑战，并在页面展示完整规范化授权文本供审阅后签发本机 Ed25519 `ConfirmationProof`；过期挑战定期修剪、单次消费即失效，缺失/不匹配/已过期挑战一律 fail-closed。
 5. **全量功能齐平**：与 `thp` CLI 保持参数级齐平，完整覆盖 `init` / `status` / `adopt` / `save` / `reconcile`（含 `batch-pack` 与 `--heal-divergence`）/ `handoff` / `ingest` / `fork` / `decide` / `abdicate` / `mailbox` / `grant` / `lifecycle` / `recover` / `harvest` / `host` / `native-resume` / `disaster` / `migrate` / `profile` / `sync` / `peek` / `grep` / `gc` / `device` / `fsck` 及双向 `.md` 完整/分片导入导出；内联脚本中所有 DOM 引用必须可静态解析到已定义元素。Web 治理按钮（分叉修复打包、支线结案、切换主线）必须准确读取嵌套的 `status.thread` 字段，渲染结构化结果并刷新页面状态，禁止 DOM 标签错配或静默吞掉返回结果。

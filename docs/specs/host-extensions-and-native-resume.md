@@ -135,7 +135,7 @@ thp native-resume plan --host <descriptor> --stream <id> --anchor <id>
 thp native-resume write --host <descriptor> --stream <id> --anchor <id> --authorize
 ```
 
-`plan` 只输出规范化操作文本、预算、目标文件、备份策略和风险，不写宿主；`write` 必须要求 `--authorize` 或等价 WebAuthn 确认。
+`plan` 只输出规范化操作文本、预算、目标文件、备份策略和风险，不写宿主；`write` 必须要求 `--authorize` 或等价本地一次性挑战确认。
 
 ### 6.2 Web
 
@@ -143,7 +143,7 @@ Web 面板必须把外挂操作与普通粘贴路径明确区分：
 
 - harvest 仅显示来源、游标、空洞与新增/重复计数，不自动把宿主日志标为人工权威；
 - Native Resume 写回前展示完整规范化操作文本、宿主版本指纹、目标路径、备份位置与回滚策略；
-- WebAuthn 确认通过前不得执行 mutation；
+- 本地一次性挑战确认通过前不得执行 mutation；
 - 失败必须提供“回退到复制 Prompt/附件”的一键路径。
 
 ## 7. 验收要求

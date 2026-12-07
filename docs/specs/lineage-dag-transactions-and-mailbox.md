@@ -3,7 +3,7 @@
 归属层级：`Pure Core` 状态机与 `Local-Offline Profile` 事务底盘协同规范（`src/core/state-machine.ts`、`src/profile/local-offline/state-store.ts`、`src/profile/local-offline/txn-engine.ts`）。
 适用范围：定义三关系正交图、5 步事务提交协议、SQLite 控制库结构、崩溃恢复与 4 步 `fsck`、显式重协调记录及跨谱系三态异步信箱。
 
-类型记号约定：为可读性，本文正文常省略固定命名空间前缀（如把 `core:reconciliation_record` 简写为 `reconciliation_record`）；线格式与注册表中的真实类型名必须使用 `docs/specs/universal-distributed-kernel.md` 定义的全限定 `namespace:type`。
+类型记号约定：为可读性，本文正文常省略固定命名空间前缀（如把 `threadpass:reconciliation_record` 简写为 `reconciliation_record`）；线格式与注册表中的真实类型名必须使用 `docs/specs/universal-distributed-kernel.md` 与 `docs/specs/canonical-session-ir.md` 定义的全限定 `namespace:type`。
 
 ## 1. 三关系正交图
 

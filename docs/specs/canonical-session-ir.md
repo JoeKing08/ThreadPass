@@ -29,14 +29,20 @@
 
 ### 1.3 控制记录（`ThreadPassControlRecord`）
 
-在 Core 内置控制类型（`core:anchor`、`core:blob_manifest`、`core:input_dependency_manifest`、`core:provenance_ref`、`core:adopted_source_manifest`、`core:dispatch_recovery_capsule`、`core:reconciliation_record`、`core:notify_receipt`、`core:session_lifecycle`、`core:recovery_record`、`core:baton_handoff`、`core:unknown`）之外，ThreadPass 经 `THREADPASS_RECORD_TYPES` 注册四类应用控制载荷（策略表见 `THREADPASS_CONTROL_POLICIES`）。所有新写入记录在线格式上必须使用全限定 `namespace:type`：
+在 Core 内置控制类型（`core:anchor`、`core:blob_manifest`、`core:input_dependency_manifest`、`core:provenance_ref`、`core:dispatch_recovery_capsule`、`core:notify_receipt`、`core:session_lifecycle`、`core:recovery_record`、`core:durability_evidence`、`core:unknown`）之外，ThreadPass 经 `THREADPASS_RECORD_TYPES` 注册应用专属控制载荷与 Journal 事件（策略表见 `THREADPASS_CONTROL_POLICIES` 与 `THREADPASS_JOURNAL_POLICIES`）。所有新写入记录在线格式上必须使用全限定 `namespace:type`：
 
 | 控制载荷 `type` | 一致性策略 | 职责 |
 | --- | --- | --- |
 | `threadpass:workspace_manifest` | `monotonic` | 独立记录工作区状态快照并脱敏路径与远端凭据 |
 | `threadpass:host_binding` | `certified`（`owner_lease`） | 登记 `host_session_id` 到规范谱系的初始绑定（`binding_epoch = 0`） |
-| `threadpass:transcript_locator` | `monotonic` | 记录宿主原生转录文件路径、机器指纹、上传 Blob 或云端引用并投影至 `transcript-index.json` |
+| `threadpass:transcript_locator` | `monotonic` | 记录宿主原生转录文件路径、`session_beacon`、`account_scope`、机器指纹、上传 Blob 或云端引用并投影至 `transcript-index.json` |
 | `threadpass:host_window_migration` | `certified`（`human`，`requires_certificate: true`） | 经人工确认与仲裁证书推进活跃宿主窗口世代并隔离旧窗口 |
+| `threadpass:native_write_audit` | `monotonic` | 记录可选 `Native Resume` 原生写回的备份、前后哈希与校验审计 |
+| `threadpass:adopted_source_manifest` | `monotonic` | 记录野生收编外部来源集合及其不可变快照 Blob 引用 |
+| `threadpass:reconciliation_record` | `certified`（`human`） | 记录多源重协调的输入锚点、采纳/排除列表、冲突裁决与确认证书 |
+| `threadpass:baton_handoff` | `monotonic` | 记录跨设备接力接棒提示记录 |
+
+同时 `THREADPASS_RECORD_TYPES` 配套注册应用专属 Journal 事件：`threadpass:adoption_committed`（`provisional` + `human`）、`threadpass:reconciliation_committed`（`certified` + `human`）与 `threadpass:baton_handoff`（`monotonic`），确保 `Pure Core` 与默认 Profile 零 ThreadPass 业务词泄漏。
 
 ## 2. 确定性事件 ID 与跨空间去重
 
