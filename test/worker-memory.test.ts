@@ -757,8 +757,10 @@ test('packReconcile retains more than 8 events per source and folds older chunks
       ...P,
       sourceStreamIds: [a.stream_id, b.stream_id],
       budget: {
-        effective_context_budget: 4850,
-        per_turn_input_limit: 4850,
+        // Leave enough headroom for platform-dependent machine identity metadata in the
+        // fixed sections while still forcing every older history chunk to fold.
+        effective_context_budget: 5500,
+        per_turn_input_limit: 5500,
         budget_confidence: 'heuristic',
         supports_attachments: true,
       },

@@ -94,11 +94,11 @@ test('relay workspaceDir is a fanout fallback bound into the signing plan', () =
     ];
     const prep = svc.relayPrepare({ ...P, items: twoItems(), briefs, workspaceDir: fallbackWs });
     assert.ok(
-      prep.receipt_draft.includes(`"workspace_dir":"${fallbackWs}"`),
+      prep.receipt_draft.includes(`"workspace_dir":${JSON.stringify(fallbackWs)}`),
       'relay signing plan must bind the effective fallback workspace for a brief that omits workspaceDir',
     );
     assert.ok(
-      prep.receipt_draft.includes(`"workspace_dir":"${explicitWs}"`),
+      prep.receipt_draft.includes(`"workspace_dir":${JSON.stringify(explicitWs)}`),
       'relay signing plan must preserve an explicit per-brief workspace over the fallback',
     );
     const proof = signDraft(svc, prep.signing_content);
