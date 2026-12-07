@@ -374,7 +374,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 
 *作用域声明：本节定义默认 `Local-Offline Profile` 的本机目录与事务分片布局实现。*
 
-系统默认使用 `~/.threadpass/`（支持 `THREADPASS_HOME` 覆盖）。初始化与启动时强制校验目录独占访问权限：POSIX 系统强制目录 `0700` / 文件 `0600`；Windows 系统不依赖无效的 `fs.chmod()`，而是在初始化时调用系统内置 `icacls` 移除继承权限并仅授予当前用户独占 DACL（校验失败则闭环中止）。
+系统默认使用 `~/.threadpass/`（支持 `THREADPASS_HOME` 覆盖）。初始化与启动时强制校验目录独占访问权限：POSIX 系统强制目录 `0700` / 文件 `0600`；Windows 系统不依赖无效的 `fs.chmod()`，而是在初始化时调用系统内置 `icacls` 移除继承权限、仅授予当前用户独占 DACL，并将 ThreadPass 自有敏感对象的 object owner 规范化为当前用户，防止原 owner 借隐含控制绕过 DACL（校验失败则闭环中止）。
 
 为彻底消除多进程并发追加同一文件导致的记录交错与幽灵事件，历史归档采用**事务级不可变分片 + 暂存发布分离布局**：
 

@@ -27,7 +27,7 @@
 
 主目录、设备密钥、SQLite 数据库与事务归档均强制收紧为当前用户独占访问：
 - **POSIX（Linux / macOS）**：目录 `0o700`，文件 `0o600`。
-- **Windows**：通过 `icacls` 移除继承权限（`/inheritance:r`）并仅授予当前登录用户完全控制权（目录 `(OI)(CI)F`，文件 `F`）。
+- **Windows**：通过 `icacls` 移除继承权限（`/inheritance:r`）、仅授予当前登录用户完全控制权（目录 `(OI)(CI)F`，文件 `F`），并将 ThreadPass 自有敏感对象的 Windows object owner 规范化为当前登录用户 SID；否则原 owner 可借隐含 `WRITE_DAC` 控制能力绕过独占 DACL。验证时只接受已证明绑定当前 SID 的 SDDL alias，不得把任意别名主体当作当前用户。
 
 ### 2.2 硬链接探针与 `PublishImmutable`
 

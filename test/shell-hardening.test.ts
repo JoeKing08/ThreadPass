@@ -798,7 +798,7 @@ test('workspace identity is machine-bound and canonicalizes symlinked path alias
   const originalSeed = process.env.THREADPASS_MACHINE_ID_SEED;
   try {
     const canonical = captureWorkspaceManifest(realDir);
-    assert.equal(canonical.root_hint, fs.realpathSync(realDir));
+    assert.equal(canonical.root_hint, fs.realpathSync.native(realDir));
 
     let symlinked = false;
     try {
@@ -815,6 +815,16 @@ test('workspace identity is machine-bound and canonicalizes symlinked path alias
         'symlinked paths to the same physical workspace must not fork workspace identity',
       );
       assert.equal(aliased.root_hint, canonical.root_hint);
+    }
+
+    if (process.platform === 'win32') {
+      const lowerAliased = captureWorkspaceManifest(realDir.toLowerCase());
+      assert.equal(
+        lowerAliased.workspace_id,
+        canonical.workspace_id,
+        'Windows case-insensitive path spellings must not fork workspace identity',
+      );
+      assert.equal(lowerAliased.root_hint, canonical.root_hint);
     }
 
     process.env.THREADPASS_MACHINE_ID_SEED = 'machine-a-workspace-test';
@@ -885,6 +895,11 @@ test('Windows exclusive ACL strips pre-existing non-owner entries instead of onl
     assert.equal(spawnSync('icacls', [dir, '/grant', '*S-1-5-32-545:(OI)(CI)R'], { encoding: 'utf8' }).status, 0);
     assert.equal(spawnSync('icacls', [file, '/grant', '*S-1-5-32-545:R'], { encoding: 'utf8' }).status, 0);
     assert.equal(spawnSync('icacls', [fullControlDir, '/grant', '*S-1-5-32-545:(OI)(CI)F'], { encoding: 'utf8' }).status, 0);
+    for (const target of [dir, file, fullControlDir]) {
+      // Best-effort precondition: administrators can seed the vulnerable group-owner
+      // shape; unprivileged runs still validate the normal current-owner path.
+      spawnSync('icacls', [target, '/setowner', '*S-1-5-32-544'], { encoding: 'utf8' });
+    }
 
     ensureExclusiveAcl(dir, 'dir');
     ensureExclusiveAcl(file, 'file');
@@ -897,6 +912,21 @@ test('Windows exclusive ACL strips pre-existing non-owner entries instead of onl
       const aceLines = acl.stdout.split(/\r?\n/).filter((line) => line.includes(':('));
       assert.equal(aceLines.length, 1, `expected exactly one owner ACE for ${target}:\n${acl.stdout}`);
     }
+
+    const whoami = spawnSync('whoami.exe', ['/user', '/fo', 'csv'], { encoding: 'utf8' });
+    const currentSid = whoami.stdout.match(/"([^"]+)","(S-1-[^"]+)"/)?.[2];
+    assert.ok(currentSid, whoami.stderr);
+    const ownerCommand = "$paths = $env:THREADPASS_ACL_TARGETS -split '\\|'; foreach ($p in $paths) { (Get-Acl -LiteralPath $p).GetOwner([System.Security.Principal.SecurityIdentifier]).Value }";
+    const owners = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ownerCommand], {
+      encoding: 'utf8',
+      env: { ...process.env, THREADPASS_ACL_TARGETS: [dir, file, fullControlDir].join('|') },
+    });
+    assert.equal(owners.status, 0, owners.stderr);
+    assert.deepEqual(
+      owners.stdout.trim().split(/\r?\n/),
+      [currentSid, currentSid, currentSid],
+      'owner-exclusive enforcement must also normalize Windows object ownership',
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

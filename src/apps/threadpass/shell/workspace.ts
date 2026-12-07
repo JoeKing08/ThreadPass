@@ -9,7 +9,7 @@ import { redactRemoteUrlCredentials } from '../redaction.js';
 
 function canonicalExistingPath(inputPath: string): string {
   try {
-    return fs.realpathSync(inputPath);
+    return fs.realpathSync.native(inputPath);
   } catch {
     return inputPath;
   }

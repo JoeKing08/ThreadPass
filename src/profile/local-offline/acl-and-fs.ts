@@ -167,7 +167,8 @@ export function writeAllToFd(fd: number, content: Uint8Array | string): void {
 /**
  * Enforces owner-exclusive permissions on sensitive storage directories/files.
  * POSIX: 0700 / 0600.
- * Windows: icacls removing inheritance and granting exclusive access to current user.
+ * Windows: icacls removing inheritance, granting exclusive access to the current user,
+ * and normalizing object ownership to that user.
  */
 export function ensureExclusiveAcl(
   targetPath: string,
@@ -188,6 +189,10 @@ export function ensureExclusiveAcl(
     });
     icacls([targetPath, '/inheritance:r']);
     icacls([targetPath, '/grant:r', perm]);
+    // Windows object ownership carries implicit control even when the DACL is
+    // owner-exclusive, so sensitive ThreadPass-owned objects must be owned by
+    // the current user rather than merely list that user as the sole ACE.
+    icacls([targetPath, '/setowner', `*${sid}`]);
 
     let snapshot = readWindowsAclSnapshot(targetPath);
     if (!isOwnerExclusiveWindowsAcl(snapshot, kind, sid, sidAliases)) {
