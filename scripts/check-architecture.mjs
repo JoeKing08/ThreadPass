@@ -42,8 +42,10 @@ for (const file of walk(coreDir)) {
     'untrusted_unknown', 'accept_import', 'authorize_instruction',
     'unmanaged_external', 'foreign_canonical', 'task_brief', 'expected_artifacts',
     'target_workspace_id', 'continuity_level',
+    'reconciliation_record', 'adopted_source_manifest', 'baton_handoff',
+    'human_confirmed', 'pack_envelope_id', 'webauthn', 'threadpass',
   ]) {
-    if (text.includes(term)) {
+    if (text.toLowerCase().includes(term)) {
       fail(`${path.relative(root, file)} references application vocabulary '${term}' (Pure Core must stay business-agnostic)`);
     }
   }

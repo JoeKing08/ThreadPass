@@ -241,10 +241,10 @@ test('matrix: model self-claimed human_confirmed is never elevated without human
     const lines = svc.engine.readCommittedLineageLines('proj_mx', 'thr_mx', streams.main);
     const rec = [...lines].reverse().find((line) => {
       if (line.kind !== 'control') return false;
-      return (line.payload as { type: string }).type === 'core:reconciliation_record';
+      return (line.payload as { type: string }).type === 'threadpass:reconciliation_record';
     });
     assert.ok(rec);
-    const record = (rec as { payload: { record: { conflicts: Array<{ human_confirmed: boolean }> } } }).payload.record;
+    const record = (rec as unknown as { payload: { record: { conflicts: Array<{ human_confirmed: boolean }> } } }).payload.record;
     assert.equal(record.conflicts.length, 1);
     assert.equal(
       record.conflicts[0].human_confirmed,
@@ -301,9 +301,9 @@ test('matrix: conflict confirmation is bound per-topic, not a blanket approval',
     const lines = svc.engine.readCommittedLineageLines('proj_mx', 'thr_mx', streams.main);
     const rec = [...lines].reverse().find((line) => {
       if (line.kind !== 'control') return false;
-      return (line.payload as { type: string }).type === 'core:reconciliation_record';
+      return (line.payload as { type: string }).type === 'threadpass:reconciliation_record';
     });
-    const record = (rec as { payload: { record: { conflicts: Array<{ topic: string; human_confirmed: boolean }> } } }).payload.record;
+    const record = (rec as unknown as { payload: { record: { conflicts: Array<{ topic: string; human_confirmed: boolean }> } } }).payload.record;
     const byTopic = new Map(record.conflicts.map((c) => [c.topic, c.human_confirmed]));
     assert.equal(byTopic.get('TopicAlpha'), true, 'explicitly confirmed topic must be confirmed');
     assert.equal(byTopic.get('TopicBeta'), false, 'unlisted topic must stay unconfirmed');
@@ -885,7 +885,7 @@ test('commitReconcile: genesis declaration naming an existing stream fails close
     try {
       const aLines = svc.engine.readCommittedLineageLines('proj_mx', 'thr_mx', h.stream_id);
       assert.ok(
-        !aLines.some((l) => l.kind === 'control' && (l.payload as { type?: string }).type === 'core:reconciliation_record'),
+        !aLines.some((l) => l.kind === 'control' && (l.payload as { type?: string }).type === 'threadpass:reconciliation_record'),
         'no reconciliation may be written after the rejection',
       );
     } finally { store.close(); }

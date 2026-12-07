@@ -1,3 +1,4 @@
+import type { ThreadPassControlPayload } from '../src/apps/threadpass/types.js';
 import type { CoreControlPayload } from '../src/core/types.js';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -2229,10 +2230,10 @@ test('H3 & H4 audit fixes: Signed non-replayable ConfirmationProof, 2-step Web c
 
     const mainLines = svc.peekStream('proj_h34', 'thr_h34', init.main_stream_id);
     const recRecords = mainLines
-      .filter((l) => l.kind === 'control' && l.payload.type === 'core:reconciliation_record')
+      .filter((l) => l.kind === 'control' && l.payload.type === 'threadpass:reconciliation_record')
       .map((l) =>
-        l.kind === 'control' && l.payload.type === 'core:reconciliation_record'
-          ? (l.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record
+        l.kind === 'control' && l.payload.type === 'threadpass:reconciliation_record'
+          ? (l.payload as Extract<ThreadPassControlPayload, { type: "threadpass:reconciliation_record" }>).record
           : null,
       )
       .filter((r): r is NonNullable<typeof r> => Boolean(r));
@@ -2519,12 +2520,12 @@ test('Audit fixes: small per_turn_input_limit (700) XML fences, continuation mul
     assert.equal(commitRes.status, 200);
 
     const mainLines = svc.peekStream('proj_b', 'thr_b', init.main_stream_id);
-    const recLine = mainLines.find((l) => l.kind === 'control' && l.payload.type === 'core:reconciliation_record');
-    assert.ok(recLine && recLine.kind === 'control' && recLine.payload.type === 'core:reconciliation_record');
-    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record.conflicts[0].topic, 'Topic A');
-    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record.conflicts[0].human_confirmed, true);
-    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record.conflicts[1].topic, 'Topic B');
-    assert.equal((recLine.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record.conflicts[1].human_confirmed, false);
+    const recLine = mainLines.find((l) => l.kind === 'control' && l.payload.type === 'threadpass:reconciliation_record');
+    assert.ok(recLine && recLine.kind === 'control' && recLine.payload.type === 'threadpass:reconciliation_record');
+    assert.equal((recLine.payload as Extract<ThreadPassControlPayload, { type: "threadpass:reconciliation_record" }>).record.conflicts[0].topic, 'Topic A');
+    assert.equal((recLine.payload as Extract<ThreadPassControlPayload, { type: "threadpass:reconciliation_record" }>).record.conflicts[0].human_confirmed, true);
+    assert.equal((recLine.payload as Extract<ThreadPassControlPayload, { type: "threadpass:reconciliation_record" }>).record.conflicts[1].topic, 'Topic B');
+    assert.equal((recLine.payload as Extract<ThreadPassControlPayload, { type: "threadpass:reconciliation_record" }>).record.conflicts[1].human_confirmed, false);
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -2857,10 +2858,10 @@ test('Regression checks for continuation filter, adversarial XML attr escaping, 
     });
     const guardMainLines = svc.peekStream('proj_topics_guard', 'thr_topics_guard', mainStreamId);
     const guardRec = guardMainLines
-      .filter((l) => l.kind === 'control' && l.payload.type === 'core:reconciliation_record')
+      .filter((l) => l.kind === 'control' && l.payload.type === 'threadpass:reconciliation_record')
       .pop();
-    assert.ok(guardRec && guardRec.kind === 'control' && guardRec.payload.type === 'core:reconciliation_record');
-    assert.equal((guardRec.payload as Extract<CoreControlPayload, { type: "core:reconciliation_record" }>).record.conflicts[0].human_confirmed, true);
+    assert.ok(guardRec && guardRec.kind === 'control' && guardRec.payload.type === 'threadpass:reconciliation_record');
+    assert.equal((guardRec.payload as Extract<ThreadPassControlPayload, { type: "threadpass:reconciliation_record" }>).record.conflicts[0].human_confirmed, true);
 
     // 12. sendMailboxMessage rejects non-existent targetStreamId, and CLI validates integer flags / fork --source-anchor
     assert.throws(

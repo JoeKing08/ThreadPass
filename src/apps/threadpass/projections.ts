@@ -120,7 +120,7 @@ export function computeTranscriptLocatorKey(loc: HostTranscriptLocator): string 
     const ident = (loc.host_session_id ?? loc.remote_uri ?? loc.stream_id).trim();
     return sha256Hex(`cloud|${sid}|${origin}|${(loc.cloud_provider ?? '').trim()}|${ident}`);
   }
-  return sha256Hex(`placeholder|${sid}|${loc.source_label}`);
+  return sha256Hex(`placeholder|${sid}|${loc.source_label}${loc.session_beacon ? `|${loc.session_beacon}` : ''}`);
 }
 
 function recordedMs(loc: HostTranscriptLocator): number {
@@ -161,6 +161,10 @@ function mergeTranscriptLocators(a: HostTranscriptLocator, b: HostTranscriptLoca
     recorded_by_device_id: pick('recorded_by_device_id'),
     recorded_by_machine_fingerprint: pick('recorded_by_machine_fingerprint'),
     file_path: pick('file_path'),
+    session_beacon: pick('session_beacon'),
+    account_scope: pick('account_scope'),
+    beacon_match_mode: pick('beacon_match_mode'),
+    beacon_conflict_status: pick('beacon_conflict_status'),
     cloud_provider: pick('cloud_provider'),
     host_session_id: pick('host_session_id'),
     remote_uri: pick('remote_uri'),

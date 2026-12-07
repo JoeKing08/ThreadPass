@@ -1,8 +1,8 @@
 import { coreRecordTypes } from '../../core/core-types.js';
 import { CommitConflictError } from '../../core/errors.js';
 import { type RecordTypeDefinition, RecordTypeRegistry } from '../../core/registry.js';
-import { newId } from '../../core/canonical.js';
-import { SCHEMA_VERSION, type OperationPolicy } from '../../core/types.js';
+import { canonicalJson, newId } from '../../core/canonical.js';
+import { SCHEMA_VERSION, type ArbitrationCertificate, type ConfirmationProof, type OperationPolicy } from '../../core/types.js';
 import type { ThreadPassControlPayload, ThreadPassControlRecord, ThreadPassEventPayload } from './types.js';
 import { redactRemoteUrlCredentials } from './redaction.js';
 import { sanitizeWorkspaceManifest } from './shell/workspace.js';
@@ -24,6 +24,15 @@ export const THREADPASS_CONTROL_POLICIES = {
   'threadpass:transcript_locator': monotonic,
   'threadpass:host_window_migration': { ...humanCertified, requires_certificate: true },
   'threadpass:native_write_audit': monotonic,
+  'threadpass:adopted_source_manifest': monotonic,
+  'threadpass:reconciliation_record': humanCertified,
+  'threadpass:baton_handoff': monotonic,
+} as const satisfies Record<string, OperationPolicy>;
+
+export const THREADPASS_JOURNAL_POLICIES = {
+  'threadpass:adoption_committed': { policy: 'provisional', latency: 'sync', arbiter: 'human' },
+  'threadpass:reconciliation_committed': humanCertified,
+  'threadpass:baton_handoff': monotonic,
 } as const satisfies Record<string, OperationPolicy>;
 
 type ThpControlType = keyof typeof THREADPASS_CONTROL_POLICIES;
@@ -112,6 +121,7 @@ export const THREADPASS_RECORD_TYPES: readonly RecordTypeDefinition[] = [
           ...loc,
           source_label: scrub(loc.source_label),
           file_path: opt(loc.file_path, scrub),
+          account_scope: opt(loc.account_scope, scrub),
           cloud_provider: opt(loc.cloud_provider, scrub),
           host_session_id: opt(loc.host_session_id, scrub),
           remote_uri: loc.remote_uri ? scrub(redactRemoteUrlCredentials(loc.remote_uri)) : undefined,
@@ -181,6 +191,91 @@ export const THREADPASS_RECORD_TYPES: readonly RecordTypeDefinition[] = [
     },
     project: (p, ctx) => projectHostWindowMigration(ctx, p.migration),
   }),
+  control('threadpass:adopted_source_manifest', {
+    validate: validateControl('threadpass:adopted_source_manifest', { manifest: 'object' }),
+    requiredBlobRefs: (p) =>
+      (p.manifest?.sources ?? [])
+        .map((src) => src.snapshot_blob_ref)
+        .filter((ref): ref is string => Boolean(ref)),
+  }),
+  control('threadpass:reconciliation_record', {
+    validate: validateControl('threadpass:reconciliation_record', { record: 'object' }),
+    evidence: (p) => (p.record?.confirmation_proof ? [p.record.confirmation_proof] : []),
+    verifyCertificate: (p) => {
+      const record = p.record;
+      if (!record) throw new CommitConflictError('threadpass:reconciliation_record missing record');
+      const confirmedTopics = (record.conflicts ?? [])
+        .filter((c) => c.human_confirmed === true)
+        .map((c) => c.topic ?? '')
+        .sort();
+      const cert: ArbitrationCertificate | undefined = record.arbitration_certificate;
+      if (!cert) {
+        if (confirmedTopics.length > 0) {
+          throw new CommitConflictError(
+            'threadpass:reconciliation_record marks conflicts human_confirmed without an ArbitrationCertificate',
+          );
+        }
+        return;
+      }
+      const proof: ConfirmationProof | undefined = record.confirmation_proof;
+      const certifiedTopics = Array.isArray(cert.fact_ids) ? [...cert.fact_ids].sort() : [];
+      if (
+        confirmedTopics.length === 0 ||
+        cert.kind !== 'arbitration_certificate' ||
+        !Array.isArray(cert.fact_ids) ||
+        cert.arbiter_kind !== 'human' ||
+        cert.resource_id !== `reconcile:${record.output_lineage_id}` ||
+        cert.epoch !== 0 ||
+        cert.outcome !== 'conflicts_confirmed' ||
+        canonicalJson(certifiedTopics) !== canonicalJson(confirmedTopics) ||
+        !proof ||
+        cert.proof_nonce !== proof.nonce ||
+        cert.content_sha256 !== proof.content_sha256
+      ) {
+        throw new CommitConflictError(
+          `threadpass:reconciliation_record for ${record.output_lineage_id ?? 'unknown stream'} carries a mismatched ArbitrationCertificate`,
+        );
+      }
+    },
+  }),
+  control('threadpass:baton_handoff', {
+    validate: validateControl('threadpass:baton_handoff', { baton: 'object' }),
+  }),
+  {
+    domain: 'journal',
+    type: 'threadpass:adoption_committed',
+    namespace: 'threadpass',
+    contract_version: 'threadpass.record.1',
+    policy: THREADPASS_JOURNAL_POLICIES['threadpass:adoption_committed'],
+    validate: (data: unknown) => { if (!data || typeof data !== 'object') throw new Error('threadpass:adoption_committed data must be an object'); },
+    evidence: (data: { operation_confirmation_proof?: ConfirmationProof }) =>
+      data.operation_confirmation_proof ? [data.operation_confirmation_proof] : [],
+  },
+  {
+    domain: 'journal',
+    type: 'threadpass:reconciliation_committed',
+    namespace: 'threadpass',
+    contract_version: 'threadpass.record.1',
+    policy: THREADPASS_JOURNAL_POLICIES['threadpass:reconciliation_committed'],
+    validate: (data: unknown) => { if (!data || typeof data !== 'object') throw new Error('threadpass:reconciliation_committed data must be an object'); },
+    evidence: (data: { operation_confirmation_proof?: ConfirmationProof }) =>
+      data.operation_confirmation_proof ? [data.operation_confirmation_proof] : [],
+    verifyCertificate: (payload: { operation_confirmation_proof?: ConfirmationProof }) => {
+      if (!payload?.operation_confirmation_proof) {
+        throw new CommitConflictError(
+          'threadpass:reconciliation_committed is human-arbitrated certified but carries no operation_confirmation_proof',
+        );
+      }
+    },
+  },
+  {
+    domain: 'journal',
+    type: 'threadpass:baton_handoff',
+    namespace: 'threadpass',
+    contract_version: 'threadpass.record.1',
+    policy: THREADPASS_JOURNAL_POLICIES['threadpass:baton_handoff'],
+    validate: (data: unknown) => { if (!data || typeof data !== 'object') throw new Error('threadpass:baton_handoff data must be an object'); },
+  },
 ];
 
 export function threadpassRegistry(): RecordTypeRegistry {

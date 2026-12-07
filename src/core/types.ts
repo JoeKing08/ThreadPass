@@ -11,7 +11,7 @@ export interface ConfirmationProof {
   /** Application-defined confirmation channel (for example a CLI or web shell); opaque to Core. */
   channel: string;
   confirmed_at: string;
-  /** Optional hash of channel-specific ceremony evidence (for example a verified WebAuthn assertion), covered by the proof signature/HMAC. */
+  /** Optional hash of channel-specific ceremony evidence, covered by the proof signature/HMAC. */
   ceremony_evidence_sha256?: string;
   signer_device_id?: string;
   public_key_spki_b64?: string;
@@ -102,7 +102,8 @@ export interface LineageAnchor<M = unknown> {
   lineage_id: string;
   parents: string[];
   workspace_manifest: M;
-  reconciliation_record_ref?: string;
+  /** Optional reference to an application-defined merge/synthesis record. */
+  merge_record_ref?: string;
   summary?: string;
   head_event_ids: string[];
   input_dependency_refs?: string[];
@@ -143,26 +144,6 @@ export interface ProvenanceRef {
   note?: string;
 }
 
-export interface AdoptedSourceItem {
-  /** Application-defined adoption classification; opaque to Core. */
-  source_kind: string;
-  source_namespace_id: string;
-  source_space_id: string;
-  source_lineage_id: string;
-  source_anchor_id: string;
-  ancestor_ids: string[];
-  snapshot_blob_ref: string;
-  manifest_sha256: string;
-  completeness: 'complete' | 'partial' | 'unknown';
-  /** Application-defined trust classification; opaque to Core. */
-  trust_tier: string;
-}
-
-export interface AdoptedSourceManifest {
-  adopted_manifest_id: string;
-  sources: AdoptedSourceItem[];
-}
-
 export interface DispatchRecoveryCapsule {
   capsule_id: string;
   origin_coordinator_lineage_id: string;
@@ -180,42 +161,6 @@ export interface DispatchRecoveryCapsule {
    * never interprets it; the application layer defines its own typed view.
    */
   application_payload?: Record<string, unknown>;
-}
-
-export interface ReconciliationConflict {
-  topic: string;
-  kind: 'causal' | 'structural' | 'semantic' | 'unknown';
-  positions: string[];
-  resolution: string;
-  human_confirmed: boolean;
-  needs_human_confirmation?: boolean;
-  confirmation_proof_nonce?: string;
-}
-
-export interface ReconciliationRecord {
-  reconciliation_id: string;
-  space_id: string;
-  output_lineage_id: string;
-  output_anchor_id: string;
-  input_sources: Array<{
-    lineage_id: string;
-    anchor_id: string;
-    completeness: string;
-  }>;
-  adopted_items: string[];
-  partial_items: string[];
-  excluded_items: string[];
-  provenance_only_refs: string[];
-  conflicts: ReconciliationConflict[];
-  next_actions?: string[];
-  strategy_id: string;
-  strategy_version: string;
-  input_manifest_hash: string;
-  pack_envelope_id?: string;
-  pack_manifest_hash?: string;
-  confirmation_proof?: ConfirmationProof;
-  arbitration_certificate?: ArbitrationCertificate;
-  created_at: string;
 }
 
 export interface NotifyReceiptRecord {
@@ -278,17 +223,9 @@ export interface RecoveryRecord {
   created_at: string;
 }
 
-export interface BatonHandoffRecord {
-  baton_id: string;
-  space_id: string;
-  suggested_writer_device_id: string;
-  note?: string;
-  issued_at: string;
-}
-
 export type ConsistencyPolicy = 'monotonic' | 'certified' | 'provisional' | 'escrow';
 export type LatencyTier = 'sync' | 'async_bounded';
-export type ArbiterKind = 'human' | 'owner_lease' | 'quorum' | 'deterministic_rule';
+export type ArbiterKind = 'external_authority' | 'owner_lease' | 'quorum' | 'deterministic_rule' | 'human';
 
 export interface OperationPolicy {
   policy: ConsistencyPolicy;
@@ -334,14 +271,11 @@ export type CoreControlPayload =
   | { type: 'core:blob_manifest'; entries: BlobManifestEntry[] }
   | { type: 'core:input_dependency_manifest'; manifest: InputDependencyManifest }
   | { type: 'core:provenance_ref'; ref: ProvenanceRef }
-  | { type: 'core:adopted_source_manifest'; manifest: AdoptedSourceManifest }
   | { type: 'core:dispatch_recovery_capsule'; capsule: DispatchRecoveryCapsule }
-  | { type: 'core:reconciliation_record'; record: ReconciliationRecord }
   | { type: 'core:notify_receipt'; receipt: NotifyReceiptRecord }
   | { type: 'core:session_lifecycle'; observation: LifecycleObservation }
   | { type: 'core:recovery_record'; record: RecoveryRecord }
   | { type: 'core:durability_evidence'; evidence: DurabilityEvidence }
-  | { type: 'core:baton_handoff'; baton: BatonHandoffRecord }
   | { type: 'core:unknown'; original_type: string; raw_json: string; blob_ref?: string };
 
 export type ControlPayload<Ext extends OpenPayload = OpenPayload> = CoreControlPayload | Ext;
@@ -371,9 +305,6 @@ export type CoreJournalEventType =
   | 'core:result_rejected'
   | 'core:branch_abandoned'
   | 'core:recovery_recorded'
-  | 'core:adoption_committed'
-  | 'core:reconciliation_committed'
-  | 'core:baton_handoff'
   | 'core:notify_receipt_ref'
   | 'core:session_lifecycle_ref';
 

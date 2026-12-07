@@ -15,16 +15,6 @@ import { serializeShellError } from './service.js';
 import { canonicalDispatchBriefText } from './operation-auth.js';
 import { renderOperationAuthorization } from './operation-auth.js';
 import { normalizeConfirmationText, reconcileAuthorizationContent } from './trust.js';
-import {
-  loadWebAuthnCredentials,
-  prepareWebAuthnAuthentication,
-  prepareWebAuthnRegistration,
-  revokeWebAuthnCredential,
-  verifyWebAuthnAuthentication,
-  verifyWebAuthnRegistration,
-  type WebAuthnAuthenticationResponse,
-  type WebAuthnRegistrationResponse,
-} from './webauthn.js';
 
 export interface WebShellOptions {
   service: ThreadPassService;
@@ -32,8 +22,8 @@ export interface WebShellOptions {
   initialThreadId?: string;
   idleTimeoutMs?: number;
   host?: string;
-  /** Production must use WebAuthn. legacy_test exists only for API-level regression tests without a browser authenticator. */
-  confirmationMode?: 'webauthn' | 'legacy_test';
+  /** Local one-time confirmation challenge mode (legacy_test kept as a compatibility alias). */
+  confirmationMode?: 'local_challenge' | 'legacy_test';
 }
 
 export interface WebShellHandle {
@@ -165,7 +155,6 @@ function renderHtmlPage(
   token: string,
   initialProjectId: string,
   initialThreadId: string,
-  webAuthnRequired: boolean,
 ): string {
   const safeScriptJson = (v: string) => JSON.stringify(v).replace(/</g, '\\u003c');
   const safeToken = safeScriptJson(token);
@@ -485,7 +474,7 @@ function renderHtmlPage(
       <div id="outMergeShape" style="margin-top:4px;font-size:12px;color:var(--muted);"></div>
       <div class="row" style="margin-top:8px;">
         <button onclick="runUiAction('outOut', doOutCommit)">② 确认并执行</button>
-        <span style="font-size:12px;color:var(--muted);align-self:center;">确认步骤不可省略：草稿内容经 WebAuthn/确认码绑定；若后续派发失败，会明确提示合并已保存，避免重复合并</span>
+        <span style="font-size:12px;color:var(--muted);align-self:center;">确认步骤不可省略：草稿内容经本地一次性确认码绑定；若后续派发失败，会明确提示合并已保存，避免重复合并</span>
       </div>
     </div>
     <pre id="outOut" style="margin-top:8px;"></pre>
@@ -759,6 +748,7 @@ function renderHtmlPage(
     <p style="color:var(--muted);font-size:13px;">在本机已知的转录目录中搜索该流的定位标记（Checkpoint / Handoff Prompt 里的 <code>thp-loc-…</code>），命中的文件登记为 operator_verified，并记录 session_file_id，换机器或换路径后仍可识别为同一会话文件。</p>
     <div class="row">
       <div style="flex:1;"><label>Stream ID（留空为 Main）</label><input id="locStream" type="text" list="streamIdsList" placeholder="main" /></div>
+      <div style="flex:1;"><label>Session Beacon（可选）</label><input id="locSessionBeacon" type="text" placeholder="thp-sid-..." /></div>
       <div style="flex:2;"><label>搜索目录（每行一个，留空使用默认目录）</label><textarea id="locRoots" rows="2" placeholder="~/.claude/projects 等默认目录"></textarea></div>
       <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('hoOut', doLocate)">查找并关联</button></div>
     </div>
@@ -787,6 +777,17 @@ function renderHtmlPage(
       <div style="flex:1;"><label>起始事件 ID（可选）</label><input id="peekFromEvent" type="text" placeholder="evt_..." /></div>
       <div style="flex:1;"><label>结束事件 ID（可选）</label><input id="peekToEvent" type="text" placeholder="evt_..." /></div>
       <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('fsckOut', doPeek)">查看详情</button></div>
+    </div>
+
+    <hr class="divider" />
+    <h3>B2. 只读记忆检索 (Grep)</h3>
+    <div class="row">
+      <div style="flex:2;"><label>关键词 Query（必填）</label><input id="grepQuery" type="text" placeholder="搜索规范事件或已核验原始会话..." /></div>
+      <div style="flex:1;"><label>Stream ID（可选，与 Session 互斥）</label><input id="grepStream" type="text" list="streamIdsList" placeholder="留空搜整个 Thread" /></div>
+      <div style="flex:1;"><label>Session Beacon（可选，只搜该会话原文）</label><input id="grepSession" type="text" placeholder="thp-sid-..." /></div>
+      <div style="width:100px;"><label>Max Hits</label><input id="grepMaxHits" type="text" value="20" /></div>
+      <div style="flex:1;"><label>Cursor（翻页游标，可选）</label><input id="grepCursor" type="text" placeholder="next_cursor" /></div>
+      <div style="align-self:flex-end;"><button class="sec" onclick="runUiAction('fsckOut', doGrep)">检索记忆</button></div>
     </div>
 
     <hr class="divider" />
@@ -833,15 +834,6 @@ function renderHtmlPage(
       <div style="flex:2;"><label>历史钉死 txn ids（逗号分隔，可选）</label><input id="devRevPinnedTxns" type="text" placeholder="txn_...,txn_..." /></div>
       <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('fsckOut', doDeviceRevoke)">停用 / 移除设备</button></div>
     </div>
-
-    <hr class="divider" />
-    <h3>E. Passkey / WebAuthn 凭证生命周期</h3>
-    <div class="row">
-      <button class="sec" onclick="runUiAction('fsckOut', doWebAuthnCredentialList)">查看 Passkey</button>
-      <div style="flex:2;"><label>吊销 Credential ID</label><input id="waCredRevokeId" type="text" placeholder="credential id" /></div>
-      <div style="align-self:flex-end;"><button class="danger" onclick="runUiAction('fsckOut', doWebAuthnCredentialRevoke)">移除 Passkey</button></div>
-    </div>
-    <p style="color:var(--muted);font-size:12px;margin:6px 0 0;">轮换流程：先注册新 Passkey，再吊销旧 Credential ID。吊销最后一把 Passkey 后，本 shell 会要求重新进行首次注册。</p>
 
     <pre id="fsckOut" style="margin-top:12px;"></pre>
   </section>
@@ -989,10 +981,6 @@ function renderHtmlPage(
 </main>
 <script>
 const TOKEN = ${safeToken};
-const WEBAUTHN_REQUIRED = ${webAuthnRequired ? 'true' : 'false'};
-if (WEBAUTHN_REQUIRED && window.location.hostname === '127.0.0.1') {
-  window.location.replace('http://localhost:' + window.location.port + window.location.pathname + window.location.search);
-}
 document.getElementById('projectId').value = ${safeProj} || 'threadpass-bootstrap';
 document.getElementById('threadId').value = ${safeThr} || '';
 const latestBundles = { reconcile: null, handoff: null, fork: null };
@@ -1331,94 +1319,6 @@ async function readOptionalUpload(inputId) {
   return { uploadedTranscriptText: await file.text(), uploadedTranscriptFilename: file.name };
 }
 
-function b64urlEncode(buffer) {
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/g, '');
-}
-
-function b64urlDecode(value) {
-  let input = String(value).replace(/-/g, '+').replace(/_/g, '/');
-  while (input.length % 4) input += '=';
-  const binary = atob(input);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes.buffer;
-}
-
-function webauthnCreationOptions(options) {
-  const out = Object.assign({}, options);
-  out.challenge = b64urlDecode(options.challenge);
-  out.user = Object.assign({}, options.user, { id: b64urlDecode(options.user.id) });
-  if (Array.isArray(options.excludeCredentials)) {
-    out.excludeCredentials = options.excludeCredentials.map((cred) => Object.assign({}, cred, { id: b64urlDecode(cred.id) }));
-  }
-  return out;
-}
-
-function webauthnRequestOptions(options) {
-  const out = Object.assign({}, options);
-  out.challenge = b64urlDecode(options.challenge);
-  if (Array.isArray(options.allowCredentials)) {
-    out.allowCredentials = options.allowCredentials.map((cred) => Object.assign({}, cred, { id: b64urlDecode(cred.id) }));
-  }
-  return out;
-}
-
-function serializeRegistrationCredential(credential) {
-  return {
-    id: credential.id,
-    rawId: b64urlEncode(credential.rawId),
-    type: credential.type,
-    response: {
-      clientDataJSON: b64urlEncode(credential.response.clientDataJSON),
-      attestationObject: b64urlEncode(credential.response.attestationObject),
-    },
-    clientExtensionResults: credential.getClientExtensionResults ? credential.getClientExtensionResults() : {},
-    authenticatorAttachment: credential.authenticatorAttachment || undefined,
-  };
-}
-
-function serializeAuthenticationCredential(credential) {
-  return {
-    id: credential.id,
-    rawId: b64urlEncode(credential.rawId),
-    type: credential.type,
-    response: {
-      clientDataJSON: b64urlEncode(credential.response.clientDataJSON),
-      authenticatorData: b64urlEncode(credential.response.authenticatorData),
-      signature: b64urlEncode(credential.response.signature),
-      userHandle: credential.response.userHandle ? b64urlEncode(credential.response.userHandle) : undefined,
-    },
-    clientExtensionResults: credential.getClientExtensionResults ? credential.getClientExtensionResults() : {},
-    authenticatorAttachment: credential.authenticatorAttachment || undefined,
-  };
-}
-
-async function registerWebAuthnPasskey() {
-  if (!window.PublicKeyCredential || !navigator.credentials) {
-    throw new Error('此浏览器不支持 WebAuthn/Passkey，无法签发 human_authority 凭证。');
-  }
-  const existing = await api('/api/webauthn/credentials/list', {});
-  let registrationAuth = {};
-  if ((existing.credentials || []).length > 0) {
-    const desc = await api('/api/webauthn/register/describe', {});
-    const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
-    registrationAuth = {
-      operationConfirmChallengeId: operationChallenge.confirmChallengeId,
-      operationConfirmContentSha256: operationChallenge.confirmContentSha256,
-    };
-  }
-  const prep = await api('/api/webauthn/register/prepare', registrationAuth);
-  const credential = await navigator.credentials.create({ publicKey: webauthnCreationOptions(prep.options) });
-  if (!credential) throw new Error('WebAuthn credential creation returned no credential.');
-  await api('/api/webauthn/register/verify', {
-    registrationId: prep.registration_id,
-    response: serializeRegistrationCredential(credential),
-  });
-}
-
 function exactConfirmationText(rawText) {
   return String(rawText).replace(/\\r\\n/g, '\\n').trim();
 }
@@ -1432,7 +1332,7 @@ function reviewAuthorizationContent(rawText, challenge) {
     const cancel = document.getElementById('reviewCancel');
     text.textContent = exactConfirmationText(rawText);
     meta.textContent =
-      (WEBAUTHN_REQUIRED ? '审阅完整内容后需要 Passkey/WebAuthn 真人验证。' : '审阅完整内容后签发一次性 human_authority 授权凭证。') +
+      '审阅完整内容后签发一次性 human_authority 授权凭证。' +
       ' SHA-256: ' + challenge.content_sha256 +
       ' | 字节数: ' + challenge.byte_length +
       ' | 校验码: ' + challenge.review_code;
@@ -1450,25 +1350,9 @@ function reviewAuthorizationContent(rawText, challenge) {
 }
 
 async function prepareWebAuthChallenge(rawText, purpose) {
-  let ch = await api('/api/confirm/prepare', { contentText: rawText, purpose: purpose || 'authorize_instruction' });
+  const ch = await api('/api/confirm/prepare', { contentText: rawText, purpose: purpose || 'authorize_instruction' });
   const ok = await reviewAuthorizationContent(rawText, ch);
   if (!ok) throw new Error('Operator declined human authorization review.');
-  if (!WEBAUTHN_REQUIRED) {
-    return { confirmChallengeId: ch.challenge_id, confirmContentSha256: ch.content_sha256 };
-  }
-  if (ch.requires_registration) {
-    await registerWebAuthnPasskey();
-    ch = await api('/api/confirm/prepare', { contentText: rawText, purpose: purpose || 'authorize_instruction' });
-  }
-  if (!ch.webauthn_options) {
-    throw new Error('Server did not issue a WebAuthn authentication challenge.');
-  }
-  const assertion = await navigator.credentials.get({ publicKey: webauthnRequestOptions(ch.webauthn_options) });
-  if (!assertion) throw new Error('WebAuthn authentication returned no assertion.');
-  await api('/api/confirm/verify', {
-    challengeId: ch.challenge_id,
-    response: serializeAuthenticationCredential(assertion),
-  });
   return { confirmChallengeId: ch.challenge_id, confirmContentSha256: ch.content_sha256 };
 }
 
@@ -1858,9 +1742,10 @@ async function doMailboxSend() {
 async function doLocate() {
   const { projectId, threadId } = getIds();
   const streamId = document.getElementById('locStream').value.trim();
+  const sessionBeacon = valOrUndef('locSessionBeacon');
   const roots = document.getElementById('locRoots').value;
   const dryRun = document.getElementById('locDryRun').checked;
-  const res = await api('/api/locate', { projectId, threadId, streamId, roots, dryRun });
+  const res = await api('/api/locate', { projectId, threadId, streamId, sessionBeacon, roots, dryRun });
   document.getElementById('hoOut').textContent = JSON.stringify(res, null, 2);
   showAlert(res.matches.length === 0 ? '未找到包含定位标记的会话文件' : (res.recorded ? '已登记 ' : '找到 ') + res.matches.length + ' 个会话文件', res.matches.length === 0 ? 'err' : 'ok');
   if (res.recorded) await refreshStatus();
@@ -1888,6 +1773,19 @@ async function doPeek() {
   const toEventId = valOrUndef('peekToEvent');
   const res = await api('/api/peek', { projectId, threadId, streamId, fromEventId, toEventId });
   document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
+}
+
+async function doGrep() {
+  const { projectId, threadId } = getIds();
+  const query = document.getElementById('grepQuery').value.trim();
+  const streamId = valOrUndef('grepStream');
+  const sessionBeacon = valOrUndef('grepSession');
+  const maxHitsRaw = document.getElementById('grepMaxHits').value.trim();
+  const maxHits = maxHitsRaw === '' ? undefined : Number(maxHitsRaw);
+  const cursor = valOrUndef('grepCursor');
+  const res = await api('/api/grep', { projectId, threadId, query, streamId, sessionBeacon, maxHits, cursor });
+  document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
+  if (res.next_cursor) document.getElementById('grepCursor').value = res.next_cursor;
 }
 
 async function doGrantIssue() {
@@ -1967,25 +1865,6 @@ async function doDeviceRevoke() {
   });
   document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
   showAlert('已更新设备 ' + deviceId + ' 状态为 ' + status, 'ok');
-}
-
-async function doWebAuthnCredentialList() {
-  const res = await api('/api/webauthn/credentials/list', {});
-  document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
-}
-
-async function doWebAuthnCredentialRevoke() {
-  const credentialId = document.getElementById('waCredRevokeId').value.trim();
-  if (!credentialId) throw new Error('请输入要吊销的 Credential ID');
-  const desc = await api('/api/webauthn/credentials/describe-revoke', { credentialId });
-  const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
-  const res = await api('/api/webauthn/credentials/revoke', {
-    credentialId,
-    operationConfirmChallengeId: operationChallenge.confirmChallengeId,
-    operationConfirmContentSha256: operationChallenge.confirmContentSha256,
-  });
-  document.getElementById('fsckOut').textContent = JSON.stringify(res, null, 2);
-  showAlert('已吊销 Passkey credential ' + credentialId, 'ok');
 }
 
 function renderOutWorkers(containerId, workers) {
@@ -2881,7 +2760,7 @@ export async function startThreadPassWeb(
   }
   const token = newHighEntropyToken(32);
   const idleMs = options.idleTimeoutMs ?? 15 * 60 * 1000;
-  const confirmationMode = options.confirmationMode ?? 'webauthn';
+  const confirmationMode = options.confirmationMode ?? 'local_challenge';
   let idleTimer: NodeJS.Timeout | undefined;
   let serverPort = 0;
 
@@ -2891,20 +2770,12 @@ export async function startThreadPassWeb(
       content_sha256: string;
       purpose: 'authorize_instruction' | 'accept_import';
       expires_at: number;
-      webauthn_challenge?: string;
-      webauthn_verified?: boolean;
-      webauthn_credential_id?: string;
-      webauthn_assertion_sha256?: string;
     }
   >();
-  const pendingWebAuthnRegistrations = new Map<string, { challenge: string; expires_at: number }>();
   const pruneExpiredChallenges = () => {
     const now = Date.now();
     for (const [key, entry] of pendingChallenges.entries()) {
       if (entry.expires_at < now) pendingChallenges.delete(key);
-    }
-    for (const [key, entry] of pendingWebAuthnRegistrations.entries()) {
-      if (entry.expires_at < now) pendingWebAuthnRegistrations.delete(key);
     }
   };
 
@@ -2926,9 +2797,6 @@ export async function startThreadPassWeb(
       if (!entry || entry.expires_at < Date.now()) {
         throw new Error('Human confirmation challenge is missing, already used, or expired');
       }
-      if (confirmationMode === 'webauthn' && !entry.webauthn_verified) {
-        throw new Error('Human confirmation challenge requires a verified WebAuthn user gesture');
-      }
       const actualSha = sha256Hex(normalizeConfirmationText(rawText));
       if (entry.content_sha256 !== actualSha) {
         throw new Error('Human confirmation challenge content SHA-256 mismatch');
@@ -2940,14 +2808,12 @@ export async function startThreadPassWeb(
       ) {
         throw new Error(`Human confirmation ${contentShaField} mismatch`);
       }
-      const ceremonyEvidenceSha256 =
-        entry.webauthn_assertion_sha256 ??
-        sha256Hex(canonicalJson({
-          threadpass_web_confirmation_challenge: true,
-          challenge_id: challengeId,
-          content_sha256: entry.content_sha256,
-          mode: confirmationMode,
-        }));
+      const ceremonyEvidenceSha256 = sha256Hex(canonicalJson({
+        threadpass_web_confirmation_challenge: true,
+        challenge_id: challengeId,
+        content_sha256: entry.content_sha256,
+        mode: confirmationMode,
+      }));
       return svc.issueConfirmationProofForTrustedChannel(rawText, entry.purpose, 'thp_web', {
         ceremonyEvidenceSha256,
       });
@@ -2980,6 +2846,8 @@ export async function startThreadPassWeb(
     uploadedTranscriptText:
       typeof body.uploadedTranscriptText === 'string' ? body.uploadedTranscriptText : undefined,
     uploadedTranscriptFilename: trimStr(body.uploadedTranscriptFilename),
+    sessionBeacon: trimStr(body.sessionBeacon),
+    accountScope: trimStr(body.accountScope),
   });
 
   const parseWebBudget = (body: Record<string, unknown>) => {
@@ -3038,7 +2906,6 @@ export async function startThreadPassWeb(
         token,
         options.initialProjectId ?? '',
         options.initialThreadId ?? '',
-        confirmationMode === 'webauthn',
       );
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
@@ -3116,6 +2983,7 @@ export async function startThreadPassWeb(
               typeof body.sourceLabel === 'string' && body.sourceLabel.trim()
                 ? body.sourceLabel.trim()
                 : undefined,
+              { sessionBeacon: trimStr(body.sessionBeacon) },
             ),
           });
           return;
@@ -3128,113 +2996,12 @@ export async function startThreadPassWeb(
               reqBodyStr(body, 'projectId'),
               reqBodyStr(body, 'threadId'),
               typeof body.streamId === 'string' && body.streamId.trim() ? body.streamId.trim() : undefined,
+              {
+                sessionBeacon: trimStr(body.sessionBeacon),
+                hostSessionId: trimStr(body.hostSessionId),
+              },
             ),
           );
-          return;
-        }
-        if (reqUrl.pathname === '/api/webauthn/register/describe') {
-          sendJson(res, 200, {
-            authorization_text: renderOperationAuthorization({
-              operation: 'webauthn_credential_register',
-              device_id: svc.engine.identity.device_id,
-            }),
-          });
-          return;
-        }
-        if (reqUrl.pathname === '/api/webauthn/register/prepare') {
-          rejectUnknownShapeKeys('/api/webauthn/register/prepare', new Set(['operationConfirmChallengeId', 'operationConfirmContentSha256']));
-          pruneExpiredChallenges();
-          if (loadWebAuthnCredentials(svc.engine.homeDir).length > 0) {
-            const authorizationText = renderOperationAuthorization({
-              operation: 'webauthn_credential_register',
-              device_id: svc.engine.identity.device_id,
-            });
-            const proof = consumeWebChallengeProof(
-              svc,
-              body,
-              authorizationText,
-              'operationConfirmChallengeId',
-              'operationConfirmContentSha256',
-            );
-            if (!proof) {
-              throw new Error('Registering an additional WebAuthn credential requires a verified operation confirmation challenge');
-            }
-          }
-          const registrationId = `wreg_${newHighEntropyToken(16)}`;
-          const prepared = await prepareWebAuthnRegistration(
-            svc.engine.homeDir,
-            svc.engine.identity.device_id,
-          );
-          pendingWebAuthnRegistrations.set(registrationId, {
-            challenge: prepared.options.challenge,
-            expires_at: Date.now() + 5 * 60 * 1000,
-          });
-          sendJson(res, 200, {
-            registration_id: registrationId,
-            options: prepared.options,
-          });
-          return;
-        }
-        if (reqUrl.pathname === '/api/webauthn/register/verify') {
-          rejectUnknownShapeKeys('/api/webauthn/register/verify', new Set(['registrationId', 'response']));
-          pruneExpiredChallenges();
-          const registrationId = reqBodyStr(body, 'registrationId');
-          const entry = pendingWebAuthnRegistrations.get(registrationId);
-          pendingWebAuthnRegistrations.delete(registrationId);
-          if (!entry || entry.expires_at < Date.now()) {
-            throw new Error('WebAuthn registration challenge is missing, already used, or expired');
-          }
-          const verified = await verifyWebAuthnRegistration(
-            svc.engine.homeDir,
-            body.response as WebAuthnRegistrationResponse,
-            entry.challenge,
-            `http://localhost:${serverPort}`,
-          );
-          sendJson(res, 200, verified);
-          return;
-        }
-        if (reqUrl.pathname === '/api/webauthn/credentials/list') {
-          const credentials = loadWebAuthnCredentials(svc.engine.homeDir).map((credential) => ({
-            id: credential.id,
-            counter: credential.counter,
-            transports: credential.transports,
-            device_type: credential.device_type,
-            backed_up: credential.backed_up,
-            created_at: credential.created_at,
-          }));
-          sendJson(res, 200, { credentials });
-          return;
-        }
-        if (reqUrl.pathname === '/api/webauthn/credentials/describe-revoke') {
-          const credentialId = reqBodyStr(body, 'credentialId');
-          sendJson(res, 200, {
-            authorization_text: renderOperationAuthorization({
-              operation: 'webauthn_credential_revoke',
-              credential_id: credentialId,
-              device_id: svc.engine.identity.device_id,
-            }),
-          });
-          return;
-        }
-        if (reqUrl.pathname === '/api/webauthn/credentials/revoke') {
-          rejectUnknownShapeKeys('/api/webauthn/credentials/revoke', new Set(['credentialId', 'operationConfirmChallengeId', 'operationConfirmContentSha256']));
-          const credentialId = reqBodyStr(body, 'credentialId');
-          const authorizationText = renderOperationAuthorization({
-            operation: 'webauthn_credential_revoke',
-            credential_id: credentialId,
-            device_id: svc.engine.identity.device_id,
-          });
-          const proof = consumeWebChallengeProof(
-            svc,
-            body,
-            authorizationText,
-            'operationConfirmChallengeId',
-            'operationConfirmContentSha256',
-          );
-          if (!proof) {
-            throw new Error('WebAuthn credential revoke requires a verified operation confirmation challenge');
-          }
-          sendJson(res, 200, await revokeWebAuthnCredential(svc.engine.homeDir, credentialId));
           return;
         }
         if (reqUrl.pathname === '/api/confirm/prepare') {
@@ -3254,50 +3021,13 @@ export async function startThreadPassWeb(
             throw new Error('confirm/prepare only supports purpose authorize_instruction or accept_import');
           }
           const now = Date.now();
-          for (const [k, v] of pendingChallenges.entries()) {
-            if (v.expires_at < now) pendingChallenges.delete(k);
-          }
           const normalized = normalizeConfirmationText(contentText);
           const contentSha = sha256Hex(normalized);
           const challengeId = `chk_${newHighEntropyToken(16)}`;
-          if (confirmationMode === 'legacy_test') {
-            pendingChallenges.set(challengeId, {
-              content_sha256: contentSha,
-              purpose,
-              expires_at: now + 5 * 60 * 1000,
-            });
-            sendJson(res, 200, {
-              challenge_id: challengeId,
-              content_sha256: contentSha,
-              review_code: contentSha.slice(0, 8),
-              byte_length: Buffer.byteLength(normalized, 'utf8'),
-              preview: normalized.length > 240 ? `${normalized.slice(0, 240)}...` : normalized,
-              webauthn_required: false,
-            });
-            return;
-          }
-          const webauthn = await prepareWebAuthnAuthentication(
-            svc.engine.homeDir,
-            challengeId,
-            contentSha,
-          );
-          if (webauthn.requires_registration) {
-            sendJson(res, 200, {
-              requires_registration: true,
-              challenge_id: challengeId,
-              content_sha256: contentSha,
-              review_code: contentSha.slice(0, 8),
-              byte_length: Buffer.byteLength(normalized, 'utf8'),
-              preview: normalized.length > 240 ? `${normalized.slice(0, 240)}...` : normalized,
-              webauthn_required: true,
-            });
-            return;
-          }
           pendingChallenges.set(challengeId, {
             content_sha256: contentSha,
             purpose,
             expires_at: now + 5 * 60 * 1000,
-            webauthn_challenge: webauthn.options.challenge,
           });
           sendJson(res, 200, {
             challenge_id: challengeId,
@@ -3305,36 +3035,7 @@ export async function startThreadPassWeb(
             review_code: contentSha.slice(0, 8),
             byte_length: Buffer.byteLength(normalized, 'utf8'),
             preview: normalized.length > 240 ? `${normalized.slice(0, 240)}...` : normalized,
-            webauthn_required: true,
-            webauthn_options: webauthn.options,
           });
-          return;
-        }
-        if (reqUrl.pathname === '/api/confirm/verify') {
-          rejectUnknownShapeKeys('/api/confirm/verify', new Set(['challengeId', 'response']));
-          pruneExpiredChallenges();
-          if (confirmationMode !== 'webauthn') {
-            throw new Error('confirm/verify is unavailable in legacy_test confirmation mode');
-          }
-          const challengeId = reqBodyStr(body, 'challengeId');
-          const entry = pendingChallenges.get(challengeId);
-          if (!entry || entry.expires_at < Date.now() || !entry.webauthn_challenge) {
-            throw new Error('Human confirmation challenge is missing, already used, or expired');
-          }
-          const verified = await verifyWebAuthnAuthentication(
-            svc.engine.homeDir,
-            body.response as WebAuthnAuthenticationResponse,
-            entry.webauthn_challenge,
-            `http://localhost:${serverPort}`,
-          );
-          entry.webauthn_verified = true;
-          entry.webauthn_credential_id = verified.credential_id;
-          entry.webauthn_assertion_sha256 = sha256Hex(canonicalJson({
-            threadpass_webauthn_assertion: true,
-            credential_id: verified.credential_id,
-            response: body.response,
-          }));
-          sendJson(res, 200, { verified: true, credential_id: verified.credential_id });
           return;
         }
         if (reqUrl.pathname === '/api/ingest') {
@@ -3381,7 +3082,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/locate') {
-          rejectUnknownShapeKeys('/api/locate', new Set(['projectId', 'threadId', 'streamId', 'roots', 'dryRun']));
+          rejectUnknownShapeKeys('/api/locate', new Set(['projectId', 'threadId', 'streamId', 'sessionBeacon', 'roots', 'dryRun']));
           const rootsRaw = typeof body.roots === 'string' ? body.roots : '';
           sendJson(
             res,
@@ -3390,14 +3091,45 @@ export async function startThreadPassWeb(
               projectId: reqBodyStr(body, 'projectId'),
               threadId: reqBodyStr(body, 'threadId'),
               streamId: trimStr(body.streamId),
+              sessionBeacon: trimStr(body.sessionBeacon),
               roots: rootsRaw.trim() ? splitRootList(rootsRaw, /\r?\n/) : undefined,
               dryRun: body.dryRun === true,
             }),
           );
           return;
         }
+        if (reqUrl.pathname === '/api/grep') {
+          rejectUnknownShapeKeys(
+            '/api/grep',
+            new Set(['projectId', 'threadId', 'streamId', 'sessionBeacon', 'query', 'maxHits', 'maxOutputBytes', 'maxSnippetChars', 'cursor']),
+          );
+          const optPosInt = (name: string): number | undefined => {
+            const v = body[name];
+            if (v === undefined || v === null || v === '') return undefined;
+            if (typeof v !== 'number' || !Number.isFinite(v) || v < 1) {
+              throw new Error(`${name} must be a positive number`);
+            }
+            return Math.floor(v);
+          };
+          sendJson(
+            res,
+            200,
+            svc.grepMemory({
+              projectId: reqBodyStr(body, 'projectId'),
+              threadId: reqBodyStr(body, 'threadId'),
+              streamId: trimStr(body.streamId),
+              sessionBeacon: trimStr(body.sessionBeacon),
+              query: reqBodyStr(body, 'query'),
+              maxHits: optPosInt('maxHits'),
+              maxOutputBytes: optPosInt('maxOutputBytes'),
+              maxSnippetChars: optPosInt('maxSnippetChars'),
+              cursor: trimStr(body.cursor),
+            }),
+          );
+          return;
+        }
         if (reqUrl.pathname === '/api/adopt') {
-          rejectUnknownShapeKeys('/api/adopt', new Set(['projectId', 'threadId', 'rawText', 'sourceLabel', 'allowForeignCanonical', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']));
+          rejectUnknownShapeKeys('/api/adopt', new Set(['projectId', 'threadId', 'rawText', 'sourceLabel', 'allowForeignCanonical', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename', 'sessionBeacon', 'accountScope']));
           const rawText = String(body.rawText ?? '');
           const proof = consumeWebChallengeProof(svc, body, rawText);
           sendJson(
@@ -3417,7 +3149,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/reconcile/pack') {
-          rejectUnknownShapeKeys('/api/reconcile/pack', new Set(['projectId', 'threadId', 'sourceStreamIds', 'targetStreamId', 'newTargetStreamId', 'allowSingleSourceAbsorb', 'healDivergence', 'mainGoal', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']));
+          rejectUnknownShapeKeys('/api/reconcile/pack', new Set(['projectId', 'threadId', 'sourceStreamIds', 'targetStreamId', 'newTargetStreamId', 'allowSingleSourceAbsorb', 'healDivergence', 'mainGoal', 'workspaceDir', 'sessionBeacon', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']));
           sendJson(
             res,
             200,
@@ -3433,6 +3165,7 @@ export async function startThreadPassWeb(
               newTargetStreamId: trimStr(body.newTargetStreamId),
               mainGoal: trimStr(body.mainGoal),
               workspaceDir: trimStr(body.workspaceDir),
+              sessionBeacon: trimStr(body.sessionBeacon),
               budget: parseWebBudget(body),
               writeAttachment: Boolean(body.writeAttachment),
               writePartAttachments: Boolean(body.writePartAttachments),
@@ -3441,7 +3174,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/reconcile/commit') {
-          rejectUnknownShapeKeys('/api/reconcile/commit', new Set(['projectId', 'threadId', 'sourceStreamIds', 'targetStreamId', 'newTargetStreamId', 'receiptRawText', 'packEnvelopeId', 'confirmedConflictTopics', 'confirmAllConflicts', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']));
+          rejectUnknownShapeKeys('/api/reconcile/commit', new Set(['projectId', 'threadId', 'sourceStreamIds', 'targetStreamId', 'newTargetStreamId', 'receiptRawText', 'packEnvelopeId', 'confirmedConflictTopics', 'confirmAllConflicts', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename', 'sessionBeacon', 'accountScope']));
           const receiptRawText = String(body.receiptRawText ?? '');
           const commitTopics = Array.isArray(body.confirmedConflictTopics)
             ? body.confirmedConflictTopics.map(String)
@@ -3476,7 +3209,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/handoff/pack') {
-          rejectUnknownShapeKeys('/api/handoff/pack', new Set(['projectId', 'threadId', 'streamId', 'goalOverride', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']));
+          rejectUnknownShapeKeys('/api/handoff/pack', new Set(['projectId', 'threadId', 'streamId', 'goalOverride', 'workspaceDir', 'sessionBeacon', 'reuseSession', 'perTurnLimit', 'writeAttachment', 'writePartAttachments']));
           sendJson(
             res,
             200,
@@ -3486,6 +3219,8 @@ export async function startThreadPassWeb(
               streamId: trimStr(body.streamId),
               goalOverride: trimStr(body.goalOverride),
               workspaceDir: trimStr(body.workspaceDir),
+              sessionBeacon: trimStr(body.sessionBeacon),
+              reuseSession: body.reuseSession === true,
               budget: parseWebBudget(body),
               writeAttachment: Boolean(body.writeAttachment),
               writePartAttachments: Boolean(body.writePartAttachments),
@@ -3501,7 +3236,7 @@ export async function startThreadPassWeb(
             reqUrl.pathname,
             reqUrl.pathname === '/api/handoff/migrate/describe'
               ? new Set(['projectId', 'threadId', 'streamId', 'hostSessionId'])
-              : new Set(['projectId', 'threadId', 'streamId', 'hostSessionId', 'targetHarvested', 'goalOverride', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256']),
+              : new Set(['projectId', 'threadId', 'streamId', 'hostSessionId', 'targetHarvested', 'goalOverride', 'workspaceDir', 'sessionBeacon', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256']),
           );
           const desc = svc.describeHostWindowMigration({
             projectId: reqBodyStr(body, 'projectId'),
@@ -3526,6 +3261,7 @@ export async function startThreadPassWeb(
               targetHarvested: body.targetHarvested === true,
               goalOverride: trimStr(body.goalOverride),
               workspaceDir: trimStr(body.workspaceDir),
+              sessionBeacon: trimStr(body.sessionBeacon),
               budget: parseWebBudget(body),
               writeAttachment: Boolean(body.writeAttachment),
               writePartAttachments: Boolean(body.writePartAttachments),
@@ -3550,7 +3286,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/fork') {
-          rejectUnknownShapeKeys('/api/fork', new Set(['projectId', 'threadId', 'taskBrief', 'originStreamId', 'sourceAnchorId', 'workerStreamId', 'workspaceDir', 'actAsMain', 'requireDisasterRedundant', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'permissionBoundary', 'expectedArtifacts', 'grantId', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'operationConfirmChallengeId', 'operationConfirmContentSha256', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']));
+          rejectUnknownShapeKeys('/api/fork', new Set(['projectId', 'threadId', 'taskBrief', 'originStreamId', 'sourceAnchorId', 'workerStreamId', 'workspaceDir', 'actAsMain', 'requireDisasterRedundant', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'permissionBoundary', 'expectedArtifacts', 'grantId', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'operationConfirmChallengeId', 'operationConfirmContentSha256', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename', 'sessionBeacon', 'accountScope']));
           const taskBrief = reqBodyStr(body, 'taskBrief');
           const strictOptionalString = (name: string): string | undefined => {
             const value = body[name];
@@ -3817,7 +3553,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/out') {
-          rejectUnknownShapeKeys('/api/out', new Set(['projectId', 'threadId', 'streamId', 'sourceStreamIds', 'briefs', 'migrateToHostSessionId', 'goal', 'targetHarvested', 'requireDisasterRedundant', 'workspaceDir', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'allowSingleSourceAbsorb', 'targetStreamId', 'newTargetStreamId']));
+          rejectUnknownShapeKeys('/api/out', new Set(['projectId', 'threadId', 'streamId', 'sourceStreamIds', 'briefs', 'migrateToHostSessionId', 'goal', 'targetHarvested', 'requireDisasterRedundant', 'workspaceDir', 'sessionBeacon', 'reuseSession', 'perTurnLimit', 'writeAttachment', 'writePartAttachments', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'allowSingleSourceAbsorb', 'targetStreamId', 'newTargetStreamId']));
           const sources = Array.isArray(body.sourceStreamIds)
             ? body.sourceStreamIds.map((x) => String(x).trim()).filter(Boolean)
             : undefined;
@@ -3828,7 +3564,7 @@ export async function startThreadPassWeb(
                 // per-brief unknown fields must fail closed — the relay endpoint validates its
                 // briefs this way while /api/out silently dropped them, an asymmetric swallow
                 // of shape parameters (xaudit5 r8)
-                const briefAllowedKeys = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'actAsMain', 'confirmChallengeId', 'confirmContentSha256']);
+                const briefAllowedKeys = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'actAsMain', 'sessionBeacon', 'confirmChallengeId', 'confirmContentSha256']);
                 const briefUnknownKeys = Object.keys(rec).filter((k) => !briefAllowedKeys.has(k) && rec[k] !== undefined && rec[k] !== null && rec[k] !== '');
                 if (briefUnknownKeys.length > 0) {
                   throw new Error(`briefs #${briefIdx + 1} has unsupported field(s) ${briefUnknownKeys.join(', ')}; shape parameters must not be silently dropped — supported: ${[...briefAllowedKeys].join(', ')}`);
@@ -3880,6 +3616,7 @@ export async function startThreadPassWeb(
                   ...(grantId ? { grantId } : {}),
                   ...(permissionBoundary ? { permissionBoundary } : {}),
                   ...(expectedArtifacts ? { expectedArtifacts } : {}),
+                  ...(optionalStringField('sessionBeacon') ? { sessionBeacon: optionalStringField('sessionBeacon') } : {}),
                   ...(rec.actAsMain !== undefined ? { actAsMain: rec.actAsMain } : {}),
                   ...(briefProof ? { confirmationProof: briefProof } : {}),
                 };
@@ -3911,6 +3648,8 @@ export async function startThreadPassWeb(
             ...(body.targetHarvested === true ? { targetHarvested: true } : {}),
             ...(body.requireDisasterRedundant === true ? { requireDisasterRedundant: true } : {}),
             ...(trimStr(body.workspaceDir) ? { workspaceDir: trimStr(body.workspaceDir) } : {}),
+            ...(trimStr(body.sessionBeacon) ? { sessionBeacon: trimStr(body.sessionBeacon) } : {}),
+            ...(body.reuseSession === true ? { reuseSession: true } : {}),
             budget: parseWebBudget(body),
             attachment: Boolean(body.writeAttachment),
             attachmentParts: Boolean(body.writePartAttachments),

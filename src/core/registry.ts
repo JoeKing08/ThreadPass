@@ -65,7 +65,7 @@ export interface RecordTypeDefinition<P = any> {
   domain: RecordDomain;
   /** Canonical wire type; new registrations must use `namespace:type`. */
   type: string;
-  /** Owning application, e.g. `core` or `threadpass`. */
+  /** Owning application namespace, e.g. `core` or `app`. */
   namespace: string;
   /** Explicit semantic contract revision; bump when validation, projection, evidence, or recovery behavior changes. */
   contract_version: string;
@@ -167,7 +167,7 @@ export class RecordTypeRegistry {
 
   /**
    * Finds a record definition. `type` may be bare (`status`) or namespace-qualified
-   * (`threadpass:status`). Bare names remain accepted for the current wire format, but
+   * (`app:status`). Bare names remain accepted for the current wire format, but
    * become fail-closed once multiple namespaces register the same bare type.
    */
   find(domain: RecordDomain, type: string, namespace?: string): RecordTypeDefinition | undefined {

@@ -41,6 +41,7 @@ const BOOLEAN_FLAGS = new Set([
   'no-confirm-conflicts',
   'dry-run',
   'target-harvested',
+  'reuse-session',
 ]);
 
 const TRANSCRIPT_FLAGS = [
@@ -51,6 +52,8 @@ const TRANSCRIPT_FLAGS = [
   'remote-uri',
   'host-session-id',
   'upload-transcript',
+  'session-beacon',
+  'account-scope',
 ];
 const INPUT_FLAGS = ['file', 'text'];
 const PACK_FLAGS = ['workspace', 'limit', 'attachment', 'attachment-parts'];
@@ -58,11 +61,11 @@ const PACK_FLAGS = ['workspace', 'limit', 'attachment', 'attachment-parts'];
 const COMMAND_FLAGS: Record<string, readonly string[]> = {
   init: ['project', 'thread', 'main', 'workspace', 'summary', 'authorize', ...TRANSCRIPT_FLAGS],
   status: ['project', 'thread'],
-  'prompt adopt-extract': ['source'],
+  'prompt adopt-extract': ['source', 'session-beacon'],
   projects: [],
   threads: ['project'],
   streams: ['project', 'thread'],
-  'prompt checkpoint': ['project', 'thread', 'stream'],
+  'prompt checkpoint': ['project', 'thread', 'stream', 'session-beacon', 'host-session-id'],
   adopt: ['project', 'thread', 'source', 'authorize', 'foreign-canonical', 'workspace', ...INPUT_FLAGS, ...TRANSCRIPT_FLAGS],
   decide: ['project', 'thread', 'decision', 'stream', 'reason', 'authorize'],
   abdicate: ['project', 'thread', 'to', 'reason', 'authorize'],
@@ -84,9 +87,9 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
     'require-disaster-redundant',
     ...PACK_FLAGS,
   ],
-  out: ['project', 'thread', 'stream', 'migrate-to-host-session-id', 'target-harvested', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', 'absorb', 'target-stream', 'new-target-stream', ...PACK_FLAGS],
+  out: ['project', 'thread', 'stream', 'migrate-to-host-session-id', 'target-harvested', 'source', 'goal', 'brief', 'brief-file', 'brief-json', 'authorize', 'require-disaster-redundant', 'absorb', 'target-stream', 'new-target-stream', 'session-beacon', 'reuse-session', ...PACK_FLAGS],
   'fork batch': ['project', 'thread', 'origin', 'source-anchor', 'brief', 'brief-file', 'brief-json', 'authorize', 'act-as-main', 'require-disaster-redundant', ...PACK_FLAGS],
-  'reconcile pack': ['project', 'thread', 'sources', 'goal', 'absorb', 'heal-divergence', 'target-stream', 'new-target-stream', ...PACK_FLAGS],
+  'reconcile pack': ['project', 'thread', 'sources', 'goal', 'absorb', 'heal-divergence', 'target-stream', 'new-target-stream', 'session-beacon', ...PACK_FLAGS],
   'reconcile commit': [
     'project',
     'thread',
@@ -102,7 +105,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
     ...INPUT_FLAGS,
     ...TRANSCRIPT_FLAGS,
   ],
-  'handoff pack': ['project', 'thread', 'stream', 'goal', 'migrate-to-host-session-id', 'target-harvested', 'authorize', ...PACK_FLAGS],
+  'handoff pack': ['project', 'thread', 'stream', 'goal', 'migrate-to-host-session-id', 'target-harvested', 'authorize', 'session-beacon', 'reuse-session', ...PACK_FLAGS],
   'handoff migrate': [
     'project',
     'thread',
@@ -111,6 +114,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
     'target-harvested',
     'authorize',
     'goal',
+    'session-beacon',
     ...PACK_FLAGS,
   ],
   ingest: [
@@ -149,7 +153,8 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   'native-resume plan': ['project', 'thread', 'stream', 'anchor', 'target', 'write-file', 'host-version-fingerprint'],
   'native-resume write': ['project', 'thread', 'stream', 'anchor', 'target', 'write-file', 'host-version-fingerprint', 'authorize'],
   peek: ['project', 'thread', 'stream', 'from-event', 'to-event'],
-  locate: ['project', 'thread', 'stream', 'roots', 'dry-run'],
+  locate: ['project', 'thread', 'stream', 'session-beacon', 'roots', 'dry-run'],
+  grep: ['project', 'thread', 'stream', 'session', 'query', 'max-hits', 'max-output-bytes', 'max-snippet-chars', 'cursor'],
   fsck: ['project', 'thread', 'rebuild'],
   'sync export': ['project', 'thread', 'out'],
   'sync import': ['project', 'thread', 'package', 'trust-evidence'],
@@ -342,6 +347,8 @@ function readTranscriptOptions(
     hostSessionId: strFlag(flags, 'host-session-id'),
     uploadedTranscriptText,
     uploadedTranscriptFilename,
+    sessionBeacon: strFlag(flags, 'session-beacon'),
+    accountScope: strFlag(flags, 'account-scope'),
   };
 }
 
@@ -352,6 +359,7 @@ interface CliBriefSpec {
   grantId?: string;
   permissionBoundary?: string[];
   expectedArtifacts?: string[];
+  sessionBeacon?: string;
 }
 
 function optionalBriefString(value: unknown, name: string, index: number): string | undefined {
@@ -381,7 +389,7 @@ function parseBriefJson(raw: string, index: number): CliBriefSpec {
     throw new Error(`--brief-json #${index} must be a JSON object`);
   }
   const rec = parsed as Record<string, unknown>;
-  const allowed = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts']);
+  const allowed = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'sessionBeacon']);
   const unknown = Object.keys(rec).filter((key) => !allowed.has(key));
   if (unknown.length > 0) {
     throw new Error(`--brief-json #${index} has unsupported field(s) ${unknown.join(', ')}; supported fields: ${[...allowed].join(', ')}`);
@@ -393,6 +401,7 @@ function parseBriefJson(raw: string, index: number): CliBriefSpec {
   const grantId = optionalBriefString(rec.grantId, 'grantId', index);
   const permissionBoundary = optionalBriefStringArray(rec.permissionBoundary, 'permissionBoundary', index);
   const expectedArtifacts = optionalBriefStringArray(rec.expectedArtifacts, 'expectedArtifacts', index);
+  const sessionBeacon = optionalBriefString(rec.sessionBeacon, 'sessionBeacon', index);
   return {
     taskBrief,
     ...(workerStreamId ? { workerStreamId } : {}),
@@ -400,6 +409,7 @@ function parseBriefJson(raw: string, index: number): CliBriefSpec {
     ...(grantId ? { grantId } : {}),
     ...(permissionBoundary ? { permissionBoundary } : {}),
     ...(expectedArtifacts ? { expectedArtifacts } : {}),
+    ...(sessionBeacon ? { sessionBeacon } : {}),
   };
 }
 
@@ -449,19 +459,19 @@ Usage:
   thp streams --project <id> --thread <id>  列出指定线程下的所有会话流（is_main 标记主线）
   thp init --project <id> [--thread <id>] [--main <stream>] [--workspace <dir>] [--summary <text>] [--authorize] [--host-session-id <id>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--upload-transcript <path>]
   thp status --project <id> --thread <id>
-  thp prompt adopt-extract [--source <label>]
-  thp prompt checkpoint --project <id> --thread <id> [--stream <id>]
+  thp prompt adopt-extract [--source <label>] [--session-beacon <thp-sid>]
+  thp prompt checkpoint --project <id> --thread <id> [--stream <id>] [--session-beacon <thp-sid>] [--host-session-id <id>]
   thp adopt --project <id> --thread <id> --source <label> (--file <path>... | --text <str>) [--authorize] [--foreign-canonical] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   save --project <id> --thread <id> (--file <path>... | --text <str>) [--source <label>] [--stream <id>] [--base-anchor <anchor_id>] [--host-session-id <id>] [--foreign-canonical] [--authorize]  # 入：存新对话或续写已有流（支持多 .md 分片）
   save --project <id> --thread <id> --from-host --stream <id> [--host <product>] [--roots <dir1>;<dir2>] [--max-events <n>]                                            # 入：从本机 AI 工具日志增量拉取
-  thp reconcile pack --project <id> --thread <id> [--sources s1,s2,...] [--goal <text>] [--absorb] [--heal-divergence] [--target-stream <id>] [--new-target-stream <id>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
+  thp reconcile pack --project <id> --thread <id> [--sources s1,s2,...] [--goal <text>] [--absorb] [--heal-divergence] [--target-stream <id>] [--new-target-stream <id>] [--session-beacon <thp-sid>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp reconcile commit --project <id> --thread <id> [--pack <envelope_id>] [--sources s1,s2,...] [--target-stream <id>] [--new-target-stream <id>] (--file <path>... | --text <str>) [--authorize] [--confirm-topics <t1,t2> | --confirm-all | --no-confirm-conflicts] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
-  thp handoff pack --project <id> --thread <id> [--stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
+  thp handoff pack --project <id> --thread <id> [--stream <id>] [--goal <text>] [--session-beacon <thp-sid> | --reuse-session] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp handoff migrate --project <id> --thread <id> --host-session-id <id> --authorize [--stream <id>] [--target-harvested] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--host-window-epoch <n>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
-  thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>... | --brief-json <json>...] [--absorb] [--target-stream <id>] [--new-target-stream <id>]  # 出：续聊/迁移/合并/拆活
+  thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>... | --brief-json <json>...] [--absorb] [--target-stream <id>] [--new-target-stream <id>] [--session-beacon <thp-sid>] [--reuse-session]  # 出：续聊/迁移/合并/拆活
   thp fork batch --project <id> --thread <id> (--brief <text> | --brief-file <path> | --brief-json <json>) [...repeat per brief]
-  --brief-json schema (repeatable): {"taskBrief":"...","workspaceDir":"...","permissionBoundary":["..."],"expectedArtifacts":["..."],"grantId":"...","workerStreamId":"..."}; --workspace is the batch fallback when a brief omits workspaceDir.
+  --brief-json schema (repeatable): {"taskBrief":"...","workspaceDir":"...","permissionBoundary":["..."],"expectedArtifacts":["..."],"grantId":"...","workerStreamId":"...","sessionBeacon":"thp-sid-..."}; --workspace is the batch fallback when a brief omits workspaceDir.
   thp relay prepare --project <id> --thread <id> [--item <label>=<file_or_dir>...] [--source s1,s2,...] [--absorb] [briefs...] [--target-stream <id>] [--new-target-stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp relay commit --project <id> --thread <id> --pack <envelope_id> [briefs...] [--target-stream <id>] [--new-target-stream <id>] --authorize [--goal <text>] [--require-disaster-redundant] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
     两步完成直接合并或合并后再派发：prepare 先校验输入、按需批量导入外部文件并生成合并草稿；commit 由本人确认原样保存并按 briefs 派发子流（不传 brief 则只合并；同时传 --item 与 --source 时一起并入；单流吸收需传 --absorb；不支持 --act-as-main）。
@@ -478,7 +488,8 @@ Usage:
   thp native-resume plan --project <id> --thread <id> --stream <id> --anchor <id> --target <path> --write-file <path> --host-version-fingerprint <fp>
   thp native-resume write --project <id> --thread <id> --stream <id> --anchor <id> --target <path> --write-file <path> --host-version-fingerprint <fp> --authorize
   thp peek --project <id> --thread <id> --stream <id> [--from-event <id>] [--to-event <id>]
-  thp locate --project <id> --thread <id> [--stream <id>] [--roots <dir1>${path.delimiter}<dir2>...] [--dry-run]
+  thp grep --project <id> --thread <id> [--stream <id> | --session <thp-sid>] --query <text> [--max-hits <n>] [--max-output-bytes <n>] [--cursor <c>]
+  thp locate --project <id> --thread <id> [--stream <id>] [--session-beacon <thp-sid>] [--roots <dir1>${path.delimiter}<dir2>...] [--dry-run]
   thp fsck --project <id> --thread <id> [--rebuild]
   thp sync export --project <id> --thread <id> --out <dir>
   thp sync import --project <id> --thread <id> --package <dir> [--trust-evidence <root_auth_hash>]
@@ -558,7 +569,11 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'prompt' && sub === 'adopt-extract') {
-    console.log(svc.getAdoptExtractPrompt(strFlag(flags, 'source')));
+    console.log(
+      svc.getAdoptExtractPrompt(strFlag(flags, 'source'), {
+        sessionBeacon: strFlag(flags, 'session-beacon'),
+      }),
+    );
     return;
   }
 
@@ -567,6 +582,10 @@ async function main(): Promise<void> {
       reqFlag(flags, 'project'),
       reqFlag(flags, 'thread'),
       strFlag(flags, 'stream'),
+      {
+        sessionBeacon: strFlag(flags, 'session-beacon'),
+        hostSessionId: strFlag(flags, 'host-session-id'),
+      },
     );
     console.log(out.prompt);
     return;
@@ -653,6 +672,7 @@ async function main(): Promise<void> {
       sourceStreamIds: sourcesCsv ? sourcesCsv.split(',').filter(Boolean) : undefined,
       mainGoal: strFlag(flags, 'goal'),
       workspaceDir: strFlag(flags, 'workspace'),
+      sessionBeacon: strFlag(flags, 'session-beacon'),
       budget: readBudgetOption(flags),
       writeAttachment: flags.attachment === true,
       writePartAttachments: flags['attachment-parts'] === true,
@@ -721,6 +741,7 @@ async function main(): Promise<void> {
         targetHarvested: flags['target-harvested'] === true,
         goalOverride: strFlag(flags, 'goal'),
         workspaceDir: strFlag(flags, 'workspace'),
+        sessionBeacon: strFlag(flags, 'session-beacon'),
         budget: readBudgetOption(flags),
         writeAttachment: flags.attachment === true,
         writePartAttachments: flags['attachment-parts'] === true,
@@ -737,6 +758,8 @@ async function main(): Promise<void> {
       streamId: strFlag(flags, 'stream'),
       goalOverride: strFlag(flags, 'goal'),
       workspaceDir: strFlag(flags, 'workspace'),
+      sessionBeacon: strFlag(flags, 'session-beacon'),
+      reuseSession: flags['reuse-session'] === true,
       budget: readBudgetOption(flags),
       writeAttachment: flags.attachment === true,
       writePartAttachments: flags['attachment-parts'] === true,
@@ -956,6 +979,7 @@ async function main(): Promise<void> {
       targetHarvested: flags['target-harvested'] === true,
       goalOverride: strFlag(flags, 'goal'),
       workspaceDir: strFlag(flags, 'workspace'),
+      sessionBeacon: strFlag(flags, 'session-beacon'),
       budget: readBudgetOption(flags),
       writeAttachment: flags.attachment === true,
       writePartAttachments: flags['attachment-parts'] === true,
@@ -1061,6 +1085,8 @@ async function main(): Promise<void> {
       ...(flags['target-harvested'] === true ? { targetHarvested: true } : {}),
       ...(flags['require-disaster-redundant'] === true ? { requireDisasterRedundant: true } : {}),
       workspaceDir: strFlag(flags, 'workspace'),
+      sessionBeacon: strFlag(flags, 'session-beacon'),
+      ...(flags['reuse-session'] === true ? { reuseSession: true } : {}),
       budget: readBudgetOption(flags),
       attachment: flags.attachment === true,
       attachmentParts: flags['attachment-parts'] === true,
@@ -1203,8 +1229,25 @@ async function main(): Promise<void> {
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),
       streamId: strFlag(flags, 'stream'),
+      sessionBeacon: strFlag(flags, 'session-beacon'),
       roots: rootsRaw ? splitRootList(rootsRaw) : undefined,
       dryRun: flags['dry-run'] === true,
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (cmd === 'grep') {
+    const out = svc.grepMemory({
+      projectId: reqFlag(flags, 'project'),
+      threadId: reqFlag(flags, 'thread'),
+      streamId: strFlag(flags, 'stream'),
+      sessionBeacon: strFlag(flags, 'session'),
+      query: reqFlag(flags, 'query'),
+      maxHits: intFlag(flags, 'max-hits', 1),
+      maxOutputBytes: intFlag(flags, 'max-output-bytes', 512),
+      maxSnippetChars: intFlag(flags, 'max-snippet-chars', 60),
+      cursor: strFlag(flags, 'cursor'),
     });
     console.log(JSON.stringify(out, null, 2));
     return;

@@ -25,7 +25,7 @@ jobs:
 
       - name: Verify approved runtime dependency boundary & architecture isolation
         run: |
-          node -e "const fs=require('fs'); const pkg=JSON.parse(fs.readFileSync('package.json','utf8')); const deps=Object.keys(pkg.dependencies||{}).sort(); const allowed=['@simplewebauthn/server']; if(JSON.stringify(deps)!==JSON.stringify(allowed)){throw new Error('Runtime dependencies differ from approved WebAuthn boundary: '+deps.join(','))} console.log('Approved runtime dependency boundary verified.');"
+          node -e "const fs=require('fs'); const pkg=JSON.parse(fs.readFileSync('package.json','utf8')); const deps=Object.keys(pkg.dependencies||{}).sort(); if(deps.length>0){throw new Error('Unexpected runtime dependencies: '+deps.join(','))} console.log('Zero runtime dependencies verified.');"
           npm run check:architecture
 
       - name: Install devDependencies

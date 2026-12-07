@@ -1,3 +1,4 @@
+import { threadpassEngineOptions } from '../src/apps/threadpass/registry.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -247,7 +248,7 @@ function reconciliationControlSpec(mutate?: (record: any) => void): TransactionS
             lineage_id: 'strm_main',
             commit_txn_id: 'pending',
             created_at: createdAt,
-            payload: { type: 'core:reconciliation_record', record },
+            payload: { type: 'threadpass:reconciliation_record', record },
           },
         ],
       },
@@ -258,7 +259,7 @@ function reconciliationControlSpec(mutate?: (record: any) => void): TransactionS
 test('reconciliation arbitration certificates are verified against confirmed facts and proof', () => {
   const home = tempHome('reconcile-cert');
   try {
-    const engine = new LocalOfflineEngine({ homeDir: home, registry: new RecordTypeRegistry(coreRecordTypes()) });
+    const engine = new LocalOfflineEngine(threadpassEngineOptions({ homeDir: home }));
 
     assert.throws(
       () => engine.executeTransaction(

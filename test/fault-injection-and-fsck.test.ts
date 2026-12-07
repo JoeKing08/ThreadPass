@@ -1418,7 +1418,7 @@ test('read and sync paths enforce record-required snapshot blob closure', () => 
         controls: [{
           schema_version: SCHEMA_VERSION, kind: 'control', control_id: 'ctrl_missing_snapshot', lineage_id: init.main_stream_id,
           commit_txn_id: 'pending', created_at: new Date().toISOString(),
-          payload: { type: 'core:adopted_source_manifest', manifest: {
+          payload: { type: 'threadpass:adopted_source_manifest', manifest: {
             adopted_manifest_id: 'adm_missing_snapshot',
             sources: [{ source_kind: 'foreign_canonical', source_namespace_id: 'foreign', source_space_id: 'foreign', source_lineage_id: 'foreign', source_anchor_id: 'foreign', ancestor_ids: [], snapshot_blob_ref: missingSha, manifest_sha256: missingSha, completeness: 'complete', trust_tier: 'untrusted_peer' }],
           } },

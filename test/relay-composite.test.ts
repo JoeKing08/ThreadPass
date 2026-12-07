@@ -21,7 +21,7 @@ function streamIds(svc: ThreadPassService): string[] {
 }
 function mainHasReconciliation(svc: ThreadPassService): boolean {
   return svc.engine.readCommittedLineageLines('p_relay', 't_relay', 'main').some(
-    (l) => l.kind === 'control' && l.payload.type === 'core:reconciliation_record',
+    (l) => l.kind === 'control' && l.payload.type === 'threadpass:reconciliation_record',
   );
 }
 const P = { projectId: 'p_relay', threadId: 't_relay' } as const;
@@ -483,7 +483,7 @@ test('relay into non-Main target: merge lands on target and fanout workers are c
     // merge must land on the TARGET lineage, not main
     const targetLines = svc.engine.readCommittedLineageLines(P.projectId, P.threadId, target.stream_id);
     assert.ok(
-      targetLines.some((l) => l.kind === 'control' && (l.payload as { type?: string }).type === 'core:reconciliation_record'),
+      targetLines.some((l) => l.kind === 'control' && (l.payload as { type?: string }).type === 'threadpass:reconciliation_record'),
       'reconciliation record must be committed on the target stream',
     );
     assert.equal(mainHasReconciliation(svc), false, 'main must not receive the merge');
@@ -634,7 +634,7 @@ test('relay commit target declaration contradicting the pack fails closed — no
     assert.equal(mainHasReconciliation(svc), false, 'main must not receive any merge after rejection');
     const targetLines = svc.engine.readCommittedLineageLines(P.projectId, P.threadId, target.stream_id);
     assert.ok(
-      !targetLines.some((l) => l.kind === 'control' && (l.payload as { type?: string }).type === 'core:reconciliation_record'),
+      !targetLines.some((l) => l.kind === 'control' && (l.payload as { type?: string }).type === 'threadpass:reconciliation_record'),
       'target must not receive any merge after rejection',
     );
     // positive control: declaration consistent with the pack commits fine

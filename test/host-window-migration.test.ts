@@ -29,7 +29,7 @@ function checkpoint(extra: Record<string, unknown>): string {
 
 test('every operation type declares a consistency policy; unknown types are rejected', () => {
   assert.equal(coreOperationPolicy('journal', 'core:coordinator_designated').policy, 'certified');
-  assert.equal(coreOperationPolicy('control', 'core:reconciliation_record').policy, 'certified');
+  assert.equal(threadpassRegistry().get('control', 'threadpass:reconciliation_record').policy.policy, 'certified');
   assert.equal(threadpassRegistry().get('control', 'threadpass:transcript_locator').policy.policy, 'monotonic');
   assert.equal(THREADPASS_CONTROL_POLICIES['threadpass:host_window_migration'].requires_certificate, true);
   assert.ok(Object.keys(JOURNAL_EVENT_POLICIES).length > 0);

@@ -255,7 +255,7 @@ test('reconcile batch-pack: batch adoption plus one-shot pack; validation failur
         8,
         'one batch shard carrying seven journal events must advance journal_last_seq by all events, not by one shard',
       );
-      const adoptionEvents = batchStore.listJournalEvents('thr_bp').filter((je) => je.event_type === 'core:adoption_committed');
+      const adoptionEvents = batchStore.listJournalEvents('thr_bp').filter((je) => je.event_type === 'threadpass:adoption_committed');
       assert.deepEqual(adoptionEvents.map((je) => je.coordinator_epoch), [2, 3, 4, 5, 6, 7, 8]);
     } finally {
       batchStore.close();

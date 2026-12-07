@@ -7,7 +7,7 @@ import {
 } from '../../../core/types.js';
 import type { TrustTier } from './core-vocabulary.js';
 import type { ContinuityLevel, HandoffMode, HostTranscriptSourceOrigin, ThreadPassEventRecord } from '../types.js';
-import { hasUnsafeControlChars } from './locate.js';
+import { hasUnsafeControlChars, isValidSessionBeacon } from './locate.js';
 
 export interface ParsedTurnMessage {
   role: 'user' | 'assistant' | 'tool';
@@ -38,6 +38,7 @@ export interface ParsedAdoptPackage {
   base_anchor_id?: string;
   /** Active-host-window epoch the producing window was handed (fencing; see migrateHostWindow). */
   host_window_epoch?: number;
+  session_beacon?: string;
   host_session_id?: string;
   transcript_file_path?: string;
   transcript_path_origin?: HostTranscriptSourceOrigin;
@@ -147,6 +148,7 @@ export const ADOPT_CONTINUATION_KEYS: readonly string[] = [
   'mailbox_ack',
   'base_anchor_id',
   'host_window_epoch',
+  'session_beacon',
   'host_session_id',
   'transcript_file_path',
   'transcript_path_origin',
@@ -682,6 +684,7 @@ export function parseExternalConversationInput(
     let resolvedLabel: string | undefined;
     let baseAnchorId: string | undefined;
     let hostWindowEpoch: number | undefined;
+    let sessionBeacon: string | undefined;
     let hostSessionId: string | undefined;
     let transcriptFilePath: string | undefined;
     let transcriptPathOrigin: HostTranscriptSourceOrigin | undefined;
@@ -768,6 +771,15 @@ export function parseExternalConversationInput(
         }
         return current ?? normalized;
       };
+      sessionBeacon = mergeContinuationScalar('session_beacon', sessionBeacon, obj.session_beacon, (v) => {
+        const norm = normalizeOptionalMetaString(v);
+        if (!norm) return undefined;
+        if (!isValidSessionBeacon(norm)) {
+          parseWarnings.push(`Ignored invalid session_beacon (${norm}); expected thp-sid-<32hex>.`);
+          return undefined;
+        }
+        return norm;
+      });
       hostSessionId = mergeContinuationScalar('host_session_id', hostSessionId, obj.host_session_id, normalizeHostSessionId);
       transcriptFilePath = mergeContinuationScalar('transcript_file_path', transcriptFilePath, obj.transcript_file_path);
       if (typeof obj.transcript_file_path === 'string' && hasUnsafeControlChars(obj.transcript_file_path.trim())) {
@@ -909,6 +921,7 @@ export function parseExternalConversationInput(
       source_label: resolvedLabel ?? sourceLabel,
       ...(baseAnchorId ? { base_anchor_id: baseAnchorId } : {}),
       ...(hostWindowEpoch !== undefined ? { host_window_epoch: hostWindowEpoch } : {}),
+      session_beacon: sessionBeacon,
       host_session_id: hostSessionId,
       transcript_file_path: transcriptFilePath,
       ...(transcriptPathOrigin ? { transcript_path_origin: transcriptPathOrigin } : {}),
