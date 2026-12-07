@@ -6,7 +6,7 @@ import path from 'node:path';
 import { buildMechanicalUnionReceiptDraft, RelayFanoutPhaseError, ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { reconcileAuthorizationContent } from '../src/apps/threadpass/shell/trust.js';
 import { transcriptLocateMarker } from '../src/apps/threadpass/shell/locate.js';
-import { sha256Hex } from '../src/core/canonical.js';
+import { captureWorkspaceManifest } from '../src/apps/threadpass/shell/workspace.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-relay-${label}-`));
@@ -120,8 +120,8 @@ test('relay workspaceDir is a fanout fallback bound into the signing plan', () =
       const appPayload = (capsuleLine?.payload?.capsule?.application_payload ?? {}) as { target_workspace_id?: string };
       return appPayload.target_workspace_id;
     };
-    assert.equal(workspaceIdFor('relay_ws_worker'), `ws_${sha256Hex(fallbackWs).slice(0, 12)}`);
-    assert.equal(workspaceIdFor('relay_ws_explicit'), `ws_${sha256Hex(explicitWs).slice(0, 12)}`);
+    assert.equal(workspaceIdFor('relay_ws_worker'), captureWorkspaceManifest(fallbackWs).workspace_id);
+    assert.equal(workspaceIdFor('relay_ws_explicit'), captureWorkspaceManifest(explicitWs).workspace_id);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 

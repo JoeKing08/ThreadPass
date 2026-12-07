@@ -18,6 +18,7 @@ import { exportSyncPackage } from '../src/profile/local-offline/sync-package.js'
 import { SCHEMA_VERSION, type DurabilityEvidence, type LineageAnchor } from '../src/core/types.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 import { ensureExclusiveAcl, isOwnerExclusiveWindowsAcl } from '../src/profile/local-offline/acl-and-fs.js';
+import { captureWorkspaceManifest } from '../src/apps/threadpass/shell/workspace.js';
 
 const cliPath = path.resolve(process.cwd(), 'dist', 'src', 'apps', 'threadpass', 'shell', 'cli.js');
 
@@ -785,6 +786,50 @@ test('native write module: post-verify mismatch rolls back or reports unknown, n
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workspace identity is machine-bound and canonicalizes symlinked path aliases', () => {
+  const home = makeTempHome('workspace-identity');
+  const realDir = path.join(home, 'real-workspace');
+  const aliasPath = path.join(home, 'workspace-alias');
+  fs.mkdirSync(realDir);
+  fs.writeFileSync(path.join(realDir, 'seed.txt'), 'seed', 'utf8');
+  const originalSeed = process.env.THREADPASS_MACHINE_ID_SEED;
+  try {
+    const canonical = captureWorkspaceManifest(realDir);
+    assert.equal(canonical.root_hint, fs.realpathSync(realDir));
+
+    let symlinked = false;
+    try {
+      fs.symlinkSync(realDir, aliasPath, 'dir');
+      symlinked = true;
+    } catch {
+      symlinked = false;
+    }
+    if (symlinked) {
+      const aliased = captureWorkspaceManifest(aliasPath);
+      assert.equal(
+        aliased.workspace_id,
+        canonical.workspace_id,
+        'symlinked paths to the same physical workspace must not fork workspace identity',
+      );
+      assert.equal(aliased.root_hint, canonical.root_hint);
+    }
+
+    process.env.THREADPASS_MACHINE_ID_SEED = 'machine-a-workspace-test';
+    const machineA = captureWorkspaceManifest(realDir).workspace_id;
+    process.env.THREADPASS_MACHINE_ID_SEED = 'machine-b-workspace-test';
+    const machineB = captureWorkspaceManifest(realDir).workspace_id;
+    assert.notEqual(
+      machineA,
+      machineB,
+      'identical paths on different machines must not collide into one workspace identity',
+    );
+  } finally {
+    if (originalSeed === undefined) delete process.env.THREADPASS_MACHINE_ID_SEED;
+    else process.env.THREADPASS_MACHINE_ID_SEED = originalSeed;
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 

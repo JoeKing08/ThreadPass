@@ -3,8 +3,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sha256Hex } from '../../../core/canonical.js';
 import { SCHEMA_VERSION } from '../../../core/types.js';
+import { resolveMachineFingerprint } from '../../../profile/local-offline/crypto-keys.js';
 import type { WorkspaceManifest } from '../types.js';
 import { redactRemoteUrlCredentials } from '../redaction.js';
+
+function canonicalExistingPath(inputPath: string): string {
+  try {
+    return fs.realpathSync(inputPath);
+  } catch {
+    return inputPath;
+  }
+}
+
+function generatedWorkspaceId(rootHint: string): string {
+  const machine = resolveMachineFingerprint().machine_fingerprint;
+  return `ws_${sha256Hex(`workspace-v2|${machine}|${rootHint}`).slice(0, 12)}`;
+}
 
 /**
  * Collects a three-state `Workspace State Manifest` (`git_repo | plain_dir | none`).
@@ -29,12 +43,12 @@ export function captureWorkspaceManifest(
     };
   }
 
-  const resolved = path.resolve(workspaceDir);
+  const resolved = canonicalExistingPath(path.resolve(workspaceDir));
   if (!fs.existsSync(resolved)) {
     return {
       schema_version: SCHEMA_VERSION,
       workspace_id:
-        explicitWorkspaceId ?? `ws_${sha256Hex(resolved).slice(0, 12)}`,
+        explicitWorkspaceId ?? generatedWorkspaceId(resolved),
       workspace_kind: 'none',
       vcs: 'none',
       root_hint: resolved,
@@ -59,6 +73,7 @@ export function captureWorkspaceManifest(
   }
 
   if (gitRoot) {
+    const canonicalGitRoot = canonicalExistingPath(gitRoot);
     const branch = safeGit(resolved, ['rev-parse', '--abbrev-ref', 'HEAD']) ?? 'DETACHED';
     const headCommit = safeGit(resolved, ['rev-parse', 'HEAD']) ?? 'UNBORN';
     const rawRemoteUrl = safeGit(resolved, ['remote', 'get-url', 'origin']);
@@ -76,15 +91,15 @@ export function captureWorkspaceManifest(
       }
     }
     const statusHash = sha256Hex(
-      `${gitRoot}|${headCommit}|${dirtyFiles.join(',')}|${untrackedFiles.join(',')}`,
+      `${canonicalGitRoot}|${headCommit}|${dirtyFiles.join(',')}|${untrackedFiles.join(',')}`,
     );
     return {
       schema_version: SCHEMA_VERSION,
       workspace_id:
-        explicitWorkspaceId ?? `ws_${sha256Hex(gitRoot).slice(0, 12)}`,
+        explicitWorkspaceId ?? generatedWorkspaceId(canonicalGitRoot),
       workspace_kind: 'git_repo',
       vcs: 'git',
-      root_hint: gitRoot,
+      root_hint: canonicalGitRoot,
       remote_url: remoteUrl,
       branch,
       head_commit: headCommit,
@@ -121,7 +136,7 @@ export function captureWorkspaceManifest(
   return {
     schema_version: SCHEMA_VERSION,
     workspace_id:
-      explicitWorkspaceId ?? `ws_${sha256Hex(resolved).slice(0, 12)}`,
+      explicitWorkspaceId ?? generatedWorkspaceId(resolved),
     workspace_kind: 'plain_dir',
     vcs: 'none',
     root_hint: resolved,
