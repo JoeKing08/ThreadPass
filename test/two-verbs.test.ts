@@ -347,6 +347,52 @@ test('actAsMain batch briefs can be authorized with per-position epoch offsets',
       () => svc.describeForkActAsMainOperation({ projectId: 'p_out', threadId: 't_out', taskBrief: 'x', coordinatorEpochOffset: -1 }),
       /non-negative integer/,
     );
+
+    const hostBrief = {
+      originStreamId: 'am_origin',
+      workerStreamId: 'am_host_exact',
+      taskBrief: 'act as main with bound host evidence',
+      permissionBoundary: ['read_only_host_boundary'],
+      expectedArtifacts: ['host_receipt'],
+      transcriptFilePath: '/tmp/am-host/transcript.jsonl',
+      machineHostname: 'am-host',
+      machineFingerprint: 'am-fp',
+      cloudProvider: 'am-provider',
+      remoteUri: 'https://worker.example/am/session',
+      hostSessionId: 'am-native-1',
+      sessionBeacon: `thp-sid-${'a'.repeat(32)}`,
+      accountScope: 'am-acct',
+      uploadedTranscriptText: 'user: actasmain seed',
+      uploadedTranscriptFilename: 'am-seed.txt',
+    };
+    const hostDesc = svc.describeForkActAsMainOperation({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...hostBrief,
+    });
+    assert.ok(hostDesc.authorization_text.includes('"host_session_id":"am-native-1"'), 'actAsMain authorization must expose the signed host session binding');
+    assert.ok(hostDesc.authorization_text.includes('"uploaded_transcript_sha256"'), 'actAsMain authorization must expose the signed upload evidence binding');
+    const hostOperationProof = svc.issueConfirmationProofForTrustedChannel(hostDesc.authorization_text, 'authorize_instruction', 'local_cli');
+    assert.throws(
+      () => svc.forkDispatch({
+        projectId: 'p_out',
+        threadId: 't_out',
+        ...hostBrief,
+        hostSessionId: 'am-native-2',
+        actAsMain: true,
+        operationProof: hostOperationProof,
+      }),
+      /not bound to the exact operation/,
+      'post-signing host evidence tampering must invalidate the actAsMain operation proof',
+    );
+    const hostExact = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...hostBrief,
+      actAsMain: true,
+      operationProof: hostOperationProof,
+    });
+    assert.equal(hostExact.worker_stream_id, 'am_host_exact', 'exactly matching host/evidence metadata must satisfy the operation proof');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -769,6 +815,36 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
     });
     assert.equal(accountFork.status, 200, JSON.stringify(accountFork.body));
     assert.equal(accountFork.body.trust_tier, 'human_authority', 'Web /api/fork must verify the exact identity-and-host-bound canonical proof');
+
+    const amDescA = await post('/api/fork/describe-act-as-main', {
+      projectId: 'p_out',
+      threadId: 't_out',
+      originStreamId: 'atomic_cfg_fork',
+      workerStreamId: 'web_am_host',
+      taskBrief: 'web actAsMain host binding',
+      hostSessionId: 'web-am-native-1',
+      transcriptFilePath: '/tmp/web-am/transcript.jsonl',
+    });
+    assert.equal(amDescA.status, 200, JSON.stringify(amDescA.body));
+    assert.ok(String(amDescA.body.authorization_text).includes('"host_session_id":"web-am-native-1"'), 'Web describe endpoint must bind host metadata into actAsMain authorization');
+    const amDescB = await post('/api/fork/describe-act-as-main', {
+      projectId: 'p_out',
+      threadId: 't_out',
+      originStreamId: 'atomic_cfg_fork',
+      workerStreamId: 'web_am_host',
+      taskBrief: 'web actAsMain host binding',
+      hostSessionId: 'web-am-native-2',
+      transcriptFilePath: '/tmp/web-am/transcript.jsonl',
+    });
+    assert.equal(amDescB.status, 200, JSON.stringify(amDescB.body));
+    assert.notEqual(amDescB.body.authorization_text, amDescA.body.authorization_text, 'changing host metadata must change the actAsMain signing document');
+    const amDescJunk = await post('/api/fork/describe-act-as-main', {
+      projectId: 'p_out',
+      threadId: 't_out',
+      taskBrief: 'web actAsMain junk',
+      junkField: 'swallow-me',
+    });
+    assert.equal(amDescJunk.status, 400, 'describe endpoint must not silently drop unsupported shape fields');
 
     const grantParent = svc.forkDispatch({ projectId: 'p_out', threadId: 't_out', workerStreamId: 'web_grant_parent', taskBrief: 'web grant parent' });
     const grantParams = { projectId: 'p_out', threadId: 't_out', granteeStreamId: grantParent.worker_stream_id, maxTotalSpawns: 1 };

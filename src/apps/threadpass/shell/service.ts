@@ -121,7 +121,12 @@ import {
   type ConfirmationVerifier,
   type ReferenceOriginSummary,
 } from './trust.js';
-import { canonicalDispatchBriefText, renderOperationAuthorization } from './operation-auth.js';
+import {
+  canonicalDispatchBriefPayload,
+  canonicalDispatchBriefText,
+  renderOperationAuthorization,
+  type DispatchBriefAuthorizationFields,
+} from './operation-auth.js';
 import { captureWorkspaceManifest } from './workspace.js';
 import {
   DISASTER_EVIDENCE_VERSION,
@@ -648,7 +653,9 @@ function forkActAsMainOperationText(p: {
   coordinatorEpoch: number;
   workspaceId: string;
   taskBrief: string;
+  dispatchBrief: DispatchBriefAuthorizationFields;
 }): string {
+  const dispatchBriefText = canonicalDispatchBriefText(p.dispatchBrief);
   return renderOperationAuthorization({
     operation: 'fork_act_as_main',
     namespace_id: p.projectId,
@@ -660,6 +667,8 @@ function forkActAsMainOperationText(p: {
     workspace_id: p.workspaceId,
     task_brief: p.taskBrief,
     task_brief_sha256: sha256Hex(normalizeConfirmationText(p.taskBrief)),
+    dispatch_brief: canonicalDispatchBriefPayload(p.dispatchBrief),
+    dispatch_brief_sha256: sha256Hex(normalizeConfirmationText(dispatchBriefText)),
   });
 }
 
@@ -785,6 +794,35 @@ function transcriptInputSpread(params: TranscriptInputOptions): TranscriptInputO
     transcriptNote: params.transcriptNote,
     sessionBeacon: params.sessionBeacon,
     accountScope: params.accountScope,
+  };
+}
+
+function dispatchBriefAuthorizationFields(params: {
+  taskBrief: string;
+  workerStreamId?: string;
+  workspaceDir?: string;
+  permissionBoundary?: string[];
+  expectedArtifacts?: string[];
+  grantId?: string;
+  hostSessionId?: string;
+} & TranscriptInputOptions): DispatchBriefAuthorizationFields {
+  return {
+    taskBrief: params.taskBrief,
+    workerStreamId: params.workerStreamId,
+    workspaceDir: params.workspaceDir,
+    permissionBoundary: params.permissionBoundary,
+    expectedArtifacts: params.expectedArtifacts,
+    grantId: params.grantId,
+    sessionBeacon: params.sessionBeacon,
+    accountScope: params.accountScope,
+    transcriptFilePath: params.transcriptFilePath,
+    machineHostname: params.machineHostname,
+    machineFingerprint: params.machineFingerprint,
+    cloudProvider: params.cloudProvider,
+    remoteUri: params.remoteUri,
+    hostSessionId: params.hostSessionId,
+    uploadedTranscriptSha256: params.uploadedTranscriptText === undefined ? undefined : sha256Hex(params.uploadedTranscriptText),
+    uploadedTranscriptFilename: params.uploadedTranscriptFilename,
   };
 }
 
@@ -5946,8 +5984,12 @@ export class ThreadPassService {
     workerStreamId?: string;
     taskBrief: string;
     workspaceDir?: string;
+    permissionBoundary?: string[];
+    expectedArtifacts?: string[];
+    grantId?: string;
+    hostSessionId?: string;
     coordinatorEpochOffset?: number;
-  }): {
+  } & TranscriptInputOptions): {
     authorization_text: string;
     content_sha256: string;
     origin_stream_id: string;
@@ -5993,6 +6035,7 @@ export class ThreadPassService {
         coordinatorEpoch,
         workspaceId: ws.workspace_id,
         taskBrief: params.taskBrief,
+        dispatchBrief: dispatchBriefAuthorizationFields({ ...params, workerStreamId }),
       });
       return {
         authorization_text: authorizationText,
@@ -6086,24 +6129,7 @@ export class ThreadPassService {
     const ws = captureWorkspaceManifest(params.workspaceDir);
     const exactBriefSha = sha256Hex(
       normalizeConfirmationText(
-        canonicalDispatchBriefText({
-          taskBrief: params.taskBrief,
-          workerStreamId: params.workerStreamId,
-          workspaceDir: params.workspaceDir,
-          permissionBoundary: params.permissionBoundary,
-          expectedArtifacts: params.expectedArtifacts,
-          grantId: params.grantId,
-          sessionBeacon: params.sessionBeacon,
-          accountScope: params.accountScope,
-          transcriptFilePath: params.transcriptFilePath,
-          machineHostname: params.machineHostname,
-          machineFingerprint: params.machineFingerprint,
-          cloudProvider: params.cloudProvider,
-          remoteUri: params.remoteUri,
-          hostSessionId: params.hostSessionId,
-          uploadedTranscriptSha256: params.uploadedTranscriptText === undefined ? undefined : sha256Hex(params.uploadedTranscriptText),
-          uploadedTranscriptFilename: params.uploadedTranscriptFilename,
-        }),
+        canonicalDispatchBriefText(dispatchBriefAuthorizationFields(params)),
       ),
     );
     const rawForkProvenance: ProvenanceChain = {
@@ -6223,6 +6249,7 @@ export class ThreadPassService {
           coordinatorEpoch: threadRow.coordinator_epoch + 1 + (params.coordinatorEpochOffset ?? 0),
           workspaceId: ws.workspace_id,
           taskBrief: params.taskBrief,
+          dispatchBrief: dispatchBriefAuthorizationFields({ ...params, workerStreamId }),
         });
         operationProof = this.requireOperationProof(
           store,

@@ -1117,6 +1117,8 @@ async function main(): Promise<void> {
         workerStreamId,
         taskBrief,
         workspaceDir: strFlag(flags, 'workspace'),
+        grantId: strFlag(flags, 'grant'),
+        ...tOpts,
       });
       workerStreamId = desc.worker_stream_id;
       operationProof = await maybeIssueCliConfirmationProof(svc, flags, desc.authorization_text);

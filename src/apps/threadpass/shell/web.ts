@@ -1692,18 +1692,6 @@ async function doFork() {
   const writePartAttachments = Boolean(document.getElementById('forkWriteParts').checked);
   const requireDisasterRedundant = Boolean(document.getElementById('forkRequireDisaster').checked);
   if (!taskBrief.trim()) throw new Error('请填写子任务简述 (taskBrief)');
-  let operationAuthFields = {};
-  if (actAsMain) {
-    const desc = await api('/api/fork/describe-act-as-main', {
-      projectId, threadId, originStreamId, sourceAnchorId, workerStreamId, workspaceDir, taskBrief
-    });
-    workerStreamId = desc.worker_stream_id;
-    const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
-    operationAuthFields = {
-      operationConfirmChallengeId: operationChallenge.confirmChallengeId,
-      operationConfirmContentSha256: operationChallenge.confirmContentSha256,
-    };
-  }
   const transcriptFilePath = valOrUndef('forkTranscriptPath');
   const cloudProvider = valOrUndef('forkCloudHost');
   const hostSessionId = valOrUndef('forkHostSess');
@@ -1714,6 +1702,21 @@ async function doFork() {
   const uploadedTranscriptSha256 = confirmFork && upload.uploadedTranscriptText !== undefined
     ? await sha256HexBrowser(upload.uploadedTranscriptText)
     : undefined;
+  let operationAuthFields = {};
+  if (actAsMain) {
+    const desc = await api('/api/fork/describe-act-as-main', {
+      projectId, threadId, originStreamId, sourceAnchorId, workerStreamId, workspaceDir, taskBrief,
+      transcriptFilePath, cloudProvider, hostSessionId, machineHostname, machineFingerprint, remoteUri,
+      uploadedTranscriptText: upload.uploadedTranscriptText,
+      uploadedTranscriptFilename: upload.uploadedTranscriptFilename
+    });
+    workerStreamId = desc.worker_stream_id;
+    const operationChallenge = await prepareWebAuthChallenge(desc.authorization_text);
+    operationAuthFields = {
+      operationConfirmChallengeId: operationChallenge.confirmChallengeId,
+      operationConfirmContentSha256: operationChallenge.confirmContentSha256,
+    };
+  }
   const authFields = confirmFork
     ? await prepareWebAuthChallenge(canonicalBriefAuthText({
       taskBrief: taskBrief.trim(),
@@ -3327,6 +3330,21 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/fork/describe-act-as-main') {
+          rejectUnknownShapeKeys('/api/fork/describe-act-as-main', new Set(['projectId', 'threadId', 'originStreamId', 'sourceAnchorId', 'workerStreamId', 'workspaceDir', 'taskBrief', 'permissionBoundary', 'expectedArtifacts', 'grantId', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename', 'sessionBeacon', 'accountScope']));
+          const strictOptionalString = (name: string): string | undefined => {
+            const value = body[name];
+            if (value === undefined) return undefined;
+            if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} must be a non-empty string`);
+            return value.trim();
+          };
+          const strictStringArray = (name: string): string[] | undefined => {
+            const value = body[name];
+            if (value === undefined) return undefined;
+            if (!Array.isArray(value) || value.some((x) => typeof x !== 'string' || !x.trim())) {
+              throw new Error(`${name} must be an array of non-empty strings`);
+            }
+            return value.map((x) => String(x).trim());
+          };
           sendJson(
             res,
             200,
@@ -3335,9 +3353,13 @@ export async function startThreadPassWeb(
               threadId: reqBodyStr(body, 'threadId'),
               originStreamId: trimStr(body.originStreamId),
               sourceAnchorId: trimStr(body.sourceAnchorId),
-              workerStreamId: trimStr(body.workerStreamId),
-              workspaceDir: trimStr(body.workspaceDir),
+              workerStreamId: strictOptionalString('workerStreamId'),
+              workspaceDir: strictOptionalString('workspaceDir'),
               taskBrief: reqBodyStr(body, 'taskBrief'),
+              permissionBoundary: strictStringArray('permissionBoundary'),
+              expectedArtifacts: strictStringArray('expectedArtifacts'),
+              grantId: strictOptionalString('grantId'),
+              ...readWebTranscriptOptions(body),
             }),
           );
           return;
@@ -3396,9 +3418,13 @@ export async function startThreadPassWeb(
               threadId: reqBodyStr(body, 'threadId'),
               originStreamId: trimStr(body.originStreamId),
               sourceAnchorId: trimStr(body.sourceAnchorId),
-              workerStreamId: trimStr(body.workerStreamId),
-              workspaceDir: trimStr(body.workspaceDir),
+              workerStreamId,
+              workspaceDir,
               taskBrief,
+              permissionBoundary,
+              expectedArtifacts,
+              grantId,
+              ...transcriptOptions,
             });
             operationProof = consumeWebChallengeProof(
               svc,

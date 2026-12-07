@@ -16,7 +16,7 @@ export function renderOperationAuthorization(payload: Record<string, unknown>): 
  * + explicit worker/session/account/host/upload routing identity, so post-signing tampering with
  * security or routing fields breaks the hash. Encoding must be reproducible byte-identically in the browser shell:
  * sorted arrays, canonicalJson key order. */
-export function canonicalDispatchBriefText(brief: {
+export interface DispatchBriefAuthorizationFields {
   taskBrief: string;
   workerStreamId?: string;
   workspaceDir?: string;
@@ -33,8 +33,10 @@ export function canonicalDispatchBriefText(brief: {
   hostSessionId?: string;
   uploadedTranscriptSha256?: string;
   uploadedTranscriptFilename?: string;
-}): string {
-  return canonicalJson({
+}
+
+export function canonicalDispatchBriefPayload(brief: DispatchBriefAuthorizationFields): Record<string, unknown> {
+  return {
     dispatch_brief_authorization: true,
     task_brief: brief.taskBrief,
     worker_stream_id: brief.workerStreamId ?? '',
@@ -52,7 +54,11 @@ export function canonicalDispatchBriefText(brief: {
     host_session_id: brief.hostSessionId ?? '',
     uploaded_transcript_sha256: brief.uploadedTranscriptSha256 ?? '',
     uploaded_transcript_filename: brief.uploadedTranscriptFilename ?? '',
-  });
+  };
+}
+
+export function canonicalDispatchBriefText(brief: DispatchBriefAuthorizationFields): string {
+  return canonicalJson(canonicalDispatchBriefPayload(brief));
 }
 
 export interface OperationAuthorizationDescription {
