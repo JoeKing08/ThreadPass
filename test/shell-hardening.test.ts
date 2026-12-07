@@ -716,6 +716,22 @@ test('native write module: post-verify mismatch rolls back or reports unknown, n
     assert.equal(res2.status, 'written');
     assert.equal(fs.readFileSync(target, 'utf8'), 'original\nappended\n');
 
+    // A throwing verifier is treated as a failed post-verify gate and rolls back instead of
+    // propagating after the target has already been replaced.
+    const verifierBackup = createPreflightBackup({ targetPath: target, backupDir: path.join(dir, 'backups'), operationId: 'op-verifier-throws' });
+    const verifierWrite = Buffer.from('original\nappended\nsecond\n');
+    const verifierThrows = executeNativeWrite({
+      targetPath: target,
+      backupPath: verifierBackup.backup_path,
+      expectedPreWriteSha256: verifierBackup.pre_write_sha256,
+      writeBytes: verifierWrite,
+      expectedPostWriteSha256: sha256Hex(verifierWrite),
+      verify: () => { throw new Error('verifier exploded'); },
+    });
+    assert.equal(verifierThrows.status, 'rolled_back');
+    assert.match(verifierThrows.reason ?? '', /verifier error: verifier exploded/);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'original\nappended\n');
+
     // Stale pre-write hash -> aborted without touching target.
     const res3 = executeNativeWrite({
       targetPath: target,

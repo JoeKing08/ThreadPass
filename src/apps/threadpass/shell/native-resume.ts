@@ -176,14 +176,23 @@ export function executeNativeWrite(params: {
   }
   const after = fs.readFileSync(params.targetPath);
   const afterSha = sha256Hex(after);
-  if (afterSha !== params.expectedPostWriteSha256 || !params.verify(after)) {
+  let verifyError: unknown;
+  let verified = false;
+  if (afterSha === params.expectedPostWriteSha256) {
+    try {
+      verified = params.verify(after);
+    } catch (err) {
+      verifyError = err;
+    }
+  }
+  if (afterSha !== params.expectedPostWriteSha256 || !verified) {
     try {
       rollbackFromBackup(params.backupPath, params.targetPath);
       const restored = fileSha256OrMissing(params.targetPath);
       if (restored === params.expectedPreWriteSha256) {
         return {
           status: 'rolled_back',
-          reason: `post-verify mismatch (hash ${afterSha}); target restored from backup`,
+          reason: `post-verify mismatch (hash ${afterSha}${verifyError ? `; verifier error: ${verifyError instanceof Error ? verifyError.message : String(verifyError)}` : ''}); target restored from backup`,
           backup_path: params.backupPath,
         };
       }
