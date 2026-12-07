@@ -611,17 +611,31 @@ test('CLI exposes thp out and thp fork batch with shape validation', () => {
     assert.notEqual(fallbackCapsule.target_workspace_id, explicitCapsule.target_workspace_id, 'per-brief workspace must override the batch fallback');
 
     const grantParent = svc.forkDispatch({ projectId: 'p_out', threadId: 't_out', workerStreamId: 'grant_parent_cli', taskBrief: 'grant parent' });
-    const grantParams = { projectId: 'p_out', threadId: 't_out', granteeStreamId: grantParent.worker_stream_id, maxTotalSpawns: 1 };
-    const grantDesc = svc.describeGrantIssueOperation(grantParams);
-    const grant = svc.issueDispatchGrant({
-      ...grantParams,
-      operationProof: svc.issueConfirmationProofForTrustedChannel(grantDesc.authorization_text, 'authorize_instruction', 'local_cli'),
-    });
+    const issueParentGrant = () => {
+      const grantParams = { projectId: 'p_out', threadId: 't_out', granteeStreamId: grantParent.worker_stream_id, maxTotalSpawns: 1 };
+      const grantDesc = svc.describeGrantIssueOperation(grantParams);
+      return svc.issueDispatchGrant({
+        ...grantParams,
+        operationProof: svc.issueConfirmationProofForTrustedChannel(grantDesc.authorization_text, 'authorize_instruction', 'local_cli'),
+      });
+    };
+    const grant = issueParentGrant();
     const grantRun = run(['fork', 'batch', '--project', 'p_out', '--thread', 't_out', '--origin', grantParent.worker_stream_id, '--brief-json', JSON.stringify({ taskBrief: 'child using grant', workerStreamId: 'grant_child_cli', grantId: grant.grant_id })]);
     assert.equal(grantRun.status, 0, grantRun.stderr);
     const grantWorker = (JSON.parse(grantRun.stdout) as { workers: Array<{ worker_stream_id: string; dispatch_grant_id?: string }> }).workers[0];
     assert.equal(grantWorker.worker_stream_id, 'grant_child_cli');
     assert.equal(grantWorker.dispatch_grant_id, grant.grant_id);
+
+    issueParentGrant();
+    const selectedGrant = issueParentGrant();
+    const singleGrantRun = run([
+      'fork', '--project', 'p_out', '--thread', 't_out', '--origin', grantParent.worker_stream_id,
+      '--worker', 'grant_single_child_cli', '--task', 'single child using selected grant', '--grant', selectedGrant.grant_id,
+    ]);
+    assert.equal(singleGrantRun.status, 0, singleGrantRun.stderr);
+    const singleGrantWorker = JSON.parse(singleGrantRun.stdout) as { worker_stream_id: string; dispatch_grant_id?: string };
+    assert.equal(singleGrantWorker.worker_stream_id, 'grant_single_child_cli');
+    assert.equal(singleGrantWorker.dispatch_grant_id, selectedGrant.grant_id, 'single fork must pass the explicit --grant selection through to dispatch');
 
     const outConfigured = run(['out', '--project', 'p_out', '--thread', 't_out', '--brief-json', JSON.stringify({ taskBrief: 'out configured', workspaceDir: explicitWs, permissionBoundary: ['out_boundary'], expectedArtifacts: ['out_receipt'] })]);
     assert.equal(outConfigured.status, 0, outConfigured.stderr);

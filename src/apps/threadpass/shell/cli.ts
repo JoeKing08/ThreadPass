@@ -137,6 +137,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
     'origin',
     'source-anchor',
     'worker',
+    'grant',
     'authorize',
     'act-as-main',
     'require-disaster-redundant',
@@ -480,7 +481,7 @@ Usage:
     两步完成直接合并或合并后再派发：prepare 先校验输入、按需批量导入外部文件并生成合并草稿；commit 由本人确认原样保存并按 briefs 派发子流（不传 brief 则只合并；同时传 --item 与 --source 时一起并入；单流吸收需传 --absorb；不支持 --act-as-main）。
   thp decide --project <id> --thread <id> --decision <branch_abandoned|result_accepted|result_rejected> --stream <id> [--reason <text>] --authorize   # 支线结案（废弃或驳回后不可再并入）
   thp abdicate --project <id> --thread <id> --to <successor_stream> [--reason <text>] --authorize                                                     # 切换主线（把 Main 权限移交给指定流，原流保留）
-  thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
+  thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--grant <id>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate] [--authorize]
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>] [--authorize]
   thp mailbox send --project <id> --thread <id> --from <stream> --to <stream> (--text <msg> | --file <path> | stdin) [--authorize]
@@ -1152,6 +1153,7 @@ async function main(): Promise<void> {
       originStreamId: strFlag(flags, 'origin'),
       sourceAnchorId: strFlag(flags, 'source-anchor'),
       workerStreamId,
+      grantId: strFlag(flags, 'grant'),
       taskBrief,
       confirmationProof: proof,
       operationProof,
