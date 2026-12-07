@@ -1104,6 +1104,7 @@ async function main(): Promise<void> {
     let workerStreamId = strFlag(flags, 'worker');
     let operationProof;
     let proof;
+    const tOpts = readTranscriptOptions(flags);
     if (actAsMain) {
       if (flags.authorize !== true) {
         throw new Error('--act-as-main requires --authorize interactive operation review');
@@ -1138,10 +1139,11 @@ async function main(): Promise<void> {
           cloudProvider: strFlag(flags, 'cloud-host'),
           remoteUri: strFlag(flags, 'remote-uri'),
           hostSessionId: strFlag(flags, 'host-session-id'),
+          uploadedTranscriptSha256: tOpts.uploadedTranscriptText === undefined ? undefined : sha256Hex(tOpts.uploadedTranscriptText),
+          uploadedTranscriptFilename: tOpts.uploadedTranscriptFilename,
         }),
       );
     }
-    const tOpts = readTranscriptOptions(flags);
     const out = svc.forkDispatch({
       projectId: reqFlag(flags, 'project'),
       threadId: reqFlag(flags, 'thread'),

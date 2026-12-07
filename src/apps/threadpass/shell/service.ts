@@ -6101,6 +6101,8 @@ export class ThreadPassService {
           cloudProvider: params.cloudProvider,
           remoteUri: params.remoteUri,
           hostSessionId: params.hostSessionId,
+          uploadedTranscriptSha256: params.uploadedTranscriptText === undefined ? undefined : sha256Hex(params.uploadedTranscriptText),
+          uploadedTranscriptFilename: params.uploadedTranscriptFilename,
         }),
       ),
     );

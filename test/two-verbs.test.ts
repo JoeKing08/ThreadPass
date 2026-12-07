@@ -8,6 +8,7 @@ import { ReconcilePackAttachmentPhaseError, ThreadPassService } from '../src/app
 import vm from 'node:vm';
 import { briefsFromRowValues, startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 import { canonicalDispatchBriefText } from '../src/apps/threadpass/shell/operation-auth.js';
+import { sha256Hex } from '../src/core/canonical.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-twoverb-${label}-`));
@@ -273,6 +274,36 @@ test('dispatch brief proofs bind explicit worker, session, account, and host rou
       confirmationProof: sign(hostBrief),
     });
     assert.equal(tamperedTranscriptPath.trust_tier, 'untrusted_peer', 'post-signing transcriptFilePath tampering must not keep human_authority');
+
+    const uploadedText = 'user: seed transcript\nassistant: acknowledged';
+    const uploadBrief = {
+      taskBrief: 'upload-bound task',
+      workerStreamId: 'wrk_upload',
+      uploadedTranscriptText: uploadedText,
+      uploadedTranscriptFilename: 'seed-transcript.txt',
+    };
+    const uploadAuthBrief = {
+      taskBrief: uploadBrief.taskBrief,
+      workerStreamId: uploadBrief.workerStreamId,
+      uploadedTranscriptSha256: sha256Hex(uploadedText),
+      uploadedTranscriptFilename: uploadBrief.uploadedTranscriptFilename,
+    };
+    const exactUpload = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...uploadBrief,
+      confirmationProof: sign(uploadAuthBrief),
+    });
+    assert.equal(exactUpload.trust_tier, 'human_authority', 'exactly matching uploaded transcript hash must accept the proof');
+    const tamperedUpload = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...uploadBrief,
+      workerStreamId: 'wrk_upload_tampered',
+      uploadedTranscriptText: 'user: replaced transcript',
+      confirmationProof: sign(uploadAuthBrief),
+    });
+    assert.equal(tamperedUpload.trust_tier, 'untrusted_peer', 'post-signing uploaded transcript replacement must not keep human_authority');
 
     const autoBrief = { taskBrief: 'auto-generated worker task' };
     const auto = svc.forkDispatch({
@@ -638,6 +669,8 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       cloudProvider: 'provider✓',
       remoteUri: 'https://example.com/会话/1',
       hostSessionId: 'native-会话-1',
+      uploadedTranscriptSha256: sha256Hex('upload 文本\nwith newline'),
+      uploadedTranscriptFilename: '上传 记录.txt',
     };
     assert.equal(
       vm.runInContext(`canonicalBriefAuthText(${JSON.stringify(unicodeSample)})`, browserCtx),
@@ -714,9 +747,16 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       cloudProvider: 'web-provider',
       remoteUri: 'https://worker.example/web/session',
       hostSessionId: 'web-native-session',
+      uploadedTranscriptText: 'user: web seed\nassistant: ready',
+      uploadedTranscriptFilename: 'web-seed.txt',
     };
+    const accountAwareAuthBrief = {
+      ...accountAwareBrief,
+      uploadedTranscriptSha256: sha256Hex(accountAwareBrief.uploadedTranscriptText),
+    };
+    delete (accountAwareAuthBrief as { uploadedTranscriptText?: string }).uploadedTranscriptText;
     const accountPrep = await post('/api/confirm/prepare', {
-      contentText: canonicalDispatchBriefText(accountAwareBrief),
+      contentText: canonicalDispatchBriefText(accountAwareAuthBrief),
       purpose: 'authorize_instruction',
     });
     assert.equal(accountPrep.status, 200);

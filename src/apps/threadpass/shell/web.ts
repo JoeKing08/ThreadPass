@@ -1334,6 +1334,12 @@ async function readOptionalUpload(inputId) {
   return { uploadedTranscriptText: await file.text(), uploadedTranscriptFilename: file.name };
 }
 
+async function sha256HexBrowser(text) {
+  if (!crypto.subtle) throw new Error('当前浏览器环境不支持 Web Crypto SHA-256，无法安全绑定上传 transcript');
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 function exactConfirmationText(rawText) {
   return String(rawText).replace(/\\r\\n/g, '\\n').trim();
 }
@@ -1704,6 +1710,10 @@ async function doFork() {
   const machineHostname = valOrUndef('forkMachine');
   const machineFingerprint = valOrUndef('forkMachineFp');
   const remoteUri = valOrUndef('forkRemoteUri');
+  const upload = await readOptionalUpload('forkUploadFile');
+  const uploadedTranscriptSha256 = confirmFork && upload.uploadedTranscriptText !== undefined
+    ? await sha256HexBrowser(upload.uploadedTranscriptText)
+    : undefined;
   const authFields = confirmFork
     ? await prepareWebAuthChallenge(canonicalBriefAuthText({
       taskBrief: taskBrief.trim(),
@@ -1714,10 +1724,11 @@ async function doFork() {
       hostSessionId,
       machineHostname,
       machineFingerprint,
-      remoteUri
+      remoteUri,
+      uploadedTranscriptSha256,
+      uploadedTranscriptFilename: upload.uploadedTranscriptFilename
     }))
     : {};
-  const upload = await readOptionalUpload('forkUploadFile');
   const res = await api('/api/fork', {
     projectId, threadId, originStreamId, sourceAnchorId, workerStreamId, workspaceDir, taskBrief,
     perTurnLimit, writeAttachment, writePartAttachments,
@@ -1963,7 +1974,9 @@ function canonicalBriefAuthText(brief) {
     machine_fingerprint: brief.machineFingerprint || '',
     cloud_provider: brief.cloudProvider || '',
     remote_uri: brief.remoteUri || '',
-    host_session_id: brief.hostSessionId || ''
+    host_session_id: brief.hostSessionId || '',
+    uploaded_transcript_sha256: brief.uploadedTranscriptSha256 || '',
+    uploaded_transcript_filename: brief.uploadedTranscriptFilename || ''
   });
 }
 function addBriefRow(prefill, containerId) {
@@ -3371,6 +3384,8 @@ export async function startThreadPassWeb(
               cloudProvider: transcriptOptions.cloudProvider,
               remoteUri: transcriptOptions.remoteUri,
               hostSessionId: transcriptOptions.hostSessionId,
+              uploadedTranscriptSha256: transcriptOptions.uploadedTranscriptText === undefined ? undefined : sha256Hex(transcriptOptions.uploadedTranscriptText),
+              uploadedTranscriptFilename: transcriptOptions.uploadedTranscriptFilename,
             }),
           );
           const actAsMain = Boolean(body.actAsMain);
