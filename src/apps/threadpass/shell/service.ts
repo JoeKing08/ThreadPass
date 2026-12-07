@@ -7064,7 +7064,10 @@ export class ThreadPassService {
   } {
     assertSafeIdentifier('project_id', params.projectId);
     assertSafeIdentifier('thread_id', params.threadId);
-    const briefs = params.briefs ?? [];
+    const briefs = (params.briefs ?? []).map((brief) => ({
+      ...brief,
+      ...(brief.workspaceDir === undefined && params.workspaceDir !== undefined ? { workspaceDir: params.workspaceDir } : {}),
+    }));
     const hasItems = Array.isArray(params.items) && params.items.length > 0;
     const hasSources = Array.isArray(params.sourceStreamIds) && params.sourceStreamIds.length > 0;
     if (!hasItems && !hasSources) {
@@ -7213,7 +7216,10 @@ export class ThreadPassService {
         'relay commit rejects originStreamId: the compound gesture fan-out must be causally anchored on the post-merge target head (spec §4.0.7, §2.5 constraint 8) — an origin override would detach workers from the merged content; use the standalone fork path for non-main origins',
       );
     }
-    const briefs = params.briefs ?? [];
+    const briefs = (params.briefs ?? []).map((brief) => ({
+      ...brief,
+      ...(brief.workspaceDir === undefined && params.workspaceDir !== undefined ? { workspaceDir: params.workspaceDir } : {}),
+    }));
     for (const item of briefs) {
       if (item.actAsMain) {
         throw new Error('relay fan-out cannot carry actAsMain briefs: each actAsMain dispatch requires its own one-to-one operation ceremony; use the single fork path instead');

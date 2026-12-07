@@ -6,6 +6,7 @@ import path from 'node:path';
 import { buildMechanicalUnionReceiptDraft, RelayFanoutPhaseError, ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { reconcileAuthorizationContent } from '../src/apps/threadpass/shell/trust.js';
 import { transcriptLocateMarker } from '../src/apps/threadpass/shell/locate.js';
+import { sha256Hex } from '../src/core/canonical.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-relay-${label}-`));
@@ -76,6 +77,51 @@ test('relay happy path: prepare adopts + drafts, commit merges then fans out wit
       const postHead = store.getLineage('main')?.head_anchor_id;
       assert.notEqual(postHead, preHead, 'main advanced through merge and fanout');
     } finally { store.close(); }
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('relay workspaceDir is a fanout fallback bound into the signing plan', () => {
+  const home = homeOf('workspace-fallback');
+  try {
+    const svc = initSvc(home);
+    const fallbackWs = path.join(home, 'relay-worker-ws');
+    const explicitWs = path.join(home, 'relay-explicit-ws');
+    fs.mkdirSync(fallbackWs, { recursive: true });
+    fs.mkdirSync(explicitWs, { recursive: true });
+    const briefs = [
+      { taskBrief: 'workspace fallback worker', workerStreamId: 'relay_ws_worker' },
+      { taskBrief: 'workspace explicit worker', workerStreamId: 'relay_ws_explicit', workspaceDir: explicitWs },
+    ];
+    const prep = svc.relayPrepare({ ...P, items: twoItems(), briefs, workspaceDir: fallbackWs });
+    assert.ok(
+      prep.receipt_draft.includes(`"workspace_dir":"${fallbackWs}"`),
+      'relay signing plan must bind the effective fallback workspace for a brief that omits workspaceDir',
+    );
+    assert.ok(
+      prep.receipt_draft.includes(`"workspace_dir":"${explicitWs}"`),
+      'relay signing plan must preserve an explicit per-brief workspace over the fallback',
+    );
+    const proof = signDraft(svc, prep.signing_content);
+    const out = svc.relayCommit({
+      ...P,
+      packEnvelopeId: prep.pack.envelope_id as string,
+      sourceStreamIds: prep.source_stream_ids,
+      receiptRawText: prep.receipt_draft,
+      confirmationProof: proof,
+      briefs,
+      workspaceDir: fallbackWs,
+    });
+    const workers = out.fanout!.workers as Array<{ worker_stream_id: string }>;
+    assert.deepEqual(workers.map((w) => w.worker_stream_id), ['relay_ws_worker', 'relay_ws_explicit']);
+    const workspaceIdFor = (streamId: string): string | undefined => {
+      const capsuleLine = svc.engine.readCommittedLineageLines(P.projectId, P.threadId, streamId).find(
+        (l) => l.kind === 'control' && l.payload.type === 'core:dispatch_recovery_capsule',
+      ) as { payload?: { capsule?: { application_payload?: unknown } } } | undefined;
+      const appPayload = (capsuleLine?.payload?.capsule?.application_payload ?? {}) as { target_workspace_id?: string };
+      return appPayload.target_workspace_id;
+    };
+    assert.equal(workspaceIdFor('relay_ws_worker'), `ws_${sha256Hex(fallbackWs).slice(0, 12)}`);
+    assert.equal(workspaceIdFor('relay_ws_explicit'), `ws_${sha256Hex(explicitWs).slice(0, 12)}`);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
