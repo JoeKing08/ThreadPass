@@ -2028,7 +2028,8 @@ function canonicalBriefAuthText(brief) {
     remote_uri: brief.remoteUri || '',
     host_session_id: brief.hostSessionId || '',
     uploaded_transcript_sha256: brief.uploadedTranscriptSha256 || '',
-    uploaded_transcript_filename: brief.uploadedTranscriptFilename || ''
+    uploaded_transcript_filename: brief.uploadedTranscriptFilename || '',
+    transcript_note: brief.transcriptNote || ''
   });
 }
 function addBriefRow(prefill, containerId) {

@@ -305,6 +305,29 @@ test('dispatch brief proofs bind explicit worker, session, account, and host rou
     });
     assert.equal(tamperedUpload.trust_tier, 'untrusted_peer', 'post-signing uploaded transcript replacement must not keep human_authority');
 
+    const noteBrief = {
+      taskBrief: 'note-bound task',
+      workerStreamId: 'wrk_note',
+      transcriptFilePath: '/tmp/note-host/transcript.jsonl',
+      transcriptNote: 'operator-approved transcript source note',
+    };
+    const exactNote = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...noteBrief,
+      confirmationProof: sign(noteBrief),
+    });
+    assert.equal(exactNote.trust_tier, 'human_authority', 'exactly matching transcriptNote must accept the proof');
+    const tamperedNote = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...noteBrief,
+      workerStreamId: 'wrk_note_tampered',
+      transcriptNote: 'operator note replaced after signing',
+      confirmationProof: sign(noteBrief),
+    });
+    assert.equal(tamperedNote.trust_tier, 'untrusted_peer', 'post-signing transcriptNote tampering must not keep human_authority');
+
     const autoBrief = { taskBrief: 'auto-generated worker task' };
     const auto = svc.forkDispatch({
       projectId: 'p_out',
@@ -364,6 +387,7 @@ test('actAsMain batch briefs can be authorized with per-position epoch offsets',
       accountScope: 'am-acct',
       uploadedTranscriptText: 'user: actasmain seed',
       uploadedTranscriptFilename: 'am-seed.txt',
+      transcriptNote: 'am operator note',
     };
     const hostDesc = svc.describeForkActAsMainOperation({
       projectId: 'p_out',
@@ -372,6 +396,7 @@ test('actAsMain batch briefs can be authorized with per-position epoch offsets',
     });
     assert.ok(hostDesc.authorization_text.includes('"host_session_id":"am-native-1"'), 'actAsMain authorization must expose the signed host session binding');
     assert.ok(hostDesc.authorization_text.includes('"uploaded_transcript_sha256"'), 'actAsMain authorization must expose the signed upload evidence binding');
+    assert.ok(hostDesc.authorization_text.includes('"transcript_note":"am operator note"'), 'actAsMain authorization must expose the signed transcript note binding');
     const hostOperationProof = svc.issueConfirmationProofForTrustedChannel(hostDesc.authorization_text, 'authorize_instruction', 'local_cli');
     assert.throws(
       () => svc.forkDispatch({
@@ -565,6 +590,18 @@ test('fork parameter validation is pre-commit for single and batch dispatch', ()
       /expectedArtifacts must be an array of non-empty strings/,
     );
     assert.deepEqual(streamIds(svc), before, 'invalid batch brief must leave both workers uncommitted');
+
+    assert.throws(
+      () => svc.forkBatch({
+        projectId: 'p_out', threadId: 't_out',
+        briefs: [
+          { taskBrief: 'valid sibling after note check', workerStreamId: 'valid_note_sibling' },
+          { taskBrief: 'invalid transcript note', workerStreamId: 'bad_note', transcriptNote: 'operator\nnote' },
+        ],
+      }),
+      /transcriptNote must be a non-empty single-line string/,
+    );
+    assert.deepEqual(streamIds(svc), before, 'invalid transcriptNote must fail before any batch write');
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -778,6 +815,7 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       hostSessionId: 'native-会话-1',
       uploadedTranscriptSha256: sha256Hex('upload 文本\nwith newline'),
       uploadedTranscriptFilename: '上传 记录.txt',
+      transcriptNote: '操作员 备注✓',
     };
     assert.equal(
       vm.runInContext(`canonicalBriefAuthText(${JSON.stringify(unicodeSample)})`, browserCtx),

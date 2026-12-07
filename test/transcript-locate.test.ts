@@ -172,6 +172,17 @@ test('Operator transcript options reject control characters', () => {
         } as never),
       /control characters/,
     );
+    assert.throws(
+      () =>
+        svc.initThread({
+          projectId: 'proj_note',
+          threadId: 'thr_note',
+          mainStreamId: 'strm_main',
+          transcriptFilePath: '/tmp/a.jsonl',
+          transcriptNote: 'operator\nnote',
+        } as never),
+      /control characters/,
+    );
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

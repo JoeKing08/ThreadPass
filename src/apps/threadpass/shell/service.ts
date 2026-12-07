@@ -241,6 +241,7 @@ function validateForkBriefsShape(briefs: readonly ForkBriefShape[], label: strin
       ['remoteUri', item.remoteUri],
       ['hostSessionId', item.hostSessionId],
       ['uploadedTranscriptFilename', item.uploadedTranscriptFilename],
+      ['transcriptNote', item.transcriptNote],
     ] as const) {
       if (
         value !== undefined &&
@@ -845,6 +846,7 @@ function dispatchBriefAuthorizationFields(params: {
     hostSessionId: params.hostSessionId,
     uploadedTranscriptSha256: params.uploadedTranscriptText === undefined ? undefined : sha256Hex(params.uploadedTranscriptText),
     uploadedTranscriptFilename: params.uploadedTranscriptFilename,
+    transcriptNote: params.transcriptNote,
   };
 }
 
@@ -1692,6 +1694,7 @@ export class ThreadPassService {
       'cloudProvider',
       'remoteUri',
       'uploadedTranscriptFilename',
+      'transcriptNote',
       'accountScope',
     ] as const;
     for (const name of singleLineOptions) {
