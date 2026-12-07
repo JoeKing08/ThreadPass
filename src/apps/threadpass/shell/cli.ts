@@ -353,15 +353,13 @@ function readTranscriptOptions(
   };
 }
 
-interface CliBriefSpec {
+interface CliBriefSpec extends TranscriptInputOptions {
   taskBrief: string;
   workerStreamId?: string;
   workspaceDir?: string;
   grantId?: string;
   permissionBoundary?: string[];
   expectedArtifacts?: string[];
-  sessionBeacon?: string;
-  accountScope?: string;
 }
 
 function optionalBriefString(value: unknown, name: string, index: number): string | undefined {
@@ -391,7 +389,7 @@ function parseBriefJson(raw: string, index: number): CliBriefSpec {
     throw new Error(`--brief-json #${index} must be a JSON object`);
   }
   const rec = parsed as Record<string, unknown>;
-  const allowed = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'sessionBeacon', 'accountScope']);
+  const allowed = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'sessionBeacon', 'accountScope', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']);
   const unknown = Object.keys(rec).filter((key) => !allowed.has(key));
   if (unknown.length > 0) {
     throw new Error(`--brief-json #${index} has unsupported field(s) ${unknown.join(', ')}; supported fields: ${[...allowed].join(', ')}`);
@@ -405,6 +403,14 @@ function parseBriefJson(raw: string, index: number): CliBriefSpec {
   const expectedArtifacts = optionalBriefStringArray(rec.expectedArtifacts, 'expectedArtifacts', index);
   const sessionBeacon = optionalBriefString(rec.sessionBeacon, 'sessionBeacon', index);
   const accountScope = optionalBriefString(rec.accountScope, 'accountScope', index);
+  const transcriptFilePath = optionalBriefString(rec.transcriptFilePath, 'transcriptFilePath', index);
+  const machineHostname = optionalBriefString(rec.machineHostname, 'machineHostname', index);
+  const machineFingerprint = optionalBriefString(rec.machineFingerprint, 'machineFingerprint', index);
+  const cloudProvider = optionalBriefString(rec.cloudProvider, 'cloudProvider', index);
+  const remoteUri = optionalBriefString(rec.remoteUri, 'remoteUri', index);
+  const hostSessionId = optionalBriefString(rec.hostSessionId, 'hostSessionId', index);
+  const uploadedTranscriptText = optionalBriefString(rec.uploadedTranscriptText, 'uploadedTranscriptText', index);
+  const uploadedTranscriptFilename = optionalBriefString(rec.uploadedTranscriptFilename, 'uploadedTranscriptFilename', index);
   return {
     taskBrief,
     ...(workerStreamId ? { workerStreamId } : {}),
@@ -414,6 +420,14 @@ function parseBriefJson(raw: string, index: number): CliBriefSpec {
     ...(expectedArtifacts ? { expectedArtifacts } : {}),
     ...(sessionBeacon ? { sessionBeacon } : {}),
     ...(accountScope ? { accountScope } : {}),
+    ...(transcriptFilePath ? { transcriptFilePath } : {}),
+    ...(machineHostname ? { machineHostname } : {}),
+    ...(machineFingerprint ? { machineFingerprint } : {}),
+    ...(cloudProvider ? { cloudProvider } : {}),
+    ...(remoteUri ? { remoteUri } : {}),
+    ...(hostSessionId ? { hostSessionId } : {}),
+    ...(uploadedTranscriptText ? { uploadedTranscriptText } : {}),
+    ...(uploadedTranscriptFilename ? { uploadedTranscriptFilename } : {}),
   };
 }
 
@@ -475,7 +489,7 @@ Usage:
   thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--host-window-epoch <n>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>... | --brief-json <json>...] [--absorb] [--target-stream <id>] [--new-target-stream <id>] [--session-beacon <thp-sid>] [--reuse-session]  # 出：续聊/迁移/合并/拆活
   thp fork batch --project <id> --thread <id> (--brief <text> | --brief-file <path> | --brief-json <json>) [...repeat per brief]
-  --brief-json schema (repeatable): {"taskBrief":"...","workspaceDir":"...","permissionBoundary":["..."],"expectedArtifacts":["..."],"grantId":"...","workerStreamId":"...","sessionBeacon":"thp-sid-..."}; --workspace is the batch fallback when a brief omits workspaceDir.
+  --brief-json schema (repeatable): {"taskBrief":"...","workspaceDir":"...","permissionBoundary":["..."],"expectedArtifacts":["..."],"grantId":"...","workerStreamId":"...","sessionBeacon":"thp-sid-...","accountScope":"...","transcriptFilePath":"...","machineHostname":"...","machineFingerprint":"...","cloudProvider":"...","remoteUri":"...","hostSessionId":"...","uploadedTranscriptText":"...","uploadedTranscriptFilename":"..."}; --workspace is the batch fallback when a brief omits workspaceDir.
   thp relay prepare --project <id> --thread <id> [--item <label>=<file_or_dir>...] [--source s1,s2,...] [--absorb] [briefs...] [--target-stream <id>] [--new-target-stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp relay commit --project <id> --thread <id> --pack <envelope_id> [briefs...] [--target-stream <id>] [--new-target-stream <id>] --authorize [--goal <text>] [--require-disaster-redundant] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
     两步完成直接合并或合并后再派发：prepare 先校验输入、按需批量导入外部文件并生成合并草稿；commit 由本人确认原样保存并按 briefs 派发子流（不传 brief 则只合并；同时传 --item 与 --source 时一起并入；单流吸收需传 --absorb；不支持 --act-as-main）。

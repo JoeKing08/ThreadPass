@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { startThreadPassWeb } from '../src/apps/threadpass/shell/web.js';
 import { reconcileAuthorizationContent } from '../src/apps/threadpass/shell/trust.js';
+import { sha256Hex } from '../src/core/canonical.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-relay-${label}-`));
@@ -54,8 +55,21 @@ test('Web /api/relay compound gesture: prepare then ceremony commit fans out wor
       { source_label: 'rb', raw_text: 'assistant: RB evidence' },
     ];
     const relayBeacon = `thp-sid-${'e'.repeat(32)}`;
+    const relayUploadText = 'user: relay seed\nassistant: ready';
     const briefs = [
-      { taskBrief: 'relay worker one', sessionBeacon: relayBeacon, accountScope: 'relay-acct-a' },
+      {
+        taskBrief: 'relay worker one',
+        sessionBeacon: relayBeacon,
+        accountScope: 'relay-acct-a',
+        transcriptFilePath: '/tmp/relay-host/transcript.jsonl',
+        machineHostname: 'relay-host',
+        machineFingerprint: 'relay-fp',
+        cloudProvider: 'relay-provider',
+        remoteUri: 'https://worker.example/relay/session',
+        hostSessionId: 'relay-native-1',
+        uploadedTranscriptText: relayUploadText,
+        uploadedTranscriptFilename: 'relay-seed.txt',
+      },
       { taskBrief: 'relay worker two' },
     ];
     const prepare = await post('/api/relay/prepare', {
@@ -69,6 +83,8 @@ test('Web /api/relay compound gesture: prepare then ceremony commit fans out wor
     assert.ok((prepare.body.source_stream_ids as unknown[]).length >= 2);
     assert.ok(String(prepare.body.receipt_draft).includes(`\"session_beacon\":\"${relayBeacon}\"`), 'relay signing draft must bind the per-brief session beacon');
     assert.ok(String(prepare.body.receipt_draft).includes('\"account_scope\":\"relay-acct-a\"'), 'relay signing draft must bind the per-brief account scope');
+    assert.ok(String(prepare.body.receipt_draft).includes('\"host_session_id\":\"relay-native-1\"'), 'relay signing draft must bind per-brief host routing metadata');
+    assert.ok(String(prepare.body.receipt_draft).includes(`\"uploaded_transcript_sha256\":\"${sha256Hex(relayUploadText)}\"`), 'relay signing draft must bind the uploaded transcript hash');
 
     // commit without a human ceremony challenge must fail closed even with zero conflicts
     const noProof = await post('/api/relay/commit', {
@@ -246,6 +262,12 @@ test('Web /api/relay rejects actAsMain and unsupported brief fields without sile
     });
     assert.notEqual(invalidAccount.status, 200);
     assert.match(JSON.stringify(invalidAccount.body), /accountScope.*single-line/);
+    const invalidHost = await post('/api/relay/prepare', {
+      projectId: 'p_relay', threadId: 't_relay', items,
+      briefs: [{ taskBrief: 'x', hostSessionId: 'native\nbad' }],
+    });
+    assert.notEqual(invalidHost.status, 200);
+    assert.match(JSON.stringify(invalidHost.body), /hostSessionId.*single-line/);
     assert.deepEqual(streamIds(svc), ['main'], 'invalid relay fan-out identity metadata must fail before adopting any item');
 
     const mixedInputs = await post('/api/relay/prepare', {

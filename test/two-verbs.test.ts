@@ -637,6 +637,21 @@ test('CLI exposes thp out and thp fork batch with shape validation', () => {
     assert.equal(singleGrantWorker.worker_stream_id, 'grant_single_child_cli');
     assert.equal(singleGrantWorker.dispatch_grant_id, selectedGrant.grant_id, 'single fork must pass the explicit --grant selection through to dispatch');
 
+    const hostBatchRun = run(['fork', 'batch', '--project', 'p_out', '--thread', 't_out', '--brief-json', JSON.stringify({
+      taskBrief: 'batch worker with host evidence',
+      workerStreamId: 'host_batch_cli',
+      transcriptFilePath: '/tmp/host-batch/transcript.jsonl',
+      machineHostname: 'host-batch-machine',
+      machineFingerprint: 'host-batch-fp',
+      cloudProvider: 'host-batch-provider',
+      remoteUri: 'https://worker.example/host-batch',
+      hostSessionId: 'host-batch-native-1',
+      uploadedTranscriptText: 'user: cli batch seed\nassistant: ready',
+      uploadedTranscriptFilename: 'cli-batch-seed.txt',
+    })]);
+    assert.equal(hostBatchRun.status, 0, hostBatchRun.stderr);
+    assert.equal((JSON.parse(hostBatchRun.stdout) as { workers: Array<{ worker_stream_id: string }> }).workers[0].worker_stream_id, 'host_batch_cli');
+
     const outConfigured = run(['out', '--project', 'p_out', '--thread', 't_out', '--brief-json', JSON.stringify({ taskBrief: 'out configured', workspaceDir: explicitWs, permissionBoundary: ['out_boundary'], expectedArtifacts: ['out_receipt'] })]);
     assert.equal(outConfigured.status, 0, outConfigured.stderr);
     const outWorker = (JSON.parse(outConfigured.stdout) as { workers: Array<{ worker_stream_id: string; worker_prompt?: string }> }).workers[0];
@@ -659,8 +674,40 @@ test('CLI exposes thp out and thp fork batch with shape validation', () => {
 
 test('web brief row parser preserves configured rows instead of silently changing shape', () => {
   const beacon = `thp-sid-${'f'.repeat(32)}`;
-  assert.deepEqual(briefsFromRowValues([{ taskBrief: '' }, { taskBrief: 'real task', permissionBoundary: 'read_only, audit', expectedArtifacts: 'receipt', workspaceDir: '/tmp/ws', grantId: 'grant_1', sessionBeacon: beacon, accountScope: 'browser-acct' }]), [
-    { taskBrief: 'real task', workspaceDir: '/tmp/ws', grantId: 'grant_1', permissionBoundary: ['read_only', 'audit'], expectedArtifacts: ['receipt'], sessionBeacon: beacon, accountScope: 'browser-acct' },
+  assert.deepEqual(briefsFromRowValues([{ taskBrief: '' }, {
+    taskBrief: 'real task',
+    permissionBoundary: 'read_only, audit',
+    expectedArtifacts: 'receipt',
+    workspaceDir: '/tmp/ws',
+    grantId: 'grant_1',
+    sessionBeacon: beacon,
+    accountScope: 'browser-acct',
+    transcriptFilePath: '/tmp/host/transcript.jsonl',
+    machineHostname: 'host-a',
+    machineFingerprint: 'fp-a',
+    cloudProvider: 'provider-a',
+    remoteUri: 'https://worker.example/session',
+    hostSessionId: 'native-1',
+    uploadedTranscriptText: 'user: seeded\nassistant: ok',
+    uploadedTranscriptFilename: 'seed.txt',
+  }]), [
+    {
+      taskBrief: 'real task',
+      workspaceDir: '/tmp/ws',
+      grantId: 'grant_1',
+      permissionBoundary: ['read_only', 'audit'],
+      expectedArtifacts: ['receipt'],
+      sessionBeacon: beacon,
+      accountScope: 'browser-acct',
+      transcriptFilePath: '/tmp/host/transcript.jsonl',
+      machineHostname: 'host-a',
+      machineFingerprint: 'fp-a',
+      cloudProvider: 'provider-a',
+      remoteUri: 'https://worker.example/session',
+      hostSessionId: 'native-1',
+      uploadedTranscriptText: 'user: seeded\nassistant: ok',
+      uploadedTranscriptFilename: 'seed.txt',
+    },
   ]);
   assert.throws(
     () => briefsFromRowValues([{ taskBrief: '', accountScope: 'browser-acct' }]),
@@ -747,12 +794,21 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
     assert.equal(merge.body.shape, 'merge');
     assert.ok(merge.body.envelope_id);
 
-    const briefOneAuthText = canonicalDispatchBriefText({
+    const batchEvidenceBrief = {
       taskBrief: 'confirmed brief one',
       permissionBoundary: ['read_only_audit_boundary'],
       expectedArtifacts: ['audit_receipt'],
       accountScope: 'web_batch_acct',
-    });
+      transcriptFilePath: '/tmp/web-batch/transcript.jsonl',
+      machineHostname: 'web-batch-host',
+      machineFingerprint: 'web-batch-fp',
+      cloudProvider: 'web-batch-provider',
+      remoteUri: 'https://worker.example/batch/session',
+      hostSessionId: 'web-batch-native-1',
+      uploadedTranscriptText: 'user: batch seed\nassistant: ready',
+      uploadedTranscriptFilename: 'batch-seed.txt',
+    };
+    const briefOneAuthText = canonicalDispatchBriefText(batchEvidenceBrief);
     const prep = await post('/api/confirm/prepare', { contentText: briefOneAuthText, purpose: 'authorize_instruction' });
     assert.equal(prep.status, 200);
 
@@ -761,12 +817,9 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       threadId: 't_out',
       briefs: [
         {
-          taskBrief: 'confirmed brief one',
+          ...batchEvidenceBrief,
           confirmChallengeId: prep.body.challenge_id,
           confirmContentSha256: prep.body.content_sha256,
-          permissionBoundary: ['read_only_audit_boundary'],
-          expectedArtifacts: ['audit_receipt'],
-          accountScope: 'web_batch_acct',
         },
         { taskBrief: 'unconfirmed brief two' },
       ],

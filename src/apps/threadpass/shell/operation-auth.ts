@@ -1,4 +1,4 @@
-import { canonicalJson } from '../../../core/canonical.js';
+import { canonicalJson, sha256Hex } from '../../../core/canonical.js';
 
 /**
  * Canonical, human-reviewable operation authorization object.
@@ -31,11 +31,22 @@ export interface DispatchBriefAuthorizationFields {
   cloudProvider?: string;
   remoteUri?: string;
   hostSessionId?: string;
+  /** Raw upload input accepted by batch/relay surfaces; canonicalization stores only its hash. */
+  uploadedTranscriptText?: string;
   uploadedTranscriptSha256?: string;
   uploadedTranscriptFilename?: string;
 }
 
 export function canonicalDispatchBriefPayload(brief: DispatchBriefAuthorizationFields): Record<string, unknown> {
+  const uploadedTranscriptTextSha256 = brief.uploadedTranscriptText === undefined ? undefined : sha256Hex(brief.uploadedTranscriptText);
+  if (
+    brief.uploadedTranscriptSha256 !== undefined &&
+    uploadedTranscriptTextSha256 !== undefined &&
+    brief.uploadedTranscriptSha256 !== uploadedTranscriptTextSha256
+  ) {
+    throw new Error('uploadedTranscriptSha256 does not match uploadedTranscriptText');
+  }
+  const uploadedTranscriptSha256 = brief.uploadedTranscriptSha256 ?? uploadedTranscriptTextSha256;
   return {
     dispatch_brief_authorization: true,
     task_brief: brief.taskBrief,
@@ -52,7 +63,7 @@ export function canonicalDispatchBriefPayload(brief: DispatchBriefAuthorizationF
     cloud_provider: brief.cloudProvider ?? '',
     remote_uri: brief.remoteUri ?? '',
     host_session_id: brief.hostSessionId ?? '',
-    uploaded_transcript_sha256: brief.uploadedTranscriptSha256 ?? '',
+    uploaded_transcript_sha256: uploadedTranscriptSha256 ?? '',
     uploaded_transcript_filename: brief.uploadedTranscriptFilename ?? '',
   };
 }

@@ -43,6 +43,14 @@ export interface WebBriefRowValues {
   grantId?: string;
   sessionBeacon?: string;
   accountScope?: string;
+  transcriptFilePath?: string;
+  machineHostname?: string;
+  machineFingerprint?: string;
+  cloudProvider?: string;
+  remoteUri?: string;
+  hostSessionId?: string;
+  uploadedTranscriptText?: string;
+  uploadedTranscriptFilename?: string;
 }
 
 /** Browser-injected pure parser for dynamic out-brief rows; keep it free of imports/closures. */
@@ -55,6 +63,14 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
   expectedArtifacts?: string[];
   sessionBeacon?: string;
   accountScope?: string;
+  transcriptFilePath?: string;
+  machineHostname?: string;
+  machineFingerprint?: string;
+  cloudProvider?: string;
+  remoteUri?: string;
+  hostSessionId?: string;
+  uploadedTranscriptText?: string;
+  uploadedTranscriptFilename?: string;
 }> {
   const briefs: Array<{
     taskBrief: string;
@@ -65,6 +81,14 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
     expectedArtifacts?: string[];
     sessionBeacon?: string;
     accountScope?: string;
+    transcriptFilePath?: string;
+    machineHostname?: string;
+    machineFingerprint?: string;
+    cloudProvider?: string;
+    remoteUri?: string;
+    hostSessionId?: string;
+    uploadedTranscriptText?: string;
+    uploadedTranscriptFilename?: string;
   }> = [];
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
@@ -76,9 +100,18 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
     const wsid = String(row.workerStreamId || '').trim();
     const beacon = String(row.sessionBeacon || '').trim();
     const account = String(row.accountScope || '').trim();
+    const transcriptFilePath = String(row.transcriptFilePath || '').trim();
+    const machineHostname = String(row.machineHostname || '').trim();
+    const machineFingerprint = String(row.machineFingerprint || '').trim();
+    const cloudProvider = String(row.cloudProvider || '').trim();
+    const remoteUri = String(row.remoteUri || '').trim();
+    const hostSessionId = String(row.hostSessionId || '').trim();
+    const uploadedTranscriptTextRaw = String(row.uploadedTranscriptText || '');
+    const uploadedTranscriptText = uploadedTranscriptTextRaw.trim() ? uploadedTranscriptTextRaw : '';
+    const uploadedTranscriptFilename = String(row.uploadedTranscriptFilename || '').trim();
     if (!text) {
-      if (ws || pb || ea || gr || wsid || beacon || account) {
-        throw new Error(`第 ${i + 1} 份任务书缺少任务内容，但其工作区/权限边界/预期产物/grant/worker 流 ID/session beacon/account scope 已填写；补全任务内容或删除该行，避免被静默降级为其他形状`);
+      if (ws || pb || ea || gr || wsid || beacon || account || transcriptFilePath || machineHostname || machineFingerprint || cloudProvider || remoteUri || hostSessionId || uploadedTranscriptText || uploadedTranscriptFilename) {
+        throw new Error(`第 ${i + 1} 份任务书缺少任务内容，但其工作区/权限边界/预期产物/grant/worker/session/account/host/upload metadata 已填写；补全任务内容或删除该行，避免被静默降级为其他形状`);
       }
       continue;
     }
@@ -97,6 +130,14 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
       expectedArtifacts?: string[];
       sessionBeacon?: string;
       accountScope?: string;
+      transcriptFilePath?: string;
+      machineHostname?: string;
+      machineFingerprint?: string;
+      cloudProvider?: string;
+      remoteUri?: string;
+      hostSessionId?: string;
+      uploadedTranscriptText?: string;
+      uploadedTranscriptFilename?: string;
     } = { taskBrief: text };
     if (ws) brief.workspaceDir = ws;
     if (wsid) brief.workerStreamId = wsid;
@@ -112,6 +153,14 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
     if (gr) brief.grantId = gr;
     if (beacon) brief.sessionBeacon = beacon;
     if (account) brief.accountScope = account;
+    if (transcriptFilePath) brief.transcriptFilePath = transcriptFilePath;
+    if (machineHostname) brief.machineHostname = machineHostname;
+    if (machineFingerprint) brief.machineFingerprint = machineFingerprint;
+    if (cloudProvider) brief.cloudProvider = cloudProvider;
+    if (remoteUri) brief.remoteUri = remoteUri;
+    if (hostSessionId) brief.hostSessionId = hostSessionId;
+    if (uploadedTranscriptText) brief.uploadedTranscriptText = uploadedTranscriptText;
+    if (uploadedTranscriptFilename) brief.uploadedTranscriptFilename = uploadedTranscriptFilename;
     briefs.push(brief);
   }
   return briefs;
@@ -2007,6 +2056,13 @@ function addBriefRow(prefill, containerId) {
     ['brief-grant', 'Grant ID（嵌套分裂用，可选）', prefill && prefill.grantId],
     ['brief-session', 'Session beacon（可选，thp-sid-...）', prefill && prefill.sessionBeacon],
     ['brief-account', 'Account scope（可选，账号/租户域）', prefill && prefill.accountScope],
+    ['brief-transcript-path', 'Transcript 文件路径（可选）', prefill && prefill.transcriptFilePath],
+    ['brief-machine', '机器 hostname（可选）', prefill && prefill.machineHostname],
+    ['brief-machine-fp', '机器 fingerprint（可选）', prefill && prefill.machineFingerprint],
+    ['brief-cloud', 'Cloud provider（可选）', prefill && prefill.cloudProvider],
+    ['brief-remote-uri', 'Remote URI（可选）', prefill && prefill.remoteUri],
+    ['brief-host-session', 'Host session ID（可选）', prefill && prefill.hostSessionId],
+    ['brief-upload-name', '上传 transcript 文件名（可选）', prefill && prefill.uploadedTranscriptFilename],
   ];
   for (const spec of specs) {
     const inp = document.createElement('input');
@@ -2016,6 +2072,12 @@ function addBriefRow(prefill, containerId) {
     if (spec[2]) inp.value = Array.isArray(spec[2]) ? spec[2].join(',') : spec[2];
     fields.appendChild(inp);
   }
+  const uploadText = document.createElement('textarea');
+  uploadText.className = 'brief-upload-text';
+  uploadText.placeholder = '上传 transcript 内容（可选；原文仅存为 blob，签名只绑 SHA-256）';
+  uploadText.rows = 2;
+  if (prefill && prefill.uploadedTranscriptText) uploadText.value = prefill.uploadedTranscriptText;
+  fields.appendChild(uploadText);
   const emptyLbl = document.createElement('label');
   emptyLbl.style.cssText = 'display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;color:var(--muted);';
   const emptyCb = document.createElement('input');
@@ -2042,6 +2104,14 @@ function collectBriefRows(containerId) {
       grantId: row.querySelector('.brief-grant').value,
       sessionBeacon: row.querySelector('.brief-session').value,
       accountScope: row.querySelector('.brief-account').value,
+      transcriptFilePath: row.querySelector('.brief-transcript-path').value,
+      machineHostname: row.querySelector('.brief-machine').value,
+      machineFingerprint: row.querySelector('.brief-machine-fp').value,
+      cloudProvider: row.querySelector('.brief-cloud').value,
+      remoteUri: row.querySelector('.brief-remote-uri').value,
+      hostSessionId: row.querySelector('.brief-host-session').value,
+      uploadedTranscriptText: row.querySelector('.brief-upload-text').value,
+      uploadedTranscriptFilename: row.querySelector('.brief-upload-name').value,
     });
   }
   return briefsFromRowValues(values);
@@ -2120,7 +2190,11 @@ async function doOut() {
       const brief = b;
       if (!brief.workspaceDir && ws) brief.workspaceDir = ws;
       if (confirmBriefs) {
-        const auth = await prepareWebAuthChallenge(canonicalBriefAuthText(brief));
+        const authBrief = Object.assign({}, brief);
+        if (authBrief.uploadedTranscriptText !== undefined) {
+          authBrief.uploadedTranscriptSha256 = await sha256HexBrowser(authBrief.uploadedTranscriptText);
+        }
+        const auth = await prepareWebAuthChallenge(canonicalBriefAuthText(authBrief));
         Object.assign(brief, auth);
       }
       briefs.push(brief);
@@ -3661,7 +3735,7 @@ export async function startThreadPassWeb(
                 // per-brief unknown fields must fail closed — the relay endpoint validates its
                 // briefs this way while /api/out silently dropped them, an asymmetric swallow
                 // of shape parameters (xaudit5 r8)
-                const briefAllowedKeys = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'actAsMain', 'sessionBeacon', 'accountScope', 'confirmChallengeId', 'confirmContentSha256']);
+                const briefAllowedKeys = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'actAsMain', 'sessionBeacon', 'accountScope', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename', 'confirmChallengeId', 'confirmContentSha256']);
                 const briefUnknownKeys = Object.keys(rec).filter((k) => !briefAllowedKeys.has(k) && rec[k] !== undefined && rec[k] !== null && rec[k] !== '');
                 if (briefUnknownKeys.length > 0) {
                   throw new Error(`briefs #${briefIdx + 1} has unsupported field(s) ${briefUnknownKeys.join(', ')}; shape parameters must not be silently dropped — supported: ${[...briefAllowedKeys].join(', ')}`);
@@ -3694,6 +3768,17 @@ export async function startThreadPassWeb(
                 const expectedArtifacts = stringArrayField('expectedArtifacts');
                 const sessionBeacon = optionalStringField('sessionBeacon');
                 const accountScope = optionalStringField('accountScope');
+                const transcriptFilePath = optionalStringField('transcriptFilePath');
+                const machineHostname = optionalStringField('machineHostname');
+                const machineFingerprint = optionalStringField('machineFingerprint');
+                const cloudProvider = optionalStringField('cloudProvider');
+                const remoteUri = optionalStringField('remoteUri');
+                const hostSessionId = optionalStringField('hostSessionId');
+                const uploadedTranscriptFilename = optionalStringField('uploadedTranscriptFilename');
+                if (rec.uploadedTranscriptText !== undefined && (typeof rec.uploadedTranscriptText !== 'string' || !rec.uploadedTranscriptText.trim())) {
+                  throw new Error('briefs.uploadedTranscriptText must be a non-empty string');
+                }
+                const uploadedTranscriptText = typeof rec.uploadedTranscriptText === 'string' ? rec.uploadedTranscriptText : undefined;
                 const effectiveWorkspace = workspaceDir ?? trimStr(body.workspaceDir);
                 const briefProof = rec.confirmChallengeId !== undefined
                   ? consumeWebChallengeProof(
@@ -3708,6 +3793,14 @@ export async function startThreadPassWeb(
                         grantId,
                         sessionBeacon,
                         accountScope,
+                        transcriptFilePath,
+                        machineHostname,
+                        machineFingerprint,
+                        cloudProvider,
+                        remoteUri,
+                        hostSessionId,
+                        uploadedTranscriptText,
+                        uploadedTranscriptFilename,
                       }),
                     )
                   : undefined;
@@ -3720,6 +3813,14 @@ export async function startThreadPassWeb(
                   ...(expectedArtifacts ? { expectedArtifacts } : {}),
                   ...(sessionBeacon ? { sessionBeacon } : {}),
                   ...(accountScope ? { accountScope } : {}),
+                  ...(transcriptFilePath ? { transcriptFilePath } : {}),
+                  ...(machineHostname ? { machineHostname } : {}),
+                  ...(machineFingerprint ? { machineFingerprint } : {}),
+                  ...(cloudProvider ? { cloudProvider } : {}),
+                  ...(remoteUri ? { remoteUri } : {}),
+                  ...(hostSessionId ? { hostSessionId } : {}),
+                  ...(uploadedTranscriptText !== undefined ? { uploadedTranscriptText } : {}),
+                  ...(uploadedTranscriptFilename ? { uploadedTranscriptFilename } : {}),
                   ...(rec.actAsMain !== undefined ? { actAsMain: rec.actAsMain } : {}),
                   ...(briefProof ? { confirmationProof: briefProof } : {}),
                 };
@@ -3924,7 +4025,7 @@ export async function startThreadPassWeb(
             if (rec.actAsMain !== undefined) {
               throw new Error('relay compound gesture explicitly rejects actAsMain: per-position coordinator epoch ceremonies cannot embed in a single gesture; use the single-fork actAsMain path instead');
             }
-            const allowedKeys = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'sessionBeacon', 'accountScope']);
+            const allowedKeys = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'sessionBeacon', 'accountScope', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']);
             const unknownKeys = Object.keys(rec).filter((k) => !allowedKeys.has(k));
             if (unknownKeys.length > 0) {
               throw new Error(`relay brief #${idx + 1} has unsupported field(s) ${unknownKeys.join(', ')}; shape parameters must not be silently dropped — supported: ${[...allowedKeys].join(', ')}`);
@@ -3951,6 +4052,17 @@ export async function startThreadPassWeb(
             const expectedArtifacts = stringArrayField('expectedArtifacts');
             const sessionBeacon = optionalStringField('sessionBeacon');
             const accountScope = optionalStringField('accountScope');
+            const transcriptFilePath = optionalStringField('transcriptFilePath');
+            const machineHostname = optionalStringField('machineHostname');
+            const machineFingerprint = optionalStringField('machineFingerprint');
+            const cloudProvider = optionalStringField('cloudProvider');
+            const remoteUri = optionalStringField('remoteUri');
+            const hostSessionId = optionalStringField('hostSessionId');
+            const uploadedTranscriptFilename = optionalStringField('uploadedTranscriptFilename');
+            if (rec.uploadedTranscriptText !== undefined && (typeof rec.uploadedTranscriptText !== 'string' || !rec.uploadedTranscriptText.trim())) {
+              throw new Error('relay briefs.uploadedTranscriptText must be a non-empty string');
+            }
+            const uploadedTranscriptText = typeof rec.uploadedTranscriptText === 'string' ? rec.uploadedTranscriptText : undefined;
             return {
               taskBrief,
               ...(workerStreamId ? { workerStreamId } : {}),
@@ -3960,6 +4072,14 @@ export async function startThreadPassWeb(
               ...(expectedArtifacts ? { expectedArtifacts } : {}),
               ...(sessionBeacon ? { sessionBeacon } : {}),
               ...(accountScope ? { accountScope } : {}),
+              ...(transcriptFilePath ? { transcriptFilePath } : {}),
+              ...(machineHostname ? { machineHostname } : {}),
+              ...(machineFingerprint ? { machineFingerprint } : {}),
+              ...(cloudProvider ? { cloudProvider } : {}),
+              ...(remoteUri ? { remoteUri } : {}),
+              ...(hostSessionId ? { hostSessionId } : {}),
+              ...(uploadedTranscriptText !== undefined ? { uploadedTranscriptText } : {}),
+              ...(uploadedTranscriptFilename ? { uploadedTranscriptFilename } : {}),
             };
           });
           if (reqUrl.pathname === '/api/relay/prepare') {

@@ -185,15 +185,13 @@ export class RelayFanoutPhaseError extends Error {
   }
 }
 
-interface ForkBriefShape {
+interface ForkBriefShape extends TranscriptInputOptions {
   taskBrief: string;
   workerStreamId?: string;
   workspaceDir?: string;
   permissionBoundary?: string[];
   expectedArtifacts?: string[];
   grantId?: string;
-  sessionBeacon?: string;
-  accountScope?: string;
   confirmationProof?: ConfirmationProof;
   operationProof?: ConfirmationProof;
 }
@@ -234,6 +232,28 @@ function validateForkBriefsShape(briefs: readonly ForkBriefShape[], label: strin
       (typeof item.accountScope !== 'string' || !item.accountScope.trim() || hasUnsafeControlChars(item.accountScope.trim()))
     ) {
       throw new Error(`${label} accountScope must be a non-empty single-line string; invalid fan-out identity metadata must fail before any batch/relay write`);
+    }
+    for (const [name, value] of [
+      ['transcriptFilePath', item.transcriptFilePath],
+      ['machineHostname', item.machineHostname],
+      ['machineFingerprint', item.machineFingerprint],
+      ['cloudProvider', item.cloudProvider],
+      ['remoteUri', item.remoteUri],
+      ['hostSessionId', item.hostSessionId],
+      ['uploadedTranscriptFilename', item.uploadedTranscriptFilename],
+    ] as const) {
+      if (
+        value !== undefined &&
+        (typeof value !== 'string' || !value.trim() || hasUnsafeControlChars(value.trim()))
+      ) {
+        throw new Error(`${label} ${name} must be a non-empty single-line string; invalid host/evidence routing metadata must fail before any batch/relay write`);
+      }
+    }
+    if (
+      item.uploadedTranscriptText !== undefined &&
+      (typeof item.uploadedTranscriptText !== 'string' || !item.uploadedTranscriptText.trim())
+    ) {
+      throw new Error(`${label} uploadedTranscriptText must be a non-empty string; invalid host/evidence routing metadata must fail before any batch/relay write`);
     }
   }
 }
@@ -758,6 +778,7 @@ export interface TranscriptInputOptions {
   machineFingerprint?: string;
   cloudProvider?: string;
   remoteUri?: string;
+  hostSessionId?: string;
   uploadedTranscriptText?: string;
   uploadedTranscriptFilename?: string;
   transcriptNote?: string;
@@ -789,6 +810,7 @@ function transcriptInputSpread(params: TranscriptInputOptions): TranscriptInputO
     machineFingerprint: params.machineFingerprint,
     cloudProvider: params.cloudProvider,
     remoteUri: params.remoteUri,
+    hostSessionId: params.hostSessionId,
     uploadedTranscriptText: params.uploadedTranscriptText,
     uploadedTranscriptFilename: params.uploadedTranscriptFilename,
     transcriptNote: params.transcriptNote,
