@@ -727,6 +727,42 @@ test('native write module: post-verify mismatch rolls back or reports unknown, n
     });
     assert.equal(res3.status, 'aborted');
     assert.equal(fs.readFileSync(target, 'utf8'), 'original\nappended\n');
+
+    // Temp-file creation failure must be reported as an abort when the original target is
+    // verifiably untouched, not mislabeled as a rollback.
+    const readonlyDir = path.join(dir, 'readonly');
+    fs.mkdirSync(readonlyDir);
+    const readonlyTarget = path.join(readonlyDir, 'locked.jsonl');
+    fs.writeFileSync(readonlyTarget, 'locked-original\n');
+    const lockedBackup = createPreflightBackup({ targetPath: readonlyTarget, backupDir: path.join(dir, 'backups'), operationId: 'op-locked' });
+    fs.chmodSync(readonlyDir, 0o555);
+    try {
+      const failed = executeNativeWrite({
+        targetPath: readonlyTarget,
+        backupPath: lockedBackup.backup_path,
+        expectedPreWriteSha256: lockedBackup.pre_write_sha256,
+        writeBytes: Buffer.from('locked-original\nappended\n'),
+        expectedPostWriteSha256: sha256Hex(Buffer.from('locked-original\nappended\n')),
+        verify: () => true,
+      });
+      assert.equal(failed.status, 'aborted');
+      assert.match(failed.reason ?? '', /original target verified unchanged/);
+      assert.equal(fs.readFileSync(readonlyTarget, 'utf8'), 'locked-original\n');
+    } finally {
+      fs.chmodSync(readonlyDir, 0o755);
+    }
+
+    // Atomic replacement preserves the target file mode on POSIX and leaves no temp litter.
+    if (process.platform !== 'win32') {
+      const { atomicWriteFile } = await import('../src/apps/threadpass/shell/native-resume.js');
+      const modeTarget = path.join(dir, 'mode.jsonl');
+      fs.writeFileSync(modeTarget, 'mode-original\n');
+      fs.chmodSync(modeTarget, 0o640);
+      atomicWriteFile(modeTarget, 'mode-new\n');
+      assert.equal(fs.statSync(modeTarget).mode & 0o777, 0o640);
+      assert.equal(fs.readFileSync(modeTarget, 'utf8'), 'mode-new\n');
+      assert.equal(fs.readdirSync(dir).filter((n) => n.includes('.thp-native-write-')).length, 0);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

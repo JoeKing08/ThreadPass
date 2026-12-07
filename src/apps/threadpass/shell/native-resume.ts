@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sha256Hex } from '../../../core/canonical.js';
@@ -54,9 +55,21 @@ export function createPreflightBackup(params: {
   const sha = sha256Hex(bytes);
   fs.mkdirSync(params.backupDir, { recursive: true });
   const backupPath = path.join(params.backupDir, `${params.operationId}.backup`);
-  const tmp = `${backupPath}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, bytes);
-  fs.renameSync(tmp, backupPath);
+  const tmp = `${backupPath}.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  const cleanupTmp = () => {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+  };
+  try {
+    fs.writeSync(fd, bytes);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fs.renameSync(tmp, backupPath);
+  } catch (err) {
+    try { fs.closeSync(fd); } catch { /* already closed or best effort */ }
+    cleanupTmp();
+    throw err;
+  }
   if (sha256Hex(fs.readFileSync(backupPath)) !== sha) {
     throw new Error('Preflight backup verification failed: backup hash mismatch');
   }
@@ -68,15 +81,41 @@ export function createPreflightBackup(params: {
  */
 export function atomicWriteFile(targetPath: string, bytes: Buffer | string): void {
   const dir = path.dirname(targetPath);
-  const tmp = path.join(dir, `.thp-native-write-${process.pid}-${Date.now()}.tmp`);
-  const fd = fs.openSync(tmp, 'w');
+  const payload = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : bytes;
+  let targetMode = 0o600;
   try {
-    fs.writeSync(fd, typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : bytes);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    targetMode = fs.statSync(targetPath).mode & 0o777;
+  } catch {
+    // New/missing target: keep the temporary file private.
   }
-  fs.renameSync(tmp, targetPath);
+
+  let tmp = '';
+  let fd: number | undefined;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    tmp = path.join(dir, `.thp-native-write-${process.pid}-${crypto.randomBytes(12).toString('hex')}.tmp`);
+    try {
+      fd = fs.openSync(tmp, 'wx', 0o600);
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || attempt === 7) throw err;
+    }
+  }
+  if (fd === undefined) throw new Error('Unable to allocate native-write temporary file');
+
+  try {
+    fs.writeSync(fd, payload);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.chmodSync(tmp, targetMode);
+    fs.renameSync(tmp, targetPath);
+  } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* best effort */ }
+    }
+    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    throw err;
+  }
 }
 
 export function rollbackFromBackup(backupPath: string, targetPath: string): void {
@@ -109,9 +148,29 @@ export function executeNativeWrite(params: {
   try {
     atomicWriteFile(params.targetPath, params.writeBytes);
   } catch (err) {
+    const afterFailure = fileSha256OrMissing(params.targetPath);
+    const detail = err instanceof Error ? err.message : String(err);
+    if (afterFailure === params.expectedPreWriteSha256) {
+      return {
+        status: 'aborted',
+        reason: `write failed before atomic replacement; original target verified unchanged: ${detail}`,
+      };
+    }
+    try {
+      rollbackFromBackup(params.backupPath, params.targetPath);
+      if (fileSha256OrMissing(params.targetPath) === params.expectedPreWriteSha256) {
+        return {
+          status: 'rolled_back',
+          reason: `write failed before completion and target was restored from backup: ${detail}`,
+          backup_path: params.backupPath,
+        };
+      }
+    } catch {
+      // Fall through to unknown below.
+    }
     return {
-      status: 'rolled_back',
-      reason: `write failed before completion: ${err instanceof Error ? err.message : String(err)}`,
+      status: 'native_write_unknown',
+      reason: `write failed before completion and the target state could not be restored/verified: ${detail}; do not open the host until manual inspection`,
       backup_path: params.backupPath,
     };
   }
