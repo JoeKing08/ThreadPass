@@ -170,6 +170,64 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+test('dispatch brief proofs bind explicit worker stream and session beacon routing fields', () => {
+  const home = homeOf('brief-routing-proof');
+  try {
+    const { svc } = initSvc(home);
+    const beaconA = `thp-sid-${'a'.repeat(32)}`;
+    const beaconB = `thp-sid-${'b'.repeat(32)}`;
+    const sign = (brief: Parameters<typeof canonicalDispatchBriefText>[0]) =>
+      svc.issueConfirmationProofForTrustedChannel(canonicalDispatchBriefText(brief), 'authorize_instruction', 'local_cli');
+
+    const intendedBrief = {
+      taskBrief: 'route-sensitive task',
+      workerStreamId: 'wrk_intended',
+      sessionBeacon: beaconA,
+    };
+    const ok = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...intendedBrief,
+      confirmationProof: sign(intendedBrief),
+    });
+    assert.equal(ok.trust_tier, 'human_authority', 'exactly matching routing fields must accept the proof');
+
+    const tamperedWorker = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...intendedBrief,
+      workerStreamId: 'wrk_tampered',
+      confirmationProof: sign(intendedBrief),
+    });
+    assert.equal(tamperedWorker.trust_tier, 'untrusted_peer', 'post-signing workerStreamId tampering must not keep human_authority');
+
+    const beaconBrief = {
+      taskBrief: 'beacon-sensitive task',
+      workerStreamId: 'wrk_beacon',
+      sessionBeacon: beaconA,
+    };
+    const tamperedBeacon = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...beaconBrief,
+      sessionBeacon: beaconB,
+      confirmationProof: sign(beaconBrief),
+    });
+    assert.equal(tamperedBeacon.trust_tier, 'untrusted_peer', 'post-signing sessionBeacon tampering must not keep human_authority');
+
+    const autoBrief = { taskBrief: 'auto-generated worker task' };
+    const auto = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...autoBrief,
+      confirmationProof: sign(autoBrief),
+    });
+    assert.equal(auto.trust_tier, 'human_authority', 'auto-generated worker ids remain usable when no explicit routing id was signed');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('actAsMain batch briefs can be authorized with per-position epoch offsets', () => {
   const home = homeOf('actasmain-batch');
   try {
@@ -181,7 +239,7 @@ test('actAsMain batch briefs can be authorized with per-position epoch offsets',
       ['am_w2', 'act as main two', 1],
     ] as const) {
       const confirmationProof = svc.issueConfirmationProofForTrustedChannel(
-        canonicalDispatchBriefText({ taskBrief: task }), 'authorize_instruction', 'local_cli');
+        canonicalDispatchBriefText({ taskBrief: task, workerStreamId: ws }), 'authorize_instruction', 'local_cli');
       const desc = svc.describeForkActAsMainOperation({
         projectId: 'p_out', threadId: 't_out',
         originStreamId: 'am_origin', workerStreamId: ws, taskBrief: task,
@@ -222,8 +280,16 @@ test('forkBatch rejects reuse of one confirmation proof across independent brief
       'one single-use proof must not authorize multiple independent specs in one batch',
     );
     assert.deepEqual(streamIds(svc).filter((x) => x.startsWith('nonce_')), [], 'rejected batch must leave zero worker streams');
-    const p1 = svc.issueConfirmationProofForTrustedChannel(text, 'authorize_instruction', 'local_cli');
-    const p2 = svc.issueConfirmationProofForTrustedChannel(text, 'authorize_instruction', 'local_cli');
+    const p1 = svc.issueConfirmationProofForTrustedChannel(
+      canonicalDispatchBriefText({ taskBrief: 'identical batch task', workerStreamId: 'nonce_w1' }),
+      'authorize_instruction',
+      'local_cli',
+    );
+    const p2 = svc.issueConfirmationProofForTrustedChannel(
+      canonicalDispatchBriefText({ taskBrief: 'identical batch task', workerStreamId: 'nonce_w2' }),
+      'authorize_instruction',
+      'local_cli',
+    );
     const ok = svc.forkBatch({
       projectId: 'p_out', threadId: 't_out',
       briefs: [
@@ -499,10 +565,12 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
     vm.runInContext(browserScript.slice(canonicalStart, canonicalEnd), browserCtx);
     const unicodeSample = {
       taskBrief: 'Unicode 中文 🚀\nline\u0001',
+      workerStreamId: 'wrk_unicode',
       workspaceDir: '/tmp/w 汉',
       permissionBoundary: ['z', 'é', 'a'],
       expectedArtifacts: ['收据', 'receipt'],
       grantId: 'grant✓',
+      sessionBeacon: `thp-sid-${'c'.repeat(32)}`,
     };
     assert.equal(
       vm.runInContext(`canonicalBriefAuthText(${JSON.stringify(unicodeSample)})`, browserCtx),

@@ -187,6 +187,7 @@ interface ForkBriefShape {
   permissionBoundary?: string[];
   expectedArtifacts?: string[];
   grantId?: string;
+  sessionBeacon?: string;
   confirmationProof?: ConfirmationProof;
   operationProof?: ConfirmationProof;
 }
@@ -510,7 +511,7 @@ function buildWorkerMemoryChunkSections(params: {
 
 /** Canonical dispatch-plan section embedded in relay signing documents (spec §4.0.7):
  * every brief's canonical encoding joins the signed document so the single ceremony
- * binds merge draft AND fan-out semantics (text/workspace/boundary/artifacts/grant). */
+ * binds merge draft AND fan-out semantics (text/routing/workspace/boundary/artifacts/grant/session). */
 export function canonicalRelayDispatchPlanSection(briefs: readonly ForkBriefShape[]): string {
   const lines = briefs.map((b) => canonicalDispatchBriefText(b));
   return [
@@ -6077,10 +6078,12 @@ export class ThreadPassService {
       normalizeConfirmationText(
         canonicalDispatchBriefText({
           taskBrief: params.taskBrief,
+          workerStreamId: params.workerStreamId,
           workspaceDir: params.workspaceDir,
           permissionBoundary: params.permissionBoundary,
           expectedArtifacts: params.expectedArtifacts,
           grantId: params.grantId,
+          sessionBeacon: params.sessionBeacon,
         }),
       ),
     );
@@ -6801,6 +6804,7 @@ export class ThreadPassService {
     goal?: string;
     briefs?: Array<{
       taskBrief: string;
+      workerStreamId?: string;
       workspaceDir?: string;
       actAsMain?: boolean;
       grantId?: string;

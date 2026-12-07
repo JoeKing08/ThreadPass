@@ -1122,10 +1122,12 @@ async function main(): Promise<void> {
         flags,
         canonicalDispatchBriefText({
           taskBrief,
+          workerStreamId,
           workspaceDir: strFlag(flags, 'workspace'),
           permissionBoundary: undefined,
           expectedArtifacts: undefined,
           grantId: strFlag(flags, 'grant'),
+          sessionBeacon: strFlag(flags, 'session-beacon'),
         }),
       );
     }

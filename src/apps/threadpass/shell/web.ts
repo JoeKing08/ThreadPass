@@ -1673,7 +1673,6 @@ async function doFork() {
   const writePartAttachments = Boolean(document.getElementById('forkWriteParts').checked);
   const requireDisasterRedundant = Boolean(document.getElementById('forkRequireDisaster').checked);
   if (!taskBrief.trim()) throw new Error('请填写子任务简述 (taskBrief)');
-  const authFields = confirmFork ? await prepareWebAuthChallenge(taskBrief.trim()) : {};
   let operationAuthFields = {};
   if (actAsMain) {
     const desc = await api('/api/fork/describe-act-as-main', {
@@ -1686,6 +1685,9 @@ async function doFork() {
       operationConfirmContentSha256: operationChallenge.confirmContentSha256,
     };
   }
+  const authFields = confirmFork
+    ? await prepareWebAuthChallenge(canonicalBriefAuthText({ taskBrief: taskBrief.trim(), workerStreamId, workspaceDir }))
+    : {};
   const transcriptFilePath = valOrUndef('forkTranscriptPath');
   const cloudProvider = valOrUndef('forkCloudHost');
   const hostSessionId = valOrUndef('forkHostSess');
@@ -1926,10 +1928,12 @@ function canonicalBriefAuthText(brief) {
   return canonicalJsonStr({
     dispatch_brief_authorization: true,
     task_brief: brief.taskBrief,
+    worker_stream_id: brief.workerStreamId || '',
     workspace_dir: brief.workspaceDir || '',
     permission_boundary: brief.permissionBoundary === undefined ? null : brief.permissionBoundary.slice().sort(),
     expected_artifacts: brief.expectedArtifacts === undefined ? null : brief.expectedArtifacts.slice().sort(),
-    grant_id: brief.grantId || ''
+    grant_id: brief.grantId || '',
+    session_beacon: brief.sessionBeacon || ''
   });
 }
 function addBriefRow(prefill, containerId) {
@@ -3309,6 +3313,8 @@ export async function startThreadPassWeb(
             return value.map((x) => String(x).trim());
           };
           const workspaceDir = strictOptionalString('workspaceDir');
+          const workerStreamId = strictOptionalString('workerStreamId');
+          const sessionBeacon = strictOptionalString('sessionBeacon');
           const grantId = strictOptionalString('grantId');
           const permissionBoundary = strictStringArray('permissionBoundary');
           const expectedArtifacts = strictStringArray('expectedArtifacts');
@@ -3317,10 +3323,12 @@ export async function startThreadPassWeb(
             body,
             canonicalDispatchBriefText({
               taskBrief,
+              workerStreamId,
               workspaceDir,
               permissionBoundary,
               expectedArtifacts,
               grantId,
+              sessionBeacon,
             }),
           );
           const actAsMain = Boolean(body.actAsMain);
@@ -3354,7 +3362,7 @@ export async function startThreadPassWeb(
               threadId: reqBodyStr(body, 'threadId'),
               originStreamId: trimStr(body.originStreamId),
               sourceAnchorId: trimStr(body.sourceAnchorId),
-              workerStreamId: trimStr(body.workerStreamId),
+              workerStreamId,
               workspaceDir,
               taskBrief,
               permissionBoundary,
@@ -3601,6 +3609,7 @@ export async function startThreadPassWeb(
                 const grantId = optionalStringField('grantId');
                 const permissionBoundary = stringArrayField('permissionBoundary');
                 const expectedArtifacts = stringArrayField('expectedArtifacts');
+                const sessionBeacon = optionalStringField('sessionBeacon');
                 const effectiveWorkspace = workspaceDir ?? trimStr(body.workspaceDir);
                 const briefProof = rec.confirmChallengeId !== undefined
                   ? consumeWebChallengeProof(
@@ -3608,10 +3617,12 @@ export async function startThreadPassWeb(
                       rec,
                       canonicalDispatchBriefText({
                         taskBrief,
+                        workerStreamId,
                         workspaceDir: effectiveWorkspace,
                         permissionBoundary,
                         expectedArtifacts,
                         grantId,
+                        sessionBeacon,
                       }),
                     )
                   : undefined;
@@ -3622,7 +3633,7 @@ export async function startThreadPassWeb(
                   ...(grantId ? { grantId } : {}),
                   ...(permissionBoundary ? { permissionBoundary } : {}),
                   ...(expectedArtifacts ? { expectedArtifacts } : {}),
-                  ...(optionalStringField('sessionBeacon') ? { sessionBeacon: optionalStringField('sessionBeacon') } : {}),
+                  ...(sessionBeacon ? { sessionBeacon } : {}),
                   ...(rec.actAsMain !== undefined ? { actAsMain: rec.actAsMain } : {}),
                   ...(briefProof ? { confirmationProof: briefProof } : {}),
                 };

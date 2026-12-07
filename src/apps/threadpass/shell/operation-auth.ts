@@ -12,23 +12,28 @@ export function renderOperationAuthorization(payload: Record<string, unknown>): 
 }
 
 /** Deterministic authorization encoding of a dispatch brief's FULL semantics.
- * The signed proof must bind text + workspace + permission boundary + expected artifacts + grant,
- * so post-signing tampering with security fields (e.g. stripping the boundary) breaks the hash.
- * Encoding must be reproducible byte-identically in the browser shell: sorted arrays, canonicalJson key order. */
+ * The signed proof must bind text + workspace + permission boundary + expected artifacts + grant
+ * + explicit worker routing/session identity, so post-signing tampering with security or routing
+ * fields breaks the hash. Encoding must be reproducible byte-identically in the browser shell:
+ * sorted arrays, canonicalJson key order. */
 export function canonicalDispatchBriefText(brief: {
   taskBrief: string;
+  workerStreamId?: string;
   workspaceDir?: string;
   permissionBoundary?: string[];
   expectedArtifacts?: string[];
   grantId?: string;
+  sessionBeacon?: string;
 }): string {
   return canonicalJson({
     dispatch_brief_authorization: true,
     task_brief: brief.taskBrief,
+    worker_stream_id: brief.workerStreamId ?? '',
     workspace_dir: brief.workspaceDir ?? '',
     permission_boundary: brief.permissionBoundary === undefined ? null : [...brief.permissionBoundary].sort(),
     expected_artifacts: brief.expectedArtifacts === undefined ? null : [...brief.expectedArtifacts].sort(),
     grant_id: brief.grantId ?? '',
+    session_beacon: brief.sessionBeacon ?? '',
   });
 }
 
