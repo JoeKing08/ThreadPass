@@ -6095,6 +6095,12 @@ export class ThreadPassService {
           grantId: params.grantId,
           sessionBeacon: params.sessionBeacon,
           accountScope: params.accountScope,
+          transcriptFilePath: params.transcriptFilePath,
+          machineHostname: params.machineHostname,
+          machineFingerprint: params.machineFingerprint,
+          cloudProvider: params.cloudProvider,
+          remoteUri: params.remoteUri,
+          hostSessionId: params.hostSessionId,
         }),
       ),
     );

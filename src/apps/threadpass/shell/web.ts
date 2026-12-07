@@ -1698,15 +1698,25 @@ async function doFork() {
       operationConfirmContentSha256: operationChallenge.confirmContentSha256,
     };
   }
-  const authFields = confirmFork
-    ? await prepareWebAuthChallenge(canonicalBriefAuthText({ taskBrief: taskBrief.trim(), workerStreamId, workspaceDir }))
-    : {};
   const transcriptFilePath = valOrUndef('forkTranscriptPath');
   const cloudProvider = valOrUndef('forkCloudHost');
   const hostSessionId = valOrUndef('forkHostSess');
   const machineHostname = valOrUndef('forkMachine');
   const machineFingerprint = valOrUndef('forkMachineFp');
   const remoteUri = valOrUndef('forkRemoteUri');
+  const authFields = confirmFork
+    ? await prepareWebAuthChallenge(canonicalBriefAuthText({
+      taskBrief: taskBrief.trim(),
+      workerStreamId,
+      workspaceDir,
+      transcriptFilePath,
+      cloudProvider,
+      hostSessionId,
+      machineHostname,
+      machineFingerprint,
+      remoteUri
+    }))
+    : {};
   const upload = await readOptionalUpload('forkUploadFile');
   const res = await api('/api/fork', {
     projectId, threadId, originStreamId, sourceAnchorId, workerStreamId, workspaceDir, taskBrief,
@@ -1947,7 +1957,13 @@ function canonicalBriefAuthText(brief) {
     expected_artifacts: brief.expectedArtifacts === undefined ? null : brief.expectedArtifacts.slice().sort(),
     grant_id: brief.grantId || '',
     session_beacon: brief.sessionBeacon || '',
-    account_scope: brief.accountScope || ''
+    account_scope: brief.accountScope || '',
+    transcript_file_path: brief.transcriptFilePath || '',
+    machine_hostname: brief.machineHostname || '',
+    machine_fingerprint: brief.machineFingerprint || '',
+    cloud_provider: brief.cloudProvider || '',
+    remote_uri: brief.remoteUri || '',
+    host_session_id: brief.hostSessionId || ''
   });
 }
 function addBriefRow(prefill, containerId) {
@@ -3336,6 +3352,7 @@ export async function startThreadPassWeb(
           const grantId = strictOptionalString('grantId');
           const permissionBoundary = strictStringArray('permissionBoundary');
           const expectedArtifacts = strictStringArray('expectedArtifacts');
+          const transcriptOptions = readWebTranscriptOptions(body);
           const proof = consumeWebChallengeProof(
             svc,
             body,
@@ -3347,7 +3364,13 @@ export async function startThreadPassWeb(
               expectedArtifacts,
               grantId,
               sessionBeacon,
-              accountScope: trimStr(body.accountScope),
+              accountScope: transcriptOptions.accountScope,
+              transcriptFilePath: transcriptOptions.transcriptFilePath,
+              machineHostname: transcriptOptions.machineHostname,
+              machineFingerprint: transcriptOptions.machineFingerprint,
+              cloudProvider: transcriptOptions.cloudProvider,
+              remoteUri: transcriptOptions.remoteUri,
+              hostSessionId: transcriptOptions.hostSessionId,
             }),
           );
           const actAsMain = Boolean(body.actAsMain);
@@ -3394,7 +3417,7 @@ export async function startThreadPassWeb(
               writePartAttachments: Boolean(body.writePartAttachments),
               requireDisasterRedundant: Boolean(body.requireDisasterRedundant),
               actAsMain,
-              ...readWebTranscriptOptions(body),
+              ...transcriptOptions,
             }),
           );
           return;

@@ -170,7 +170,7 @@ test('outUnified routes handoff, merge, dispatch, and rejects ambiguous shapes',
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
-test('dispatch brief proofs bind explicit worker stream, session beacon, and account scope routing fields', () => {
+test('dispatch brief proofs bind explicit worker, session, account, and host routing fields', () => {
   const home = homeOf('brief-routing-proof');
   try {
     const { svc } = initSvc(home);
@@ -237,6 +237,42 @@ test('dispatch brief proofs bind explicit worker stream, session beacon, and acc
       confirmationProof: sign(accountBrief),
     });
     assert.equal(tamperedAccount.trust_tier, 'untrusted_peer', 'post-signing accountScope tampering must not keep human_authority');
+
+    const hostBrief = {
+      taskBrief: 'host-routed task',
+      workerStreamId: 'wrk_host',
+      transcriptFilePath: '/tmp/worker-host/transcript.jsonl',
+      machineHostname: 'worker-host',
+      machineFingerprint: 'worker-fp-1',
+      cloudProvider: 'provider-a',
+      remoteUri: 'https://worker.example/session/one',
+      hostSessionId: 'native-session-1',
+    };
+    const exactHost = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...hostBrief,
+      confirmationProof: sign(hostBrief),
+    });
+    assert.equal(exactHost.trust_tier, 'human_authority', 'exactly matching host routing metadata must accept the proof');
+    const tamperedHost = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...hostBrief,
+      workerStreamId: 'wrk_host_tampered',
+      hostSessionId: 'native-session-2',
+      confirmationProof: sign(hostBrief),
+    });
+    assert.equal(tamperedHost.trust_tier, 'untrusted_peer', 'post-signing hostSessionId tampering must not keep human_authority');
+    const tamperedTranscriptPath = svc.forkDispatch({
+      projectId: 'p_out',
+      threadId: 't_out',
+      ...hostBrief,
+      workerStreamId: 'wrk_path_tampered',
+      transcriptFilePath: '/tmp/other-host/transcript.jsonl',
+      confirmationProof: sign(hostBrief),
+    });
+    assert.equal(tamperedTranscriptPath.trust_tier, 'untrusted_peer', 'post-signing transcriptFilePath tampering must not keep human_authority');
 
     const autoBrief = { taskBrief: 'auto-generated worker task' };
     const auto = svc.forkDispatch({
@@ -596,6 +632,12 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       grantId: 'grant✓',
       sessionBeacon: `thp-sid-${'c'.repeat(32)}`,
       accountScope: '个人账号/淘宝 店',
+      transcriptFilePath: '/tmp/host 汉/transcript.jsonl',
+      machineHostname: '宿主 机',
+      machineFingerprint: 'fp-✓',
+      cloudProvider: 'provider✓',
+      remoteUri: 'https://example.com/会话/1',
+      hostSessionId: 'native-会话-1',
     };
     assert.equal(
       vm.runInContext(`canonicalBriefAuthText(${JSON.stringify(unicodeSample)})`, browserCtx),
@@ -666,6 +708,12 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       workerStreamId: 'web_account_fork',
       sessionBeacon: `thp-sid-${'d'.repeat(32)}`,
       accountScope: 'web-account-a',
+      transcriptFilePath: '/tmp/web-worker/transcript.jsonl',
+      machineHostname: 'web-worker-host',
+      machineFingerprint: 'web-worker-fp',
+      cloudProvider: 'web-provider',
+      remoteUri: 'https://worker.example/web/session',
+      hostSessionId: 'web-native-session',
     };
     const accountPrep = await post('/api/confirm/prepare', {
       contentText: canonicalDispatchBriefText(accountAwareBrief),
@@ -680,7 +728,7 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       confirmContentSha256: accountPrep.body.content_sha256,
     });
     assert.equal(accountFork.status, 200, JSON.stringify(accountFork.body));
-    assert.equal(accountFork.body.trust_tier, 'human_authority', 'Web /api/fork must verify the exact account-scope-bound canonical proof');
+    assert.equal(accountFork.body.trust_tier, 'human_authority', 'Web /api/fork must verify the exact identity-and-host-bound canonical proof');
 
     const grantParent = svc.forkDispatch({ projectId: 'p_out', threadId: 't_out', workerStreamId: 'web_grant_parent', taskBrief: 'web grant parent' });
     const grantParams = { projectId: 'p_out', threadId: 't_out', granteeStreamId: grantParent.worker_stream_id, maxTotalSpawns: 1 };

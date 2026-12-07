@@ -1132,6 +1132,12 @@ async function main(): Promise<void> {
           grantId: strFlag(flags, 'grant'),
           sessionBeacon: strFlag(flags, 'session-beacon'),
           accountScope: strFlag(flags, 'account-scope'),
+          transcriptFilePath: strFlag(flags, 'transcript-file'),
+          machineHostname: strFlag(flags, 'machine'),
+          machineFingerprint: strFlag(flags, 'machine-fingerprint'),
+          cloudProvider: strFlag(flags, 'cloud-host'),
+          remoteUri: strFlag(flags, 'remote-uri'),
+          hostSessionId: strFlag(flags, 'host-session-id'),
         }),
       );
     }
