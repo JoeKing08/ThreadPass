@@ -53,7 +53,11 @@ test('Web /api/relay compound gesture: prepare then ceremony commit fans out wor
       { source_label: 'ra', raw_text: 'assistant: RA evidence' },
       { source_label: 'rb', raw_text: 'assistant: RB evidence' },
     ];
-    const briefs = [{ taskBrief: 'relay worker one' }, { taskBrief: 'relay worker two' }];
+    const relayBeacon = `thp-sid-${'e'.repeat(32)}`;
+    const briefs = [
+      { taskBrief: 'relay worker one', sessionBeacon: relayBeacon, accountScope: 'relay-acct-a' },
+      { taskBrief: 'relay worker two' },
+    ];
     const prepare = await post('/api/relay/prepare', {
       projectId: 'p_relay', threadId: 't_relay', items, briefs, mainGoal: 'relay merge',
     });
@@ -63,6 +67,8 @@ test('Web /api/relay compound gesture: prepare then ceremony commit fans out wor
     assert.ok(prepare.body.receipt_draft);
     assert.ok(prepare.body.signing_content);
     assert.ok((prepare.body.source_stream_ids as unknown[]).length >= 2);
+    assert.ok(String(prepare.body.receipt_draft).includes(`\"session_beacon\":\"${relayBeacon}\"`), 'relay signing draft must bind the per-brief session beacon');
+    assert.ok(String(prepare.body.receipt_draft).includes('\"account_scope\":\"relay-acct-a\"'), 'relay signing draft must bind the per-brief account scope');
 
     // commit without a human ceremony challenge must fail closed even with zero conflicts
     const noProof = await post('/api/relay/commit', {
@@ -89,8 +95,9 @@ test('Web /api/relay compound gesture: prepare then ceremony commit fans out wor
     });
     assert.equal(commit.status, 200, JSON.stringify(commit.body));
     assert.ok(commit.body.reconciliation);
-    const fanout = commit.body.fanout as { workers?: Array<{ worker_stream_id: string }> };
+    const fanout = commit.body.fanout as { workers?: Array<{ worker_stream_id: string; session_beacon?: string }> };
     assert.equal((fanout.workers ?? []).length, 2, 'fan-out half must dispatch one worker per brief');
+    assert.equal(fanout.workers?.[0]?.session_beacon, relayBeacon, 'relay commit must forward the per-brief session beacon into fan-out');
   } finally {
     await web.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -226,6 +233,20 @@ test('Web /api/relay rejects actAsMain and unsupported brief fields without sile
     });
     assert.notEqual(unknownField.status, 200);
     assert.match(JSON.stringify(unknownField.body), /unsupported field/);
+
+    const invalidBeacon = await post('/api/relay/prepare', {
+      projectId: 'p_relay', threadId: 't_relay', items,
+      briefs: [{ taskBrief: 'x', sessionBeacon: 'not-a-beacon' }],
+    });
+    assert.notEqual(invalidBeacon.status, 200);
+    assert.match(JSON.stringify(invalidBeacon.body), /sessionBeacon.*thp-sid/);
+    const invalidAccount = await post('/api/relay/prepare', {
+      projectId: 'p_relay', threadId: 't_relay', items,
+      briefs: [{ taskBrief: 'x', accountScope: 'acct\nbad' }],
+    });
+    assert.notEqual(invalidAccount.status, 200);
+    assert.match(JSON.stringify(invalidAccount.body), /accountScope.*single-line/);
+    assert.deepEqual(streamIds(svc), ['main'], 'invalid relay fan-out identity metadata must fail before adopting any item');
 
     const mixedInputs = await post('/api/relay/prepare', {
       projectId: 'p_relay', threadId: 't_relay', items, sourceStreamIds: ['main'], briefs: [{ taskBrief: 'x' }],

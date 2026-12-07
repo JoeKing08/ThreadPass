@@ -531,11 +531,12 @@ test('CLI exposes thp out and thp fork batch with shape validation', () => {
 
 
 test('web brief row parser preserves configured rows instead of silently changing shape', () => {
-  assert.deepEqual(briefsFromRowValues([{ taskBrief: '' }, { taskBrief: 'real task', permissionBoundary: 'read_only, audit', expectedArtifacts: 'receipt', workspaceDir: '/tmp/ws', grantId: 'grant_1' }]), [
-    { taskBrief: 'real task', workspaceDir: '/tmp/ws', grantId: 'grant_1', permissionBoundary: ['read_only', 'audit'], expectedArtifacts: ['receipt'] },
+  const beacon = `thp-sid-${'f'.repeat(32)}`;
+  assert.deepEqual(briefsFromRowValues([{ taskBrief: '' }, { taskBrief: 'real task', permissionBoundary: 'read_only, audit', expectedArtifacts: 'receipt', workspaceDir: '/tmp/ws', grantId: 'grant_1', sessionBeacon: beacon, accountScope: 'browser-acct' }]), [
+    { taskBrief: 'real task', workspaceDir: '/tmp/ws', grantId: 'grant_1', permissionBoundary: ['read_only', 'audit'], expectedArtifacts: ['receipt'], sessionBeacon: beacon, accountScope: 'browser-acct' },
   ]);
   assert.throws(
-    () => briefsFromRowValues([{ taskBrief: '', workspaceDir: '/tmp/ws' }]),
+    () => briefsFromRowValues([{ taskBrief: '', accountScope: 'browser-acct' }]),
     /缺少任务内容.*静默降级/,
   );
   assert.throws(

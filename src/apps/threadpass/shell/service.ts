@@ -188,6 +188,7 @@ interface ForkBriefShape {
   expectedArtifacts?: string[];
   grantId?: string;
   sessionBeacon?: string;
+  accountScope?: string;
   confirmationProof?: ConfirmationProof;
   operationProof?: ConfirmationProof;
 }
@@ -219,6 +220,15 @@ function validateForkBriefsShape(briefs: readonly ForkBriefShape[], label: strin
     if (item.workerStreamId) {
       if (seen.has(item.workerStreamId)) throw new Error(`${label} duplicate worker stream ${item.workerStreamId}`);
       seen.add(item.workerStreamId);
+    }
+    if (item.sessionBeacon !== undefined && !isValidSessionBeacon(item.sessionBeacon)) {
+      throw new Error(`${label} sessionBeacon must be thp-sid-<32hex>; invalid fan-out identity metadata must fail before any batch/relay write`);
+    }
+    if (
+      item.accountScope !== undefined &&
+      (typeof item.accountScope !== 'string' || !item.accountScope.trim() || hasUnsafeControlChars(item.accountScope.trim()))
+    ) {
+      throw new Error(`${label} accountScope must be a non-empty single-line string; invalid fan-out identity metadata must fail before any batch/relay write`);
     }
   }
 }

@@ -41,6 +41,8 @@ export interface WebBriefRowValues {
   permissionBoundaryEmpty?: boolean;
   expectedArtifacts?: string;
   grantId?: string;
+  sessionBeacon?: string;
+  accountScope?: string;
 }
 
 /** Browser-injected pure parser for dynamic out-brief rows; keep it free of imports/closures. */
@@ -51,6 +53,8 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
   grantId?: string;
   permissionBoundary?: string[];
   expectedArtifacts?: string[];
+  sessionBeacon?: string;
+  accountScope?: string;
 }> {
   const briefs: Array<{
     taskBrief: string;
@@ -59,6 +63,8 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
     grantId?: string;
     permissionBoundary?: string[];
     expectedArtifacts?: string[];
+    sessionBeacon?: string;
+    accountScope?: string;
   }> = [];
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
@@ -68,9 +74,11 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
     const ea = String(row.expectedArtifacts || '').trim();
     const gr = String(row.grantId || '').trim();
     const wsid = String(row.workerStreamId || '').trim();
+    const beacon = String(row.sessionBeacon || '').trim();
+    const account = String(row.accountScope || '').trim();
     if (!text) {
-      if (ws || pb || ea || gr || wsid) {
-        throw new Error(`第 ${i + 1} 份任务书缺少任务内容，但其工作区/权限边界/预期产物/grant/worker 流 ID 已填写；补全任务内容或删除该行，避免被静默降级为其他形状`);
+      if (ws || pb || ea || gr || wsid || beacon || account) {
+        throw new Error(`第 ${i + 1} 份任务书缺少任务内容，但其工作区/权限边界/预期产物/grant/worker 流 ID/session beacon/account scope 已填写；补全任务内容或删除该行，避免被静默降级为其他形状`);
       }
       continue;
     }
@@ -83,12 +91,15 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
     const brief: {
       taskBrief: string;
       workspaceDir?: string;
+      workerStreamId?: string;
       grantId?: string;
       permissionBoundary?: string[];
       expectedArtifacts?: string[];
+      sessionBeacon?: string;
+      accountScope?: string;
     } = { taskBrief: text };
     if (ws) brief.workspaceDir = ws;
-    if (wsid) (brief as { workerStreamId?: string }).workerStreamId = wsid;
+    if (wsid) brief.workerStreamId = wsid;
     const permissionBoundary = splitList(pb, '权限边界');
     if (row.permissionBoundaryEmpty === true) {
       if (permissionBoundary) {
@@ -99,6 +110,8 @@ export function briefsFromRowValues(rows: readonly WebBriefRowValues[]): Array<{
     const expectedArtifacts = splitList(ea, '预期产物');
     if (expectedArtifacts) brief.expectedArtifacts = expectedArtifacts;
     if (gr) brief.grantId = gr;
+    if (beacon) brief.sessionBeacon = beacon;
+    if (account) brief.accountScope = account;
     briefs.push(brief);
   }
   return briefs;
@@ -1960,6 +1973,8 @@ function addBriefRow(prefill, containerId) {
     ['brief-pb', '权限边界（逗号分隔，可选）', prefill && prefill.permissionBoundary],
     ['brief-ea', '预期产物（逗号分隔，可选）', prefill && prefill.expectedArtifacts],
     ['brief-grant', 'Grant ID（嵌套分裂用，可选）', prefill && prefill.grantId],
+    ['brief-session', 'Session beacon（可选，thp-sid-...）', prefill && prefill.sessionBeacon],
+    ['brief-account', 'Account scope（可选，账号/租户域）', prefill && prefill.accountScope],
   ];
   for (const spec of specs) {
     const inp = document.createElement('input');
@@ -1993,6 +2008,8 @@ function collectBriefRows(containerId) {
       permissionBoundaryEmpty: row.querySelector('.brief-pb-empty').checked,
       expectedArtifacts: row.querySelector('.brief-ea').value,
       grantId: row.querySelector('.brief-grant').value,
+      sessionBeacon: row.querySelector('.brief-session').value,
+      accountScope: row.querySelector('.brief-account').value,
     });
   }
   return briefsFromRowValues(values);
@@ -3843,7 +3860,7 @@ export async function startThreadPassWeb(
             if (rec.actAsMain !== undefined) {
               throw new Error('relay compound gesture explicitly rejects actAsMain: per-position coordinator epoch ceremonies cannot embed in a single gesture; use the single-fork actAsMain path instead');
             }
-            const allowedKeys = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts']);
+            const allowedKeys = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'sessionBeacon', 'accountScope']);
             const unknownKeys = Object.keys(rec).filter((k) => !allowedKeys.has(k));
             if (unknownKeys.length > 0) {
               throw new Error(`relay brief #${idx + 1} has unsupported field(s) ${unknownKeys.join(', ')}; shape parameters must not be silently dropped — supported: ${[...allowedKeys].join(', ')}`);
@@ -3868,6 +3885,8 @@ export async function startThreadPassWeb(
             const grantId = optionalStringField('grantId');
             const permissionBoundary = stringArrayField('permissionBoundary');
             const expectedArtifacts = stringArrayField('expectedArtifacts');
+            const sessionBeacon = optionalStringField('sessionBeacon');
+            const accountScope = optionalStringField('accountScope');
             return {
               taskBrief,
               ...(workerStreamId ? { workerStreamId } : {}),
@@ -3875,6 +3894,8 @@ export async function startThreadPassWeb(
               ...(grantId ? { grantId } : {}),
               ...(permissionBoundary ? { permissionBoundary } : {}),
               ...(expectedArtifacts ? { expectedArtifacts } : {}),
+              ...(sessionBeacon ? { sessionBeacon } : {}),
+              ...(accountScope ? { accountScope } : {}),
             };
           });
           if (reqUrl.pathname === '/api/relay/prepare') {
