@@ -236,7 +236,7 @@ test('registry rejects invalid policy/latency combinations at registration time 
   const base = { domain: 'event' as const, namespace: 'wavevm', contract_version: 'test.1', type: 'wavevm:combo' };
   // certified + async_bounded: certificate-before-activation is a hard contract
   assert.throws(
-    () => new RecordTypeRegistry([{ ...base, policy: { policy: 'certified' as const, latency: 'async_bounded' as const, arbiter: 'human' as const } }]),
+    () => new RecordTypeRegistry([{ ...base, policy: { policy: 'certified' as const, latency: 'async_bounded' as const, arbiter: 'human' as const }, verifyCertificate: () => {} }]),
     /certified \+ async_bounded/,
   );
   // requires_certificate + async_bounded: certificate precedence must not be weakened
@@ -253,6 +253,6 @@ test('registry rejects invalid policy/latency combinations at registration time 
   const ok = new RecordTypeRegistry([{ ...base, policy: { policy: 'monotonic' as const, latency: 'async_bounded' as const, compensation_evidence: 'batch_proof_blob' } }]);
   assert.equal(ok.get('event', 'wavevm:combo').policy.compensation_evidence, 'batch_proof_blob');
   // sync latency combinations are all unaffected
-  const sync = new RecordTypeRegistry([{ ...base, type: 'wavevm:combo_sync', policy: { policy: 'certified' as const, latency: 'sync' as const, arbiter: 'human' as const } }]);
+  const sync = new RecordTypeRegistry([{ ...base, type: 'wavevm:combo_sync', policy: { policy: 'certified' as const, latency: 'sync' as const, arbiter: 'owner_lease' as const } }]);
   assert.equal(sync.get('event', 'wavevm:combo_sync').policy.policy, 'certified');
 });
