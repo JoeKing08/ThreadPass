@@ -9085,6 +9085,7 @@ export class ThreadPassService {
       // dropping them here would silently void the low-evidence marking requirement (xiaoc rev-r3)
       evidence_notes: rep.evidence_notes,
       capability_divergences: rep.capability_divergences,
+      proof_blob_findings: rep.proof_blob_findings,
     };
   }
 

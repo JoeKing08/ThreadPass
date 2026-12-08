@@ -113,6 +113,31 @@ export interface InclusionProofVerification {
 }
 
 /**
+ * Shared path-folding core of inclusion proof verification: folds a leaf hash through
+ * the sibling path, enforcing position consistency against the leaf index at every level.
+ * This is the cryptographic heart of both single-transition verification (where the leaf
+ * is recomputed from transition content) and whole-blob deep verification (where only
+ * leaf hashes are available). Returns the folded root or a failure reason.
+ */
+function foldInclusionPath(
+  leafSha256: string,
+  leafIndex: number,
+  path: Array<{ position: 'left' | 'right'; sha256: string }>,
+): { ok: true; root: string } | { ok: false; reason: string } {
+  let acc = leafSha256;
+  let cursor = leafIndex;
+  for (const step of path) {
+    const isRightChild = cursor % 2 === 1;
+    if ((step.position === 'left') !== isRightChild) {
+      return { ok: false, reason: `proof path position inconsistency at level for index ${cursor}` };
+    }
+    acc = isRightChild ? sha256Hex(`${step.sha256}${acc}`) : sha256Hex(`${acc}${step.sha256}`);
+    cursor = Math.floor(cursor / 2);
+  }
+  return { ok: true, root: acc };
+}
+
+/**
  * Verifies a single-transition inclusion proof against a checkpoint artifact root —
  * the verifier needs only the artifact's state_root_sha256, not the blob. The leaf
  * hash is recomputed from the claimed transition so a proof carrying a mismatched
@@ -133,18 +158,57 @@ export function verifyInclusionProof(
   if (leaf !== proof.leaf_sha256) {
     return { ok: false, reason: 'proof leaf hash does not match the recomputed transition hash' };
   }
-  let acc = proof.leaf_sha256;
-  let cursor = proof.leaf_index;
-  for (const step of proof.path) {
-    const isRightChild = cursor % 2 === 1;
-    if ((step.position === 'left') !== isRightChild) {
-      return { ok: false, reason: `proof path position inconsistency at level for index ${cursor}` };
-    }
-    acc = isRightChild ? sha256Hex(`${step.sha256}${acc}`) : sha256Hex(`${acc}${step.sha256}`);
-    cursor = Math.floor(cursor / 2);
-  }
-  if (acc !== expectedRootSha256) {
+  const folded = foldInclusionPath(proof.leaf_sha256, proof.leaf_index, proof.path);
+  if (!folded.ok) return { ok: false, reason: folded.reason };
+  if (folded.root !== expectedRootSha256) {
     return { ok: false, reason: 'inclusion proof does not resolve to the checkpoint root' };
+  }
+  return { ok: true };
+}
+
+/**
+ * Deep consistency verification of a batch proof blob — the fsck-grade audit pass.
+ * Beyond verifyBatchProofBlob's root recomputation this pass:
+ *  1. reads `merkle_nodes` and requires them to equal the recomputed tree level-for-level
+ *     exactly (a blob carrying forged or truncated nodes is not a faithful audit trail);
+ *  2. rebuilds the inclusion proof of every leaf through buildInclusionProof and folds it
+ *     through the same path-folding core as verifyInclusionProof, requiring resolution to
+ *     the blob root — the production execution of the inclusion-proof machinery over
+ *     leaf hashes. (Single-transition verifyInclusionProof additionally re-binds the leaf
+ *     to transition content, which only a consumer holding the transition can perform.)
+ * Self-consistency only: the tick content of transitions is not stored in the blob, so
+ * per-transition content binding remains the light-verifier-side check.
+ */
+export function verifyProofBlobDeep(blobBytes: Uint8Array): { ok: boolean; reason?: string } {
+  let blob: BatchProofBlob;
+  try {
+    blob = JSON.parse(new TextDecoder().decode(blobBytes)) as BatchProofBlob;
+  } catch {
+    return { ok: false, reason: 'proof blob is not parseable' };
+  }
+  if (blob.algorithm !== BATCH_PROOF_ALGORITHM) {
+    return { ok: false, reason: `unsupported proof algorithm ${String(blob.algorithm)}` };
+  }
+  if (!Array.isArray(blob.transition_sha256s) || blob.transition_sha256s.length === 0) {
+    return { ok: false, reason: 'proof blob covers zero transitions' };
+  }
+  if (blob.transition_sha256s.some((h) => typeof h !== 'string' || !/^[0-9a-f]{64}$/.test(h))) {
+    return { ok: false, reason: 'proof blob carries a malformed leaf hash' };
+  }
+  const recomputed = merkleRoot(blob.transition_sha256s);
+  if (recomputed.root !== blob.state_root_sha256) {
+    return { ok: false, reason: 'merkle root does not recompute' };
+  }
+  if (!Array.isArray(blob.merkle_nodes) || blob.merkle_nodes.length !== recomputed.nodes.length
+    || blob.merkle_nodes.some((n, i) => n !== recomputed.nodes[i])) {
+    return { ok: false, reason: 'stored merkle_nodes diverge from the recomputed tree — the audit trail is not faithful' };
+  }
+  for (let i = 0; i < blob.transition_sha256s.length; i++) {
+    const proof = buildInclusionProof(blob, i, blob.start_tick);
+    const folded = foldInclusionPath(proof.leaf_sha256, proof.leaf_index, proof.path);
+    if (!folded.ok || folded.root !== blob.state_root_sha256) {
+      return { ok: false, reason: `inclusion proof fold for leaf ${i} does not resolve to the blob root` };
+    }
   }
   return { ok: true };
 }

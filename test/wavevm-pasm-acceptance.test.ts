@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { canonicalSha256, sha256Hex } from '../src/core/canonical.js';
+import { canonicalJson, canonicalSha256, sha256Hex } from '../src/core/canonical.js';
+import { buildCheckpointArtifact } from '../src/core/batch-attestation.js';
 import { threadpassRegistry } from '../src/apps/threadpass/registry.js';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { SCHEMA_VERSION, type JournalEventRecord } from '../src/core/types.js';
@@ -440,5 +441,65 @@ test('pasm acceptance: saga mid-crash stays pending and compensation preserves s
     }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('fsck deep-verifies batch proof blobs: faithful audit trail passes, forged merkle_nodes fail closed (xiaob 10r-r5)', () => {
+  const transitions = Array.from({ length: 5 }, (_, i) => ({ tick: i, state_root_sha256: (i + 1).toString(16).padStart(2, '0').repeat(32) }));
+  const artifact = buildCheckpointArtifact({ trust_domain_id: 'dom_test', resource_scope: 'scope_test', start_tick: 0, end_tick: 4, transitions });
+
+  // positive: faithful blob passes deep verification through the live fsck path
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-fsck-proofblob-ok-'));
+    try {
+      const engine = engineFor(home);
+      const txSpec = spec([{
+        type: 'wavevm:hot_path_checkpoint',
+        batch_id: artifact.batch_id,
+        start_tick: 0,
+        end_tick: 4,
+        state_root_sha256: artifact.state_root_sha256,
+        proof_blob_ref: artifact.proof_blob_ref,
+      }]);
+      txSpec.blobs = { proof: { bytes: Buffer.from(artifact.proof_blob_bytes).toString('utf8'), sync_policy: 'approved', media_type: 'application/json' } };
+      engine.executeTransaction('wavevm_pages', txSpec);
+      const fsck = engine.runFsck('wavevm_pages', 'space_wavevm', { requireTrustedSignature: false });
+      assert.equal(fsck.ok, true, `faithful proof blob must not break fsck: ${JSON.stringify(fsck.proof_blob_findings)}`);
+      assert.equal(fsck.proof_blob_findings.length, 1);
+      assert.equal(fsck.proof_blob_findings[0].ok, true);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  // negative: forged merkle_nodes (tree does not recompute to the stored nodes) fail closed
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-fsck-proofblob-bad-'));
+    try {
+      const engine = engineFor(home);
+      const blob = JSON.parse(Buffer.from(artifact.proof_blob_bytes).toString('utf8'));
+      assert.ok(blob.merkle_nodes.length > 0, 'fixture must carry merkle nodes');
+      const forged = blob.merkle_nodes[0].startsWith('a') ? 'b' : 'a';
+      blob.merkle_nodes[0] = forged + blob.merkle_nodes[0].slice(1);
+      const forgedBytes = Buffer.from(canonicalJson(blob) + String.fromCharCode(10), 'utf8');
+      const forgedRef = sha256Hex(forgedBytes);
+      const txSpec = spec([{
+        type: 'wavevm:hot_path_checkpoint',
+        batch_id: 'batch_forged',
+        start_tick: 0,
+        end_tick: 4,
+        state_root_sha256: artifact.state_root_sha256,
+        proof_blob_ref: forgedRef,
+      }]);
+      txSpec.blobs = { proof: { bytes: forgedBytes.toString('utf8'), sync_policy: 'approved', media_type: 'application/json' } };
+      engine.executeTransaction('wavevm_pages', txSpec);
+      const fsck = engine.runFsck('wavevm_pages', 'space_wavevm', { requireTrustedSignature: false });
+      assert.equal(fsck.proof_blob_findings.length, 1);
+      assert.equal(fsck.proof_blob_findings[0].ok, false, 'forged merkle_nodes must fail deep verification');
+      assert.match(fsck.proof_blob_findings[0].reason ?? '', /merkle_nodes/);
+      assert.equal(fsck.ok, false, 'a forged audit trail must flip the overall fsck verdict');
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   }
 });

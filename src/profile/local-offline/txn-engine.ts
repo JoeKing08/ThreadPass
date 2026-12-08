@@ -43,6 +43,7 @@ import {
   type TransactionManifest,
   type TrustedDeviceKey,
 } from '../../core/types.js';
+import { verifyProofBlobDeep } from '../../core/batch-attestation.js';
 import {
   ensureExclusiveAcl,
   linkPreparedImmutable,
@@ -738,6 +739,15 @@ export interface FsckReport {
    * breach is rejected at admission, not annotated.
    */
   capability_divergences: Array<{ domain: string; type: string; divergences: Array<{ dimension: string; declared: string; delivered: string }> }>;
+  /**
+   * xiaob 10r-r5: deep verification findings for batch proof blobs held in the object
+   * store (baseline epoch_batch audit trail). Each blob carrying the core batchproof
+   * algorithm marker is verified for internal consistency — recomputed merkle tree vs
+   * stored merkle_nodes (the production read of those nodes) and per-leaf inclusion
+   * proof folding. A failed finding means the audit trail is forged or corrupt and
+   * flips the overall verdict to not-ok.
+   */
+  proof_blob_findings: Array<{ blob_sha256: string; ok: boolean; reason?: string }>;
 }
 
 function scrubJsonValue<T>(value: T, scrub: (s: string) => string): T {
@@ -3785,14 +3795,24 @@ export class LocalOfflineEngine {
       }
     }
     // Also scan physical blobs/objects directory for pre-existing verified content-addressed objects
+    const proofBlobFindings: Array<{ blob_sha256: string; ok: boolean; reason?: string }> = [];
     if (fs.existsSync(layout.blobsObjectsDir)) {
       for (const prefix of fs.readdirSync(layout.blobsObjectsDir)) {
         const sub = path.join(layout.blobsObjectsDir, prefix);
         if (!fs.statSync(sub).isDirectory()) continue;
         for (const hashFile of fs.readdirSync(sub)) {
           const full = path.join(sub, hashFile);
-          if (sha256Hex(fs.readFileSync(full)) === hashFile) {
+          const bytes = fs.readFileSync(full);
+          if (sha256Hex(bytes) === hashFile) {
             verifiedBlobSet.add(hashFile);
+          }
+          // xiaob 10r-r5: batch proof blobs get fsck-grade deep verification — recomputed
+          // tree vs stored merkle_nodes plus per-leaf inclusion folding (the production
+          // execution of the inclusion-proof machinery). Content-driven: any blob carrying
+          // the algorithm marker is verified regardless of which record referenced it.
+          if (bytes.subarray(0, 4096).includes(Buffer.from('batchproof.sha256-binary-merkle'))) {
+            const deep = verifyProofBlobDeep(new Uint8Array(bytes));
+            proofBlobFindings.push({ blob_sha256: hashFile, ok: deep.ok, ...(deep.reason !== undefined ? { reason: deep.reason } : {}) });
           }
         }
       }
@@ -4135,7 +4155,7 @@ export class LocalOfflineEngine {
     const hasDivergentJournal = divergentJournalHeads.length > 1;
     return {
       space_id: spaceId,
-      ok: !hasQuarantine && !hasDivergentHeads && !hasDivergentJournal && !jProj.has_blocking_conflict,
+      ok: !hasQuarantine && !hasDivergentHeads && !hasDivergentJournal && !jProj.has_blocking_conflict && proofBlobFindings.every((f) => f.ok),
       rebuilt: Boolean(options.rebuildSqlite),
       txn_reports: txnReports,
       lineage_health: lineageHealth,
@@ -4160,6 +4180,7 @@ export class LocalOfflineEngine {
         return [];
       })].sort((a, b) => a.type.localeCompare(b.type)),
       capability_divergences: [...divergenceNotes.values()].sort((a, b) => a.type.localeCompare(b.type)),
+      proof_blob_findings: proofBlobFindings,
     };
   }
 
