@@ -172,14 +172,34 @@ export interface UnattestedObservationRef {
  * only turns the record back into an un-annotated crossing, which import refuses — there is
  * no profitable forgery direction for a downgrade.
  */
-function collectUnattestedObservationRefs(engine: LocalOfflineEngine, root: string): UnattestedObservationRef[] {
+function collectUnattestedObservationRefs(engine: LocalOfflineEngine, root: string, pinnedIds?: Set<string>): UnattestedObservationRef[] {
   const refs: UnattestedObservationRef[] = [];
   scanPackageRecordLines(root, (line, rec, domain, type, recordId) => {
+    if (!recordId) return;
     const def = engine.registry.find(domain, type);
-    if (def?.tiers?.attestation !== 'none' || !recordId) return;
+    // xiaoc 10r-r3: pins must propagate. A record pinned on THIS device crosses every later
+    // boundary as an unattested observation even when the type is registered stronger here —
+    // otherwise re-export is an evidence-laundering path that strips the pin and upgrades the
+    // record to whatever the next device claims, defeating the never-upgrade property.
+    const pinned = pinnedIds?.has(recordId) === true;
+    if (def?.tiers?.attestation !== 'none' && !pinned) return;
     refs.push({ record_id: recordId, type, content_sha256: sha256Hex(Buffer.from(`${line}\n`, 'utf8')) });
   });
   return refs.sort((a, b) => a.record_id.localeCompare(b.record_id));
+}
+
+function readLocalPinLedger(spaceRoot: string): Set<string> {
+  const pins = new Set<string>();
+  const ledgerPath = path.join(spaceRoot, 'sync-meta', 'unattested-observations.jsonl');
+  if (!fs.existsSync(ledgerPath)) return pins;
+  for (const line of fs.readFileSync(ledgerPath, 'utf8').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const id = (JSON.parse(line) as { record_id?: string }).record_id;
+      if (typeof id === 'string' && id) pins.add(id);
+    } catch { /* malformed ledger lines are fsck's domain */ }
+  }
+  return pins;
 }
 
 /** Line-level package record walker shared by the boundary checks. */
@@ -304,7 +324,7 @@ export function exportSyncPackage(
       }
     }
     // L9 path 2: collect the annotation set for the manifest instead of refusing.
-    const observationRefs = collectUnattestedObservationRefs(engine, stagingDir);
+    const observationRefs = collectUnattestedObservationRefs(engine, stagingDir, readLocalPinLedger(layout.rootDir));
     entries.sort((a, b) => a.path.localeCompare(b.path));
     const included = [...new Set(entries.filter((e) => e.txn_id && e.kind !== 'trust_evidence').map((e) => e.txn_id!))].sort();
     const manifest: SyncPackageManifest = {

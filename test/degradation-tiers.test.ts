@@ -1477,3 +1477,78 @@ test('pin ledger persists durably with idempotent re-import merge (xiaob 10r-r1 
     fs.rmSync(transfer, { recursive: true, force: true });
   }
 });
+
+test('pins propagate on re-export: a pinned record crosses later boundaries annotated even under stronger local registration (10r r3)', () => {
+  // evidence-laundering probe: before the fix, device B (strong registration) re-exporting a
+  // pinned record produced NO annotation — the pin vanished in transit and downstream graded
+  // the record at full strength, exactly the upgrade the pin exists to forbid.
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-prop-a-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-prop-b-'));
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-prop-out-'));
+  try {
+    const noneTiers = {
+      attestation: 'none' as const,
+      conflict_evidence: 'deterministic' as const,
+      durability: 'async_buffered' as const,
+      deterministic_rule_ref: HLC_LWW_RULE_REF,
+      deterministic_justification: 'loss_tolerant' as const,
+    };
+    const strongTiers = {
+      attestation: 'per_record' as const,
+      conflict_evidence: 'preserve_receipt' as const,
+      durability: 'certified_durable' as const,
+    };
+    const mkType = (tiers: DegradationTiers) => ({
+      domain: 'event' as const,
+      type: 'wavevm:prop_note',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers,
+    });
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: threadpassRegistry().register(mkType(noneTiers)) });
+    const now = new Date().toISOString();
+    engineA.executeTransaction('proj_prop', {
+      space_id: 'thr_prop',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_prop_1', space_id: 'thr_prop', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: 'evt_prop_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now,
+          payload: { type: 'wavevm:prop_note', note: 'x' },
+        }],
+      }],
+    });
+    const pkg1 = exportSyncPackage(engineA, 'proj_prop', 'thr_prop', path.join(transfer, 'pkg1'));
+    // device B imports with STRONG registration — the pin ledger captures evt_prop_1
+    const svcB = new ThreadPassService({ homeDir: homeB, registry: threadpassRegistry().register(mkType(strongTiers)) });
+    pinTrustedDeviceKey(homeB, {
+      device_id: engineA.identity.device_id,
+      namespace_id: 'proj_prop',
+      public_key_spki_b64: engineA.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    svcB.importSyncPackage('proj_prop', 'thr_prop', pkg1.package_dir);
+    // device B re-exports: the pin must carry forward into the annotation set
+    const pkg2 = exportSyncPackage(svcB.engine, 'proj_prop', 'thr_prop', path.join(transfer, 'pkg2'));
+    const manifest2 = JSON.parse(fs.readFileSync(path.join(pkg2.package_dir, 'sync-package.manifest.json'), 'utf8'));
+    const refs2 = manifest2.unattested_observation_records ?? [];
+    assert.ok(
+      refs2.some((r: { record_id: string }) => r.record_id === 'evt_prop_1'),
+      `re-export must carry the pin forward — laundering probe: ${JSON.stringify(refs2)}`,
+    );
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
+  }
+});
