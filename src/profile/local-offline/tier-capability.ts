@@ -28,18 +28,33 @@ export const DURABILITY_DELIVERY_STRENGTH: Record<DegradationTiers['durability']
   certified_durable: 2,
 };
 
+/**
+ * Conflict-evidence delivery strength: preserve_receipt requires the profile to actually
+ * retain losing-branch records in the log (no silent compaction or GC of conflict history);
+ * deterministic requires nothing of the substrate. Unlike the other dimensions this is a
+ * retention property of the profile's log, not arbitration machinery — a profile whose
+ * storage drops losing branches cannot deliver preserve_receipt no matter what the type declares.
+ */
+export const CONFLICT_EVIDENCE_DELIVERY_STRENGTH: Record<DegradationTiers['conflict_evidence'], number> = {
+  deterministic: 0,
+  preserve_receipt: 1,
+};
+
 export interface ProfileTierCapabilities {
   /** Strongest attestation the profile actually provides to every committed record. */
   attestation: DegradationTiers['attestation'];
   /** Strongest durability the profile actually provides to every committed record. */
   durability: DegradationTiers['durability'];
-  // No conflict_evidence dimension — deliberate, not an omission: that tier is a property
-  // of the type's arbitration machinery (chosen at registration), not a physical substrate
-  // the profile delivers or withholds, so there is nothing for the profile to diverge from.
+  /**
+   * Strongest conflict-evidence retention the profile's log delivers. preserve_receipt means
+   * losing-branch records are never silently compacted away; deterministic-only means the
+   * profile makes no retention guarantee beyond the winning projection.
+   */
+  conflict_evidence: DegradationTiers['conflict_evidence'];
 }
 
 export interface TierDivergence {
-  dimension: 'attestation' | 'durability';
+  dimension: 'attestation' | 'durability' | 'conflict_evidence';
   declared: string;
   delivered: string;
 }
@@ -59,6 +74,12 @@ export function assessTierDelivery(
   if (ATTESTATION_DELIVERY_STRENGTH[tiers.attestation] > ATTESTATION_DELIVERY_STRENGTH[capabilities.attestation]) {
     throw new Error(
       `record type ${typeName} declares attestation:${tiers.attestation} but the hosting profile can only deliver attestation:${capabilities.attestation}; ` +
+      `the declared guarantee would be evidence fraud and is rejected fail-closed`,
+    );
+  }
+  if (CONFLICT_EVIDENCE_DELIVERY_STRENGTH[tiers.conflict_evidence] > CONFLICT_EVIDENCE_DELIVERY_STRENGTH[capabilities.conflict_evidence]) {
+    throw new Error(
+      `record type ${typeName} declares conflict_evidence:${tiers.conflict_evidence} but the hosting profile can only deliver conflict_evidence:${capabilities.conflict_evidence}; ` +
       `the declared guarantee would be evidence fraud and is rejected fail-closed`,
     );
   }
@@ -87,6 +108,9 @@ export function assessTierDelivery(
   if (tiers.durability === 'async_buffered' && DURABILITY_DELIVERY_STRENGTH[capabilities.durability] > DURABILITY_DELIVERY_STRENGTH.async_buffered) {
     divergences.push({ dimension: 'durability', declared: tiers.durability, delivered: capabilities.durability });
   }
+  if (CONFLICT_EVIDENCE_DELIVERY_STRENGTH[tiers.conflict_evidence] < CONFLICT_EVIDENCE_DELIVERY_STRENGTH[capabilities.conflict_evidence]) {
+    divergences.push({ dimension: 'conflict_evidence' as TierDivergence['dimension'], declared: tiers.conflict_evidence, delivered: capabilities.conflict_evidence });
+  }
   return divergences;
 }
 
@@ -101,5 +125,7 @@ export function assessTierDelivery(
 export const LOCAL_OFFLINE_TIER_CAPABILITIES: ProfileTierCapabilities = {
   attestation: 'per_record',
   durability: 'certified_durable',
+  // the immutable append-only shard log never compacts losing branches away — full retention
+  conflict_evidence: 'preserve_receipt',
 };
 

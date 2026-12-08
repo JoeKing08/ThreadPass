@@ -85,7 +85,7 @@ test('deterministic tier rejects arbitration by a non-deterministic_rule arbiter
       ...baseDef,
       type: 'wavevm:h',
       policy: { policy: 'certified', latency: 'sync', arbiter: 'human' },
-      tiers: detTiers({ durability: 'certified_durable' }),
+      tiers: detTiers({ durability: 'certified_durable', attestation: 'per_record' }),
       verifyCertificate: () => {},
     }]),
     /dead weight/,
@@ -95,7 +95,7 @@ test('deterministic tier rejects arbitration by a non-deterministic_rule arbiter
     ...baseDef,
     type: 'wavevm:i',
     policy: { policy: 'certified', latency: 'sync', arbiter: 'deterministic_rule' },
-    tiers: detTiers({ durability: 'certified_durable' }),
+    tiers: detTiers({ durability: 'certified_durable', attestation: 'per_record' }),
     // certified outside the implicit owner-lease path requires a verifier hook —
     // deterministic-arbitration certificate verification is the type's own contract
     verifyCertificate: () => {},
@@ -262,9 +262,10 @@ test('tier delivery check rejects under-delivery and reports over-delivery (gap-
   );
   // attestation over-delivery: declared weaker than delivered — reported, not rejected
   const div = assessTierDelivery('x:hot', { attestation: 'none', conflict_evidence: 'deterministic', durability: 'async_buffered' }, LOCAL_OFFLINE_TIER_CAPABILITIES);
-  assert.equal(div.length, 2);
+  assert.equal(div.length, 3);
   assert.deepEqual(div[0], { dimension: 'attestation', declared: 'none', delivered: 'per_record' });
   assert.deepEqual(div[1], { dimension: 'durability', declared: 'async_buffered', delivered: 'certified_durable' });
+  assert.deepEqual(div[2], { dimension: 'conflict_evidence', declared: 'deterministic', delivered: 'preserve_receipt' });
   // durability:ephemeral is volatility — a positive semantic promise a persisting
   // profile cannot honor: admission rejected, not annotated (xiaob adjudication)
   assert.throws(
@@ -273,16 +274,16 @@ test('tier delivery check rejects under-delivery and reports over-delivery (gap-
   );
   // ephemeral is legal in a profile that genuinely does not persist
   assert.deepEqual(
-    assessTierDelivery('x:volatile-ok', { attestation: 'none', conflict_evidence: 'deterministic', durability: 'ephemeral' }, { attestation: 'none', durability: 'ephemeral' }),
+    assessTierDelivery('x:volatile-ok', { attestation: 'none', conflict_evidence: 'deterministic', durability: 'ephemeral' }, { attestation: 'none', durability: 'ephemeral', conflict_evidence: 'deterministic' }),
     [],
   );
   // under-delivery: declared stronger than deliverable — fail closed
   assert.throws(
-    () => assessTierDelivery('x:fraud', { attestation: 'per_record', conflict_evidence: 'preserve_receipt', durability: 'certified_durable' }, { attestation: 'none', durability: 'ephemeral' }),
+    () => assessTierDelivery('x:fraud', { attestation: 'per_record', conflict_evidence: 'preserve_receipt', durability: 'certified_durable' }, { attestation: 'none', durability: 'ephemeral', conflict_evidence: 'deterministic' }),
     /evidence fraud/,
   );
   assert.throws(
-    () => assessTierDelivery('x:fraud2', { attestation: 'none', conflict_evidence: 'deterministic', durability: 'certified_durable' }, { attestation: 'per_record', durability: 'async_buffered' }),
+    () => assessTierDelivery('x:fraud2', { attestation: 'none', conflict_evidence: 'deterministic', durability: 'certified_durable' }, { attestation: 'per_record', durability: 'async_buffered', conflict_evidence: 'preserve_receipt' }),
     /durability/,
   );
   // undeclared tiers pass through vacuously (legacy transition)
@@ -382,6 +383,33 @@ test('sync export fails closed when attestation:none records would cross the tru
   }
 });
 
+
+test('certified + attestation:none is rejected at registration as a false declaration (L7)', () => {
+  // the certificate chain certified requires is itself per_record-strength endorsement —
+  // declaring none lies about machinery that must exist
+  assert.throws(
+    () => new RecordTypeRegistry([{
+      ...baseDef, type: 'wavevm:cert-none',
+      policy: { policy: 'certified', latency: 'sync', arbiter: 'owner_lease' },
+      tiers: {
+        attestation: 'none', conflict_evidence: 'preserve_receipt', durability: 'certified_durable',
+      } as never,
+    }]),
+    /certified \+ attestation none/,
+  );
+  // the honest declaration — per_record — registers fine
+  const ok = new RecordTypeRegistry([{
+    ...baseDef, type: 'wavevm:cert-honest',
+    policy: { policy: 'certified', latency: 'sync', arbiter: 'owner_lease' },
+    tiers: {
+      attestation: 'per_record', conflict_evidence: 'preserve_receipt', durability: 'certified_durable',
+    } as never,
+  }]);
+  assert.equal(ok.get('event', 'wavevm:cert-honest').tiers?.attestation, 'per_record');
+  // monotonic + attestation:none stays legal — endorsement there is a profile bonus, not a semantic requirement
+  const mono = new RecordTypeRegistry([{ ...baseDef, type: 'wavevm:mono-none2', tiers: detTiers() }]);
+  assert.equal(mono.get('event', 'wavevm:mono-none2').tiers?.attestation, 'none');
+});
 
 test('certified and escrow policies must name their arbiter at registration (xiaoc r1 f1)', () => {
   assert.throws(
@@ -876,7 +904,7 @@ test('fsck surfaces low-evidence notes and over-delivery capability divergences 
     assert.ok(div, 'over-delivery divergence must surface in capability_divergences');
     assert.deepEqual(
       div.divergences.map((d: { dimension: string }) => d.dimension).sort(),
-      ['attestation', 'durability'],
+      ['attestation', 'conflict_evidence', 'durability'],
     );
     // full-tier types produce neither annotation
     assert.equal(report.evidence_notes.some((n) => n.type.startsWith('core:')), false);

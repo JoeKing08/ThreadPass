@@ -199,6 +199,18 @@ export class RecordTypeRegistry {
     if (tiers.attestation === 'none' && def.policy?.requires_certificate === true) {
       throw new Error(`${label} declares attestation none + requires_certificate: an unattested record cannot carry a verifiable certificate chain`);
     }
+    if (tiers.attestation === 'none' && def.policy?.policy === 'certified') {
+      // L7 adjudication: a certified type's correctness semantics depend on the commit-time
+      // certificate verification chain, which is itself at-birth endorsement machinery of
+      // per_record strength. Declaring attestation:none is not "I don't want endorsement" —
+      // it is lying about machinery that must exist. Distinct from a monotonic type's
+      // over-delivery, where endorsement is a profile bonus that may be annotated: here the
+      // endorsement is semantically required, so the honest declaration is per_record.
+      throw new Error(
+        `${label} declares certified + attestation none: the certificate chain the certified policy requires is itself per_record-strength at-birth endorsement — ` +
+        `the endorsement is semantically required, not a profile bonus, so attestation:none is a false declaration; declare attestation per_record`,
+      );
+    }
   }
 
   /**
