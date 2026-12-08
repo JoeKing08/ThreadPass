@@ -145,6 +145,25 @@ export class RecordTypeRegistry {
     const tiers = def.tiers;
     if (!tiers) return;
     const label = `Record type ${def.type}`;
+    // Field presence and enum membership are validated explicitly: TypeScript types do
+    // not protect the runtime boundary, and every downstream consumer (evidence grading,
+    // boundary enforcement) keys on exact tier values — an absent or misspelled tier must
+    // never fall through validation and silently grade as full evidence.
+    const ATTESTATION = ['per_record', 'epoch_batch', 'none'];
+    const CONFLICT = ['preserve_receipt', 'deterministic'];
+    const DURABILITY = ['certified_durable', 'async_buffered', 'ephemeral'];
+    if (!ATTESTATION.includes(tiers.attestation)) {
+      throw new Error(`${label} declares missing or unknown attestation tier ${JSON.stringify(tiers.attestation)}: must be one of ${ATTESTATION.join('/')}`);
+    }
+    if (!CONFLICT.includes(tiers.conflict_evidence)) {
+      throw new Error(`${label} declares missing or unknown conflict_evidence tier ${JSON.stringify(tiers.conflict_evidence)}: must be one of ${CONFLICT.join('/')}`);
+    }
+    if (!DURABILITY.includes(tiers.durability)) {
+      throw new Error(`${label} declares missing or unknown durability tier ${JSON.stringify(tiers.durability)}: must be one of ${DURABILITY.join('/')}`);
+    }
+    if (tiers.deterministic_justification !== undefined && !['i_confluence', 'loss_tolerant'].includes(tiers.deterministic_justification)) {
+      throw new Error(`${label} declares unknown deterministic_justification ${JSON.stringify(tiers.deterministic_justification)}: must be i_confluence or loss_tolerant`);
+    }
     const deterministic = tiers.conflict_evidence === 'deterministic';
     if (deterministic && !tiers.deterministic_rule_ref?.trim()) {
       throw new Error(`${label} declares conflict_evidence deterministic without deterministic_rule_ref: the arbitration rule must be explicitly named at registration`);
@@ -182,6 +201,14 @@ export class RecordTypeRegistry {
   private static assertValidPolicyCombination(def: RecordTypeDefinition): void {
     const policy = def.policy;
     if (!policy) return;
+    // Mirror of the engine's commit-time rule, enforced at registration per this module's
+    // fail-closed-at-registration principle: requires_certificate without a verifier can
+    // never accept a single write — every commit throws — so the declaration is dead on arrival.
+    if (policy.requires_certificate === true && !def.verifyCertificate) {
+      throw new UndeclaredOperationPolicyError(
+        `Record type ${def.type} declares requires_certificate but registers no verifyCertificate hook: the type could never accept a commit`,
+      );
+    }
     if ((policy.policy === 'certified' || policy.policy === 'escrow') && policy.arbiter === undefined) {
       throw new UndeclaredOperationPolicyError(
         `Record type ${def.type} declares ${policy.policy} without naming an arbiter: certificate-as-commit and escrow accounting semantics are incomplete contracts when the arbitration authority is undeclared`,

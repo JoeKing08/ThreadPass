@@ -63,7 +63,7 @@ test('preserve_receipt rejects dead deterministic rule metadata', () => {
 });
 
 test('ephemeral rejects certified, requires_certificate and escrow policies', () => {
-  const mk = (policy: OperationPolicy, type: string) => ({ ...baseDef, type, policy, tiers: detTiers() });
+  const mk = (policy: OperationPolicy, type: string) => ({ ...baseDef, type, policy, tiers: detTiers(), verifyCertificate: () => {} });
   assert.throws(
     () => new RecordTypeRegistry([mk({ policy: 'certified', latency: 'sync', arbiter: 'owner_lease' }, 'wavevm:d')]),
     /certified \+ ephemeral/,
@@ -101,7 +101,7 @@ test('deterministic tier rejects arbitration by a non-deterministic_rule arbiter
 test('attestation none rejects requires_certificate combination', () => {
   const tiers: DegradationTiers = { attestation: 'none', conflict_evidence: 'preserve_receipt', durability: 'certified_durable' };
   assert.throws(
-    () => new RecordTypeRegistry([{ ...baseDef, type: 'wavevm:g', policy: { policy: 'monotonic', latency: 'sync', requires_certificate: true }, tiers }]),
+    () => new RecordTypeRegistry([{ ...baseDef, type: 'wavevm:g', policy: { policy: 'monotonic', latency: 'sync', requires_certificate: true }, tiers, verifyCertificate: () => {} }]),
     /attestation none \+ requires_certificate/,
   );
 });
@@ -455,4 +455,54 @@ test('sync import fails closed when the importing device declares a packaged typ
     fs.rmSync(homeB, { recursive: true, force: true });
     fs.rmSync(transfer, { recursive: true, force: true });
   }
+});
+
+
+test('partial or misspelled tier declarations fail closed at registration instead of grading full (xiaoc r2 f1)', () => {
+  // fail-before proof: both probes registered cleanly and graded 'full' before this fix
+  assert.throws(
+    () => new RecordTypeRegistry([{
+      ...baseDef, type: 'wavevm:partial',
+      tiers: { attestation: 'per_record', conflict_evidence: 'preserve_receipt' } as never,
+    }]),
+    /missing or unknown durability tier/,
+  );
+  assert.throws(
+    () => new RecordTypeRegistry([{
+      ...baseDef, type: 'wavevm:badval',
+      tiers: { attestation: 'sometimes', conflict_evidence: 'preserve_receipt', durability: 'certified_durable' } as never,
+    }]),
+    /missing or unknown attestation tier/,
+  );
+  assert.throws(
+    () => new RecordTypeRegistry([{
+      ...baseDef, type: 'wavevm:badjust',
+      tiers: detTiers({ deterministic_justification: 'whatever' as never }),
+    }]),
+    /unknown deterministic_justification/,
+  );
+  // defensive grading: even bypassing registration, unrecognized values degrade rather than upgrade
+  const bypassed = assessEvidence({ attestation: 'sometimes', conflict_evidence: 'preserve_receipt', durability: 'certified_durable' } as never);
+  assert.equal(bypassed.grade, 'degraded');
+  const partial = assessEvidence({ attestation: 'per_record' } as never);
+  assert.equal(partial.grade, 'degraded');
+});
+
+
+test('requires_certificate without a verifyCertificate hook fails at registration, not first write (xiaoc r2 f2)', () => {
+  // fail-before proof: the probe registered cleanly before this fix; every commit to such
+  // a type would throw at the write path, making the declaration dead on arrival
+  assert.throws(
+    () => new RecordTypeRegistry([{
+      ...baseDef, type: 'wavevm:reqcert_noverify',
+      policy: { policy: 'monotonic', latency: 'sync', requires_certificate: true, arbiter: 'human' },
+    }]),
+    /requires_certificate but registers no verifyCertificate/,
+  );
+  // the implicit owner-lease certified path remains legal without a hook (no requires_certificate)
+  const ok = new RecordTypeRegistry([{
+    ...baseDef, type: 'wavevm:implicit_cert',
+    policy: { policy: 'certified', latency: 'sync', arbiter: 'owner_lease' },
+  }]);
+  assert.ok(ok.get('event', 'wavevm:implicit_cert'));
 });

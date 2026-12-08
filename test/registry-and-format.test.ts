@@ -241,7 +241,7 @@ test('registry rejects invalid policy/latency combinations at registration time 
   );
   // requires_certificate + async_bounded: certificate precedence must not be weakened
   assert.throws(
-    () => new RecordTypeRegistry([{ ...base, policy: { policy: 'monotonic' as const, latency: 'async_bounded' as const, requires_certificate: true, compensation_evidence: 'x' } }]),
+    () => new RecordTypeRegistry([{ ...base, policy: { policy: 'monotonic' as const, latency: 'async_bounded' as const, requires_certificate: true, compensation_evidence: 'x' }, verifyCertificate: () => {} }]),
     /requires_certificate \+ async_bounded/,
   );
   // monotonic + async_bounded without compensation declaration
