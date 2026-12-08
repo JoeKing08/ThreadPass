@@ -301,3 +301,41 @@ test('sync export fails closed when attestation:none records would cross the tru
     fs.rmSync(transfer, { recursive: true, force: true });
   }
 });
+
+
+test('certified and escrow policies must name their arbiter at registration (xiaoc r1 f1)', () => {
+  assert.throws(
+    () => new RecordTypeRegistry([{ ...baseDef, type: 'wavevm:noarb1', policy: { policy: 'certified', latency: 'sync' } }]),
+    /without naming an arbiter/,
+  );
+  assert.throws(
+    () => new RecordTypeRegistry([{ ...baseDef, type: 'wavevm:noarb2', policy: { policy: 'escrow', latency: 'sync' } }]),
+    /without naming an arbiter/,
+  );
+});
+
+test('non-finite HLC components fail closed instead of silently breaking determinism (xiaoc r1 f2)', () => {
+  const arbiter = new DeterministicRuleArbiter({ arbiterId: 'det-1', ruleRef: HLC_LWW_RULE_REF, now: () => '2026-01-01T00:00:00Z' });
+  const nanEvidence: DeterministicEvidence = {
+    rule_ref: HLC_LWW_RULE_REF,
+    facts: [
+      { fact_id: 'f1', outcome: 'A', hlc: { wall_ms: NaN, counter: 0, node_id: 'n1' } },
+      { fact_id: 'f2', outcome: 'B', hlc: { wall_ms: 100, counter: 0, node_id: 'n1' } },
+    ],
+  };
+  const res = arbiter.arbitrate(
+    { resource_id: 'r', epoch: 1, fact_ids: ['f1', 'f2'], outcome: 'B', policy: 'certified', content_sha256: 'x' },
+    nanEvidence,
+  );
+  assert.equal(res.kind, 'conflict_receipt');
+  assert.match((res as { reason: string }).reason, /non-finite/);
+  const infEvidence: DeterministicEvidence = {
+    rule_ref: HLC_LWW_RULE_REF,
+    facts: [{ fact_id: 'f1', outcome: 'A', hlc: { wall_ms: 100, counter: Infinity, node_id: 'n1' } }],
+  };
+  const res2 = arbiter.arbitrate(
+    { resource_id: 'r', epoch: 1, fact_ids: ['f1'], outcome: 'A', policy: 'certified', content_sha256: 'x' },
+    infEvidence,
+  );
+  assert.equal(res2.kind, 'conflict_receipt');
+});

@@ -182,6 +182,11 @@ export class RecordTypeRegistry {
   private static assertValidPolicyCombination(def: RecordTypeDefinition): void {
     const policy = def.policy;
     if (!policy) return;
+    if ((policy.policy === 'certified' || policy.policy === 'escrow') && policy.arbiter === undefined) {
+      throw new UndeclaredOperationPolicyError(
+        `Record type ${def.type} declares ${policy.policy} without naming an arbiter: certificate-as-commit and escrow accounting semantics are incomplete contracts when the arbitration authority is undeclared`,
+      );
+    }
     if (policy.latency !== 'async_bounded') return;
     if (policy.policy === 'certified') {
       throw new UndeclaredOperationPolicyError(

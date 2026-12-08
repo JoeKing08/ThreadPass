@@ -84,6 +84,11 @@ export class DeterministicRuleArbiter implements ArbiterPort<DeterministicEviden
       if (!fact.fact_id || !fact.hlc || typeof fact.hlc.wall_ms !== 'number' || typeof fact.hlc.counter !== 'number' || !fact.hlc.node_id) {
         return receipt('fact is missing a well-formed HLC timestamp');
       }
+      // NaN/Infinity make compareHlc non-total (NaN !== NaN), which turns winner selection
+      // input-order-dependent — the exact non-determinism this arbiter exists to eliminate.
+      if (!Number.isFinite(fact.hlc.wall_ms) || !Number.isFinite(fact.hlc.counter)) {
+        return receipt('fact carries a non-finite HLC component: non-finite values break the total order the deterministic rule depends on');
+      }
     }
     const evidenceIds = evidence.facts.map((f) => f.fact_id).sort();
     const requestIds = [...req.fact_ids].sort();
