@@ -595,6 +595,9 @@ test('post-commit mirror failure returns the commit result annotated, never a fa
     assert.ok(result.txn_id, 'commit result must reach the caller');
     assert.equal(result.deployment_profile_mirror?.status, 'error');
     assert.match(result.deployment_profile_mirror?.error ?? '', /mirror failed after local commit/);
+    // the annotation must not claim guaranteed recording — only a best-effort attempt (xiaob s2-r1-f1)
+    assert.match(result.deployment_profile_mirror?.error ?? '', /attempted best-effort/);
+    assert.equal((result.deployment_profile_mirror?.error ?? '').includes('is recorded as error'), false);
     // and the error status is durably recorded in the space config
     assert.equal(getSpaceProfile(homeA, 'proj_mirror', 'thr_mirror').last_mirror?.status, 'error');
   } finally {

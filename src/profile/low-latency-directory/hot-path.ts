@@ -140,6 +140,23 @@ export function buildCheckpointArtifact(params: {
     throw new Error('invalid tick range');
   }
   if (params.transitions.length === 0) throw new Error('cannot checkpoint an empty transition set');
+  // The artifact claims coverage of [start_tick, end_tick]: without binding the transitions
+  // to that claim the builder emits internally consistent garbage — a proof for ticks 7,2
+  // inside a [1,3] checkpoint verifies fine and corrupts tail-loss recovery accounting.
+  // Sparse ticks are legal (micro-states need not exist at every tick); disorder, endpoints
+  // mismatch, and out-of-range content are not.
+  for (let i = 0; i < params.transitions.length; i++) {
+    const t = params.transitions[i]!;
+    if (i > 0 && t.tick <= params.transitions[i - 1]!.tick) {
+      throw new Error(`transitions must be strictly increasing in tick order: tick ${t.tick} follows ${params.transitions[i - 1]!.tick}`);
+    }
+    if (t.tick < params.start_tick || t.tick > params.end_tick) {
+      throw new Error(`transition tick ${t.tick} lies outside the claimed range [${params.start_tick}, ${params.end_tick}]`);
+    }
+  }
+  if (params.transitions[0]!.tick !== params.start_tick || params.transitions[params.transitions.length - 1]!.tick !== params.end_tick) {
+    throw new Error('transition endpoints must match the claimed start_tick and end_tick exactly');
+  }
   const transitionHashes = params.transitions.map((t) =>
     canonicalSha256({ tick: t.tick, state_root_sha256: t.state_root_sha256 }),
   );

@@ -81,9 +81,13 @@ export function mirrorSpaceThroughConfiguredProfile(
 ): Record<string, unknown> | null {
   const selected = getSpaceProfile(engine.homeDir, namespaceId, spaceId);
   if (selected.profile === 'local-offline') return null;
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'threadpass-profile-mirror-'));
   const started = now();
+  let scratch = '';
   try {
+    // mkdtemp belongs inside the try: if scratch creation itself fails (disk full,
+    // permissions), the catch below must still record the error — otherwise the mirror
+    // status silently vanishes and downstream cannot tell recording-apart from recorded.
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'threadpass-profile-mirror-'));
     const packageDir = path.join(scratch, 'package');
     const exportReport = exportSyncPackage(engine, namespaceId, spaceId, packageDir);
     const keys = loadTrustedDeviceKeys(engine.homeDir).keys;
@@ -120,12 +124,16 @@ export function mirrorSpaceThroughConfiguredProfile(
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const config = readConfig(engine.homeDir);
-    const key = spaceKey(namespaceId, spaceId);
-    config.spaces[key] = { ...selected, last_mirror: { at: now(), status: 'error', error: message } };
-    writeConfig(engine.homeDir, config);
+    // Best-effort status recording: a corrupt config or failing disk must not replace
+    // the original mirror error with a recording error, or the original diagnosis is lost.
+    try {
+      const config = readConfig(engine.homeDir);
+      const key = spaceKey(namespaceId, spaceId);
+      config.spaces[key] = { ...selected, last_mirror: { at: now(), status: 'error', error: message } };
+      writeConfig(engine.homeDir, config);
+    } catch { /* recording failure must never mask the original mirror error */ }
     throw error;
   } finally {
-    fs.rmSync(scratch, { recursive: true, force: true });
+    if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
   }
 }

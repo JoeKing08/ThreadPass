@@ -940,7 +940,7 @@ export class ThreadPassService {
         // receives the commit result with the mirror failure annotated; the error status
         // is also persisted in the space config by the mirror machinery itself.
         const reason = error instanceof Error ? error.message : String(error);
-        mirror = { status: 'error', error: `deployment profile mirror failed after local commit; local immutable artifacts are retained and the mirror status is recorded as error: ${reason}` };
+        mirror = { status: 'error', error: `deployment profile mirror failed after local commit; local immutable artifacts are retained; mirror status recording is attempted best-effort by the mirror machinery: ${reason}` };
       }
       if (mirror) {
         return { ...result, deployment_profile_mirror: mirror };

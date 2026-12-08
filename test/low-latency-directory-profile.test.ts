@@ -251,3 +251,30 @@ test('end-to-end: missing proof blob breaks fsck closure and the release barrier
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+
+test('checkpoint builder rejects transitions that do not match the claimed tick range (xiaob s2-r1-f2)', () => {
+  const hash = (v: string) => sha256Hex(v);
+  const base = { trust_domain_id: 'dom_1', resource_scope: 'scope_x' };
+  // fail-before proof: start=1,end=3 with transitions at ticks 7,2 built and verified fine
+  assert.throws(
+    () => buildCheckpointArtifact({ ...base, start_tick: 1, end_tick: 3, transitions: [{ tick: 7, state_root_sha256: hash('a') }, { tick: 2, state_root_sha256: hash('b') }] }),
+    /strictly increasing|outside the claimed range/,
+  );
+  // out-of-range content
+  assert.throws(
+    () => buildCheckpointArtifact({ ...base, start_tick: 1, end_tick: 3, transitions: [{ tick: 1, state_root_sha256: hash('a') }, { tick: 9, state_root_sha256: hash('b') }] }),
+    /outside the claimed range/,
+  );
+  // endpoints must match exactly even when interior is sparse
+  assert.throws(
+    () => buildCheckpointArtifact({ ...base, start_tick: 1, end_tick: 3, transitions: [{ tick: 1, state_root_sha256: hash('a') }] }),
+    /endpoints must match/,
+  );
+  // sparse interior ticks are legal by design (micro-states need not exist at every tick)
+  const sparse = buildCheckpointArtifact({ ...base, start_tick: 1, end_tick: 5, transitions: [{ tick: 1, state_root_sha256: hash('a') }, { tick: 3, state_root_sha256: hash('b') }, { tick: 5, state_root_sha256: hash('c') }] });
+  const verified = verifyBatchProofBlob(sparse.proof_blob_bytes, {
+    trust_domain_id: 'dom_1', resource_scope: 'scope_x', start_tick: 1, end_tick: 5, state_root_sha256: sparse.state_root_sha256,
+  });
+  assert.equal(verified.ok, true);
+});
