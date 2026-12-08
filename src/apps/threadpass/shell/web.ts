@@ -3505,6 +3505,7 @@ export async function startThreadPassWeb(
               hostSessionId: transcriptOptions.hostSessionId,
               uploadedTranscriptSha256: transcriptOptions.uploadedTranscriptText === undefined ? undefined : sha256Hex(transcriptOptions.uploadedTranscriptText),
               uploadedTranscriptFilename: transcriptOptions.uploadedTranscriptFilename,
+              transcriptNote: transcriptOptions.transcriptNote,
             }),
           );
           const actAsMain = Boolean(body.actAsMain);

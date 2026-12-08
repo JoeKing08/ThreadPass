@@ -916,6 +916,7 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       hostSessionId: 'web-native-session',
       uploadedTranscriptText: 'user: web seed\nassistant: ready',
       uploadedTranscriptFilename: 'web-seed.txt',
+      transcriptNote: 'web single-fork operator note',
     };
     const accountAwareAuthBrief = {
       ...accountAwareBrief,
