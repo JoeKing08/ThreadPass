@@ -50,7 +50,7 @@ export function coreRecordTypes(): RecordTypeDefinition[] {
         // commit granularity (txnengine signCommitIntentProof), SQLite runs PRAGMA synchronous=FULL,
         // and certified conflicts are quarantined with conflict participants preserved — highest tier.
         // The durability claim is platform-conditioned: on POSIX the commit point is
-        // rename + parent-directory fsync; on Windows node:fs cannot fsync directory handles,
+        // rename + parent-directory fsync; on Windows the Node fs API cannot fsync directory handles,
         // so power loss may drop the committed artifact's directory entry — fsck detects this
         // as incomplete (never silent corruption), but crash-proofing parity is a Gap-3 ledger item.
         tiers: { ...HIGHEST_TIERS },
