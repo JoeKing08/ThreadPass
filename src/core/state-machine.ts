@@ -1,3 +1,4 @@
+import { canonicalJson } from './canonical.js';
 import type {
   GrantIssuedData,
   GrantRevokedData,
@@ -62,7 +63,7 @@ export function projectJournalState(
   >();
   const decisionEventsByTarget = new Map<
     string,
-    Array<{ status: 'accepted' | 'rejected' | 'abandoned'; event_id: string }>
+    Array<{ status: 'accepted' | 'rejected' | 'abandoned'; event_id: string; data: unknown }>
   >();
 
   const grants = new Map<string, EscrowGrantState>();
@@ -147,7 +148,7 @@ export function projectJournalState(
             ? 'rejected'
             : 'abandoned';
       const arr = decisionEventsByTarget.get(targetId) ?? [];
-      arr.push({ status, event_id: ev.journal_event_id });
+      arr.push({ status, event_id: ev.journal_event_id, data });
       decisionEventsByTarget.set(targetId, arr);
     }
   }
@@ -192,18 +193,31 @@ export function projectJournalState(
     });
   }
 
-  // Check decision mutex invariant
+  // Check decision mutex invariant. The mutex is one decision per target, not one
+  // distinct status per target (xiaob 10r-r6 probe): two concurrent accepts of the same
+  // target previously produced zero conflict and the projected event_id flipped with
+  // input order — a CALM violation, since replicas merging in different orders diverge.
+  // Idempotent redelivery of the same decision reuses the deterministic event id and is
+  // already deduped in pass 1, so distinct event ids are distinct decision acts. Exact
+  // duplicates in content (same status + same payload, e.g. an operator retry after an
+  // uncertain crash) collapse to a single deterministic projection keyed by the smallest
+  // event id; any content divergence — including same-status different-payload — is a
+  // blocking conflict, because the system cannot distinguish retry from split-brain.
   for (const [targetId, decs] of decisionEventsByTarget.entries()) {
-    const distinctStatuses = new Set(decs.map((d) => d.status));
-    if (distinctStatuses.size > 1) {
+    const distinctContent = new Set(decs.map((d) => `${d.status}${canonicalJson(d.data)}`));
+    if (distinctContent.size > 1) {
+      const distinctStatuses = new Set(decs.map((d) => d.status));
       conflicts.push({
         kind: 'result_decision_conflict',
         target_id: targetId,
         event_ids: decs.map((d) => d.event_id),
-        detail: `Conflicting non-monotone decisions (${[...distinctStatuses].join(' vs ')}) on ${targetId}`,
+        detail: distinctStatuses.size > 1
+          ? `Conflicting non-monotone decisions (${[...distinctStatuses].join(' vs ')}) on ${targetId}`
+          : `Multiple distinct ${[...distinctStatuses][0]} decisions on ${targetId} — same-status content divergence is indistinguishable from split-brain`,
       });
     } else if (decs.length > 0) {
-      decisions.set(targetId, decs[0]);
+      const operative = [...decs].sort((a, b) => (a.event_id < b.event_id ? -1 : 1))[0];
+      decisions.set(targetId, operative);
     }
   }
 

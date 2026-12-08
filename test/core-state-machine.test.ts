@@ -607,3 +607,21 @@ test('Mailbox double-ack of an already-committed message is rejected as stale bo
   assert.equal(fresh.valid, true);
   assert.deepEqual(fresh.acceptedMessageIds, ['msg_2']);
 });
+
+test('same-status double decision with divergent content blocks; identical duplicates converge deterministically (xiaob 10r-r6)', () => {
+  const mkAccept = (id: string, note: string) => makeJournalEvent({
+    journal_event_id: id,
+    event_type: 'core:result_accepted',
+    data: { receipt_id: 'rcpt_1', target_id: 'work_9', decision_note: note },
+  });
+  // split-brain indistinguishable: same status, divergent payload -> blocking conflict, no projection
+  const divergent = projectJournalState('thr_1', [mkAccept('je_a1', 'notes-one'), mkAccept('je_a2', 'notes-two')]);
+  assert.equal(divergent.conflicts.some((c) => c.kind === 'result_decision_conflict'), true);
+  assert.equal(divergent.decisions.has('work_9'), false);
+  // exact duplicates collapse; projection is order-independent (CALM convergent)
+  const fwd = projectJournalState('thr_1', [mkAccept('je_a1', 'same'), mkAccept('je_a2', 'same')]);
+  const rev = projectJournalState('thr_1', [mkAccept('je_a2', 'same'), mkAccept('je_a1', 'same')]);
+  assert.equal(fwd.conflicts.length, 0);
+  assert.equal(fwd.decisions.get('work_9')?.event_id, 'je_a1');
+  assert.equal(rev.decisions.get('work_9')?.event_id, 'je_a1');
+});
