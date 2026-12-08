@@ -19,7 +19,8 @@ export interface JournalConflict {
     | 'grant_scope_expanded'
     | 'revoked_grant_used'
     | 'offline_dispatch_vs_revocation'
-    | 'duplicate_event_identity';
+    | 'duplicate_event_identity'
+    | 'duplicate_receipt_identity';
   target_id: string;
   event_ids: string[];
   detail: string;
@@ -62,6 +63,7 @@ export function projectJournalState(
   const sortIds = (ids: readonly string[]): string[] => [...ids].sort();
   const mainCandidates = new Map<string, string[]>();
   const receipts = new Map<string, ResultReceiptData>();
+  const receiptVariants = new Map<string, { variants: Map<string, ResultReceiptData>; eventIds: string[] }>();
   const decisions = new Map<
     string,
     { status: 'accepted' | 'rejected' | 'abandoned'; event_id: string }
@@ -132,7 +134,18 @@ export function projectJournalState(
       mainCandidates.set(data.coordinator_lineage_id, list);
     } else if (ev.event_type === 'core:result_receipt_recorded') {
       const data = ev.data as unknown as ResultReceiptData;
-      receipts.set(data.receipt_id, data);
+      // xiaoc 10r-r9 probe: receipt identity is a second dedup layer the journal-id
+      // dedup cannot reach (distinct journal events may carry the same receipt_id).
+      // Last-wins made the retained receipt depend on merge order — semantic divergence.
+      // Byte-identical retransmission collapses; divergent content under one receipt_id
+      // is indistinguishable from forgery and blocks with all copies excluded.
+      const list = receiptVariants.get(data.receipt_id) ?? { variants: new Map<string, ResultReceiptData>(), eventIds: [] };
+      const key = canonicalJson(data);
+      if (!list.variants.has(key)) {
+        list.variants.set(key, data);
+        list.eventIds.push(ev.journal_event_id);
+      }
+      receiptVariants.set(data.receipt_id, list);
     } else if (ev.event_type === 'core:grant_revoked') {
       const data = ev.data as unknown as GrantRevokedData;
       revokedGrantIds.add(data.grant_id);
@@ -179,6 +192,20 @@ export function projectJournalState(
       const arr = decisionEventsByTarget.get(targetId) ?? [];
       arr.push({ status, event_id: ev.journal_event_id, data });
       decisionEventsByTarget.set(targetId, arr);
+    }
+  }
+
+  // Resolve receipt identity variants: single-content ids project; divergent ids block.
+  for (const [receiptId, list] of receiptVariants.entries()) {
+    if (list.variants.size === 1) {
+      receipts.set(receiptId, [...list.variants.values()][0]);
+    } else {
+      conflicts.push({
+        kind: 'duplicate_receipt_identity',
+        target_id: receiptId,
+        event_ids: sortIds(list.eventIds),
+        detail: `receipt_id ${receiptId} carried by ${list.variants.size} divergent contents across journal events — retransmission is byte-identical, so divergence is indistinguishable from forgery; all copies excluded from projection`,
+      });
     }
   }
 
@@ -487,13 +514,34 @@ export function projectLifecycle(
   if (observations.length === 0) {
     return 'unknown';
   }
-  const byId = new Map<string, LifecycleObservation>();
-  const referencedAsPred = new Set<string>();
+  // xiaob 10r-r9 probe extension (same CALM class as the journal dedup): duplicate
+  // observation ids with divergent content made the peeler's remaining-count depend on
+  // iteration order — validity of the id flipped with input order and the projection
+  // diverged semantically (probe: active vs retired under permutation). Byte-identical
+  // retransmission collapses; divergent duplicates are quarantined entirely — consistent
+  // with this function's existing causal-honesty exclusion semantics (it has no conflict
+  // channel; exclusion is the fail-closed option).
+  const contentById = new Map<string, Set<string>>();
   for (const obs of observations) {
+    const set = contentById.get(obs.observation_id) ?? new Set<string>();
+    set.add(canonicalJson(obs));
+    contentById.set(obs.observation_id, set);
+  }
+  const divergentIds = new Set<string>();
+  for (const [id, set] of contentById) {
+    if (set.size > 1) divergentIds.add(id);
+  }
+  const deduped = new Map<string, LifecycleObservation>();
+  const inputs: LifecycleObservation[] = [];
+  for (const obs of observations) {
+    if (divergentIds.has(obs.observation_id)) continue;
+    if (deduped.has(obs.observation_id)) continue;
+    deduped.set(obs.observation_id, obs);
+    inputs.push(obs);
+  }
+  const byId = new Map<string, LifecycleObservation>();
+  for (const obs of inputs) {
     byId.set(obs.observation_id, obs);
-    for (const p of obs.causal_predecessors) {
-      referencedAsPred.add(p);
-    }
   }
   // Causal honesty for the lifecycle predecessor graph (spec §1.1): observations with dangling
   // predecessors or in/after reference cycles are semantically quarantined — a state projected
@@ -502,7 +550,7 @@ export function projectLifecycle(
   const valid = new Set<string>();
   const remaining = new Map<string, number>();
   const dependents = new Map<string, string[]>();
-  for (const obs of observations) {
+  for (const obs of inputs) {
     const inGraphPreds = obs.causal_predecessors.filter((p) => byId.has(p));
     const hasDangling = obs.causal_predecessors.some((p) => !byId.has(p));
     if (hasDangling) {
@@ -530,7 +578,7 @@ export function projectLifecycle(
       if (left === 0) queue.push(dep);
     }
   }
-  const projectionInputs = observations.filter((o) => valid.has(o.observation_id));
+  const projectionInputs = inputs.filter((o) => valid.has(o.observation_id));
   if (projectionInputs.length === 0) {
     return 'unknown';
   }

@@ -665,3 +665,37 @@ test('divergent duplicate journal_event_id blocks and excludes both copies; iden
   assert.equal(dup.conflicts.length, 0);
   assert.equal(dup.receipts.size, 1);
 });
+
+test('divergent duplicate receipt_id blocks and excludes; byte-identical receipt duplication collapses (xiaoc 10r-r9)', () => {
+  const mkR = (jeid: string, summary: string) => makeJournalEvent({
+    journal_event_id: jeid,
+    event_type: 'core:result_receipt_recorded',
+    data: { receipt_id: 'rcpt_1', target_id: 'w', source_lineage_id: 'l', source_anchor_id: 'a', summary, artifact_refs: [] },
+  });
+  const fwd = projectJournalState('thr_1', [mkR('je_a', 'AAA'), mkR('je_b', 'BBB')]);
+  const rev = projectJournalState('thr_1', [mkR('je_b', 'BBB'), mkR('je_a', 'AAA')]);
+  assert.equal(fwd.conflicts.some((c) => c.kind === 'duplicate_receipt_identity'), true);
+  assert.equal(fwd.receipts.size, 0);
+  assert.deepEqual(fwd.conflicts, rev.conflicts);
+  const dup = projectJournalState('thr_1', [mkR('je_a', 'AAA'), mkR('je_c', 'AAA')]);
+  assert.equal(dup.conflicts.length, 0);
+  assert.equal(dup.receipts.size, 1);
+});
+
+test('lifecycle duplicate observation ids: divergent content quarantines order-independently, identical collapses (xiaob 10r-r9 probe extension)', () => {
+  const mkO = (id: string, state: string, preds: string[] = []) => ({
+    observation_id: id, state: state as never, causal_predecessors: preds, observed_at: 't', source: 's' as never,
+  });
+  const p = mkO('obs_p', 'active');
+  const qGood = mkO('obs_q', 'retired', ['obs_p']);
+  const qBad = mkO('obs_q', 'retired', ['obs_missing']);
+  const outcomes = new Set([
+    projectLifecycle([p, qGood, qBad] as never[]),
+    projectLifecycle([p, qBad, qGood] as never[]),
+    projectLifecycle([qGood, qBad, p] as never[]),
+    projectLifecycle([qBad, qGood, p] as never[]),
+  ]);
+  assert.equal(outcomes.size, 1, 'permuted inputs must converge');
+  assert.equal([...outcomes][0], 'active', 'divergent duplicate must be quarantined entirely');
+  assert.equal(projectLifecycle([mkO('z', 'active'), mkO('z', 'active')] as never[]), 'active');
+});
