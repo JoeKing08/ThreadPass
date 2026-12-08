@@ -121,6 +121,41 @@ function validateManifestShape(manifest: unknown): manifest is SyncPackageManife
 }
 
 /** Export a finalized, closure-verified canonical artifact set as an atomic offline sync package directory. */
+
+/**
+ * Baseline §0.1.2.6 pt.5 trust-boundary enforcement: records of types declared
+ * `attestation: none` are valid only inside a single physical trust domain. A sync
+ * package crossing to another device IS a trust-domain crossing. Until re-endorsement
+ * machinery exists, exporting them is a contract violation and must fail closed
+ * (they may not silently ride along, and silently dropping them would corrupt shard closure).
+ */
+function assertNoUnattestedRecordsCrossBoundary(engine: LocalOfflineEngine, root: string): void {
+  const offenders = new Map<string, number>();
+  for (const rel of listFiles(root).filter((r) => r.endsWith('.jsonl') && !r.startsWith('trust-evidence/'))) {
+    const isJournal = rel.startsWith('coordination/journal/');
+    for (const line of fs.readFileSync(path.join(root, rel), 'utf8').split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const rec = JSON.parse(line) as { kind?: string; payload?: { type?: string }; event_type?: string };
+        const def = isJournal && rec.event_type
+          ? engine.registry.find('journal', rec.event_type)
+          : (rec.kind === 'event' || rec.kind === 'control') && rec.payload?.type
+            ? engine.registry.find(rec.kind, rec.payload.type)
+            : undefined;
+        if (def?.tiers?.attestation === 'none') {
+          offenders.set(def.type, (offenders.get(def.type) ?? 0) + 1);
+        }
+      } catch { /* malformed pieces are fsck's domain, not the boundary checker's */ }
+    }
+  }
+  if (offenders.size > 0) {
+    const detail = [...offenders.entries()].map(([t, n]) => `${t} (${n} record(s))`).join(', ');
+    throw new Error(
+      `sync export refuses trust-boundary crossing: record type(s) declared attestation:none are confined to a single physical trust domain and no re-endorsement machinery exists yet — ${detail}`,
+    );
+  }
+}
+
 export function exportSyncPackage(
   engine: LocalOfflineEngine,
   namespaceId: string,
@@ -181,6 +216,7 @@ export function exportSyncPackage(
         }
       }
     }
+    assertNoUnattestedRecordsCrossBoundary(engine, stagingDir);
     entries.sort((a, b) => a.path.localeCompare(b.path));
     const included = [...new Set(entries.filter((e) => e.txn_id && e.kind !== 'trust_evidence').map((e) => e.txn_id!))].sort();
     const manifest: SyncPackageManifest = {

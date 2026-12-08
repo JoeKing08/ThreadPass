@@ -67,6 +67,7 @@ import { UndeclaredOperationPolicyError } from '../../core/consistency.js';
 import { coreRecordTypes } from '../../core/core-types.js';
 import { CommitConflictError, TransactionContractError } from '../../core/errors.js';
 import { type ProjectionContext, RecordTypeRegistry } from '../../core/registry.js';
+import { assessEvidence, isLowEvidence } from '../../core/evidence.js';
 
 
 function directoryHasAnyFile(dirPath: string): boolean {
@@ -668,6 +669,12 @@ export interface FsckReport {
   divergent_lineage_heads: Record<string, string[]>;
   divergent_journal_heads: string[];
   journal_conflicts: ReturnType<typeof projectJournalState>['conflicts'];
+  /**
+   * Baseline §0.1.2.6 pt.5: record types observed in scanned artifacts whose evidence
+   * grade is below `full` (or `unknown` pending tier backfill). fsck must never present
+   * low-evidence records as immutable history without this annotation.
+   */
+  evidence_notes: Array<{ domain: string; type: string; grade: string; reasons: string[] }>;
 }
 
 function scrubJsonValue<T>(value: T, scrub: (s: string) => string): T {
@@ -3103,6 +3110,17 @@ export class LocalOfflineEngine {
       }
     >();
 
+    const evidenceNotes = new Map<string, { domain: string; type: string; grade: string; reasons: string[] }>();
+    const noteEvidence = (domain: string, def: { type: string; tiers?: Parameters<typeof assessEvidence>[0] } | undefined) => {
+      if (!def) return;
+      const assessment = assessEvidence(def.tiers);
+      if (!isLowEvidence(assessment)) return;
+      const key = `${domain}:${def.type}`;
+      if (!evidenceNotes.has(key)) {
+        evidenceNotes.set(key, { domain, type: def.type, grade: assessment.grade, reasons: assessment.reasons });
+      }
+    };
+
     for (const txnId of [...txnIds].sort()) {
       const certPath = path.join(committedDir, `${txnId}.finalized.json`);
       const manifestPath = path.join(committedDir, `${txnId}.manifest.json`);
@@ -3259,6 +3277,7 @@ export class LocalOfflineEngine {
           if (rec.kind === 'event') {
             const ep = rec.payload as EventPayload;
             const def = this.registry.find('event', ep.type);
+            noteEvidence('event', def);
             entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(ep) ?? []));
             if (typeof rec.event_id === 'string' && rec.event_id) {
               entry.eventIds.push(rec.event_id);
@@ -3291,6 +3310,7 @@ export class LocalOfflineEngine {
               entry.notifyReceipts.push(cp.receipt);
             }
             const def = this.registry.find('control', cp.type);
+            noteEvidence('control', def);
             entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(cp) ?? []));
           }
         }
@@ -3328,6 +3348,9 @@ export class LocalOfflineEngine {
                 } catch (error) {
                   incompleteReason = `Malformed JSONL in journal shard: ${(error as Error).message}`;
                   break;
+                }
+                if (!incompleteReason) {
+                  noteEvidence('journal', this.registry.find('journal', journalEvent.event_type));
                 }
                 if (journalEvent.space_id !== spaceId) {
                   incompleteReason = `Journal event ${journalEvent.journal_event_id} belongs to foreign space ${journalEvent.space_id}`;
@@ -3815,6 +3838,7 @@ export class LocalOfflineEngine {
       divergent_lineage_heads: divergentLineageHeads,
       divergent_journal_heads: divergentJournalHeads,
       journal_conflicts: jProj.conflicts,
+      evidence_notes: [...evidenceNotes.values()].sort((a, b) => a.type.localeCompare(b.type)),
     };
   }
 

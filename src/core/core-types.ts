@@ -3,7 +3,7 @@ import { CONTROL_PAYLOAD_POLICIES, JOURNAL_EVENT_POLICIES } from './consistency.
 import { CommitConflictError } from './errors.js';
 import { projectLifecycle } from './state-machine.js';
 import type { RecordTypeDefinition } from './registry.js';
-import type { ConfirmationProof, CoreControlPayload, CoreJournalEventType, LifecycleObservation } from './types.js';
+import { HIGHEST_TIERS, type ConfirmationProof, type CoreControlPayload, type CoreJournalEventType, type LifecycleObservation } from './types.js';
 
 export const CORE_LIFECYCLE_OBSERVATIONS_PROJECTION = 'core.lifecycle_observations';
 export const CORE_LIFECYCLE_PROJECTION = 'core.lifecycle';
@@ -46,6 +46,10 @@ export function coreRecordTypes(): RecordTypeDefinition[] {
         namespace: 'core',
         contract_version: 'core.record.1',
         policy: JOURNAL_EVENT_POLICIES[type],
+        // §0.1.2.6 audit: Local-Offline records are covered by signed commit-intent proofs at
+        // commit granularity (txnengine signCommitIntentProof), SQLite runs PRAGMA synchronous=FULL,
+        // and certified conflicts are quarantined with conflict participants preserved — highest tier.
+        tiers: { ...HIGHEST_TIERS },
         evidence: operationConfirmationEvidence,
         ...(JOURNAL_EVENT_POLICIES[type].arbiter === 'external_authority'
           ? {
@@ -70,6 +74,7 @@ export function coreRecordTypes(): RecordTypeDefinition[] {
         namespace: 'core',
         contract_version: type === 'core:session_lifecycle' ? 'core.record.2' : 'core.record.1',
         policy: CONTROL_PAYLOAD_POLICIES[type],
+        tiers: { ...HIGHEST_TIERS },
         ...(type === 'core:dispatch_recovery_capsule'
           ? {
               requiredBlobRefs: (payload: { capsule?: { coordinator_snapshot_ref?: string } }) =>
@@ -184,6 +189,9 @@ export function coreRecordTypes(): RecordTypeDefinition[] {
       type: 'core:cross_stream_message',
       namespace: 'core',
       contract_version: 'core.record.1',
+      // Baseline §0.1.2.6 pt.3a audit backfill — same signed-commit / sync-full / quarantine
+      // guarantees as every other core type.
+      tiers: { ...HIGHEST_TIERS },
       policy: { policy: 'monotonic', latency: 'sync' },
       sanitize: (p: { text?: string }, scrub: (s: string) => string) => ({
         ...p,

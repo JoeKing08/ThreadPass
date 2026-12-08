@@ -1,0 +1,251 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { threadpassRegistry } from '../src/apps/threadpass/registry.js';
+import { assessEvidence, isLowEvidence } from '../src/core/evidence.js';
+import { DeterministicRuleArbiter, HLC_LWW_RULE_REF, type DeterministicEvidence } from '../src/core/deterministic-arbiter.js';
+import { compareHlc, HybridLogicalClock } from '../src/core/hlc.js';
+import { coreRecordTypes } from '../src/core/core-types.js';
+
+import { RecordTypeRegistry } from '../src/core/registry.js';
+import { HIGHEST_TIERS, type DegradationTiers, type OperationPolicy } from '../src/core/types.js';
+import { wavevmPageStatusType } from './fixtures/heterogeneous-records.js';
+import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
+import { exportSyncPackage } from '../src/profile/local-offline/sync-package.js';
+import { SCHEMA_VERSION } from '../src/core/types.js';
+
+const monotonic = { policy: 'monotonic', latency: 'sync' } as const;
+const baseDef = {
+  domain: 'event' as const,
+  namespace: 'wavevm',
+  contract_version: 'test.1',
+  policy: monotonic,
+};
+const detTiers = (over: Partial<DegradationTiers> = {}): DegradationTiers => ({
+  attestation: 'none',
+  conflict_evidence: 'deterministic',
+  durability: 'ephemeral',
+  deterministic_rule_ref: HLC_LWW_RULE_REF,
+  deterministic_justification: 'loss_tolerant',
+  ...over,
+});
+
+test('registry accepts a fully declared deterministic+ephemeral type', () => {
+  const r = new RecordTypeRegistry([{ ...baseDef, type: 'wavevm:cache_cell', tiers: detTiers() }]);
+  assert.equal(r.get('event', 'wavevm:cache_cell').tiers?.conflict_evidence, 'deterministic');
+});
+
+test('deterministic tier requires rule ref and justification at registration', () => {
+  assert.throws(
+    () => new RecordTypeRegistry([{ ...baseDef, type: 'wavevm:a', tiers: detTiers({ deterministic_rule_ref: undefined }) }]),
+    /deterministic_rule_ref/,
+  );
+  assert.throws(
+    () => new RecordTypeRegistry([{ ...baseDef, type: 'wavevm:b', tiers: detTiers({ deterministic_justification: undefined }) }]),
+    /deterministic_justification/,
+  );
+});
+
+test('preserve_receipt rejects dead deterministic rule metadata', () => {
+  const tiers: DegradationTiers = {
+    ...HIGHEST_TIERS,
+    deterministic_rule_ref: HLC_LWW_RULE_REF,
+    deterministic_justification: 'i_confluence',
+  };
+  assert.throws(
+    () => new RecordTypeRegistry([{ ...baseDef, type: 'wavevm:c', tiers }]),
+    /silently meaningless/,
+  );
+});
+
+test('ephemeral rejects certified, requires_certificate and escrow policies', () => {
+  const mk = (policy: OperationPolicy, type: string) => ({ ...baseDef, type, policy, tiers: detTiers() });
+  assert.throws(
+    () => new RecordTypeRegistry([mk({ policy: 'certified', latency: 'sync', arbiter: 'owner_lease' }, 'wavevm:d')]),
+    /certified \+ ephemeral/,
+  );
+  assert.throws(
+    () => new RecordTypeRegistry([mk({ policy: 'monotonic', latency: 'sync', requires_certificate: true }, 'wavevm:e')]),
+    /requires_certificate \+ ephemeral/,
+  );
+  assert.throws(
+    () => new RecordTypeRegistry([mk({ policy: 'escrow', latency: 'sync', arbiter: 'owner_lease' }, 'wavevm:f')]),
+    /escrow \+ ephemeral/,
+  );
+});
+
+test('attestation none rejects requires_certificate combination', () => {
+  const tiers: DegradationTiers = { attestation: 'none', conflict_evidence: 'preserve_receipt', durability: 'certified_durable' };
+  assert.throws(
+    () => new RecordTypeRegistry([{ ...baseDef, type: 'wavevm:g', policy: { policy: 'monotonic', latency: 'sync', requires_certificate: true }, tiers }]),
+    /attestation none \+ requires_certificate/,
+  );
+});
+
+test('evidence assessment derives grades and never trusts undeclared types', () => {
+  assert.deepEqual(assessEvidence({ ...HIGHEST_TIERS }), { grade: 'full', reasons: [] });
+  assert.equal(assessEvidence(undefined).grade, 'unknown');
+  assert.equal(isLowEvidence(assessEvidence(undefined)), true);
+  assert.equal(assessEvidence(detTiers()).grade, 'ephemeral');
+  const degraded = assessEvidence({ attestation: 'epoch_batch', conflict_evidence: 'preserve_receipt', durability: 'async_buffered' });
+  assert.equal(degraded.grade, 'degraded');
+  assert.equal(degraded.reasons.length, 2);
+});
+
+test('all core and threadpass types are audit-backfilled at the highest tier (full grade)', () => {
+  const registry = threadpassRegistry();
+  const missing = registry.list().filter((d) => !d.tiers).map((d) => d.type);
+  assert.deepEqual(missing, [], `types missing tier declaration: ${missing.join(', ')}`);
+  for (const def of registry.list()) {
+    const a = assessEvidence(def.tiers);
+    assert.equal(a.grade, 'full', `${def.type} should audit to full, got ${a.grade}: ${a.reasons.join('; ')}`);
+  }
+});
+
+test('heterogeneous fixtures without tier declaration surface as unknown (not full)', () => {
+  assert.equal(assessEvidence((wavevmPageStatusType as { tiers?: DegradationTiers }).tiers).grade, 'unknown');
+});
+
+test('HLC ticks monotonically and merges remote timestamps correctly', () => {
+  let wall = 1000;
+  const clock = new HybridLogicalClock('node-a', () => wall);
+  const t1 = clock.tick();
+  const t2 = clock.tick();
+  assert.ok(compareHlc(t1, t2) < 0, 'same-wall ticks must increase via counter');
+  wall = 2000;
+  const t3 = clock.tick();
+  assert.equal(t3.counter, 0);
+  assert.ok(compareHlc(t2, t3) < 0);
+  // merge a remote timestamp in the future of local wall clock
+  const remote = { wall_ms: 5000, counter: 7, node_id: 'node-b' };
+  const merged = clock.merge(remote);
+  assert.equal(merged.wall_ms, 5000);
+  assert.equal(merged.counter, 8);
+  // total order tie-break by node id
+  assert.notEqual(compareHlc({ wall_ms: 1, counter: 0, node_id: 'a' }, { wall_ms: 1, counter: 0, node_id: 'b' }), 0);
+});
+
+function arbiterReq(facts: { id: string; outcome: string; wall: number; node?: string }[]) {
+  const evidence: DeterministicEvidence = {
+    rule_ref: HLC_LWW_RULE_REF,
+    facts: facts.map((f) => ({ fact_id: f.id, outcome: f.outcome, hlc: { wall_ms: f.wall, counter: 0, node_id: f.node ?? 'n1' } })),
+  };
+  const winner = facts.reduce((a, b) => (b.wall >= a.wall ? b : a));
+  return {
+    req: {
+      resource_id: 'page-1',
+      epoch: 3,
+      fact_ids: facts.map((f) => f.id),
+      outcome: winner.outcome,
+      policy: 'certified' as const,
+      content_sha256: 'abc',
+    },
+    evidence,
+    winner,
+  };
+}
+
+test('deterministic arbiter certifies exactly the rule outcome, order-independently', () => {
+  const arbiter = new DeterministicRuleArbiter({ arbiterId: 'det-1', ruleRef: HLC_LWW_RULE_REF, now: () => '2026-01-01T00:00:00Z' });
+  const facts = [
+    { id: 'f1', outcome: 'owner-x', wall: 100 },
+    { id: 'f2', outcome: 'owner-y', wall: 300 },
+    { id: 'f3', outcome: 'owner-z', wall: 200 },
+  ];
+  const forward = arbiterReq(facts);
+  const cert = arbiter.arbitrate(forward.req, forward.evidence);
+  assert.equal(cert.kind, 'arbitration_certificate');
+  assert.equal(cert.outcome, 'owner-y');
+  // reverse order: same deterministic outcome
+  const reversed = arbiterReq([...facts].reverse());
+  const cert2 = arbiter.arbitrate(reversed.req, reversed.evidence);
+  assert.equal(cert2.kind, 'arbitration_certificate');
+  assert.equal(cert2.outcome, 'owner-y');
+});
+
+test('deterministic arbiter issues receipts for wrong outcome, mismatched facts, wrong rule ref', () => {
+  const arbiter = new DeterministicRuleArbiter({ arbiterId: 'det-1', ruleRef: HLC_LWW_RULE_REF, now: () => '2026-01-01T00:00:00Z' });
+  const { req, evidence } = arbiterReq([
+    { id: 'f1', outcome: 'owner-x', wall: 100 },
+    { id: 'f2', outcome: 'owner-y', wall: 300 },
+  ]);
+  const wrongOutcome = arbiter.arbitrate({ ...req, outcome: 'owner-x' }, evidence);
+  assert.equal(wrongOutcome.kind, 'conflict_receipt');
+  assert.match((wrongOutcome as { reason: string }).reason, /not the deterministic rule result/);
+  const wrongFacts = arbiter.arbitrate({ ...req, fact_ids: ['f1'] }, evidence);
+  assert.equal(wrongFacts.kind, 'conflict_receipt');
+  const wrongRule = arbiter.arbitrate(req, { ...evidence, rule_ref: 'core:deterministic-rule:other' });
+  assert.equal(wrongRule.kind, 'conflict_receipt');
+  // tie-break determinism: same hlc, larger fact id wins
+  const tie = arbiterReq([
+    { id: 'fa', outcome: 'A', wall: 100 },
+    { id: 'fb', outcome: 'B', wall: 100 },
+  ]);
+  // arbiterReq picks the reduce winner by wall which is fb here; the rule tie-breaks by fact id: fb > fa
+  const tieCert = arbiter.arbitrate(tie.req, tie.evidence);
+  assert.equal(tieCert.kind, 'arbitration_certificate');
+  assert.equal(tieCert.outcome, 'B');
+});
+
+test('core record types all carry explicit tier declarations', () => {
+  for (const def of coreRecordTypes()) {
+    assert.ok(def.tiers, `${def.type} must declare tiers`);
+    assert.equal(def.tiers?.attestation, 'per_record');
+    assert.equal(def.tiers?.durability, 'certified_durable');
+  }
+});
+
+
+test('sync export fails closed when attestation:none records would cross the trust boundary', () => {
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tier-export-'));
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tier-export-out-'));
+  try {
+    const hotType = {
+      domain: 'event' as const,
+      type: 'wavevm:hot_page_status',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: {
+        attestation: 'none' as const,
+        conflict_evidence: 'deterministic' as const,
+        durability: 'ephemeral' as const,
+        deterministic_rule_ref: HLC_LWW_RULE_REF,
+        deterministic_justification: 'loss_tolerant' as const,
+      },
+    };
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: threadpassRegistry().register(hotType) });
+    const now = new Date().toISOString();
+    engineA.executeTransaction('proj_tier', {
+      space_id: 'thr_tier',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_tier_1', space_id: 'thr_tier', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: 'evt_tier_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now,
+          payload: { type: 'wavevm:hot_page_status', page_id: 'pg1', state: 'resident' },
+        }],
+      }],
+    });
+    assert.throws(
+      () => exportSyncPackage(engineA, 'proj_tier', 'thr_tier', path.join(transfer, 'pkg')),
+      /attestation:none.*trust domain/s,
+    );
+    // the staging directory must be cleaned up by the failure path (no partial package left behind)
+    assert.equal(fs.existsSync(path.join(transfer, 'pkg')), false);
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
+  }
+});

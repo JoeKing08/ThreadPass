@@ -1,5 +1,5 @@
 import { UndeclaredOperationPolicyError } from './consistency.js';
-import type { ConfirmationProof, OperationPolicy } from './types.js';
+import type { ConfirmationProof, DegradationTiers, OperationPolicy } from './types.js';
 
 /** Where a record lives: Coordinator Journal, lineage control stream, or lineage event stream. */
 export type RecordDomain = 'journal' | 'control' | 'event';
@@ -81,6 +81,12 @@ export interface RecordTypeDefinition<P = any> {
   requiredBlobRefs?(payload: P): string[];
   /** Pure, deterministic projector; replay order must not change the result. */
   project?(payload: P, ctx: ProjectionContext): void;
+  /**
+   * Baseline §0.1.2.6 degradation tiers. Absent means the type is a legacy registration
+   * pending audit backfill — its evidence grade derives as `unknown` (never trusted as
+   * highest-tier), per the pt.4 transition clause. Declaring tiers is the audit act.
+   */
+  tiers?: DegradationTiers;
 }
 
 export class RecordTypeRegistry {
@@ -128,6 +134,41 @@ export class RecordTypeRegistry {
       );
     }
     RecordTypeRegistry.assertValidPolicyCombination(def);
+    RecordTypeRegistry.assertValidTiers(def);
+  }
+
+  /**
+   * Baseline §0.1.2.6 tier combination validation. Contradictions fail closed at
+   * registration time, never at the write path where the exposure already happened.
+   */
+  private static assertValidTiers(def: RecordTypeDefinition): void {
+    const tiers = def.tiers;
+    if (!tiers) return;
+    const label = `Record type ${def.type}`;
+    const deterministic = tiers.conflict_evidence === 'deterministic';
+    if (deterministic && !tiers.deterministic_rule_ref?.trim()) {
+      throw new Error(`${label} declares conflict_evidence deterministic without deterministic_rule_ref: the arbitration rule must be explicitly named at registration`);
+    }
+    if (deterministic && !tiers.deterministic_justification) {
+      throw new Error(`${label} declares conflict_evidence deterministic without deterministic_justification: registration must declare whether legitimacy derives from i_confluence or loss_tolerant semantics`);
+    }
+    if (!deterministic && (tiers.deterministic_rule_ref !== undefined || tiers.deterministic_justification !== undefined)) {
+      throw new Error(`${label} carries deterministic rule metadata while conflict_evidence is preserve_receipt: dead declarations are silently meaningless`);
+    }
+    if (tiers.durability === 'ephemeral') {
+      if (def.policy?.policy === 'certified') {
+        throw new Error(`${label} declares certified + ephemeral: certificate-as-commit semantics require the commit record to survive process death`);
+      }
+      if (def.policy?.requires_certificate === true) {
+        throw new Error(`${label} declares requires_certificate + ephemeral: certificate precedence is meaningless when neither record nor certificate persists`);
+      }
+      if (def.policy?.policy === 'escrow') {
+        throw new Error(`${label} declares escrow + ephemeral: escrow accounting must survive crashes or partitioned overdraft becomes undetectable`);
+      }
+    }
+    if (tiers.attestation === 'none' && def.policy?.requires_certificate === true) {
+      throw new Error(`${label} declares attestation none + requires_certificate: an unattested record cannot carry a verifiable certificate chain`);
+    }
   }
 
   /**

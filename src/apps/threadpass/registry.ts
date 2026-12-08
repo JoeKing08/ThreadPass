@@ -2,7 +2,7 @@ import { coreRecordTypes } from '../../core/core-types.js';
 import { CommitConflictError } from '../../core/errors.js';
 import { type RecordTypeDefinition, RecordTypeRegistry } from '../../core/registry.js';
 import { canonicalJson, newId } from '../../core/canonical.js';
-import { SCHEMA_VERSION, type ArbitrationCertificate, type ConfirmationProof, type OperationPolicy } from '../../core/types.js';
+import { HIGHEST_TIERS, SCHEMA_VERSION, type ArbitrationCertificate, type ConfirmationProof, type OperationPolicy } from '../../core/types.js';
 import type { ThreadPassControlPayload, ThreadPassControlRecord, ThreadPassEventPayload } from './types.js';
 import { redactRemoteUrlCredentials } from './redaction.js';
 import { sanitizeWorkspaceManifest } from './shell/workspace.js';
@@ -71,6 +71,9 @@ const control = <T extends ThpControlType>(
   namespace: 'threadpass',
   contract_version: 'threadpass.record.1',
   policy: THREADPASS_CONTROL_POLICIES[type],
+  // §0.1.2.6 audit: same basis as core types — signed commit-intent at commit granularity,
+  // SQLite synchronous=FULL, conflicts quarantined with participants preserved.
+  tiers: { ...HIGHEST_TIERS },
   ...def,
 });
 
@@ -78,7 +81,7 @@ const event = <T extends ThreadPassEventPayload['type']>(
   type: T,
   sanitize: RecordTypeDefinition<Ev<T>>['sanitize'],
   validate: RecordTypeDefinition<Ev<T>>['validate'],
-): RecordTypeDefinition<Ev<T>> => ({ domain: 'event', type, namespace: 'threadpass', contract_version: 'threadpass.record.1', policy: monotonic, sanitize, validate });
+): RecordTypeDefinition<Ev<T>> => ({ domain: 'event', type, namespace: 'threadpass', contract_version: 'threadpass.record.1', policy: monotonic, sanitize, validate, tiers: { ...HIGHEST_TIERS } });
 
 /** ThreadPass session-continuity record types (baseline §0.1.3 application registration). */
 export const THREADPASS_RECORD_TYPES: readonly RecordTypeDefinition[] = [
@@ -247,6 +250,7 @@ export const THREADPASS_RECORD_TYPES: readonly RecordTypeDefinition[] = [
     namespace: 'threadpass',
     contract_version: 'threadpass.record.1',
     policy: THREADPASS_JOURNAL_POLICIES['threadpass:adoption_committed'],
+    tiers: { ...HIGHEST_TIERS },
     validate: (data: unknown) => { if (!data || typeof data !== 'object') throw new Error('threadpass:adoption_committed data must be an object'); },
     evidence: (data: { operation_confirmation_proof?: ConfirmationProof }) =>
       data.operation_confirmation_proof ? [data.operation_confirmation_proof] : [],
@@ -257,6 +261,7 @@ export const THREADPASS_RECORD_TYPES: readonly RecordTypeDefinition[] = [
     namespace: 'threadpass',
     contract_version: 'threadpass.record.1',
     policy: THREADPASS_JOURNAL_POLICIES['threadpass:reconciliation_committed'],
+    tiers: { ...HIGHEST_TIERS },
     validate: (data: unknown) => { if (!data || typeof data !== 'object') throw new Error('threadpass:reconciliation_committed data must be an object'); },
     evidence: (data: { operation_confirmation_proof?: ConfirmationProof }) =>
       data.operation_confirmation_proof ? [data.operation_confirmation_proof] : [],
@@ -274,6 +279,7 @@ export const THREADPASS_RECORD_TYPES: readonly RecordTypeDefinition[] = [
     namespace: 'threadpass',
     contract_version: 'threadpass.record.1',
     policy: THREADPASS_JOURNAL_POLICIES['threadpass:baton_handoff'],
+    tiers: { ...HIGHEST_TIERS },
     validate: (data: unknown) => { if (!data || typeof data !== 'object') throw new Error('threadpass:baton_handoff data must be an object'); },
   },
 ];

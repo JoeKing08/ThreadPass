@@ -227,6 +227,38 @@ export type ConsistencyPolicy = 'monotonic' | 'certified' | 'provisional' | 'esc
 export type LatencyTier = 'sync' | 'async_bounded';
 export type ArbiterKind = 'external_authority' | 'owner_lease' | 'quorum' | 'deterministic_rule' | 'human';
 
+/** Baseline §0.1.2.6 degradation tiers, declared per record type at registration. */
+export type AttestationTier = 'per_record' | 'epoch_batch' | 'none';
+export type ConflictEvidenceTier = 'preserve_receipt' | 'deterministic';
+export type DurabilityTier = 'certified_durable' | 'async_buffered' | 'ephemeral';
+/**
+ * Basis legitimating a `deterministic` conflict-evidence rule (§0.1.2.6 pt.3):
+ * `i_confluence` — the domain is proven I-confluent (principle 4 original domain);
+ * `loss_tolerant` — the type semantically tolerates discarding overwritten values
+ * (the explicit applicability extension declared in §0.1.2.6).
+ */
+export type DeterministicJustification = 'i_confluence' | 'loss_tolerant';
+
+export interface DegradationTiers {
+  attestation: AttestationTier;
+  conflict_evidence: ConflictEvidenceTier;
+  durability: DurabilityTier;
+  /**
+   * Required iff `conflict_evidence === 'deterministic'`: registry-level reference naming
+   * the explicitly declared deterministic arbitration rule (e.g. an HLC ordering rule id).
+   */
+  deterministic_rule_ref?: string;
+  /** Required iff `conflict_evidence === 'deterministic'`. */
+  deterministic_justification?: DeterministicJustification;
+}
+
+/** §0.1.2.6 pt.1: undeclared dimensions default to the highest tier. */
+export const HIGHEST_TIERS: Readonly<DegradationTiers> = {
+  attestation: 'per_record',
+  conflict_evidence: 'preserve_receipt',
+  durability: 'certified_durable',
+};
+
 export interface OperationPolicy {
   policy: ConsistencyPolicy;
   latency: LatencyTier;
