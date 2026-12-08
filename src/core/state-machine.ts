@@ -55,6 +55,10 @@ export function projectJournalState(
   events: readonly JournalEventRecord[],
 ): ProjectedJournalState {
   const conflicts: JournalConflict[] = [];
+  // xiaoc 10r-r7: conflict evidence is a cross-replica audit object — every multi-event
+  // id list and embedded enumeration must be merge-order-invariant, so all outputs are
+  // lexicographically sorted rather than input-order dependent.
+  const sortIds = (ids: readonly string[]): string[] => [...ids].sort();
   const mainCandidates = new Map<string, string[]>();
   const receipts = new Map<string, ResultReceiptData>();
   const decisions = new Map<
@@ -120,7 +124,7 @@ export function projectJournalState(
         conflicts.push({
           kind: 'grant_scope_expanded',
           target_id: data.grant_id,
-          event_ids: [prevGrantEvent, ev.journal_event_id],
+          event_ids: sortIds([prevGrantEvent, ev.journal_event_id]),
           detail: `Duplicate grant_issued with colliding grant_id ${data.grant_id}`,
         });
       } else {
@@ -180,7 +184,7 @@ export function projectJournalState(
       if (a.lineage === b.lineage) continue;
       const aBeforeB = journalAncestry(b.event_id).has(a.event_id);
       const bBeforeA = journalAncestry(a.event_id).has(b.event_id);
-      if (!aBeforeB && !bBeforeA) concurrentPairs.push(`${a.event_id}~${b.event_id}`);
+      if (!aBeforeB && !bBeforeA) concurrentPairs.push(sortIds([a.event_id, b.event_id]).join('~'));
     }
   }
   if (concurrentPairs.length > 0) {
@@ -188,8 +192,8 @@ export function projectJournalState(
     conflicts.push({
       kind: 'coordinator_designation_conflict',
       target_id: spaceId,
-      event_ids: designationEvents.map((d) => d.event_id),
-      detail: `Concurrent conflicting coordinator designations in space ${spaceId} (lineages ${coordinatorLineageIds.join(', ')}; unordered pairs: ${concurrentPairs.join(', ')}) — causally ordered redesignation is legal succession and not a conflict`,
+      event_ids: sortIds(designationEvents.map((d) => d.event_id)),
+      detail: `Concurrent conflicting coordinator designations in space ${spaceId} (lineages ${[...coordinatorLineageIds].sort().join(', ')}; unordered pairs: ${[...concurrentPairs].sort().join(', ')}) — causally ordered redesignation is legal succession and not a conflict`,
     });
   }
 
@@ -210,9 +214,9 @@ export function projectJournalState(
       conflicts.push({
         kind: 'result_decision_conflict',
         target_id: targetId,
-        event_ids: decs.map((d) => d.event_id),
+        event_ids: sortIds(decs.map((d) => d.event_id)),
         detail: distinctStatuses.size > 1
-          ? `Conflicting non-monotone decisions (${[...distinctStatuses].join(' vs ')}) on ${targetId}`
+          ? `Conflicting non-monotone decisions (${[...distinctStatuses].sort().join(' vs ')}) on ${targetId}`
           : `Multiple distinct ${[...distinctStatuses][0]} decisions on ${targetId} — same-status content divergence is indistinguishable from split-brain`,
       });
     } else if (decs.length > 0) {
@@ -313,14 +317,14 @@ export function projectJournalState(
             conflicts.push({
               kind: 'revoked_grant_used',
               target_id: data.grant_id,
-              event_ids: [ev.journal_event_id, ...explicitlyAfterRevIds],
+              event_ids: sortIds([ev.journal_event_id, ...explicitlyAfterRevIds]),
               detail: `Child grant ${data.grant_id} redelegated from already-revoked parent grant ${parent.grant.grant_id}`,
             });
           } else if (concurrentRevIds.length > 0 || parent.revoked_by_event_ids.length === 0) {
             conflicts.push({
               kind: 'offline_dispatch_vs_revocation',
               target_id: data.grant_id,
-              event_ids: [ev.journal_event_id, ...concurrentRevIds],
+              event_ids: sortIds([ev.journal_event_id, ...concurrentRevIds]),
               detail: `Child grant ${data.grant_id} redelegated from parent grant ${parent.grant.grant_id} concurrently with revocation; fail-closed reconciliation required`,
             });
           }
@@ -395,14 +399,14 @@ export function projectJournalState(
             conflicts.push({
               kind: 'revoked_grant_used',
               target_id: data.dispatch_id,
-              event_ids: [ev.journal_event_id, ...explicitlyAfterRevIds],
+              event_ids: sortIds([ev.journal_event_id, ...explicitlyAfterRevIds]),
               detail: `Dispatch ${data.dispatch_id} used already-revoked grant ${g.grant.grant_id}`,
             });
           } else if (concurrentRevIds.length > 0 || g.revoked_by_event_ids.length === 0) {
             conflicts.push({
               kind: 'offline_dispatch_vs_revocation',
               target_id: data.dispatch_id,
-              event_ids: [ev.journal_event_id, ...concurrentRevIds],
+              event_ids: sortIds([ev.journal_event_id, ...concurrentRevIds]),
               detail: `Dispatch ${data.dispatch_id} used grant ${g.grant.grant_id} concurrently with revocation; fail-closed reconciliation required`,
             });
           }
@@ -420,6 +424,15 @@ export function projectJournalState(
       (other) => other.event_id !== cand.event_id && journalAncestry(other.event_id).has(cand.event_id),
     );
     if (!isAncestorOfAnother && !tipLineages.includes(cand.lineage)) tipLineages.push(cand.lineage);
+  }
+  // Projection output must be byte-identical across merge orders (xiaob 10r-r7 probe:
+  // revoked_by_event_ids flipped with input order even after conflict evidence was fixed).
+  // Every collected list inside grant state is sorted at emission; the set semantics are
+  // unchanged — only the representation becomes canonical.
+  for (const gState of grants.values()) {
+    gState.revoked_by_event_ids.sort();
+    gState.children_grant_ids.sort();
+    gState.used_dispatch_ids.sort();
   }
   return {
     space_id: spaceId,

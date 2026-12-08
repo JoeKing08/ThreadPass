@@ -625,3 +625,25 @@ test('same-status double decision with divergent content blocks; identical dupli
   assert.equal(fwd.decisions.get('work_9')?.event_id, 'je_a1');
   assert.equal(rev.decisions.get('work_9')?.event_id, 'je_a1');
 });
+
+test('conflict evidence and grant state emission are merge-order invariant (xiaoc 10r-r7 + xiaob probe extension)', () => {
+  const mkEv = (id: string, type: string, data: Record<string, unknown>) => makeJournalEvent({
+    journal_event_id: id, event_type: type as never, data: data as never,
+  });
+  const accept = mkEv('je_d1', 'core:result_accepted', { receipt_id: 'rcpt_1', target_id: 'work_9', decision_note: 'x' });
+  const reject = mkEv('je_d2', 'core:result_rejected', { receipt_id: 'rcpt_1', target_id: 'work_9' });
+  const fwd = projectJournalState('thr_1', [accept, reject]).conflicts[0];
+  const rev = projectJournalState('thr_1', [reject, accept]).conflicts[0];
+  assert.deepEqual(fwd.event_ids, rev.event_ids);
+  assert.equal(fwd.detail, rev.detail);
+
+  const grant = mkEv('je_g', 'core:grant_issued', {
+    grant_id: 'g1', issuer_lineage_id: 'strm_main', grantee_lineage_id: 'strm_a',
+    allowed_actions: ['fork'], workspace_scope: ['ws_1'], max_total_spawns: 1, max_depth: 1, can_redelegate: false,
+  });
+  const rv1 = mkEv('je_rv1', 'core:grant_revoked', { grant_id: 'g1' });
+  const rv2 = mkEv('je_rv2', 'core:grant_revoked', { grant_id: 'g1' });
+  const g1 = projectJournalState('thr_1', [grant, rv1, rv2]).grants.get('g1');
+  const g2 = projectJournalState('thr_1', [grant, rv2, rv1]).grants.get('g1');
+  assert.deepEqual(g1?.revoked_by_event_ids, g2?.revoked_by_event_ids);
+});
