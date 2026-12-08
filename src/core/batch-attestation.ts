@@ -118,16 +118,24 @@ export class HotPathSequencer {
    * acknowledging a partial or stale seal would strand transitions outside any checkpoint.
    */
   acknowledgeCheckpoint(endTick: number): void {
-    if (this.pending.length === 0) throw new Error('no pending transitions to acknowledge');
-    const last = this.pending[this.pending.length - 1];
-    if (last.tick !== endTick) {
+    if (endTick < this.checkpointedTick) {
       throw new Error(
-        `checkpoint acknowledgment end_tick ${endTick} does not match the current pending range end ${last.tick}: ` +
-        'persist the artifact for exactly the sealed range before acknowledging',
+        `checkpoint acknowledgment end_tick ${endTick} is below the already-acknowledged waterline ${this.checkpointedTick}: stale acknowledgments are rejected`,
       );
     }
+    const idx = this.pending.findIndex((t) => t.tick === endTick);
+    if (idx === -1) {
+      throw new Error(
+        `checkpoint acknowledgment end_tick ${endTick} is not a tick boundary in the pending range: ` +
+        'persist the artifact for exactly the sealed range before acknowledging — partial or fabricated acknowledgments are rejected',
+      );
+    }
+    // Consume the prefix through endTick. Recording may have continued while the artifact
+    // was being persisted — that overlap is the entire reason this machinery exists (stopping
+    // the hot path for persistence would defeat it), so trailing transitions simply form the
+    // next range rather than invalidating the acknowledgment (xiaob review r3 probe).
     this.checkpointedTick = endTick;
-    this.pending = [];
+    this.pending = this.pending.slice(idx + 1);
   }
 
   /**

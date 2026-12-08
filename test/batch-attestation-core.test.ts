@@ -95,3 +95,25 @@ test('crash rewind: re-producer ticks below the crash waterline are accepted as 
   // and non-monotonic jumps are still faults
   assert.throws(() => seq.record(2, 'd'.repeat(64)), /sequencing fault/);
 });
+
+test('checkpoint acknowledgment consumes the sealed prefix while recording continues (xiaob r3 probe)', () => {
+  const seq = new HotPathSequencer('dom', 'scope_ack');
+  const h = 'a'.repeat(64);
+  seq.record(0, h);
+  seq.record(1, h);
+  const sealed = seq.sealPending()!;
+  // the artifact persists slowly; the hot path keeps recording — the reason this machinery exists
+  seq.record(2, h);
+  seq.record(3, h);
+  seq.acknowledgeCheckpoint(sealed.end_tick);
+  assert.equal(seq.lastCheckpointedTick, 1);
+  assert.deepEqual(seq.pendingTransitions().map((t) => t.tick), [2, 3], 'trailing transitions form the next range');
+  // stale acknowledgment below the waterline is rejected
+  assert.throws(() => seq.acknowledgeCheckpoint(0), /below the already-acknowledged waterline/);
+  // fabricated boundaries are rejected
+  assert.throws(() => seq.acknowledgeCheckpoint(2 + 100), /not a tick boundary/);
+  // exact-consumption still works: acknowledging the rest empties pending
+  seq.acknowledgeCheckpoint(3);
+  assert.equal(seq.pendingTransitions().length, 0);
+  assert.equal(seq.lastCheckpointedTick, 3);
+});
