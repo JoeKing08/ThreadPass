@@ -15,6 +15,7 @@ import { wavevmPageStatusType } from './fixtures/heterogeneous-records.js';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { pinTrustedDeviceKey } from '../src/profile/local-offline/crypto-keys.js';
+import { setSpaceProfile, getSpaceProfile } from '../src/profile/runtime-selection.js';
 import { exportSyncPackage } from '../src/profile/local-offline/sync-package.js';
 import { SCHEMA_VERSION } from '../src/core/types.js';
 
@@ -545,4 +546,58 @@ test('certified outside the implicit owner-lease path without a verifier is dead
     }]),
     /without naming an arbiter/,
   );
+});
+
+
+test('post-commit mirror failure returns the commit result annotated, never a false-failure throw (xiaoc s2-r1)', () => {
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-mirror-fail-'));
+  try {
+    const hotType = {
+      domain: 'event' as const,
+      type: 'wavevm:hot_mirror_probe',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: {
+        attestation: 'none' as const,
+        conflict_evidence: 'deterministic' as const,
+        durability: 'ephemeral' as const,
+        deterministic_rule_ref: HLC_LWW_RULE_REF,
+        deterministic_justification: 'loss_tolerant' as const,
+      },
+    };
+    const svc = new ThreadPassService({ homeDir: homeA, registry: threadpassRegistry().register(hotType) });
+    // mirroring exports through the sync package machinery, and the boundary refuses
+    // attestation:none records — a deterministic mirror failure AFTER the commit succeeds
+    setSpaceProfile(homeA, 'proj_mirror', 'thr_mirror', 'online-consensus');
+    const now = new Date().toISOString();
+    const result = svc.engine.executeTransaction('proj_mirror', {
+      space_id: 'thr_mirror',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_mirror_1', space_id: 'thr_mirror', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: 'evt_mirror_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now,
+          payload: { type: 'wavevm:hot_mirror_probe', page_id: 'pg1', state: 'resident' },
+        }],
+      }],
+    }) as { txn_id: string; deployment_profile_mirror?: { status?: string; error?: string } };
+    // the commit succeeded and the caller can see that — no false-failure exception
+    assert.ok(result.txn_id, 'commit result must reach the caller');
+    assert.equal(result.deployment_profile_mirror?.status, 'error');
+    assert.match(result.deployment_profile_mirror?.error ?? '', /mirror failed after local commit/);
+    // and the error status is durably recorded in the space config
+    assert.equal(getSpaceProfile(homeA, 'proj_mirror', 'thr_mirror').last_mirror?.status, 'error');
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+  }
 });

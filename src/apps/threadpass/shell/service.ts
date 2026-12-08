@@ -935,8 +935,12 @@ export class ThreadPassService {
       try {
         mirror = mirrorSpaceThroughConfiguredProfile(this.engine, namespaceId, spec.space_id);
       } catch (error) {
+        // The commit already succeeded — throwing here would misreport a persisted fact as
+        // a failed transaction and invite retry duplication. Honest contract: the caller
+        // receives the commit result with the mirror failure annotated; the error status
+        // is also persisted in the space config by the mirror machinery itself.
         const reason = error instanceof Error ? error.message : String(error);
-        throw new Error(`deployment profile mirror failed after local commit; local immutable artifacts are retained and the mirror status is recorded as error: ${reason}`);
+        mirror = { status: 'error', error: `deployment profile mirror failed after local commit; local immutable artifacts are retained and the mirror status is recorded as error: ${reason}` };
       }
       if (mirror) {
         return { ...result, deployment_profile_mirror: mirror };
