@@ -3107,7 +3107,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/init') {
-          rejectUnknownShapeKeys('/api/init', new Set(['projectId', 'threadId', 'mainStreamId', 'summary', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename', 'transcriptNote']));
+          rejectUnknownShapeKeys('/api/init', new Set(['projectId', 'threadId', 'mainStreamId', 'summary', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename', 'transcriptNote', 'sessionBeacon', 'accountScope']));
           const summary = trimStr(body.summary);
           const summaryText = summary ?? 'Initialize ThreadPass Main coordination stream.';
           const proof = consumeWebChallengeProof(svc, body, summaryText);
@@ -3196,7 +3196,7 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/ingest') {
-          rejectUnknownShapeKeys('/api/ingest', new Set(['projectId', 'threadId', 'streamId', 'rawText', 'expectedBaseAnchorId', 'hostWindowEpoch', 'ackBatchId', 'ackMessageIds', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename', 'transcriptNote']));
+          rejectUnknownShapeKeys('/api/ingest', new Set(['projectId', 'threadId', 'streamId', 'rawText', 'expectedBaseAnchorId', 'hostWindowEpoch', 'ackBatchId', 'ackMessageIds', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename', 'transcriptNote', 'sessionBeacon', 'accountScope']));
           const rawText = String(body.rawText ?? '');
           const proof = consumeWebChallengeProof(svc, body, rawText);
           sendJson(

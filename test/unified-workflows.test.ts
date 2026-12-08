@@ -621,3 +621,65 @@ test('save routing: operator stream id that does not exist in this thread fails 
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('web /api/init and /api/ingest accept service-supported sessionBeacon/accountScope identity metadata', async () => {
+  const home = makeTempHome('web-identity-parity');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
+    try {
+      const hdrs = { 'Content-Type': 'application/json', 'X-ThreadPass-Token': web.token };
+      const post = async (endpoint: string, body: Record<string, unknown>) => {
+        const res = await fetch(`http://127.0.0.1:${web.port}${endpoint}`, {
+          method: 'POST', headers: hdrs, body: JSON.stringify(body),
+        });
+        return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+      };
+      const beacon = `thp-sid-${'a'.repeat(32)}`;
+
+      // service consumes sessionBeacon/accountScope through TranscriptInputOptions on init/ingest,
+      // so the web shape must not reject them as unknown keys.
+      const init = await post('/api/init', {
+        projectId: 'proj_wip', threadId: 'thr_wip', mainStreamId: 'strm_main_wip',
+        sessionBeacon: beacon,
+        accountScope: 'web-init-account',
+      });
+      assert.equal(init.status, 200, JSON.stringify(init.json));
+
+      const adopt = await post('/api/adopt', {
+        projectId: 'proj_wip', threadId: 'thr_wip', sourceLabel: 'wip_ai',
+        rawText: handoffJson('wip_ai', 'worker for identity parity'),
+      });
+      assert.equal(adopt.status, 200, JSON.stringify(adopt.json));
+      const workerStream = adopt.json.stream_id as string;
+      const adoptAnchor = adopt.json.anchor_id as string;
+
+      const ingest = await post('/api/ingest', {
+        projectId: 'proj_wip', threadId: 'thr_wip', streamId: workerStream,
+        rawText: handoffJson('wip_ai', 'worker update with identity metadata', { base_anchor_id: adoptAnchor }),
+        transcriptFilePath: '/worker/transcript.jsonl',
+        sessionBeacon: beacon,
+        accountScope: 'web-ingest-account',
+      });
+      assert.equal(ingest.status, 200, JSON.stringify(ingest.json));
+      const locators = ingest.json.transcript_locators as Array<Record<string, unknown>>;
+      assert.ok(
+        locators.some((l) => l.session_beacon === beacon && l.beacon_match_mode === 'operator_explicit'),
+        'operator sessionBeacon must bind into the transcript locator instead of being rejected at the web shape boundary',
+      );
+
+      // the fields must genuinely be consumed: invalid beacon still fails validation
+      const badBeacon = await post('/api/ingest', {
+        projectId: 'proj_wip', threadId: 'thr_wip', streamId: workerStream,
+        rawText: handoffJson('wip_ai', 'worker update with bad beacon', { base_anchor_id: ingest.json.anchor_id }),
+        sessionBeacon: 'not-a-valid-beacon',
+      });
+      assert.equal(badBeacon.status, 400, 'invalid sessionBeacon must fail validation instead of being silently swallowed');
+      assert.match(String(badBeacon.json.error), /thp-sid/);
+    } finally {
+      await web.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
