@@ -216,6 +216,43 @@ test('deterministic arbiter issues receipts for wrong outcome, mismatched facts,
   assert.equal(tieCert.outcome, 'B');
 });
 
+test('deterministic arbiter enforces the certified dependency evidence grade floor (gap-3a)', () => {
+  const floored = new DeterministicRuleArbiter({ arbiterId: 'det-f', ruleRef: HLC_LWW_RULE_REF, minFactEvidenceGrade: 'degraded', now: () => '2026-01-01T00:00:00Z' });
+  // a fact carrying no grade at all is treated as unknown — below any floor
+  const ungraded = arbiterReq([
+    { id: 'f1', outcome: 'owner-x', wall: 100 },
+    { id: 'f2', outcome: 'owner-y', wall: 300 },
+  ]);
+  const r1 = floored.arbitrate(ungraded.req, ungraded.evidence);
+  assert.equal(r1.kind, 'conflict_receipt');
+  assert.match((r1 as { reason: string }).reason, /below the certified floor/);
+  // facts meeting the floor are certified normally
+  const graded = arbiterReq([
+    { id: 'f1', outcome: 'owner-x', wall: 100 },
+    { id: 'f2', outcome: 'owner-y', wall: 300 },
+  ]);
+  graded.evidence.facts.forEach((f, i) => { (f as { evidence_grade?: string }).evidence_grade = i === 0 ? 'full' : 'degraded'; });
+  const r2 = floored.arbitrate(graded.req, graded.evidence);
+  assert.equal(r2.kind, 'arbitration_certificate');
+  // one weak fact contaminates the whole outcome even when the winner itself is strong
+  const mixed = arbiterReq([
+    { id: 'f1', outcome: 'owner-x', wall: 100 },
+    { id: 'f2', outcome: 'owner-y', wall: 300 },
+  ]);
+  (mixed.evidence.facts[0] as { evidence_grade?: string }).evidence_grade = 'ephemeral';
+  (mixed.evidence.facts[1] as { evidence_grade?: string }).evidence_grade = 'full';
+  const r3 = floored.arbitrate(mixed.req, mixed.evidence);
+  assert.equal(r3.kind, 'conflict_receipt');
+  assert.match((r3 as { reason: string }).reason, /f1.*ephemeral/);
+  // a stricter full floor rejects even degraded dependencies
+  const strict = new DeterministicRuleArbiter({ arbiterId: 'det-s', ruleRef: HLC_LWW_RULE_REF, minFactEvidenceGrade: 'full', now: () => '2026-01-01T00:00:00Z' });
+  const r4 = strict.arbitrate(graded.req, graded.evidence);
+  assert.equal(r4.kind, 'conflict_receipt');
+  // no floor configured: ungraded facts certify (precondition-guaranteed usage, backward compatible)
+  const unfloored = new DeterministicRuleArbiter({ arbiterId: 'det-u', ruleRef: HLC_LWW_RULE_REF, now: () => '2026-01-01T00:00:00Z' });
+  assert.equal(unfloored.arbitrate(ungraded.req, ungraded.evidence).kind, 'arbitration_certificate');
+});
+
 test('core record types all carry explicit tier declarations', () => {
   for (const def of coreRecordTypes()) {
     assert.ok(def.tiers, `${def.type} must declare tiers`);

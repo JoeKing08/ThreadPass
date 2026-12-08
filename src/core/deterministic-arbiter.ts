@@ -2,12 +2,35 @@ import { newId } from './canonical.js';
 import type { ArbiterPort, ArbitrationRequest } from './ports.js';
 import type { ArbitrationCertificate, ConflictReceipt } from './types.js';
 import { compareHlc, type HlcTimestamp } from './hlc.js';
+import type { EvidenceGrade } from './evidence.js';
 
 /** A fact competing in deterministic arbitration, carrying its HLC timestamp. */
 export interface DeterministicFact {
   fact_id: string;
   hlc: HlcTimestamp;
   outcome: string;
+  /**
+   * Evidence grade of the record this fact was derived from (§0.1.2.6 pt.5 pollution
+   * isolation). Absent means the producer supplied no grade — treated as `unknown`,
+   * the weakest input, never silently full.
+   */
+  evidence_grade?: EvidenceGrade;
+}
+
+/**
+ * Evidence strength ordering for grade-floor comparisons: a certified outcome is only
+ * as strong as the weakest fact it is built on. `unknown` is weakest (unevaluable),
+ * `ephemeral` above it only in that its weakness is at least evaluated.
+ */
+const GRADE_STRENGTH: Record<EvidenceGrade, number> = {
+  unknown: 0,
+  ephemeral: 1,
+  degraded: 2,
+  full: 3,
+};
+
+export function evidenceGradeMeetsFloor(grade: EvidenceGrade, floor: EvidenceGrade): boolean {
+  return GRADE_STRENGTH[grade] >= GRADE_STRENGTH[floor];
 }
 
 export interface DeterministicEvidence {
@@ -43,6 +66,15 @@ export class DeterministicRuleArbiter implements ArbiterPort<DeterministicEviden
       arbiterId: string;
       /** Registry-level rule reference this instance enforces (e.g. HLC_LWW_RULE_REF). */
       ruleRef: string;
+      /**
+       * §0.1.2.6 pt.5 execution arm: the minimum evidence grade every competing fact
+       * must meet for a certificate to be issued. When set, a fact below the floor
+       * (or carrying no grade at all) yields a ConflictReceipt — a certified outcome
+       * must never silently rest on low-evidence input. When unset the arbiter issues
+       * without a floor, which is only appropriate for tiers whose preconditions
+       * already guarantee fact provenance.
+       */
+      minFactEvidenceGrade?: EvidenceGrade;
       now: () => string;
     },
   ) {
@@ -88,6 +120,14 @@ export class DeterministicRuleArbiter implements ArbiterPort<DeterministicEviden
       // input-order-dependent — the exact non-determinism this arbiter exists to eliminate.
       if (!Number.isFinite(fact.hlc.wall_ms) || !Number.isFinite(fact.hlc.counter)) {
         return receipt('fact carries a non-finite HLC component: non-finite values break the total order the deterministic rule depends on');
+      }
+      if (this.opts.minFactEvidenceGrade) {
+        const grade = fact.evidence_grade ?? 'unknown';
+        if (!evidenceGradeMeetsFloor(grade, this.opts.minFactEvidenceGrade)) {
+          return receipt(
+            `fact ${fact.fact_id} evidence grade ${grade} is below the certified floor ${this.opts.minFactEvidenceGrade}: a certified outcome must not rest on weaker dependency evidence`,
+          );
+        }
       }
     }
     const evidenceIds = evidence.facts.map((f) => f.fact_id).sort();
