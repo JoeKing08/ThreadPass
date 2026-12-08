@@ -44,6 +44,7 @@ import {
   type TrustedDeviceKey,
 } from '../../core/types.js';
 import { verifyProofBlobDeep } from '../../core/batch-attestation.js';
+import { compareHlc, HybridLogicalClock, type HlcTimestamp } from '../../core/hlc.js';
 import {
   ensureExclusiveAcl,
   linkPreparedImmutable,
@@ -90,6 +91,39 @@ function directoryHasAnyFile(dirPath: string): boolean {
  * grade here. Absence of coverage never upgrades — the conservative intermediate-state
  * grading stands.
  */
+/**
+ * deterministic implementation: a divergent lineage resolves by the pure rule iff EVERY
+ * event type committed in it declares conflict_evidence:deterministic (mixed-type
+ * lineages fall back to honest divergent_heads blanking — the rule must not arbitrate
+ * types that never opted in) AND every divergent leaf head carries an HLC envelope
+ * stamp. The winner is the greatest HLC, ties broken by anchor id bytes — the exact
+ * total order DeterministicRuleArbiter.selectWinner enforces, applied to heads.
+ */
+function resolveDeterministicHead(
+  registry: RecordTypeRegistry,
+  lineageEventTypes: ReadonlySet<string>,
+  leafAnchors: LineageAnchor[],
+): string | null {
+  if (lineageEventTypes.size === 0) return null;
+  for (const t of lineageEventTypes) {
+    const def = registry.find('event', t);
+    if (!def || def.tiers?.conflict_evidence !== 'deterministic') return null;
+  }
+  let winner: LineageAnchor | undefined;
+  for (const a of leafAnchors) {
+    if (!a.hlc) return null;
+    if (!winner) {
+      winner = a;
+      continue;
+    }
+    const cmp = compareHlc(a.hlc, winner.hlc!);
+    if (cmp > 0 || (cmp === 0 && a.anchor_id > winner.anchor_id)) {
+      winner = a;
+    }
+  }
+  return winner?.anchor_id ?? null;
+}
+
 function collectEpochBatchCoverage(committedRoot: string): { coveredIds: Set<string>; certificateCount: number } {
   const coveredIds = new Set<string>();
   let certificateCount = 0;
@@ -1202,6 +1236,7 @@ export class LocalOfflineEngine {
   private readonly lineageIndexes: readonly LineageIndexExporter[];
   private readonly verifiedAclDirs = new Set<string>();
   private readonly probedHardLinkDirs = new Set<string>();
+  private readonly hlcClock: HybridLogicalClock;
   private verifiedGlobalNonceDbAcl = false;
 
   constructor(options: {
@@ -1220,6 +1255,10 @@ export class LocalOfflineEngine {
     this.clock = options.clock ?? new SystemClock();
     this.ensureDirAclCached(this.homeDir);
     this.identity = loadOrCreateDeviceIdentity(this.homeDir);
+    // deterministic implementation (10r adjudication): HLC envelope stamps are the hard
+    // prerequisite for deterministic-tier execution — every committed record carries the
+    // device's HLC so divergent heads can be resolved by the pure rule instead of NULL.
+    this.hlcClock = new HybridLogicalClock(this.identity.device_id, () => Date.now());
     this.machine = resolveMachineFingerprint();
     this.redactor = new SlidingWindowRedactor(options.customSecrets);
   }
@@ -1847,6 +1886,9 @@ export class LocalOfflineEngine {
         const sanitizedEv: EventRecord = {
           ...ev,
           commit_txn_id: txnId,
+          // HLC envelope stamp at commit (deterministic prerequisite): the stamp is
+          // envelope metadata, not application payload — sanitization never touches it.
+          hlc: this.hlcClock.tick(),
           payload: this.sanitizeEventPayload(ev.payload),
         };
         lines.push(sanitizedEv);
@@ -1895,6 +1937,7 @@ export class LocalOfflineEngine {
       const safeWs = scrubJsonValue(sInput.anchor.workspace_manifest, this.scrub);
       const safeAnchor: LineageAnchor = {
         ...sInput.anchor,
+        hlc: this.hlcClock.tick(),
         workspace_manifest: safeWs,
         ...(sInput.anchor.summary
           ? { summary: this.redactor.sanitizeText(sInput.anchor.summary).sanitized }
@@ -2711,6 +2754,7 @@ export class LocalOfflineEngine {
     nowIso: string,
     extraHealthByLineage?: Map<string, LineageProjectionHealth>,
     divergentHeadsByLineage?: Map<string, string[]>,
+    deterministicHeadWinners?: Map<string, string>,
   ): void {
     const existingSpace = store.getSpace(manifest.space_id);
     let coordinatorLineageId = existingSpace?.coordinator_lineage_id ?? '';
@@ -2907,7 +2951,11 @@ export class LocalOfflineEngine {
         const isDivergent = divergentHeadsByLineage?.has(shardAnchor.lineage_id) ?? false;
         const health = extraHealthByLineage?.get(shardAnchor.lineage_id) ?? 'complete';
         const isMain = shardAnchor.lineage_id === coordinatorLineageId ? 1 : 0;
-        const effectiveHead = isDivergent ? null : shardAnchor.anchor_id;
+        const deterministicWinner = deterministicHeadWinners?.get(shardAnchor.lineage_id);
+        // deterministic resolution: the rule-selected winner is the head regardless of
+        // which shard this projection pass is applying — per-shard anchors of losing
+        // branches must not overwrite it.
+        const effectiveHead = isDivergent ? null : (deterministicWinner ?? shardAnchor.anchor_id);
         store.db
           .prepare(
             `INSERT INTO lineages(lineage_id, space_id, head_anchor_id, last_seq, health, is_coordinator, created_at)
@@ -3377,6 +3425,7 @@ export class LocalOfflineEngine {
       }
     >();
 
+    const lineageEventTypes = new Map<string, Set<string>>();
     const evidenceNotes = new Map<string, { domain: string; type: string; grade: string; reasons: string[] }>();
     const divergenceNotes = new Map<string, { domain: string; type: string; divergences: Array<{ dimension: string; declared: string; delivered: string }> }>();
     // L1: epoch_batch grading is record-level — collect coverage certificates and the scanned
@@ -3578,7 +3627,17 @@ export class LocalOfflineEngine {
               break;
             }
           }
+          // HLC receive rule (deterministic implementation): observing any committed
+          // stamp merges it into the device clock so future local stamps ordering-total
+          // against everything this device has seen — including synced remote history.
+          const mergeObservedHlc = (hlc: HlcTimestamp | undefined) => {
+            if (!hlc) return;
+            try {
+              this.hlcClock.merge(hlc);
+            } catch { /* malformed remote stamps are fsck's domain, not the clock's */ }
+          };
           if (rec.kind === 'event') {
+            mergeObservedHlc((rec as EventRecord).hlc);
             const ep = rec.payload as EventPayload;
             const def = this.registry.find('event', ep.type);
             noteEvidence('event', def);
@@ -3588,6 +3647,11 @@ export class LocalOfflineEngine {
             if (typeof rec.event_id === 'string' && rec.event_id) {
               entry.eventIds.push(rec.event_id);
               entry.eventLineage.set(rec.event_id, s.lineage_id ?? '');
+              if (s.lineage_id) {
+                const types = lineageEventTypes.get(s.lineage_id) ?? new Set<string>();
+                types.add(ep.type);
+                lineageEventTypes.set(s.lineage_id, types);
+              }
               if (ep.type === 'core:cross_stream_message') {
                 const mid = (ep as { message_id?: string }).message_id;
                 if (typeof mid === 'string' && mid) {
@@ -3599,6 +3663,7 @@ export class LocalOfflineEngine {
           } else if (rec.kind === 'control') {
             const cp = rec.payload as CoreControlPayload;
             if (cp.type === 'core:anchor') {
+              mergeObservedHlc((cp as { anchor?: LineageAnchor }).anchor?.hlc);
               shardAnchorCount += 1;
               const expectedParent = manifest.expected_parent_heads[s.lineage_id];
               if (cp.anchor.space_id !== spaceId || cp.anchor.lineage_id !== s.lineage_id) {
@@ -4044,6 +4109,7 @@ export class LocalOfflineEngine {
     }
     const divergentLineageHeads: Record<string, string[]> = {};
     const divergentHeadsMap = new Map<string, string[]>();
+    const deterministicHeadWinners = new Map<string, string>();
     for (const [sid, list] of anchorsByLineage.entries()) {
       const sameLineageParents = new Set<string>();
       for (const a of list) {
@@ -4056,8 +4122,23 @@ export class LocalOfflineEngine {
         .map((a) => a.anchor_id)
         .sort();
       if (leafHeads.length > 1) {
-        divergentLineageHeads[sid] = leafHeads;
-        divergentHeadsMap.set(sid, leafHeads);
+        // deterministic-tier execution (10r adjudication, priority wiring at the
+        // divergent_heads projection path): when every leaf head carries an HLC envelope
+        // stamp and every event type committed in this lineage declares
+        // conflict_evidence:deterministic, the pure rule resolves the divergence — the
+        // winner is the leaf anchor with the greatest HLC (ties broken by anchor id
+        // bytes, exactly the DeterministicRuleArbiter total order). The lineage is then
+        // NOT divergent at projection time: resolution by rule is the tier's whole point.
+        // Unresolvable divergence (missing stamps or non-deterministic types) keeps the
+        // honest divergent_heads blanking.
+        const leafAnchorObjs = list.filter((a) => leafHeads.includes(a.anchor_id));
+        const deterministicResolution = resolveDeterministicHead(this.registry, lineageEventTypes.get(sid) ?? new Set<string>(), leafAnchorObjs);
+        if (deterministicResolution) {
+          deterministicHeadWinners.set(sid, deterministicResolution);
+        } else {
+          divergentLineageHeads[sid] = leafHeads;
+          divergentHeadsMap.set(sid, leafHeads);
+        }
       }
     }
 
@@ -4119,6 +4200,7 @@ export class LocalOfflineEngine {
               nowIso,
               healthMap,
               divergentHeadsMap,
+              deterministicHeadWinners,
             );
           }
           // Pass 2: Re-apply notify_receipt state transitions after all cross_stream_message rows

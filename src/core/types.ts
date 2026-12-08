@@ -63,6 +63,12 @@ export interface EventRecord<P extends OpenPayload = EventPayload> {
   trust_tier: string;
   provenance: ProvenanceChain;
   created_at: string;
+  /**
+   * HLC envelope stamp assigned at commit time (deterministic arbitration prerequisite,
+   * baseline §0.1.2.1 pt.4). Optional for backward compatibility with pre-stamp committed
+   * history; newly committed records always carry it.
+   */
+  hlc?: import('./hlc.js').HlcTimestamp;
   payload: P;
 }
 
@@ -111,6 +117,8 @@ export interface LineageAnchor<M = unknown> {
   /** Set on anchors that only append control metadata; staleness checks treat them as no-ops. */
   control_only_kind?: string;
   created_at: string;
+  /** HLC envelope stamp assigned at commit time; see EventRecord.hlc. */
+  hlc?: import('./hlc.js').HlcTimestamp;
 }
 
 export interface InputDependencyItem {

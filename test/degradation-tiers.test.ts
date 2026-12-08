@@ -1707,3 +1707,222 @@ test('hot-path production wiring: record, checkpoint-commit, grading lift, and c
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('deterministic-tier divergent heads resolve by HLC winner instead of NULL blanking (deterministic implementation)', () => {
+  // two-device divergence: copy the thread dir after the root commit, commit divergent
+  // branches on both copies, merge back — same-device CAS rightly forbids divergence.
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-det-a-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-det-b-'));
+  try {
+    const detTiers: DegradationTiers = {
+      attestation: 'none',
+      conflict_evidence: 'deterministic',
+      durability: 'async_buffered',
+      deterministic_rule_ref: HLC_LWW_RULE_REF,
+      deterministic_justification: 'loss_tolerant',
+    };
+    const type = {
+      domain: 'event' as const,
+      type: 'wavevm:det_note',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: detTiers,
+    };
+    const registry = () => threadpassRegistry().register(type);
+    const now = new Date().toISOString();
+    const mkAnchor = (id: string, parents: string[]) => ({
+      anchor_id: id, space_id: 'thr_det', lineage_id: 'strm_main', parents,
+      workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+      head_event_ids: [], created_at: now,
+    });
+    const mkEvent = (id: string, note: string) => ({
+      schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: id, lineage_id: 'strm_main', seq: 1,
+      commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+      provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+      created_at: now,
+      payload: { type: 'wavevm:det_note', note },
+    });
+    const commitTxn = (engine: LocalOfflineEngine, anchorId: string, parent: string | null, eventId: string, isNew = false) =>
+      engine.executeTransaction('proj_det', {
+        space_id: 'thr_det', is_new_space: isNew,
+        affected_lineages: [{
+          lineage_id: 'strm_main', expected_parent_head: parent,
+          anchor: mkAnchor(anchorId, parent ? [parent] : []),
+          events: [mkEvent(eventId, anchorId)],
+        }],
+      });
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: registry() });
+    commitTxn(engineA, 'anc_root', null, 'evt_root', true);
+    // copy thread to device B before the divergence
+    const layoutA = engineA.getLayout('proj_det', 'thr_det');
+    const engineB0 = new LocalOfflineEngine({ homeDir: homeB, registry: registry() });
+    const layoutB = engineB0.getLayout('proj_det', 'thr_det');
+    fs.mkdirSync(path.dirname(layoutB.rootDir), { recursive: true });
+    fs.cpSync(layoutA.rootDir, layoutB.rootDir, { recursive: true });
+    const engineB = new LocalOfflineEngine({ homeDir: homeB, registry: registry() });
+    commitTxn(engineA, 'anc_a', 'anc_root', 'evt_a');
+    commitTxn(engineB, 'anc_b', 'anc_root', 'evt_b');
+    // merge B's committed txns back into A (device B commits after A — but HLC node id
+    // tie-break decides when wall-ms ties; either way the winner is deterministic)
+    pinTrustedDeviceKey(homeA, {
+      device_id: engineB.identity.device_id,
+      namespace_id: 'proj_det',
+      space_id: 'thr_det',
+      public_key_spki_b64: engineB.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    // file-level merge: committed storage is sharded per lineage (both devices write
+    // into the same strm_main dir), so directory-level copy would silently skip everything
+    const committedB = path.join(layoutB.rootDir, 'history', 'committed');
+    for (const linDir of fs.readdirSync(committedB)) {
+      for (const f of fs.readdirSync(path.join(committedB, linDir))) {
+        const dstDir = path.join(layoutA.rootDir, 'history', 'committed', linDir);
+        fs.mkdirSync(dstDir, { recursive: true });
+        const dst = path.join(dstDir, f);
+        if (!fs.existsSync(dst)) fs.copyFileSync(path.join(committedB, linDir, f), dst);
+      }
+    }
+    // certificates live outside the history tree: a shard without its finalized cert
+    // is incomplete_unverified, so the merge must carry transactions/committed too
+    const txnsB = path.join(layoutB.rootDir, 'transactions', 'committed');
+    for (const f of fs.readdirSync(txnsB)) {
+      const dstDir = path.join(layoutA.rootDir, 'transactions', 'committed');
+      fs.mkdirSync(dstDir, { recursive: true });
+      const dst = path.join(dstDir, f);
+      if (!fs.existsSync(dst)) fs.copyFileSync(path.join(txnsB, f), dst);
+    }
+    const journalB = path.join(layoutB.rootDir, 'coordination', 'journal', 'committed');
+    if (fs.existsSync(journalB)) {
+      for (const f of fs.readdirSync(journalB)) {
+        const dstDir = path.join(layoutA.rootDir, 'coordination', 'journal', 'committed');
+        fs.mkdirSync(dstDir, { recursive: true });
+        const dst = path.join(dstDir, f);
+        if (!fs.existsSync(dst)) fs.copyFileSync(path.join(journalB, f), dst);
+      }
+    }
+    const svc = new ThreadPassService({ homeDir: homeA, registry: registry() });
+    const fsck = svc.runFsck('proj_det', 'thr_det', { rebuildSqlite: true });
+    assert.notEqual(fsck.stream_health['strm_main'], 'divergent_heads',
+      `deterministic-tier divergence must resolve by rule, got ${fsck.stream_health['strm_main']}`);
+    const store = svc.engine.openStore('proj_det', 'thr_det');
+    const strm = store.getLineage('strm_main')!;
+    assert.ok(strm.head_anchor_id === 'anc_a' || strm.head_anchor_id === 'anc_b',
+      `resolution must project one of the divergent heads, got ${strm.head_anchor_id}`);
+    // determinism check: same winner across independent rebuild evaluations
+    const winner1 = strm.head_anchor_id;
+    store.close();
+    svc.runFsck('proj_det', 'thr_det', { rebuildSqlite: true });
+    const store2 = svc.engine.openStore('proj_det', 'thr_det');
+    assert.equal(store2.getLineage('strm_main')!.head_anchor_id, winner1, 'resolution must be deterministic across rebuilds');
+    store2.close();
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('non-deterministic lineage with mixed types keeps honest divergent_heads blanking', () => {
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-mix-a-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-mix-b-'));
+  try {
+    const detTiers: DegradationTiers = {
+      attestation: 'none',
+      conflict_evidence: 'deterministic',
+      durability: 'async_buffered',
+      deterministic_rule_ref: HLC_LWW_RULE_REF,
+      deterministic_justification: 'loss_tolerant',
+    };
+    const receiptTiers: DegradationTiers = {
+      attestation: 'none',
+      conflict_evidence: 'preserve_receipt',
+      durability: 'async_buffered',
+    };
+    const mkType = (type: string, tiers: DegradationTiers) => ({
+      domain: 'event' as const, type, namespace: 'wavevm', contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const }, tiers,
+    });
+    const registry = () => threadpassRegistry()
+      .register(mkType('wavevm:mix_det', detTiers))
+      .register(mkType('wavevm:mix_rcpt', receiptTiers));
+    const now = new Date().toISOString();
+    const mkAnchor = (id: string, parents: string[]) => ({
+      anchor_id: id, space_id: 'thr_mix', lineage_id: 'strm_main', parents,
+      workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+      head_event_ids: [], created_at: now,
+    });
+    const mkEvent = (id: string, type: string) => ({
+      schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: id, lineage_id: 'strm_main', seq: 1,
+      commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+      provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+      created_at: now,
+      payload: { type, note: 'x' },
+    });
+    const commitTxn = (engine: LocalOfflineEngine, anchorId: string, parent: string | null, eventId: string, type: string, isNew = false) =>
+      engine.executeTransaction('proj_mix', {
+        space_id: 'thr_mix', is_new_space: isNew,
+        affected_lineages: [{
+          lineage_id: 'strm_main', expected_parent_head: parent,
+          anchor: mkAnchor(anchorId, parent ? [parent] : []),
+          events: [mkEvent(eventId, type)],
+        }],
+      });
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: registry() });
+    commitTxn(engineA, 'anc_root', null, 'evt_root', 'wavevm:mix_det', true);
+    const layoutA = engineA.getLayout('proj_mix', 'thr_mix');
+    const engineB0 = new LocalOfflineEngine({ homeDir: homeB, registry: registry() });
+    const layoutB = engineB0.getLayout('proj_mix', 'thr_mix');
+    fs.mkdirSync(path.dirname(layoutB.rootDir), { recursive: true });
+    fs.cpSync(layoutA.rootDir, layoutB.rootDir, { recursive: true });
+    const engineB = new LocalOfflineEngine({ homeDir: homeB, registry: registry() });
+    commitTxn(engineA, 'anc_a', 'anc_root', 'evt_a', 'wavevm:mix_det');
+    // divergent branch carries a preserve_receipt type — resolution must NOT apply
+    commitTxn(engineB, 'anc_b', 'anc_root', 'evt_b', 'wavevm:mix_rcpt');
+    pinTrustedDeviceKey(homeA, {
+      device_id: engineB.identity.device_id,
+      namespace_id: 'proj_mix',
+      space_id: 'thr_mix',
+      public_key_spki_b64: engineB.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    // file-level merge: committed storage is sharded per lineage (both devices write
+    // into the same strm_main dir), so directory-level copy would silently skip everything
+    const committedB = path.join(layoutB.rootDir, 'history', 'committed');
+    for (const linDir of fs.readdirSync(committedB)) {
+      for (const f of fs.readdirSync(path.join(committedB, linDir))) {
+        const dstDir = path.join(layoutA.rootDir, 'history', 'committed', linDir);
+        fs.mkdirSync(dstDir, { recursive: true });
+        const dst = path.join(dstDir, f);
+        if (!fs.existsSync(dst)) fs.copyFileSync(path.join(committedB, linDir, f), dst);
+      }
+    }
+    // certificates live outside the history tree: a shard without its finalized cert
+    // is incomplete_unverified, so the merge must carry transactions/committed too
+    const txnsB = path.join(layoutB.rootDir, 'transactions', 'committed');
+    for (const f of fs.readdirSync(txnsB)) {
+      const dstDir = path.join(layoutA.rootDir, 'transactions', 'committed');
+      fs.mkdirSync(dstDir, { recursive: true });
+      const dst = path.join(dstDir, f);
+      if (!fs.existsSync(dst)) fs.copyFileSync(path.join(txnsB, f), dst);
+    }
+    const journalB = path.join(layoutB.rootDir, 'coordination', 'journal', 'committed');
+    if (fs.existsSync(journalB)) {
+      for (const f of fs.readdirSync(journalB)) {
+        const dstDir = path.join(layoutA.rootDir, 'coordination', 'journal', 'committed');
+        fs.mkdirSync(dstDir, { recursive: true });
+        const dst = path.join(dstDir, f);
+        if (!fs.existsSync(dst)) fs.copyFileSync(path.join(journalB, f), dst);
+      }
+    }
+    const svc = new ThreadPassService({ homeDir: homeA, registry: registry() });
+    const fsck = svc.runFsck('proj_mix', 'thr_mix', { rebuildSqlite: true });
+    assert.equal(fsck.stream_health['strm_main'], 'divergent_heads',
+      'mixed-type lineage must keep honest divergent_heads blanking — the rule never arbitrates types that did not opt in');
+    const store = svc.engine.openStore('proj_mix', 'thr_mix');
+    assert.equal(store.getLineage('strm_main')!.head_anchor_id, null);
+    store.close();
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
