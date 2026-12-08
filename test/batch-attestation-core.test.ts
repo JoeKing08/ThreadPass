@@ -61,6 +61,7 @@ test('end-to-end: sequencer seals, checkpoint verifies, release barrier gates', 
     trust_domain_id: 'dom', resource_scope: 'scope',
     start_tick: sealed.start_tick, end_tick: sealed.end_tick, transitions: sealed.transitions,
   });
+  seq.acknowledgeCheckpoint(sealed.end_tick);
   const barrier = releaseBarrierCheck({
     checkpoint_present: true, proof_blob_bytes: art.proof_blob_bytes,
     trust_domain_id: 'dom', resource_scope: 'scope',
@@ -80,7 +81,7 @@ test('end-to-end: sequencer seals, checkpoint verifies, release barrier gates', 
 test('crash rewind: re-producer ticks below the crash waterline are accepted as regeneration (xiaoc r1)', () => {
   const seq = new HotPathSequencer('dom', 'scope');
   seq.record(1, 'a'.repeat(64));
-  seq.sealPending();
+  seq.acknowledgeCheckpoint(seq.sealPending()!.end_tick);
   seq.record(2, 'b'.repeat(64));
   seq.record(3, 'c'.repeat(64));
   const crash = seq.crashDropUncheckpointedTail();

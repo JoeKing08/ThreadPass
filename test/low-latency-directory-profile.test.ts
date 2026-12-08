@@ -56,7 +56,10 @@ test('batch proof covers ten thousand micro-states in one checkpoint artifact', 
     state_root_sha256: artifact.state_root_sha256,
   });
   assert.equal(verification.ok, true);
-  // After sealing, the sequencer has no pending tail.
+  // Sealing no longer consumes: the pending tail stays until the persisted checkpoint
+  // is acknowledged — a destructive seal would make persistence failure silent (xiaoc rev-r2).
+  assert.equal(seq.pendingTransitions().length, count);
+  seq.acknowledgeCheckpoint(sealed.end_tick);
   assert.equal(seq.pendingTransitions().length, 0);
   assert.equal(seq.lastCheckpointedTick, count - 1);
 });
@@ -73,6 +76,7 @@ test('tampered or wrong-algorithm proof blobs fail verification closed', () => {
     end_tick: sealed.end_tick,
     transitions: sealed.transitions,
   });
+  seq.acknowledgeCheckpoint(sealed.end_tick);
   const tampered = new Uint8Array(artifact.proof_blob_bytes);
   tampered[Math.floor(tampered.length / 2)] ^= 0x01;
   const bad = verifyBatchProofBlob(tampered, {
@@ -99,12 +103,24 @@ test('tampered or wrong-algorithm proof blobs fail verification closed', () => {
 test('crash drops un-checkpointed tail honestly and reports the loss', () => {
   const seq = new HotPathSequencer('dom_1', 'scope_crash');
   for (let tick = 0; tick < 5; tick++) seq.record(tick, sha256Hex(`pre-${tick}`));
-  seq.sealPending();
+  seq.acknowledgeCheckpoint(seq.sealPending()!.end_tick);
   for (let tick = 5; tick < 9; tick++) seq.record(tick, sha256Hex(`tail-${tick}`));
   const crash = seq.crashDropUncheckpointedTail();
   assert.equal(crash.dropped, 4, 'uncheckpointed tail micro-states are honestly lost, not recovered');
   assert.equal(crash.resumed_from_tick, 4, 'recovery resumes from the last complete checkpoint');
   assert.equal(seq.pendingTransitions().length, 0);
+});
+
+test('sealed-but-unacknowledged transitions count as honestly lost on crash (xiaoc rev-r2)', () => {
+  const seq = new HotPathSequencer('dom_1', 'scope_sealcrash');
+  for (let tick = 0; tick < 3; tick++) seq.record(tick, sha256Hex(`s-${tick}`));
+  const sealed = seq.sealPending()!;
+  assert.equal(sealed.end_tick, 2);
+  // the artifact is built but its persistence fails / never completes: without acknowledgment
+  // the seal must NOT consume anything — otherwise the loss becomes silent and unaccountable
+  const crash = seq.crashDropUncheckpointedTail();
+  assert.equal(crash.dropped, 3, 'unacknowledged seals are uncheckpointed tail and must be counted as lost');
+  assert.equal(crash.resumed_from_tick, -1, 'nothing was ever durably checkpointed');
 });
 
 test('release barrier blocks consumption without certified fact, blob closure, or valid proof', () => {

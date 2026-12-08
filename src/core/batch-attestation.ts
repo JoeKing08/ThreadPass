@@ -93,23 +93,47 @@ export class HotPathSequencer {
     return this.pending;
   }
 
-  /** Marks the pending prefix as checkpointed. Returns the sealed range, or null when empty. */
+  /**
+   * Computes the checkpoint range over the current pending transitions WITHOUT consuming
+   * them. A destructive seal would make persistence failure silent: the transitions would
+   * be gone from the sequencer yet never checkpointed — neither recoverable nor reportable
+   * as tail loss, the exact silent-gap semantics this machinery exists to forbid. The seal
+   * is only consumed by acknowledgeCheckpoint once the checkpoint artifact is durably
+   * persisted. Recording may continue while a seal is outstanding; the new transitions
+   * simply form the next range. Returns null when empty.
+   */
   sealPending(): { start_tick: number; end_tick: number; transitions: MicroTransition[] } | null {
     if (this.pending.length === 0) return null;
     const transitions = [...this.pending];
-    const range = {
+    return {
       start_tick: transitions[0].tick,
       end_tick: transitions[transitions.length - 1].tick,
       transitions,
     };
-    this.checkpointedTick = range.end_tick;
-    this.pending = [];
-    return range;
   }
 
   /**
-   * Crash semantics: un-checkpointed tail states are honestly lost. Returns the count of dropped
-   * micro-states so callers can record the loss explicitly instead of silently continuing.
+   * Consumes the pending prefix through `endTick` after the checkpoint artifact covering it
+   * has been durably persisted. The end tick must match the current pending range exactly —
+   * acknowledging a partial or stale seal would strand transitions outside any checkpoint.
+   */
+  acknowledgeCheckpoint(endTick: number): void {
+    if (this.pending.length === 0) throw new Error('no pending transitions to acknowledge');
+    const last = this.pending[this.pending.length - 1];
+    if (last.tick !== endTick) {
+      throw new Error(
+        `checkpoint acknowledgment end_tick ${endTick} does not match the current pending range end ${last.tick}: ` +
+        'persist the artifact for exactly the sealed range before acknowledging',
+      );
+    }
+    this.checkpointedTick = endTick;
+    this.pending = [];
+  }
+
+  /**
+   * Crash semantics: un-checkpointed tail states are honestly lost — including any sealed but
+   * unacknowledged range, which was never durable. Returns the count of dropped micro-states
+   * so callers can record the loss explicitly instead of silently continuing.
    */
   crashDropUncheckpointedTail(): { dropped: number; resumed_from_tick: number } {
     const dropped = this.pending.length;
