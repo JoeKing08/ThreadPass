@@ -1888,7 +1888,11 @@ export class ThreadPassService {
       });
     }
 
-    if ((params.requirePlaceholderIfEmpty || Boolean(modSessionBeacon)) && locators.length === 0) {
+    // Operator-explicit host identity evidence must never evaporate silently: a model-echoed
+    // beacon (weaker evidence) already triggers the placeholder, so operator-supplied beacon /
+    // host session / account scope (stronger, operator_verified class) must at least reach the
+    // same placeholder instead of being dropped when no transcript carrier exists.
+    if ((params.requirePlaceholderIfEmpty || Boolean(modSessionBeacon) || Boolean(opSessionBeacon) || Boolean(opHostSessionId) || Boolean(opAccountScope)) && locators.length === 0) {
       // Model-echoed session_beacon is recorded as observed evidence only (never elevated to operator_verified).
       const phOrigin: HostTranscriptSourceOrigin | undefined = opHostSessionId
         ? 'operator_verified'
