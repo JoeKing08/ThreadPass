@@ -676,6 +676,14 @@ export interface FsckReport {
    * low-evidence records as immutable history without this annotation.
    */
   evidence_notes: Array<{ domain: string; type: string; grade: string; reasons: string[] }>;
+  /**
+   * Gap-3c: types whose declared tiers are weaker than what the profile actually
+   * delivers (over-delivery divergence). Not a safety violation — but silent
+   * divergence is false advertising for capacity/performance reasoning, so fsck
+   * surfaces it explicitly. durability:ephemeral can never appear here: volatility
+   * breach is rejected at admission, not annotated.
+   */
+  capability_divergences: Array<{ domain: string; type: string; divergences: Array<{ dimension: string; declared: string; delivered: string }> }>;
 }
 
 function scrubJsonValue<T>(value: T, scrub: (s: string) => string): T {
@@ -3122,11 +3130,24 @@ export class LocalOfflineEngine {
     >();
 
     const evidenceNotes = new Map<string, { domain: string; type: string; grade: string; reasons: string[] }>();
+    const divergenceNotes = new Map<string, { domain: string; type: string; divergences: Array<{ dimension: string; declared: string; delivered: string }> }>();
     const noteEvidence = (domain: string, def: { type: string; tiers?: Parameters<typeof assessEvidence>[0] } | undefined) => {
       if (!def) return;
+      const key = `${domain}:${def.type}`;
+      // Gap-3c: over-delivery divergence (declared weaker than the profile actually
+      // delivers) is false advertising for capacity/performance reasoning — surfaced
+      // explicitly, never silent. Under-delivery cannot appear in committed history:
+      // the commit path already rejects it fail-closed.
+      try {
+        const divergences = assessTierDelivery(def.type, def.tiers, LOCAL_OFFLINE_TIER_CAPABILITIES);
+        if (divergences.length > 0 && !divergenceNotes.has(key)) {
+          divergenceNotes.set(key, { domain, type: def.type, divergences: [...divergences] });
+        }
+      } catch {
+        // impossible in committed history (commit path rejects); ignore defensively
+      }
       const assessment = assessEvidence(def.tiers);
       if (!isLowEvidence(assessment)) return;
-      const key = `${domain}:${def.type}`;
       if (!evidenceNotes.has(key)) {
         evidenceNotes.set(key, { domain, type: def.type, grade: assessment.grade, reasons: assessment.reasons });
       }
@@ -3850,6 +3871,7 @@ export class LocalOfflineEngine {
       divergent_journal_heads: divergentJournalHeads,
       journal_conflicts: jProj.conflicts,
       evidence_notes: [...evidenceNotes.values()].sort((a, b) => a.type.localeCompare(b.type)),
+      capability_divergences: [...divergenceNotes.values()].sort((a, b) => a.type.localeCompare(b.type)),
     };
   }
 

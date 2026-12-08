@@ -260,10 +260,22 @@ test('tier delivery check rejects under-delivery and reports over-delivery (gap-
     assessTierDelivery('x:t', { attestation: 'per_record', conflict_evidence: 'preserve_receipt', durability: 'certified_durable' }, LOCAL_OFFLINE_TIER_CAPABILITIES),
     [],
   );
-  // over-delivery: declared weaker than delivered — reported, not rejected
-  const div = assessTierDelivery('x:hot', { attestation: 'none', conflict_evidence: 'deterministic', durability: 'ephemeral' }, LOCAL_OFFLINE_TIER_CAPABILITIES);
+  // attestation over-delivery: declared weaker than delivered — reported, not rejected
+  const div = assessTierDelivery('x:hot', { attestation: 'none', conflict_evidence: 'deterministic', durability: 'async_buffered' }, LOCAL_OFFLINE_TIER_CAPABILITIES);
   assert.equal(div.length, 2);
   assert.deepEqual(div[0], { dimension: 'attestation', declared: 'none', delivered: 'per_record' });
+  assert.deepEqual(div[1], { dimension: 'durability', declared: 'async_buffered', delivered: 'certified_durable' });
+  // durability:ephemeral is volatility — a positive semantic promise a persisting
+  // profile cannot honor: admission rejected, not annotated (xiaob adjudication)
+  assert.throws(
+    () => assessTierDelivery('x:volatile', { attestation: 'none', conflict_evidence: 'deterministic', durability: 'ephemeral' }, LOCAL_OFFLINE_TIER_CAPABILITIES),
+    /volatility is a positive semantic promise/,
+  );
+  // ephemeral is legal in a profile that genuinely does not persist
+  assert.deepEqual(
+    assessTierDelivery('x:volatile-ok', { attestation: 'none', conflict_evidence: 'deterministic', durability: 'ephemeral' }, { attestation: 'none', durability: 'ephemeral' }),
+    [],
+  );
   // under-delivery: declared stronger than deliverable — fail closed
   assert.throws(
     () => assessTierDelivery('x:fraud', { attestation: 'per_record', conflict_evidence: 'preserve_receipt', durability: 'certified_durable' }, { attestation: 'none', durability: 'ephemeral' }),
@@ -299,7 +311,7 @@ test('sync export fails closed when attestation:none records would cross the tru
       tiers: {
         attestation: 'none' as const,
         conflict_evidence: 'deterministic' as const,
-        durability: 'ephemeral' as const,
+        durability: 'async_buffered' as const,
         deterministic_rule_ref: HLC_LWW_RULE_REF,
         deterministic_justification: 'loss_tolerant' as const,
       },
@@ -524,6 +536,119 @@ test('sync import fails closed when the importing device declares a packaged typ
 });
 
 
+test('committing an ephemeral-declared type into a persisting profile throws at admission (gap-3c wiring)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tier-adm-'));
+  try {
+    const volatileType = {
+      domain: 'event' as const,
+      type: 'wavevm:hot_admission_probe',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: {
+        attestation: 'per_record' as const,
+        conflict_evidence: 'deterministic' as const,
+        durability: 'ephemeral' as const,
+        deterministic_rule_ref: HLC_LWW_RULE_REF,
+        deterministic_justification: 'loss_tolerant' as const,
+      },
+    };
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: threadpassRegistry().register(volatileType) });
+    const now = new Date().toISOString();
+    assert.throws(
+      () => engine.executeTransaction('proj_adm', {
+        space_id: 'thr_adm',
+        is_new_space: true,
+        affected_lineages: [{
+          lineage_id: 'strm_main',
+          expected_parent_head: null,
+          anchor: {
+            anchor_id: 'anc_adm_1', space_id: 'thr_adm', lineage_id: 'strm_main', parents: [],
+            workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+            head_event_ids: [], created_at: now,
+          },
+          events: [{
+            schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: 'evt_adm_1', lineage_id: 'strm_main', seq: 1,
+            commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+            provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+            created_at: now,
+            payload: { type: 'wavevm:hot_admission_probe', k: 1 },
+          }],
+        }],
+      }),
+      /volatility is a positive semantic promise/,
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+
+test('sync import fails closed when a packaged type is locally declared durability:ephemeral (gap-3c volatility)', () => {
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tier-vol-src-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tier-vol-dst-'));
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tier-vol-out-'));
+  try {
+    const unauditedType = {
+      domain: 'event' as const,
+      type: 'wavevm:hot_session_key',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+    };
+    // importer audited it as ephemeral-but-attested: the attestation boundary passes,
+    // isolating the volatility check as the rejected cause
+    const auditedVolatileType = {
+      ...unauditedType,
+      tiers: {
+        attestation: 'per_record' as const,
+        conflict_evidence: 'deterministic' as const,
+        durability: 'ephemeral' as const,
+        deterministic_rule_ref: HLC_LWW_RULE_REF,
+        deterministic_justification: 'loss_tolerant' as const,
+      },
+    };
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: threadpassRegistry().register(unauditedType) });
+    const now = new Date().toISOString();
+    engineA.executeTransaction('proj_vol', {
+      space_id: 'thr_vol',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_vol_1', space_id: 'thr_vol', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: 'evt_vol_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now,
+          payload: { type: 'wavevm:hot_session_key', key_id: 'k1' },
+        }],
+      }],
+    });
+    const pkg = exportSyncPackage(engineA, 'proj_vol', 'thr_vol', path.join(transfer, 'pkg'));
+    const svcB = new ThreadPassService({ homeDir: homeB, registry: threadpassRegistry().register(auditedVolatileType) });
+    pinTrustedDeviceKey(homeB, {
+      device_id: engineA.identity.device_id,
+      namespace_id: 'proj_vol',
+      public_key_spki_b64: engineA.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    const report = svcB.importSyncPackage('proj_vol', 'thr_vol', pkg.package_dir);
+    assert.equal(report.status, 'import_invalid');
+    assert.ok(report.errors.some((e) => e.includes('volatility breach')), `expected volatility rejection, got: ${report.errors.join(' | ')}`);
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
+  }
+});
+
+
 test('partial or misspelled tier declarations fail closed at registration instead of grading full (xiaoc r2 f1)', () => {
   // fail-before proof: both probes registered cleanly and graded 'full' before this fix
   assert.throws(
@@ -622,7 +747,7 @@ test('post-commit mirror failure returns the commit result annotated, never a fa
       tiers: {
         attestation: 'none' as const,
         conflict_evidence: 'deterministic' as const,
-        durability: 'ephemeral' as const,
+        durability: 'async_buffered' as const,
         deterministic_rule_ref: HLC_LWW_RULE_REF,
         deterministic_justification: 'loss_tolerant' as const,
       },

@@ -6,10 +6,11 @@
  * is the binding point where registered types meet the profile's physical reality.
  *
  * Under-delivery (declared stronger than the profile can deliver) is evidence fraud
- * and rejected fail-closed. Over-delivery (declared weaker than the profile delivers)
- * is reported, not rejected: tiers are minimum guarantees to consumers, so stronger
- * actual behavior is safe for them — but the divergence is false advertising for
- * capacity/performance reasoning and must be surfaced explicitly, never silent.
+ * and rejected fail-closed. Over-delivery is adjudicated per dimension: attestation
+ * and durability:async_buffered over-delivery harm only capacity/performance reasoning
+ * and are surfaced explicitly, never silent; durability:ephemeral over-delivery is not
+ * over-delivery at all but a breach of volatility — a positive semantic promise — and
+ * is rejected at admission.
  */
 
 import type { DegradationTiers } from '../../core/types.js';
@@ -64,11 +65,23 @@ export function assessTierDelivery(
       `the declared guarantee would be evidence fraud and is rejected fail-closed`,
     );
   }
+  // durability:ephemeral is not a mere weaker guarantee — vanishing is the tier's
+  // positive semantic promise (session keys, transient credentials rely on it).
+  // A profile that persists everything cannot honor volatility, so admitting the
+  // declaration would silently breach it: rejected, not annotated. By contrast
+  // attestation/conflict over-delivery harms nobody's safety semantics — only
+  // capacity/performance reasoning — so those divergences are surfaced, not rejected.
+  if (tiers.durability === 'ephemeral' && DURABILITY_DELIVERY_STRENGTH[capabilities.durability] > DURABILITY_DELIVERY_STRENGTH.ephemeral) {
+    throw new Error(
+      `record type ${typeName} declares durability:ephemeral but the hosting profile persists every committed record ` +
+      `(delivers durability:${capabilities.durability}); volatility is a positive semantic promise the profile cannot honor — admission rejected`,
+    );
+  }
   const divergences: TierDivergence[] = [];
   if (ATTESTATION_DELIVERY_STRENGTH[tiers.attestation] < ATTESTATION_DELIVERY_STRENGTH[capabilities.attestation]) {
     divergences.push({ dimension: 'attestation', declared: tiers.attestation, delivered: capabilities.attestation });
   }
-  if (DURABILITY_DELIVERY_STRENGTH[tiers.durability] < DURABILITY_DELIVERY_STRENGTH[capabilities.durability]) {
+  if (tiers.durability === 'async_buffered' && DURABILITY_DELIVERY_STRENGTH[capabilities.durability] > DURABILITY_DELIVERY_STRENGTH.async_buffered) {
     divergences.push({ dimension: 'durability', declared: tiers.durability, delivered: capabilities.durability });
   }
   return divergences;

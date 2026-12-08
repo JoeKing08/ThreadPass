@@ -129,8 +129,7 @@ function validateManifestShape(manifest: unknown): manifest is SyncPackageManife
  * machinery exists, exporting them is a contract violation and must fail closed
  * (they may not silently ride along, and silently dropping them would corrupt shard closure).
  */
-function collectUnattestedRecords(engine: LocalOfflineEngine, root: string): Map<string, number> {
-  const offenders = new Map<string, number>();
+function scanPackageRecords(engine: LocalOfflineEngine, root: string, visit: (def: { type: string; tiers?: import('../../core/types.js').DegradationTiers }) => void): void {
   for (const rel of listFiles(root).filter((r) => r.endsWith('.jsonl') && !r.startsWith('trust-evidence/'))) {
     const isJournal = rel.startsWith('coordination/journal/');
     for (const line of fs.readFileSync(path.join(root, rel), 'utf8').split(/\r?\n/)) {
@@ -142,12 +141,35 @@ function collectUnattestedRecords(engine: LocalOfflineEngine, root: string): Map
           : (rec.kind === 'event' || rec.kind === 'control') && rec.payload?.type
             ? engine.registry.find(rec.kind, rec.payload.type)
             : undefined;
-        if (def?.tiers?.attestation === 'none') {
-          offenders.set(def.type, (offenders.get(def.type) ?? 0) + 1);
-        }
+        if (def) visit(def);
       } catch { /* malformed pieces are fsck's domain, not the boundary checker's */ }
     }
   }
+}
+
+function collectUnattestedRecords(engine: LocalOfflineEngine, root: string): Map<string, number> {
+  const offenders = new Map<string, number>();
+  scanPackageRecords(engine, root, (def) => {
+    if (def.tiers?.attestation === 'none') {
+      offenders.set(def.type, (offenders.get(def.type) ?? 0) + 1);
+    }
+  });
+  return offenders;
+}
+
+/**
+ * Gap-3c import-side volatility enforcement: records a package carries get PERSISTED
+ * on the importing device, so a locally-registered durability:ephemeral type arriving
+ * in a package is the same volatility breach the commit-time admission rejects —
+ * the boundary must fail closed here too, or import becomes the admission bypass.
+ */
+function collectVolatileRecords(engine: LocalOfflineEngine, root: string): Map<string, number> {
+  const offenders = new Map<string, number>();
+  scanPackageRecords(engine, root, (def) => {
+    if (def.tiers?.durability === 'ephemeral') {
+      offenders.set(def.type, (offenders.get(def.type) ?? 0) + 1);
+    }
+  });
   return offenders;
 }
 
@@ -405,6 +427,15 @@ export function importSyncPackage(
   const inboundOffenders = collectUnattestedRecords(engine, packageDir);
   if (inboundOffenders.size > 0) {
     errors.push(boundaryError('import', inboundOffenders).message);
+    return { ...baseReport, package_id: manifest.package_id, status: 'import_invalid' };
+  }
+  const inboundVolatile = collectVolatileRecords(engine, packageDir);
+  if (inboundVolatile.size > 0) {
+    const detail = [...inboundVolatile.entries()].map(([t, n]) => `${t} (${n} record(s))`).join(', ');
+    errors.push(
+      `sync import refuses volatility breach: record type(s) declared durability:ephemeral would be persisted on this device, ` +
+      `violating the tier's positive vanishing promise — ${detail}`,
+    );
     return { ...baseReport, package_id: manifest.package_id, status: 'import_invalid' };
   }
 
