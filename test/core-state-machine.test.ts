@@ -699,3 +699,17 @@ test('lifecycle duplicate observation ids: divergent content quarantines order-i
   assert.equal([...outcomes][0], 'active', 'divergent duplicate must be quarantined entirely');
   assert.equal(projectLifecycle([mkO('z', 'active'), mkO('z', 'active')] as never[]), 'active');
 });
+
+test('mailbox overlapping offers bind the lexicographically smallest batch order-independently (xiaoc 10r-r10)', () => {
+  const mkRec = (type: string, batch: string, mids: string[]) => ({
+    target_lineage_id: 'L1', receipt_type: type as never, batch_id: batch, message_ids: mids,
+  });
+  const recs = [mkRec('offered', 'b1', ['m1', 'm2']), mkRec('offered', 'b2', ['m2', 'm3'])];
+  const fwd = projectMailboxState('L1', ['m1', 'm2', 'm3'], recs as never[]);
+  const rev = projectMailboxState('L1', ['m1', 'm2', 'm3'], [...recs].reverse() as never[]);
+  assert.equal(fwd.messages.get('m2')?.offered_batch_id, 'b1');
+  assert.deepEqual([...fwd.messages.values()], [...rev.messages.values()]);
+  const committed = projectMailboxState('L1', ['m1', 'm2', 'm3'], [...recs, mkRec('committed_receipt', 'b2', ['m2'])] as never[]);
+  assert.equal(committed.messages.get('m2')?.status, 'committed_receipt');
+  assert.equal(committed.messages.get('m2')?.offered_batch_id, 'b2');
+});

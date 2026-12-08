@@ -620,6 +620,13 @@ export function projectMailboxState(
     messages.set(id, { message_id: id, status: 'pending' });
   }
 
+  // xiaoc 10r-r10 probe: a message offered in overlapping batches took the FIRST batch
+  // seen — input-order dependent (55/100 permutations diverged), and mailbox receipts
+  // arrive from remote lineages so overlapping offers are a natural distributed failure
+  // mode, not just malice. Assignment is canonicalized instead of first-wins: each
+  // message binds the lexicographically smallest batch that offers/commits it — a
+  // deterministic convergence point that does not over-penalize natural retries the way
+  // wholesale exclusion would.
   const validOfferedBatches = new Map<string, Set<string>>();
   for (const rec of targetReceipts) {
     if (rec.target_lineage_id !== targetLineageId) continue;
@@ -627,16 +634,28 @@ export function projectMailboxState(
       const set = validOfferedBatches.get(rec.batch_id) ?? new Set<string>();
       for (const mid of rec.message_ids) {
         set.add(mid);
-        const cur = messages.get(mid);
-        if (cur && cur.status === 'pending') {
-          cur.status = 'offered';
-          cur.offered_batch_id = rec.batch_id;
-        }
       }
       validOfferedBatches.set(rec.batch_id, set);
     }
   }
 
+  const offerCandidates = new Map<string, string[]>();
+  for (const [batchId, set] of validOfferedBatches) {
+    for (const mid of set) {
+      const list = offerCandidates.get(mid) ?? [];
+      list.push(batchId);
+      offerCandidates.set(mid, list);
+    }
+  }
+  for (const [mid, batches] of offerCandidates) {
+    const cur = messages.get(mid);
+    if (cur && cur.status === 'pending') {
+      cur.status = 'offered';
+      cur.offered_batch_id = batches.sort()[0];
+    }
+  }
+
+  const commitCandidates = new Map<string, string[]>();
   for (const rec of targetReceipts) {
     if (rec.target_lineage_id !== targetLineageId) continue;
     if (rec.receipt_type === 'committed_receipt') {
@@ -647,12 +666,17 @@ export function projectMailboxState(
       }
       for (const mid of rec.message_ids) {
         if (!offeredSet.has(mid)) continue;
-        const cur = messages.get(mid);
-        if (cur) {
-          cur.status = 'committed_receipt';
-          cur.offered_batch_id = rec.batch_id;
-        }
+        const list = commitCandidates.get(mid) ?? [];
+        if (!list.includes(rec.batch_id)) list.push(rec.batch_id);
+        commitCandidates.set(mid, list);
       }
+    }
+  }
+  for (const [mid, batches] of commitCandidates) {
+    const cur = messages.get(mid);
+    if (cur) {
+      cur.status = 'committed_receipt';
+      cur.offered_batch_id = batches.sort()[0];
     }
   }
 
