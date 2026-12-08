@@ -59,6 +59,96 @@ function merkleRoot(leaves: readonly string[]): { root: string; nodes: string[] 
   return { root: level[0], nodes };
 }
 
+export interface InclusionProof {
+  algorithm: typeof BATCH_PROOF_ALGORITHM;
+  tick: number;
+  leaf_index: number;
+  leaf_sha256: string;
+  /** sibling hashes bottom-up; position tells which side the sibling sat on */
+  path: Array<{ position: 'left' | 'right'; sha256: string }>;
+  leaf_count: number;
+}
+
+/**
+ * Builds a single-transition inclusion proof for the leaf at `leafIndex` (0-based position within the
+ * blob's transition list, which is strictly tick-ordered). The tick is carried for the
+ * verifier's convenience but the cryptographic binding is leaf-position + leaf hash.
+ */
+export function buildInclusionProof(blob: BatchProofBlob, leafIndex: number, tick: number): InclusionProof {
+  if (!Number.isInteger(leafIndex) || leafIndex < 0 || leafIndex >= blob.transition_sha256s.length) {
+    throw new Error(`leaf index ${leafIndex} out of range`);
+  }
+  const leaves = blob.transition_sha256s;
+  const path: Array<{ position: 'left' | 'right'; sha256: string }> = [];
+  // replay the same pairing schedule as merkleRoot: odd nodes pair with themselves
+  let level: Array<{ index: number; hash: string }> = leaves.map((hash, index) => ({ index, hash }));
+  let cursor = leafIndex;
+  while (level.length > 1) {
+    const isRightChild = cursor % 2 === 1;
+    const siblingPos = isRightChild ? cursor - 1 : (cursor + 1 < level.length ? cursor + 1 : cursor);
+    const sibling = level[siblingPos]!;
+    path.push({ position: isRightChild ? 'left' : 'right', sha256: sibling.hash });
+    const next: Array<{ index: number; hash: string }> = [];
+    for (let i = 0; i < level.length; i += 2) {
+      const left = level[i]!;
+      const right = i + 1 < level.length ? level[i + 1]! : left;
+      next.push({ index: i / 2, hash: sha256Hex(`${left.hash}${right.hash}`) });
+    }
+    cursor = Math.floor(cursor / 2);
+    level = next;
+  }
+  return {
+    algorithm: BATCH_PROOF_ALGORITHM,
+    tick,
+    leaf_index: leafIndex,
+    leaf_sha256: leaves[leafIndex]!,
+    path,
+    leaf_count: leaves.length,
+  };
+}
+
+export interface InclusionProofVerification {
+  ok: boolean;
+  reason?: string;
+}
+
+/**
+ * Verifies a single-transition inclusion proof against a checkpoint artifact root —
+ * the verifier needs only the artifact's state_root_sha256, not the blob. The leaf
+ * hash is recomputed from the claimed transition so a proof carrying a mismatched
+ * tick/root pair fails closed.
+ */
+export function verifyInclusionProof(
+  proof: InclusionProof,
+  transition: { tick: number; state_root_sha256: string },
+  expectedRootSha256: string,
+): InclusionProofVerification {
+  if (proof.algorithm !== BATCH_PROOF_ALGORITHM) {
+    return { ok: false, reason: `unsupported proof algorithm: ${proof.algorithm}` };
+  }
+  if (proof.tick !== transition.tick) {
+    return { ok: false, reason: `proof tick ${proof.tick} does not match transition tick ${transition.tick}` };
+  }
+  const leaf = canonicalSha256({ tick: transition.tick, state_root_sha256: transition.state_root_sha256 });
+  if (leaf !== proof.leaf_sha256) {
+    return { ok: false, reason: 'proof leaf hash does not match the recomputed transition hash' };
+  }
+  let acc = proof.leaf_sha256;
+  let cursor = proof.leaf_index;
+  for (const step of proof.path) {
+    const isRightChild = cursor % 2 === 1;
+    if ((step.position === 'left') !== isRightChild) {
+      return { ok: false, reason: `proof path position inconsistency at level for index ${cursor}` };
+    }
+    acc = isRightChild ? sha256Hex(`${step.sha256}${acc}`) : sha256Hex(`${acc}${step.sha256}`);
+    cursor = Math.floor(cursor / 2);
+  }
+  if (acc !== expectedRootSha256) {
+    return { ok: false, reason: 'inclusion proof does not resolve to the checkpoint root' };
+  }
+  return { ok: true };
+}
+
 /**
  * Hot Path Sequencer: total ordering of micro-states inside exactly one trust domain.
  * It never claims cross-domain consensus; ordering is a local optimization of fact production.

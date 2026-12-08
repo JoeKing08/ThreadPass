@@ -4,8 +4,10 @@ import {
   BATCH_PROOF_ALGORITHM,
   HotPathSequencer,
   buildCheckpointArtifact,
+  buildInclusionProof,
   releaseBarrierCheck,
   verifyBatchProofBlob,
+  verifyInclusionProof,
 } from '../src/core/batch-attestation.js';
 import * as profileReexport from '../src/profile/low-latency-directory/hot-path.js';
 import { assessEvidence, assessRecordEvidence } from '../src/core/evidence.js';
@@ -116,4 +118,33 @@ test('checkpoint acknowledgment consumes the sealed prefix while recording conti
   seq.acknowledgeCheckpoint(3);
   assert.equal(seq.pendingTransitions().length, 0);
   assert.equal(seq.lastCheckpointedTick, 3);
+});
+
+test('inclusion proof: single transition membership verifies against root alone; tampering fails closed', () => {
+  const seq = new HotPathSequencer('dom', 'scope_inc');
+  const hashes: string[] = [];
+  for (let tick = 0; tick < 7; tick++) {
+    const h = tick.toString(16).padStart(2, '0').repeat(32);
+    hashes.push(h);
+    seq.record(tick, h);
+  }
+  const sealed = seq.sealPending()!;
+  const artifact = buildCheckpointArtifact({
+    trust_domain_id: 'dom', resource_scope: 'scope_inc',
+    start_tick: sealed.start_tick, end_tick: sealed.end_tick, transitions: sealed.transitions,
+  });
+  const blob = JSON.parse(new TextDecoder().decode(artifact.proof_blob_bytes));
+  // every position verifies
+  for (let i = 0; i < 7; i++) {
+    const proof = buildInclusionProof(blob, i, i);
+    const v = verifyInclusionProof(proof, { tick: i, state_root_sha256: hashes[i] }, artifact.state_root_sha256);
+    assert.equal(v.ok, true, `leaf ${i}: ${v.reason ?? ''}`);
+  }
+  // wrong state root for a claimed tick fails
+  const proof3 = buildInclusionProof(blob, 3, 3);
+  assert.equal(verifyInclusionProof(proof3, { tick: 3, state_root_sha256: hashes[4] }, artifact.state_root_sha256).ok, false);
+  // wrong expected root fails
+  assert.equal(verifyInclusionProof(proof3, { tick: 3, state_root_sha256: hashes[3] }, 'f'.repeat(64)).ok, false);
+  // tick mismatch between proof and transition fails
+  assert.equal(verifyInclusionProof(proof3, { tick: 4, state_root_sha256: hashes[3] }, artifact.state_root_sha256).ok, false);
 });
