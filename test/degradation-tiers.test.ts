@@ -756,6 +756,77 @@ test('certified transactions cannot silently depend on low-evidence records (xia
 });
 
 
+test('sync export succeeds when the output directory pre-exists empty (xiaob review r2-f1)', () => {
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-expempty-'));
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-expempty-out-'));
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA });
+    const now = new Date().toISOString();
+    engineA.executeTransaction('proj_exp', {
+      space_id: 'thr_exp',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_exp_1', space_id: 'thr_exp', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [],
+      }],
+    });
+    // the natural usage: mkdir the output directory first, then export into it
+    const outDir = path.join(transfer, 'pkg');
+    fs.mkdirSync(outDir);
+    const report = exportSyncPackage(engineA, 'proj_exp', 'thr_exp', outDir);
+    assert.ok(fs.existsSync(report.manifest_path), 'export must publish into a pre-existing empty directory');
+    // non-empty pre-existing directories are still refused
+    const outDir2 = path.join(transfer, 'pkg2');
+    fs.mkdirSync(outDir2);
+    fs.writeFileSync(path.join(outDir2, 'occupant.txt'), 'x');
+    assert.throws(() => exportSyncPackage(engineA, 'proj_exp', 'thr_exp', outDir2), /non-empty/);
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
+  }
+});
+
+test('malformed target_evidence_grade vocabulary values are rejected on any transaction (xiaob review r2-f2)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-gradevocab-'));
+  try {
+    const engine = new LocalOfflineEngine({ homeDir: home });
+    const now = new Date().toISOString();
+    const mk = (grade: string) => ({
+      space_id: 'thr_gv',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_gv_1', space_id: 'thr_gv', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [],
+      }],
+      input_dependency_manifests: [{
+        input_dependency_id: 'idm_gv',
+        items: [{
+          id: 'dep_1', ref_type: 'blob' as const, target_id: 'x', sha256: 'ab'.repeat(32),
+          observability: 'exact' as const, required_for_recovery: false,
+          target_evidence_grade: grade,
+        }],
+      }],
+    });
+    assert.throws(() => engine.executeTransaction('proj_gv', mk('ful') as never), /not a valid evidence grade/);
+    assert.throws(() => engine.executeTransaction('proj_gv', mk('FULL') as never), /not a valid evidence grade/);
+    assert.ok(engine.executeTransaction('proj_gv', mk('full') as never).txn_id);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('partial or misspelled tier declarations fail closed at registration instead of grading full (xiaoc r2 f1)', () => {
   // fail-before proof: both probes registered cleanly and graded 'full' before this fix
   assert.throws(

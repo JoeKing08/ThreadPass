@@ -870,8 +870,21 @@ function assertTierDelivery(registry: RecordTypeRegistry, domain: 'journal' | 'c
   assessTierDelivery(type, registry.get(domain, type).tiers, LOCAL_OFFLINE_TIER_CAPABILITIES);
 }
 
+const VALID_EVIDENCE_GRADES = new Set(['full', 'degraded', 'ephemeral', 'unknown']);
+
 function assertSpecOperationPolicies(registry: RecordTypeRegistry, spec: TransactionSpec): void {
   assertStagedTransactionContracts(spec);
+  // an evidence-grade annotation is evidence consumers rely on — a malformed vocabulary
+  // value must never pass as one, on any transaction (xiaob review r2-f2)
+  for (const idm of spec.input_dependency_manifests ?? []) {
+    for (const item of idm.items) {
+      if (item.target_evidence_grade !== undefined && !VALID_EVIDENCE_GRADES.has(item.target_evidence_grade)) {
+        throw new TransactionContractError(
+          `Input dependency ${idm.input_dependency_id}/${item.id} carries target_evidence_grade ${JSON.stringify(item.target_evidence_grade)} which is not a valid evidence grade`,
+        );
+      }
+    }
+  }
   for (const je of spec.journal_events ?? []) {
     assertCanonicalWireType('journal', je.event_type);
     assertTierDelivery(registry, 'journal', je.event_type);

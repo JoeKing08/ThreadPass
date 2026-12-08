@@ -264,6 +264,17 @@ export function exportSyncPackage(
     };
     fs.writeFileSync(path.join(stagingDir, 'sync-package.manifest.json'), `${canonicalJson(manifest)}\n`, { mode: 0o600 });
     fs.writeFileSync(path.join(stagingDir, '.complete'), `${canonicalSha256(manifest)}\n`, { mode: 0o600 });
+    // Windows cannot rename a directory over ANY existing directory, even an empty one
+    // (EPERM; probe-verified — POSIX rename onto an empty directory is legal). The guard
+    // above explicitly admits a pre-existing empty output directory, so it must be removed
+    // before the rename or export is entirely unusable on Windows for the natural
+    // `mkdir out` usage. The re-check keeps the non-empty rejection race-free.
+    if (fs.existsSync(finalDir)) {
+      if (fs.readdirSync(finalDir).length > 0) {
+        throw new Error(`sync export output directory became non-empty before publish: ${finalDir}`);
+      }
+      fs.rmSync(finalDir, { recursive: true, force: true });
+    }
     fs.renameSync(stagingDir, finalDir);
     return {
       package_id: packageId,
