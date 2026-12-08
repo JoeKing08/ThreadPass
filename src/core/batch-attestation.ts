@@ -114,6 +114,12 @@ export class HotPathSequencer {
   crashDropUncheckpointedTail(): { dropped: number; resumed_from_tick: number } {
     const dropped = this.pending.length;
     this.pending = [];
+    // The dropped tail never became a recoverable fact, so resuming must rewind the
+    // high-water mark to the last checkpoint: re-producer ticks below the crash
+    // waterline are regeneration, not forks. Without this rewind the sequencer
+    // rejects the only coherent recovery path as a sequencing fault (xiaoc review
+    // r1 probe) — or worse, invites continuing past lost intermediate states.
+    this.lastTick = this.checkpointedTick;
     return { dropped, resumed_from_tick: this.checkpointedTick };
   }
 

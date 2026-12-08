@@ -76,3 +76,21 @@ test('end-to-end: sequencer seals, checkpoint verifies, release barrier gates', 
   });
   assert.equal(blocked.release, false);
 });
+
+test('crash rewind: re-producer ticks below the crash waterline are accepted as regeneration (xiaoc r1)', () => {
+  const seq = new HotPathSequencer('dom', 'scope');
+  seq.record(1, 'a'.repeat(64));
+  seq.sealPending();
+  seq.record(2, 'b'.repeat(64));
+  seq.record(3, 'c'.repeat(64));
+  const crash = seq.crashDropUncheckpointedTail();
+  assert.equal(crash.dropped, 2);
+  assert.equal(crash.resumed_from_tick, 1);
+  // re-producing the dropped ticks must not be a sequencing fault — they never became facts
+  seq.record(2, 'b'.repeat(64));
+  seq.record(3, 'c'.repeat(64));
+  // but re-writing checkpointed history is still a sequencing fault
+  assert.throws(() => seq.record(1, 'a'.repeat(64)), /sequencing fault/);
+  // and non-monotonic jumps are still faults
+  assert.throws(() => seq.record(2, 'd'.repeat(64)), /sequencing fault/);
+});
