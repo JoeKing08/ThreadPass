@@ -5830,6 +5830,19 @@ export class ThreadPassService {
       ) {
         throw new Error(`Invalid hostWindowEpoch ${params.hostWindowEpoch}: must be an integer >= 0`);
       }
+      // The operator-supplied epoch is a concurrency guard claim of the same class as the
+      // payload-embedded one; a conflict between them is exactly the staleness/tampering smell
+      // the guard exists for, so it must fail closed like the base_anchor conflict above
+      // instead of letting the payload silently override the operator's expectation.
+      if (
+        params.hostWindowEpoch !== undefined &&
+        pkg.host_window_epoch !== undefined &&
+        params.hostWindowEpoch !== pkg.host_window_epoch
+      ) {
+        throw new StaleHostWindowError(
+          `Checkpoint host_window_epoch conflict: caller supplied ${params.hostWindowEpoch}, payload carries ${pkg.host_window_epoch}`,
+        );
+      }
       if (
         (expectedEpoch > 0 && claimedEpoch !== expectedEpoch) ||
         (expectedEpoch === 0 && claimedEpoch !== undefined && claimedEpoch !== 0)

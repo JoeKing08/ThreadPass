@@ -121,6 +121,30 @@ test('migrating the active host window fences checkpoints from the old window', 
     });
     assert.ok(ok.anchor_id);
 
+    // An operator-supplied epoch conflicting with the payload-embedded one must fail closed;
+    // the payload silently overriding the operator's concurrency guard would defeat its purpose.
+    assert.throws(
+      () =>
+        svc.ingestReply({
+          projectId: 'p',
+          threadId: 't',
+          streamId: 'm',
+          expectedBaseAnchorId: ok.anchor_id,
+          rawText: checkpoint({ host_window_epoch: 1 }),
+          hostWindowEpoch: 2,
+        }),
+      /host_window_epoch conflict/,
+    );
+    const okMatch = svc.ingestReply({
+      projectId: 'p',
+      threadId: 't',
+      streamId: 'm',
+      expectedBaseAnchorId: ok.anchor_id,
+      rawText: checkpoint({ host_window_epoch: 1 }),
+      hostWindowEpoch: 1,
+    });
+    assert.ok(okMatch.anchor_id);
+
     // Projection survives an fsck rebuild.
     svc.runFsck('p', 't', { rebuildSqlite: true });
     assert.ok(svc.getCheckpointPrompt('p', 't').prompt.includes('"host_window_epoch": 1,'));
