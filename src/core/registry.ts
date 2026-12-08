@@ -232,6 +232,13 @@ export class RecordTypeRegistry {
         `Record type ${def.type} declares requires_certificate but registers no verifyCertificate hook: the type could never accept a commit`,
       );
     }
+    // Honest vacuity note (xiaob 10r-r1 adjudication): `provisional` and `async_bounded`
+    // (with monotonic + compensation_evidence) are legal declarations in the policy space,
+    // but the Local-Offline profile implements ZERO execution semantics for them — no
+    // post-recovery certificate backfill, no timeout rollback, no compensation machinery.
+    // Registration stays legal because the policy space is a declaration vocabulary and
+    // execution semantics belong to each profile's acceptance contract; consumers must
+    // not read local-offline behavior of such types as evidence of those semantics.
     if ((policy.policy === 'certified' || policy.policy === 'escrow') && policy.arbiter === undefined) {
       throw new UndeclaredOperationPolicyError(
         `Record type ${def.type} declares ${policy.policy} without naming an arbiter: certificate-as-commit and escrow accounting semantics are incomplete contracts when the arbitration authority is undeclared`,

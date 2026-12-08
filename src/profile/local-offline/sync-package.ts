@@ -520,23 +520,24 @@ export function importSyncPackage(
   let imported = 0;
   let idempotent = 0;
   try {
-    for (const entry of manifest.artifact_entries.filter((e) => e.kind !== 'trust_evidence')) {
-      const bytes = fs.readFileSync(path.join(packageDir, ...entry.path.split('/')));
-      const result = publishImmutable(importStaging, path.join(layout.rootDir, ...entry.path.split('/')), bytes, entry.sha256);
-      if (result.status === 'created') imported++; else idempotent++;
-    }
-    // L9 pin persistence: the annotation must outlive the package — merge the annotated
-    // record refs into the space's durable pin ledger. Grading consults this ledger for
-    // the record's lifetime; the pin is idempotent under re-import by record_id.
+    // L9 pin persistence FIRST (xiaob 10r-r1): the pin must be durable before any artifact
+    // byte lands — the reverse order is fail-open (a crash between artifact publication and
+    // pin persistence loses the pin while the records stay, and grading then upgrades them
+    // to whatever the local registration claims — exactly the direction the pin exists to
+    // forbid). A pin pointing at a not-yet-published record is harmless by contrast. The
+    // ledger rewrite is atomic: temp file + fsync + rename, plus a parent-directory fsync
+    // fence so the directory entry itself survives power loss.
     const refs = manifest.unattested_observation_records ?? [];
     if (refs.length > 0) {
       const metaDir = path.join(layout.rootDir, 'sync-meta');
       fs.mkdirSync(metaDir, { recursive: true });
       const ledgerPath = path.join(metaDir, 'unattested-observations.jsonl');
+      const existingLines: string[] = [];
       const existing = new Set<string>();
       if (fs.existsSync(ledgerPath)) {
         for (const line of fs.readFileSync(ledgerPath, 'utf8').split(/\r?\n/)) {
           if (!line.trim()) continue;
+          existingLines.push(line);
           try {
             existing.add((JSON.parse(line) as { record_id?: string }).record_id ?? '');
           } catch { /* ignore malformed ledger lines */ }
@@ -544,8 +545,30 @@ export function importSyncPackage(
       }
       const additions = refs.filter((r) => !existing.has(r.record_id));
       if (additions.length > 0) {
-        fs.appendFileSync(ledgerPath, additions.map((r) => JSON.stringify(r)).join('\n') + '\n', { mode: 0o600 });
+        const content = [...existingLines, ...additions.map((r) => JSON.stringify(r))].join('\n') + '\n';
+        const tmpPath = path.join(metaDir, `.pin-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`);
+        const fd = fs.openSync(tmpPath, 'wx', 0o600);
+        try {
+          fs.writeSync(fd, content);
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+        fs.renameSync(tmpPath, ledgerPath);
+        try {
+          const dirFd = fs.openSync(metaDir, 'r');
+          try {
+            fs.fsyncSync(dirFd);
+          } finally {
+            fs.closeSync(dirFd);
+          }
+        } catch { /* directory fsync is unavailable on some platforms — best-effort fence */ }
       }
+    }
+    for (const entry of manifest.artifact_entries.filter((e) => e.kind !== 'trust_evidence')) {
+      const bytes = fs.readFileSync(path.join(packageDir, ...entry.path.split('/')));
+      const result = publishImmutable(importStaging, path.join(layout.rootDir, ...entry.path.split('/')), bytes, entry.sha256);
+      if (result.status === 'created') imported++; else idempotent++;
     }
   } catch (error) {
     errors.push((error as Error).message);

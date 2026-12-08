@@ -1408,3 +1408,72 @@ test('escrow operations pass the commit-time certificate contract as their legal
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('pin ledger persists durably with idempotent re-import merge (xiaob 10r-r1 ordering fix)', () => {
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-pin-src-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-pin-dst-'));
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-pin-out-'));
+  try {
+    const noneType = {
+      domain: 'event' as const,
+      type: 'wavevm:pin_note',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: {
+        attestation: 'none' as const,
+        conflict_evidence: 'deterministic' as const,
+        durability: 'async_buffered' as const,
+        deterministic_rule_ref: HLC_LWW_RULE_REF,
+        deterministic_justification: 'loss_tolerant' as const,
+      },
+    };
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: threadpassRegistry().register(noneType) });
+    const now = new Date().toISOString();
+    engineA.executeTransaction('proj_pin', {
+      space_id: 'thr_pin',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_pin_1', space_id: 'thr_pin', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: 'evt_pin_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now,
+          payload: { type: 'wavevm:pin_note', note: 'x' },
+        }],
+      }],
+    });
+    const pkg = exportSyncPackage(engineA, 'proj_pin', 'thr_pin', path.join(transfer, 'pkg'));
+    const svcB = new ThreadPassService({ homeDir: homeB, registry: threadpassRegistry().register(noneType) });
+    pinTrustedDeviceKey(homeB, {
+      device_id: engineA.identity.device_id,
+      namespace_id: 'proj_pin',
+      public_key_spki_b64: engineA.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    svcB.importSyncPackage('proj_pin', 'thr_pin', pkg.package_dir);
+    // the pin ledger is durable space state with the exact annotated record
+    const ledgerPath = path.join(homeB, 'namespaces', 'proj_pin', 'spaces', 'thr_pin', 'sync-meta', 'unattested-observations.jsonl');
+    assert.ok(fs.existsSync(ledgerPath), 'pin ledger must exist after import');
+    const lines = fs.readFileSync(ledgerPath, 'utf8').split(/\r?\n/).filter((l) => l.trim());
+    assert.equal(lines.length, 1);
+    assert.equal((JSON.parse(lines[0]) as { record_id: string }).record_id, 'evt_pin_1');
+    // no temp files leak from the atomic rewrite
+    assert.equal(fs.readdirSync(path.dirname(ledgerPath)).filter((f) => f.startsWith('.pin-')).length, 0);
+    // re-import is idempotent — no duplicate pin lines
+    svcB.importSyncPackage('proj_pin', 'thr_pin', pkg.package_dir);
+    const lines2 = fs.readFileSync(ledgerPath, 'utf8').split(/\r?\n/).filter((l) => l.trim());
+    assert.equal(lines2.length, 1);
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
+  }
+});
