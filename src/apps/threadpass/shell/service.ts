@@ -57,6 +57,8 @@ import {
 import { exportSyncPackage, importSyncPackage } from '../../../profile/local-offline/sync-package.js';
 import { getSpaceProfile, listSpaceProfiles, mirrorSpaceThroughConfiguredProfile, setSpaceProfile, type DeploymentProfileKind } from '../../../profile/runtime-selection.js';
 import { issueTrustTransition, loadTrustedAdminRoots, readTrustEvidence, trustDomainId, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from '../../../profile/local-offline/trust-evidence.js';
+import { BATCH_PROOF_ALGORITHM, buildCheckpointArtifact, type HotPathSequencer } from '../../../core/batch-attestation.js';
+import { openResumedSequencer } from '../../../profile/low-latency-directory/hot-path-session.js';
 import {
   DEFAULT_HOST_BUDGET,
   packBudgetedEnvelope,
@@ -2278,6 +2280,162 @@ export class ThreadPassService {
       anchor_id: anchorId,
       txn_id: res.txn_id,
       state: params.state,
+    };
+  }
+
+  // ─── hot-path epoch_batch production wiring (charter §0.1.2.2/§0.1.2.6) ───
+  // These three methods are the production data path of the batch attestation machinery:
+  // micro-transitions are recorded into a process-scoped sequencer (never durable — by
+  // design uncovered intermediate states are not facts), sealed into checkpoint
+  // artifacts, committed as core:epoch_batch_certificate control records with the proof
+  // blob in the same transaction, and acknowledged only after the commit is durable.
+  private hotPathSessions = new Map<string, HotPathSequencer>();
+
+  private hotPathKey(projectId: string, threadId: string, resourceScope: string): string {
+    return `${projectId}/${threadId}/${resourceScope}`;
+  }
+
+  openHotPathSession(params: {
+    projectId: string;
+    threadId: string;
+    resourceScope: string;
+  }): { resumed_from_tick: number; certificate_count: number } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('thread_id', params.threadId);
+    if (!params.resourceScope.trim() || params.resourceScope.length > 256) {
+      throw new Error('resource scope must be a non-empty bounded string');
+    }
+    const layout = this.engine.getLayout(params.projectId, params.threadId);
+    const committedRoot = path.join(layout.rootDir, 'history', 'committed');
+    const opened = openResumedSequencer({
+      committedRoot,
+      trustDomainId: trustDomainId(params.projectId, params.threadId),
+      resourceScope: params.resourceScope,
+    });
+    this.hotPathSessions.set(this.hotPathKey(params.projectId, params.threadId, params.resourceScope), opened.sequencer);
+    return { resumed_from_tick: opened.resumed_from_tick, certificate_count: opened.certificate_count };
+  }
+
+  recordHotPathTransition(params: {
+    projectId: string;
+    threadId: string;
+    resourceScope: string;
+    tick: number;
+    stateRootSha256: string;
+  }): void {
+    const sequencer = this.hotPathSessions.get(this.hotPathKey(params.projectId, params.threadId, params.resourceScope));
+    if (!sequencer) {
+      throw new Error(`no open hot-path session for scope ${params.resourceScope} — open one before recording`);
+    }
+    sequencer.record(params.tick, params.stateRootSha256);
+  }
+
+  commitHotPathCheckpoint(params: {
+    projectId: string;
+    threadId: string;
+    streamId: string;
+    resourceScope: string;
+    coveredRecordIds: string[];
+  }): { txn_id: string; batch_id: string; proof_blob_ref: string; start_tick: number; end_tick: number; transition_count: number } {
+    assertSafeIdentifier('project_id', params.projectId);
+    assertSafeIdentifier('threadId', params.threadId);
+    assertSafeIdentifier('stream_id', params.streamId);
+    const key = this.hotPathKey(params.projectId, params.threadId, params.resourceScope);
+    const sequencer = this.hotPathSessions.get(key);
+    if (!sequencer) {
+      throw new Error(`no open hot-path session for scope ${params.resourceScope} — open one before checkpointing`);
+    }
+    const seal = sequencer.sealPending();
+    if (!seal) throw new Error('nothing to checkpoint: the pending transition range is empty');
+    const domain = trustDomainId(params.projectId, params.threadId);
+    const artifact = buildCheckpointArtifact({
+      trust_domain_id: domain,
+      resource_scope: params.resourceScope,
+      start_tick: seal.start_tick,
+      end_tick: seal.end_tick,
+      transitions: seal.transitions,
+    });
+
+    const store = this.engine.openExistingStore(params.projectId, params.threadId);
+    let streamRow: NonNullable<ReturnType<typeof store.getLineage>>;
+    let parentAnchor: LineageAnchor;
+    try {
+      const row = store.getLineage(params.streamId);
+      if (!row || row.space_id !== params.threadId || !row.head_anchor_id) {
+        throw new Error(`Stream ${params.streamId} not found in thread ${params.threadId}`);
+      }
+      streamRow = row;
+      const anchor = store.getAnchor(row.head_anchor_id);
+      if (!anchor) throw new Error(`Head anchor ${row.head_anchor_id} for stream ${params.streamId} is missing`);
+      parentAnchor = anchor;
+    } finally {
+      store.close();
+    }
+
+    const nowIso = this.engine.clock.wallIso();
+    const anchorId = newId('anc', 8);
+    const anchor: LineageAnchor = {
+      anchor_id: anchorId,
+      space_id: params.threadId,
+      lineage_id: params.streamId,
+      parents: [parentAnchor.anchor_id],
+      workspace_manifest: parentAnchor.workspace_manifest,
+      summary: parentAnchor.summary,
+      head_event_ids: [],
+      control_only_kind: 'core:epoch_batch_certificate',
+      created_at: nowIso,
+    };
+    const control: ThreadPassControlRecord = {
+      schema_version: SCHEMA_VERSION,
+      kind: 'control',
+      control_id: newId('ctrl', 8),
+      lineage_id: params.streamId,
+      commit_txn_id: 'pending',
+      created_at: nowIso,
+      payload: {
+        type: 'core:epoch_batch_certificate',
+        certificate: {
+          certificate_kind: 'epoch_batch_certificate',
+          trust_domain_id: domain,
+          resource_scope: params.resourceScope,
+          proof_algorithm: BATCH_PROOF_ALGORITHM,
+          proof_blob_ref: artifact.proof_blob_ref,
+          start_tick: seal.start_tick,
+          end_tick: seal.end_tick,
+          covered_record_ids: [...params.coveredRecordIds].sort(),
+        },
+      },
+    };
+    const res = this.engine.executeTransaction(params.projectId, {
+      space_id: params.threadId,
+      affected_lineages: [
+        {
+          lineage_id: params.streamId,
+          expected_parent_head: streamRow.head_anchor_id,
+          anchor,
+          events: [],
+          controls: [control],
+        },
+      ],
+      blobs: {
+        proof: {
+          bytes: Buffer.from(artifact.proof_blob_bytes).toString('utf8'),
+          sync_policy: 'approved',
+          media_type: 'application/json',
+        },
+      },
+    });
+    // The acknowledgment happens only after the commit is durable — consuming the sealed
+    // prefix any earlier would strand transitions outside any checkpoint on persistence
+    // failure, the exact silent-gap semantics the non-destructive seal exists to forbid.
+    sequencer.acknowledgeCheckpoint(seal.end_tick);
+    return {
+      txn_id: res.txn_id,
+      batch_id: artifact.batch_id,
+      proof_blob_ref: artifact.proof_blob_ref,
+      start_tick: seal.start_tick,
+      end_tick: seal.end_tick,
+      transition_count: seal.transitions.length,
     };
   }
 

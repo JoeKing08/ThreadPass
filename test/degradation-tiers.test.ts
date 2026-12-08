@@ -1624,3 +1624,86 @@ test('import rejects annotation hash mismatch: in-transit tampering of an annota
     fs.rmSync(outDir, { recursive: true, force: true });
   }
 });
+
+test('hot-path production wiring: record, checkpoint-commit, grading lift, and crash-honest session resume (xiaob deterministic/hot-path implementation)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-hotpath-prod-'));
+  try {
+    const epochType = {
+      domain: 'event' as const,
+      type: 'wavevm:epoch_note',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: {
+        attestation: 'epoch_batch' as const,
+        conflict_evidence: 'preserve_receipt' as const,
+        durability: 'certified_durable' as const,
+      },
+    };
+    const svc = new ThreadPassService({ homeDir: home, registry: threadpassRegistry().register(epochType) });
+    const now = new Date().toISOString();
+    const wsMan = { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] };
+    svc.engine.executeTransaction('proj_hp', {
+      space_id: 'thr_hp', is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main', expected_parent_head: null,
+        anchor: { anchor_id: 'anc_1', space_id: 'thr_hp', lineage_id: 'strm_main', parents: [], workspace_manifest: wsMan, head_event_ids: [], created_at: now },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_hp_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now, payload: { type: 'wavevm:epoch_note', note: 'hot write' },
+        }],
+        controls: [],
+      }],
+    });
+
+    // before checkpoint coverage the record grades degraded (intermediate state)
+    const before = svc.runFsck('proj_hp', 'thr_hp', { rebuildSqlite: false });
+    assert.ok(before.evidence_notes.some((n) => n.type === 'wavevm:epoch_note'), 'uncovered epoch record must be annotated');
+
+    // open session, record micro-transitions, checkpoint-commit covering the record
+    const opened = svc.openHotPathSession({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note' });
+    assert.equal(opened.resumed_from_tick, -1);
+    svc.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 0, stateRootSha256: 'aa'.repeat(32) });
+    svc.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 1, stateRootSha256: 'bb'.repeat(32) });
+    svc.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 2, stateRootSha256: 'cc'.repeat(32) });
+    const committed = svc.commitHotPathCheckpoint({
+      projectId: 'proj_hp', threadId: 'thr_hp', streamId: 'strm_main',
+      resourceScope: 'wavevm:epoch_note', coveredRecordIds: ['evt_hp_1'],
+    });
+    assert.equal(committed.start_tick, 0);
+    assert.equal(committed.end_tick, 2);
+    assert.equal(committed.transition_count, 3);
+
+    // grading lifts: coverage certificate now names the record
+    const after = svc.runFsck('proj_hp', 'thr_hp', { rebuildSqlite: false });
+    assert.equal(after.ok, true, JSON.stringify({ notes: after.evidence_notes, findings: after.proof_blob_findings }));
+    assert.equal(after.evidence_notes.some((n) => n.type === 'wavevm:epoch_note'), false, 'covered record must not carry the non-final annotation');
+    // fsck deep-verified the production-committed proof blob through the live path
+    assert.equal(after.proof_blob_findings.length, 1);
+    assert.equal(after.proof_blob_findings[0].ok, true);
+
+    // continue recording, second checkpoint
+    svc.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 3, stateRootSha256: 'dd'.repeat(32) });
+    const second = svc.commitHotPathCheckpoint({
+      projectId: 'proj_hp', threadId: 'thr_hp', streamId: 'strm_main',
+      resourceScope: 'wavevm:epoch_note', coveredRecordIds: ['evt_hp_1'],
+    });
+    assert.equal(second.end_tick, 3);
+
+    // crash honesty: a fresh session resumes after the committed waterline; re-recording
+    // at or below it is a sequencing fault, regeneration above it is legal
+    const svc2 = new ThreadPassService({ homeDir: home, registry: threadpassRegistry().register(epochType) });
+    const reopened = svc2.openHotPathSession({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note' });
+    assert.equal(reopened.resumed_from_tick, 3);
+    assert.equal(reopened.certificate_count, 2);
+    assert.throws(
+      () => svc2.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 3, stateRootSha256: 'ee'.repeat(32) }),
+      /sequencing fault/,
+    );
+    svc2.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 4, stateRootSha256: 'ee'.repeat(32) });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

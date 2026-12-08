@@ -309,6 +309,26 @@ export class HotPathSequencer {
     return { dropped, resumed_from_tick: this.checkpointedTick };
   }
 
+  /**
+   * Resumes a fresh sequencer from the latest committed checkpoint tick — the production
+   * open-path equivalent of crash recovery (hot-path session wiring). Any transitions
+   * produced but never checkpointed before the previous process ended were never
+   * recoverable facts by design, so nothing is dropped here; the waterlines simply
+   * move to the committed checkpoint, making re-recording at or below it a sequencing
+   * fault and regeneration above it legal. Rejects resumption on a sequencer that has
+   * already recorded or checkpointed anything — resuming mid-production would fork.
+   */
+  resumeFromCommittedCheckpoint(committedEndTick: number): void {
+    if (!Number.isSafeInteger(committedEndTick) || committedEndTick < 0) {
+      throw new Error('committed checkpoint tick must be a non-negative safe integer');
+    }
+    if (this.lastTick !== -1 || this.checkpointedTick !== -1 || this.pending.length !== 0) {
+      throw new Error('cannot resume a sequencer that has already produced or checkpointed transitions');
+    }
+    this.lastTick = committedEndTick;
+    this.checkpointedTick = committedEndTick;
+  }
+
   get lastCheckpointedTick(): number {
     return this.checkpointedTick;
   }
