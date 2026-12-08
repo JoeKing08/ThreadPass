@@ -33,6 +33,9 @@ export interface ProfileTierCapabilities {
   attestation: DegradationTiers['attestation'];
   /** Strongest durability the profile actually provides to every committed record. */
   durability: DegradationTiers['durability'];
+  // No conflict_evidence dimension — deliberate, not an omission: that tier is a property
+  // of the type's arbitration machinery (chosen at registration), not a physical substrate
+  // the profile delivers or withholds, so there is nothing for the profile to diverge from.
 }
 
 export interface TierDivergence {

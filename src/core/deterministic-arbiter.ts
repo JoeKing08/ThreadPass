@@ -73,6 +73,11 @@ export class DeterministicRuleArbiter implements ArbiterPort<DeterministicEviden
        * must never silently rest on low-evidence input. When unset the arbiter issues
        * without a floor, which is only appropriate for tiers whose preconditions
        * already guarantee fact provenance.
+       *
+       * Honesty bound: the grade is self-declared by the fact producer, so the
+       * floor's strength never exceeds the trustworthiness of the fact source —
+       * inside the tier preconditions' trust domain that is warranted; outside
+       * it the floor is not a substitute for provenance verification.
        */
       minFactEvidenceGrade?: EvidenceGrade;
       now: () => string;

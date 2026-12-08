@@ -129,6 +129,15 @@ export interface InputDependencyItem {
   range_note?: string;
   observability: 'exact' | 'partial' | 'unobservable';
   required_for_recovery: boolean;
+  /**
+   * 0.1.2.6 pt.5 execution arm: explicit evidence-grade annotation of the dependency
+   * target. Mandatory on certified-policy transactions whenever the target resolves
+   * to a low-evidence record type (or cannot be resolved at all) — referencing
+   * low-evidence existence is legal, treating it as trusted silently is not.
+   * Where the engine can resolve the target, a mismatched annotation is evidence
+   * fraud and rejected at commit.
+   */
+  target_evidence_grade?: 'full' | 'degraded' | 'ephemeral' | 'unknown';
 }
 
 export interface InputDependencyManifest {

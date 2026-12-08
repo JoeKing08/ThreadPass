@@ -649,6 +649,113 @@ test('sync import fails closed when a packaged type is locally declared durabili
 });
 
 
+test('certified transactions cannot silently depend on low-evidence records (xiaob review r1-f1)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-depev-'));
+  try {
+    // low-evidence journal type: attestation:none+async_buffered is legal to commit post-(c) — grade degraded
+    const lowType = {
+      domain: 'journal' as const,
+      type: 'wavevm:low_evidence_note',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: {
+        attestation: 'none' as const,
+        conflict_evidence: 'deterministic' as const,
+        durability: 'async_buffered' as const,
+        deterministic_rule_ref: HLC_LWW_RULE_REF,
+        deterministic_justification: 'loss_tolerant' as const,
+      },
+    };
+    // certified journal type on the implicit sync owner-lease path (no verifier needed)
+    const certType = {
+      domain: 'journal' as const,
+      type: 'wavevm:certified_ruling',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'certified' as const, latency: 'sync' as const, arbiter: 'owner_lease' as const },
+      tiers: {
+        attestation: 'per_record' as const,
+        conflict_evidence: 'preserve_receipt' as const,
+        durability: 'certified_durable' as const,
+      },
+    };
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: threadpassRegistry().register(lowType).register(certType) });
+    const now = new Date().toISOString();
+    const mkJournal = (id: string, type: string, preds: string[]) => ({
+      schema_version: SCHEMA_VERSION,
+      journal_event_id: id,
+      space_id: 'thr_depev',
+      coordinator_lineage_id: 'strm_main',
+      event_type: type,
+      actor_lineage_id: 'strm_main',
+      causal_predecessors: preds,
+      commit_txn_id: 'pending',
+      coordinator_epoch: 1,
+      created_at: now,
+      data: {},
+    });
+    // txn1: plant the low-evidence journal record
+    engine.executeTransaction('proj_depev', {
+      space_id: 'thr_depev',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_depev_1', space_id: 'thr_depev', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [],
+      }],
+      journal_events: [mkJournal('je_low_1', 'wavevm:low_evidence_note', [])],
+    });
+    const mkCertTxn = (depGrade?: string) => ({
+      space_id: 'thr_depev',
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: 'anc_depev_1',
+        anchor: {
+          anchor_id: 'anc_depev_2', space_id: 'thr_depev', lineage_id: 'strm_main', parents: ['anc_depev_1'],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [],
+      }],
+      journal_events: [mkJournal('je_cert_1', 'wavevm:certified_ruling', [])],
+      input_dependency_manifests: [{
+        input_dependency_id: 'idm_depev_1',
+        items: [{
+          id: 'dep_1',
+          ref_type: 'journal_event' as const,
+          target_id: 'je_low_1',
+          sha256: 'ab'.repeat(32),
+          observability: 'exact' as const,
+          required_for_recovery: false,
+          ...(depGrade ? { target_evidence_grade: depGrade } : {}),
+        }],
+      }],
+    });
+    // fail-before proof shape: silent reliance is rejected
+    assert.throws(
+      () => engine.executeTransaction('proj_depev', mkCertTxn() as never),
+      /evidence grade is degraded.*explicit target_evidence_grade annotation/s,
+    );
+    // a lying annotation is evidence fraud
+    assert.throws(
+      () => engine.executeTransaction('proj_depev', mkCertTxn('full') as never),
+      /evidence fraud/,
+    );
+    // the honest annotation is the legal path
+    const ok = engine.executeTransaction('proj_depev', mkCertTxn('degraded') as never);
+    assert.ok(ok.txn_id);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+
 test('partial or misspelled tier declarations fail closed at registration instead of grading full (xiaoc r2 f1)', () => {
   // fail-before proof: both probes registered cleanly and graded 'full' before this fix
   assert.throws(

@@ -2394,6 +2394,110 @@ export class LocalOfflineEngine {
           }
         }
       }
+      // 0.1.2.6 pt.5 execution arm (xiaob review r1-f1): a certified transaction must never
+      // treat low-evidence records as trusted causal dependencies silently. For record-typed
+      // dependency references (journal_event / cross_stream_message / event_range — anchors,
+      // blobs and artifacts are not record-typed evidence: the anchor aggregates a lineage
+      // state whose per-record grading is a separate deferred problem, and content-addressed
+      // bytes carry no type) the target's evidence grade is resolved against committed history:
+      // low-evidence targets REQUIRE an explicit matching target_evidence_grade annotation,
+      // unresolved targets require the annotation unconditionally (absence of proof is not
+      // proof of full), and a mismatched annotation is evidence fraud wherever resolvable.
+      const carriesCertifiedRecord = (() => {
+        const isCert = (domain: 'journal' | 'control' | 'event', type: string): boolean => {
+          const def = this.registry.find(domain, type);
+          return def?.policy.policy === 'certified' || def?.policy.requires_certificate === true;
+        };
+        if ((spec.journal_events ?? []).some((je) => isCert('journal', je.event_type))) return true;
+        for (const sInput of spec.affected_lineages) {
+          if ((sInput.events ?? []).some((ev) => isCert('event', (ev.payload as { type?: string }).type ?? ''))) return true;
+          if ((sInput.controls ?? []).some((c) => isCert('control', (c.payload as { type?: string }).type ?? ''))) return true;
+        }
+        return false;
+      })();
+      if (carriesCertifiedRecord) {
+        const committedJournal = store.listJournalEvents(spec.space_id);
+        const journalGradeOf = (targetId: string): { grade: string | null; resolved: boolean } => {
+          const rec = committedJournal.find((je) => je.journal_event_id === targetId);
+          if (!rec) return { grade: null, resolved: false };
+          const def = this.registry.find('journal', rec.event_type);
+          if (!def) return { grade: null, resolved: false };
+          return { grade: assessEvidence(def.tiers).grade, resolved: true };
+        };
+        const messageGradeOf = (targetId: string): { grade: string | null; resolved: boolean } => {
+          const row = store.db.prepare('SELECT payload_json FROM mailbox_proj WHERE message_id = ?').get(targetId) as { payload_json?: string } | undefined;
+          if (!row?.payload_json) return { grade: null, resolved: false };
+          try {
+            const type = (JSON.parse(row.payload_json) as { type?: string }).type;
+            const def = type ? this.registry.find('event', type) : undefined;
+            if (!def) return { grade: null, resolved: false };
+            return { grade: assessEvidence(def.tiers).grade, resolved: true };
+          } catch {
+            return { grade: null, resolved: false };
+          }
+        };
+        const eventGradeOf = (targetId: string): { grade: string | null; resolved: boolean } => {
+          const fps = store.lookupEventFingerprints([targetId]);
+          const fp = fps.find((f) => f.space_id === spec.space_id);
+          if (!fp) return { grade: null, resolved: false };
+          const layout = this.getLayout(namespaceId, spec.space_id);
+          const dir = path.join(layout.rootDir, 'history', 'committed', fp.lineage_id);
+          if (!fs.existsSync(dir)) return { grade: null, resolved: false };
+          for (const shard of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort()) {
+            for (const line of fs.readFileSync(path.join(dir, shard), 'utf8').split(/\r?\n/)) {
+              if (!line.trim() || !line.includes(targetId)) continue;
+              try {
+                const rec = JSON.parse(line) as { kind?: string; event_id?: string; payload?: { type?: string } };
+                if (rec.kind !== 'event' || rec.event_id !== targetId) continue;
+                const type = rec.payload?.type;
+                const def = type ? this.registry.find('event', type) : undefined;
+                if (!def) return { grade: null, resolved: false };
+                return { grade: assessEvidence(def.tiers).grade, resolved: true };
+              } catch { /* malformed lines are fsck's domain */ }
+            }
+          }
+          return { grade: null, resolved: false };
+        };
+        for (const idm of spec.input_dependency_manifests ?? []) {
+          for (const item of idm.items) {
+            if (item.ref_type === 'anchor' || item.ref_type === 'blob' || item.ref_type === 'artifact') continue;
+            if (item.space_id !== undefined && item.space_id !== spec.space_id) {
+              // cross-space references are snapshot-only and unresolvable against this store
+              if (!item.target_evidence_grade) {
+                throw new TransactionContractError(
+                  `Input dependency ${idm.input_dependency_id}/${item.id} on a certified transaction references a cross-space ${item.ref_type} without a target_evidence_grade annotation — §0.1.2.6 pt.5: low-evidence causal dependencies must never be trusted silently`,
+                );
+              }
+              continue;
+            }
+            const resolution =
+              item.ref_type === 'journal_event' ? journalGradeOf(item.target_id)
+              : item.ref_type === 'cross_stream_message' ? messageGradeOf(item.target_id)
+              : eventGradeOf(item.target_id);
+            if (!resolution.resolved) {
+              if (!item.target_evidence_grade) {
+                throw new TransactionContractError(
+                  `Input dependency ${idm.input_dependency_id}/${item.id} on a certified transaction references ${item.ref_type} ${item.target_id} whose evidence grade cannot be resolved here — the explicit target_evidence_grade annotation is mandatory (§0.1.2.6 pt.5)`,
+                );
+              }
+              continue;
+            }
+            if (resolution.grade !== 'full') {
+              if (!item.target_evidence_grade) {
+                throw new TransactionContractError(
+                  `Input dependency ${idm.input_dependency_id}/${item.id} on a certified transaction depends on ${item.ref_type} ${item.target_id} whose evidence grade is ${resolution.grade} — referencing its existence is legal only with an explicit target_evidence_grade annotation (§0.1.2.6 pt.5)`,
+                );
+              }
+            }
+            if (item.target_evidence_grade && item.target_evidence_grade !== resolution.grade) {
+              throw new TransactionContractError(
+                `Input dependency ${idm.input_dependency_id}/${item.id} annotates target_evidence_grade ${item.target_evidence_grade} but the resolved grade is ${resolution.grade} — a mismatched grade annotation is evidence fraud (§0.1.2.6 pt.5)`,
+              );
+            }
+          }
+        }
+      }
+
       // Cross-type identity collision ban (xaudit7 r3): anchors, journal events, and events share
       // one causal object namespace — a journal event named like an anchor makes every reference
       // to that id ambiguous and merges two distinct objects into one node in the unified causal
