@@ -827,6 +827,65 @@ test('malformed target_evidence_grade vocabulary values are rejected on any tran
   }
 });
 
+test('fsck surfaces low-evidence notes and over-delivery capability divergences (xiaoc rev-r3 coverage)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-fsckdiv-'));
+  try {
+    const weakType = {
+      domain: 'event' as const,
+      type: 'wavevm:weak_observation',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: {
+        attestation: 'none' as const,
+        conflict_evidence: 'deterministic' as const,
+        durability: 'async_buffered' as const,
+        deterministic_rule_ref: HLC_LWW_RULE_REF,
+        deterministic_justification: 'loss_tolerant' as const,
+      },
+    };
+    const svc = new ThreadPassService({ homeDir: home, registry: threadpassRegistry().register(weakType) });
+    const now = new Date().toISOString();
+    svc.engine.executeTransaction('proj_fd', {
+      space_id: 'thr_fd',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_fd_1', space_id: 'thr_fd', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: 'evt_fd_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now,
+          payload: { type: 'wavevm:weak_observation', note: 'x' },
+        }],
+      }],
+    });
+    const report = svc.runFsck('proj_fd', 'thr_fd', { rebuildSqlite: false });
+    // low-evidence annotation: attestation:none records must never present as unmarked history
+    const note = report.evidence_notes.find((n) => n.type === 'wavevm:weak_observation');
+    assert.ok(note, 'low-evidence type must surface in evidence_notes');
+    assert.equal(note.grade, 'degraded');
+    // over-delivery divergence: declared weaker than the profile delivers, surfaced not silent
+    const div = report.capability_divergences.find((d) => d.type === 'wavevm:weak_observation');
+    assert.ok(div, 'over-delivery divergence must surface in capability_divergences');
+    assert.deepEqual(
+      div.divergences.map((d: { dimension: string }) => d.dimension).sort(),
+      ['attestation', 'durability'],
+    );
+    // full-tier types produce neither annotation
+    assert.equal(report.evidence_notes.some((n) => n.type.startsWith('core:')), false);
+    assert.equal(report.capability_divergences.some((d) => d.type.startsWith('core:')), false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('partial or misspelled tier declarations fail closed at registration instead of grading full (xiaoc r2 f1)', () => {
   // fail-before proof: both probes registered cleanly and graded 'full' before this fix
   assert.throws(

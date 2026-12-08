@@ -9081,6 +9081,10 @@ export class ThreadPassService {
       divergent_stream_heads: rep.divergent_lineage_heads,
       divergent_journal_heads: rep.divergent_journal_heads,
       journal_conflicts: rep.journal_conflicts,
+      // the charter §0.1.2.6 pt.5 annotations must reach the application-facing surface:
+      // dropping them here would silently void the low-evidence marking requirement (xiaoc rev-r3)
+      evidence_notes: rep.evidence_notes,
+      capability_divergences: rep.capability_divergences,
     };
   }
 
