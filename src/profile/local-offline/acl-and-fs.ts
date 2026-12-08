@@ -318,7 +318,21 @@ function windowsDirSyncExe(): string {
         'certified_durable cannot be promised on this Windows host: csc.exe (.NET Framework 4.x, a Windows component) not found, so the directory-fsync helper cannot be compiled — refusing to silently skip the durability barrier',
       );
     }
-    execFileSync(csc, ['-nologo', `-out:${exe}`, srcPath], { timeout: 30_000, windowsHide: true });
+    // Compile to a unique temporary output and publish atomically: two processes compiling
+    // concurrently must never observe a partially written executable — and a corrupt cache
+    // entry is permanent, because existsSync(exe) suppresses recompilation forever
+    // (xiaob 10r-r3 self-review). The rename is same-directory, hence same-volume atomic.
+    const tmpExe = path.join(cacheDir, `.dirsync-${process.pid}-${Date.now()}.tmp.exe`);
+    execFileSync(csc, ['-nologo', `-out:${tmpExe}`, srcPath], { timeout: 30_000, windowsHide: true });
+    try {
+      fs.renameSync(tmpExe, exe);
+    } catch (error) {
+      // A concurrent compiler won the race and published first — its content is identical
+      // (same source hash), so losing is benign as long as the target now exists.
+      if (!fs.existsSync(exe)) throw error;
+    } finally {
+      try { fs.rmSync(tmpExe, { force: true }); } catch { /* best-effort cleanup */ }
+    }
   }
   cachedDirSyncExe = exe;
   return exe;
