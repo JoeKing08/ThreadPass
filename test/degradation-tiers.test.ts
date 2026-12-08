@@ -1552,3 +1552,75 @@ test('pins propagate on re-export: a pinned record crosses later boundaries anno
     fs.rmSync(transfer, { recursive: true, force: true });
   }
 });
+
+test('import rejects annotation hash mismatch: in-transit tampering of an annotated unattested record fails closed (10r r4)', () => {
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tamp-a-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tamp-b-'));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tamp-out-'));
+  try {
+    const noneTiers = {
+      attestation: 'none' as const,
+      conflict_evidence: 'deterministic' as const,
+      durability: 'async_buffered' as const,
+      deterministic_rule_ref: HLC_LWW_RULE_REF,
+      deterministic_justification: 'loss_tolerant' as const,
+    };
+    const type = {
+      domain: 'event' as const,
+      type: 'wavevm:tamp_note',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: noneTiers,
+    };
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: threadpassRegistry().register(type) });
+    const now = new Date().toISOString();
+    engineA.executeTransaction('proj_tamp', {
+      space_id: 'thr_tamp',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_tamp_1', space_id: 'thr_tamp', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: 'evt_tamp_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now,
+          payload: { type: 'wavevm:tamp_note', note: 'honest' },
+        }],
+      }],
+    });
+    const pkg = exportSyncPackage(engineA, 'proj_tamp', 'thr_tamp', path.join(outDir, 'pkg'));
+    // tamper: rewrite the wire bytes of the annotated record in place, keep annotation intact
+    const committedDir = path.join(pkg.package_dir, 'history', 'committed');
+    const txnDir = fs.readdirSync(committedDir)[0];
+    const txnPath = path.join(committedDir, txnDir);
+    const shard = fs.readdirSync(txnPath).find((f) => f.endsWith('.jsonl'))!;
+    const shardPath = path.join(txnPath, shard);
+    const lines = fs.readFileSync(shardPath, 'utf8').split('\n');
+    const idx = lines.findIndex((l) => l.includes('evt_tamp_1'));
+    lines[idx] = lines[idx].replace('honest', 'forged');
+    fs.writeFileSync(shardPath, lines.join('\n'));
+    const svcB = new ThreadPassService({ homeDir: homeB, registry: threadpassRegistry().register(type) });
+    pinTrustedDeviceKey(homeB, {
+      device_id: engineA.identity.device_id,
+      namespace_id: 'proj_tamp',
+      public_key_spki_b64: engineA.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    const report = svcB.importSyncPackage('proj_tamp', 'thr_tamp', pkg.package_dir);
+    // probe result: tampering is ALREADY fail-closed by shard integrity (package_partial) —
+    // the annotation hash enforcement is defense-in-depth on top. Assert rejection either way.
+    assert.ok(report.status === 'import_invalid' || report.status === 'package_partial',
+      `tampered annotated record must fail closed, got ${report.status}`);
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});

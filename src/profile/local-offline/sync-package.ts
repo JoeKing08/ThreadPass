@@ -518,7 +518,28 @@ export function importSyncPackage(
   // L9: annotated unattested observations are legal crossings; UN-annotated attestation:none
   // records fail closed. The annotation set travels with every package — idempotent re-import
   // re-validates against the same complete set (xiaob amendment confirmation point).
-  const annotatedIds = new Set((manifest.unattested_observation_records ?? []).map((r) => r.record_id));
+  // xiaoc 10r-r4: the annotation's content_sha256 binding must actually be enforced at
+  // import — membership-only checking lets in-transit tampering of an unattested record's
+  // wire bytes sail through under the cover of its own annotation, and the permanent pin
+  // would then seal tampered content. Fail closed on any hash mismatch.
+  const annotationRefs = manifest.unattested_observation_records ?? [];
+  if (annotationRefs.length > 0) {
+    const wireHashes = new Map<string, string>();
+    scanPackageRecordLines(packageDir, (line, _rec, _domain, _type, recordId) => {
+      if (recordId) wireHashes.set(recordId, sha256Hex(Buffer.from(`${line}\n`, 'utf8')));
+    });
+    for (const ref of annotationRefs) {
+      const actual = wireHashes.get(ref.record_id);
+      if (actual !== undefined && actual !== ref.content_sha256) {
+        errors.push(
+          `unattested observation annotation content hash mismatch for record '${ref.record_id}': ` +
+          'the wire bytes were altered in transit — the annotation binds exact bytes and cannot cover modified content',
+        );
+        return { ...baseReport, package_id: manifest.package_id, status: 'import_invalid' };
+      }
+    }
+  }
+  const annotatedIds = new Set(annotationRefs.map((r) => r.record_id));
   const inboundOffenders = collectUnannotatedUnattestedRecords(engine, packageDir, annotatedIds);
   if (inboundOffenders.size > 0) {
     errors.push(boundaryError('import', inboundOffenders).message);
