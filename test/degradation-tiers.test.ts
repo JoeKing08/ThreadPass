@@ -76,6 +76,26 @@ test('ephemeral rejects certified, requires_certificate and escrow policies', ()
   );
 });
 
+test('deterministic tier rejects arbitration by a non-deterministic_rule arbiter (dead rule ref)', () => {
+  assert.throws(
+    () => new RecordTypeRegistry([{
+      ...baseDef,
+      type: 'wavevm:h',
+      policy: { policy: 'certified', latency: 'sync', arbiter: 'human' },
+      tiers: detTiers({ durability: 'certified_durable' }),
+    }]),
+    /dead weight/,
+  );
+  // the consistent combination (deterministic_rule arbiter) passes
+  const ok = new RecordTypeRegistry([{
+    ...baseDef,
+    type: 'wavevm:i',
+    policy: { policy: 'certified', latency: 'sync', arbiter: 'deterministic_rule' },
+    tiers: detTiers({ durability: 'certified_durable' }),
+  }]);
+  assert.equal(ok.get('event', 'wavevm:i').tiers?.conflict_evidence, 'deterministic');
+});
+
 test('attestation none rejects requires_certificate combination', () => {
   const tiers: DegradationTiers = { attestation: 'none', conflict_evidence: 'preserve_receipt', durability: 'certified_durable' };
   assert.throws(
@@ -216,7 +236,12 @@ test('sync export fails closed when attestation:none records would cross the tru
         deterministic_justification: 'loss_tolerant' as const,
       },
     };
-    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: threadpassRegistry().register(hotType) });
+    const hotControl = { ...hotType, domain: 'control' as const, type: 'wavevm:hot_control' };
+    const hotJournal = { ...hotType, domain: 'journal' as const, type: 'wavevm:hot_journal' };
+    const engineA = new LocalOfflineEngine({
+      homeDir: homeA,
+      registry: threadpassRegistry().register(hotType).register(hotControl).register(hotJournal),
+    });
     const now = new Date().toISOString();
     engineA.executeTransaction('proj_tier', {
       space_id: 'thr_tier',
@@ -236,12 +261,39 @@ test('sync export fails closed when attestation:none records would cross the tru
           created_at: now,
           payload: { type: 'wavevm:hot_page_status', page_id: 'pg1', state: 'resident' },
         }],
+        controls: [{
+          schema_version: SCHEMA_VERSION, kind: 'control', control_id: 'ctrl_tier_1', lineage_id: 'strm_main',
+          commit_txn_id: 'pending', created_at: now,
+          payload: { type: 'wavevm:hot_control', note: 'x' },
+        } as never],
       }],
+      journal_events: [{
+        schema_version: SCHEMA_VERSION,
+        journal_event_id: 'je_tier_1',
+        space_id: 'thr_tier',
+        coordinator_lineage_id: 'strm_main',
+        event_type: 'wavevm:hot_journal',
+        actor_lineage_id: 'strm_main',
+        causal_predecessors: [],
+        commit_txn_id: 'pending',
+        coordinator_epoch: 1,
+        created_at: now,
+        data: {},
+      } as never],
     });
     assert.throws(
       () => exportSyncPackage(engineA, 'proj_tier', 'thr_tier', path.join(transfer, 'pkg')),
       /attestation:none.*trust domain/s,
     );
+    // all three registry lookup branches (event / control / journal) contribute offenders
+    try {
+      exportSyncPackage(engineA, 'proj_tier', 'thr_tier', path.join(transfer, 'pkg'));
+    } catch (err) {
+      const msg = (err as Error).message;
+      assert.ok(msg.includes('wavevm:hot_page_status'), 'event domain lookup missing');
+      assert.ok(msg.includes('wavevm:hot_control'), 'control domain lookup missing');
+      assert.ok(msg.includes('wavevm:hot_journal'), 'journal domain lookup missing');
+    }
     // the staging directory must be cleaned up by the failure path (no partial package left behind)
     assert.equal(fs.existsSync(path.join(transfer, 'pkg')), false);
   } finally {

@@ -27,6 +27,13 @@ export const HLC_LWW_RULE_REF = 'core:deterministic-rule:hlc-lww' as const;
  * selects over the evidence facts, and the request's fact set matches the evidence.
  * Anything else yields a ConflictReceipt: the deterministic rule is not a rubber stamp,
  * it is a verification that the claimed outcome is the rule's unique result.
+ *
+ * Facts carry self-declared HLC wall times with no drift bound: classic LWW timestamp
+ * poisoning (a far-future timestamp always wins) is not defended here. That trust is
+ * warranted by the tier preconditions of §0.1.2.6 — the deterministic tier is legal only
+ * for i_confluent types (outcome-insensitive) or loss-tolerant types (the domain already
+ * tolerates the worst loss poisoning can cause). Never reuse this arbiter outside those
+ * preconditions.
  */
 export class DeterministicRuleArbiter implements ArbiterPort<DeterministicEvidence> {
   readonly kind = 'deterministic_rule' as const;

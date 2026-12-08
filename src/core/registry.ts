@@ -166,6 +166,9 @@ export class RecordTypeRegistry {
         throw new Error(`${label} declares escrow + ephemeral: escrow accounting must survive crashes or partitioned overdraft becomes undetectable`);
       }
     }
+    if (deterministic && def.policy?.arbiter !== undefined && def.policy.arbiter !== 'deterministic_rule') {
+      throw new Error(`${label} declares conflict_evidence deterministic but arbitrates via ${def.policy.arbiter}: the deterministic rule reference is dead weight when certificates are issued by another arbiter kind`);
+    }
     if (tiers.attestation === 'none' && def.policy?.requires_certificate === true) {
       throw new Error(`${label} declares attestation none + requires_certificate: an unattested record cannot carry a verifiable certificate chain`);
     }
