@@ -34,6 +34,11 @@ export class HybridLogicalClock {
   /** Issuing a local event timestamp. */
   tick(): HlcTimestamp {
     const wall = this.now();
+    // A non-finite wall value is clock death, not clock drift: NaN would poison every
+    // future timestamp (NaN !== NaN defeats the total order) and Infinity freezes the
+    // clock forever. Large finite values are legitimate drift the design tolerates;
+    // non-finite values are rejected unconditionally.
+    if (!Number.isFinite(wall)) throw new Error('HLC wall clock source produced a non-finite value');
     if (wall > this.wallMs) {
       this.wallMs = wall;
       this.counter = 0;
@@ -45,7 +50,13 @@ export class HybridLogicalClock {
 
   /** Merging an observed remote timestamp (receive rule). */
   merge(remote: HlcTimestamp): HlcTimestamp {
+    // Reject malformed remote input before it can poison local state: a single NaN or
+    // Infinity wall_ms otherwise corrupts the clock irreversibly (see tick).
+    if (!remote || !Number.isFinite(remote.wall_ms) || !Number.isFinite(remote.counter) || typeof remote.node_id !== 'string' || !remote.node_id) {
+      throw new Error('HLC merge refuses a malformed or non-finite remote timestamp');
+    }
     const wall = this.now();
+    if (!Number.isFinite(wall)) throw new Error('HLC wall clock source produced a non-finite value');
     const maxWall = Math.max(wall, this.wallMs, remote.wall_ms);
     if (maxWall === this.wallMs && maxWall === remote.wall_ms) {
       this.counter = Math.max(this.counter, remote.counter) + 1;

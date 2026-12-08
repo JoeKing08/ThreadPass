@@ -13,6 +13,8 @@ import { RecordTypeRegistry } from '../src/core/registry.js';
 import { HIGHEST_TIERS, type DegradationTiers, type OperationPolicy } from '../src/core/types.js';
 import { wavevmPageStatusType } from './fixtures/heterogeneous-records.js';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
+import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { pinTrustedDeviceKey } from '../src/profile/local-offline/crypto-keys.js';
 import { exportSyncPackage } from '../src/profile/local-offline/sync-package.js';
 import { SCHEMA_VERSION } from '../src/core/types.js';
 
@@ -338,4 +340,119 @@ test('non-finite HLC components fail closed instead of silently breaking determi
     infEvidence,
   );
   assert.equal(res2.kind, 'conflict_receipt');
+});
+
+
+test('HLC merge and tick reject non-finite inputs instead of suffering clock death (xiaob r2-f1)', () => {
+  let wall = 1000;
+  const clock = new HybridLogicalClock('node-a', () => wall);
+  clock.tick();
+  assert.throws(() => clock.merge({ wall_ms: NaN, counter: 0, node_id: 'node-b' }), /malformed or non-finite/);
+  assert.throws(() => clock.merge({ wall_ms: Infinity, counter: 0, node_id: 'node-b' }), /malformed or non-finite/);
+  assert.throws(() => clock.merge({ wall_ms: 100, counter: NaN, node_id: 'node-b' }), /malformed or non-finite/);
+  // rejected merges must not poison local state: the clock keeps producing finite monotonic timestamps
+  wall = 1001;
+  const t = clock.tick();
+  assert.ok(Number.isFinite(t.wall_ms) && Number.isFinite(t.counter));
+  // a non-finite local clock source is equally rejected
+  wall = NaN;
+  assert.throws(() => clock.tick(), /non-finite/);
+  // large finite remote values are legitimate drift and still merge
+  wall = 2000;
+  const merged = clock.merge({ wall_ms: 1e15, counter: 3, node_id: 'node-b' });
+  assert.equal(merged.wall_ms, 1e15);
+});
+
+test('deterministic arbitration certificates carry the rule reference they were issued under (xiaob r2-f3)', () => {
+  const arbiter = new DeterministicRuleArbiter({ arbiterId: 'det-1', ruleRef: HLC_LWW_RULE_REF, now: () => '2026-01-01T00:00:00Z' });
+  const { req, evidence } = arbiterReq([{ id: 'f1', outcome: 'owner-x', wall: 100 }]);
+  const cert = arbiter.arbitrate(req, evidence);
+  assert.equal(cert.kind, 'arbitration_certificate');
+  assert.equal((cert as { rule_ref?: string }).rule_ref, HLC_LWW_RULE_REF);
+});
+
+test('sync import fails closed when the importing device declares a packaged type attestation:none (xiaob r2-f2)', () => {
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tier-imp-src-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tier-imp-dst-'));
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tier-imp-out-'));
+  try {
+    // exporter knows the type but has NOT audited its tiers (legacy transition state): export passes
+    const unauditedType = {
+      domain: 'event' as const,
+      type: 'wavevm:hot_page_status',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+    };
+    // importer HAS audited it as attestation:none — the boundary must hold on this side
+    const auditedNoneType = {
+      ...unauditedType,
+      tiers: {
+        attestation: 'none' as const,
+        conflict_evidence: 'deterministic' as const,
+        durability: 'ephemeral' as const,
+        deterministic_rule_ref: HLC_LWW_RULE_REF,
+        deterministic_justification: 'loss_tolerant' as const,
+      },
+    };
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: threadpassRegistry().register(unauditedType) });
+    const now = new Date().toISOString();
+    engineA.executeTransaction('proj_tierimp', {
+      space_id: 'thr_tierimp',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_tierimp_1', space_id: 'thr_tierimp', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: 'evt_tierimp_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now,
+          payload: { type: 'wavevm:hot_page_status', page_id: 'pg1', state: 'resident' },
+        }],
+      }],
+    });
+    const pkg = exportSyncPackage(engineA, 'proj_tierimp', 'thr_tierimp', path.join(transfer, 'pkg'));
+
+    const svcB = new ThreadPassService({ homeDir: homeB, registry: threadpassRegistry().register(auditedNoneType) });
+    pinTrustedDeviceKey(homeB, {
+      device_id: engineA.identity.device_id,
+      namespace_id: 'proj_tierimp',
+      public_key_spki_b64: engineA.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    const report = svcB.importSyncPackage('proj_tierimp', 'thr_tierimp', pkg.package_dir);
+    assert.equal(report.status, 'import_invalid');
+    // control: the same package imported by a device that does NOT declare the type
+    // attestation:none must NOT be boundary-rejected — isolating the boundary as cause
+    const homeC = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tier-imp-ctrl-'));
+    try {
+      const svcC = new ThreadPassService({ homeDir: homeC, registry: threadpassRegistry().register(unauditedType) });
+      pinTrustedDeviceKey(homeC, {
+        device_id: engineA.identity.device_id,
+        namespace_id: 'proj_tierimp',
+        public_key_spki_b64: engineA.identity.public_key_spki_b64,
+        status: 'active',
+      });
+      const control = svcC.importSyncPackage('proj_tierimp', 'thr_tierimp', pkg.package_dir);
+      assert.notEqual(control.status, 'import_invalid', 'control import must not be boundary-rejected');
+    } finally {
+      fs.rmSync(homeC, { recursive: true, force: true });
+    }
+    // and nothing of the offending records may have landed in the importing layout
+    const dstRoot = path.join(homeB, 'namespaces', 'proj_tierimp', 'spaces', 'thr_tierimp');
+    const landed = fs.existsSync(dstRoot)
+      ? fs.readdirSync(dstRoot, { recursive: true }).filter((f) => String(f).endsWith('.jsonl'))
+      : [];
+    assert.deepEqual(landed, []);
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
+  }
 });

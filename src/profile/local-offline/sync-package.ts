@@ -129,7 +129,7 @@ function validateManifestShape(manifest: unknown): manifest is SyncPackageManife
  * machinery exists, exporting them is a contract violation and must fail closed
  * (they may not silently ride along, and silently dropping them would corrupt shard closure).
  */
-function assertNoUnattestedRecordsCrossBoundary(engine: LocalOfflineEngine, root: string): void {
+function collectUnattestedRecords(engine: LocalOfflineEngine, root: string): Map<string, number> {
   const offenders = new Map<string, number>();
   for (const rel of listFiles(root).filter((r) => r.endsWith('.jsonl') && !r.startsWith('trust-evidence/'))) {
     const isJournal = rel.startsWith('coordination/journal/');
@@ -148,12 +148,19 @@ function assertNoUnattestedRecordsCrossBoundary(engine: LocalOfflineEngine, root
       } catch { /* malformed pieces are fsck's domain, not the boundary checker's */ }
     }
   }
-  if (offenders.size > 0) {
-    const detail = [...offenders.entries()].map(([t, n]) => `${t} (${n} record(s))`).join(', ');
-    throw new Error(
-      `sync export refuses trust-boundary crossing: record type(s) declared attestation:none are confined to a single physical trust domain and no re-endorsement machinery exists yet — ${detail}`,
-    );
-  }
+  return offenders;
+}
+
+function boundaryError(direction: string, offenders: Map<string, number>): Error {
+  const detail = [...offenders.entries()].map(([t, n]) => `${t} (${n} record(s))`).join(', ');
+  return new Error(
+    `sync ${direction} refuses trust-boundary crossing: record type(s) declared attestation:none are confined to a single physical trust domain and no re-endorsement machinery exists yet — ${detail}`,
+  );
+}
+
+function assertNoUnattestedRecordsCrossBoundary(engine: LocalOfflineEngine, root: string, direction: 'export' | 'import'): void {
+  const offenders = collectUnattestedRecords(engine, root);
+  if (offenders.size > 0) throw boundaryError(direction, offenders);
 }
 
 export function exportSyncPackage(
@@ -216,7 +223,7 @@ export function exportSyncPackage(
         }
       }
     }
-    assertNoUnattestedRecordsCrossBoundary(engine, stagingDir);
+    assertNoUnattestedRecordsCrossBoundary(engine, stagingDir, 'export');
     entries.sort((a, b) => a.path.localeCompare(b.path));
     const included = [...new Set(entries.filter((e) => e.txn_id && e.kind !== 'trust_evidence').map((e) => e.txn_id!))].sort();
     const manifest: SyncPackageManifest = {
@@ -389,6 +396,16 @@ export function importSyncPackage(
   }
   if (missing.length || unexpected.length || corrupt.length || errors.length) {
     return { ...baseReport, package_id: manifest.package_id, status: missing.length || unexpected.length || corrupt.length ? 'package_partial' : 'import_invalid' };
+  }
+
+  // Baseline §0.1.2.6 pt.5 trust boundary is bidirectional: a package carrying records
+  // of types THIS device declares attestation:none must fail closed before any artifact
+  // is published — the export-side check cannot be relied upon (the exporter's registry
+  // may not declare the type, or the package may be hand-crafted).
+  const inboundOffenders = collectUnattestedRecords(engine, packageDir);
+  if (inboundOffenders.size > 0) {
+    errors.push(boundaryError('import', inboundOffenders).message);
+    return { ...baseReport, package_id: manifest.package_id, status: 'import_invalid' };
   }
 
   const layout = engine.getLayout(namespaceId, spaceId);

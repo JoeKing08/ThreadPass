@@ -284,6 +284,13 @@ export interface ArbitrationCertificate {
   outcome: string;
   content_sha256: string;
   proof_nonce?: string;
+  /**
+   * Deterministic-rule certificates carry the rule reference they were issued under
+   * (baseline §0.1.2.6 pt.3): without it an audit cannot verify the certificate was
+   * issued by the rule the record type declared at registration, nor distinguish
+   * certificates issued under different rules by the same arbiter id.
+   */
+  rule_ref?: string;
   issued_at: string;
 }
 

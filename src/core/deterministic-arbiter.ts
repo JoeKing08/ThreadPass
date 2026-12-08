@@ -110,6 +110,7 @@ export class DeterministicRuleArbiter implements ArbiterPort<DeterministicEviden
       fact_ids: [...req.fact_ids],
       outcome: req.outcome,
       content_sha256: req.content_sha256,
+      rule_ref: this.opts.ruleRef,
       issued_at: this.opts.now(),
     };
   }
