@@ -5890,11 +5890,31 @@ export class ThreadPassService {
       params.streamId,
     );
 
+    // Operator-supplied and payload-embedded mailbox acknowledgements are two claims about the
+    // same evidence; a conflict between them is exactly the staleness/tampering smell the ack
+    // guard exists for, so it must fail closed (symmetric with the base anchor and
+    // host_window_epoch conflict guards) instead of silently preferring either source.
+    if (params.ackBatchId && pkg.mailbox_ack?.batch_id && params.ackBatchId !== pkg.mailbox_ack.batch_id) {
+      throw new Error(
+        `Invalid mailbox acknowledgement conflict: caller supplied batch ${params.ackBatchId}, payload carries ${pkg.mailbox_ack.batch_id}`,
+      );
+    }
+    const paramAckMsgs = params.ackMessageIds && params.ackMessageIds.length > 0 ? params.ackMessageIds : undefined;
+    const pkgAckMsgs = pkg.mailbox_ack?.message_ids;
+    const ackMsgConflict = (() => {
+      if (!paramAckMsgs || !pkgAckMsgs || pkgAckMsgs.length === 0) return false;
+      if (paramAckMsgs.length !== pkgAckMsgs.length) return true;
+      const a = [...paramAckMsgs].sort();
+      const b = [...pkgAckMsgs].sort();
+      return a.some((id, i) => id !== b[i]);
+    })();
+    if (ackMsgConflict) {
+      throw new Error(
+        'Invalid mailbox acknowledgement conflict: caller supplied message ids differ from payload-carried message ids',
+      );
+    }
     const effectiveAckBatch = params.ackBatchId ?? pkg.mailbox_ack?.batch_id;
-    const effectiveAckMsgs =
-      params.ackMessageIds && params.ackMessageIds.length > 0
-        ? params.ackMessageIds
-        : pkg.mailbox_ack?.message_ids;
+    const effectiveAckMsgs = paramAckMsgs ?? pkgAckMsgs;
 
     const acceptedMailboxIds: string[] = [];
     const controls: ThreadPassControlRecord[] = [];

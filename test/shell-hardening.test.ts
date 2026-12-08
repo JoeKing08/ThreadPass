@@ -1934,3 +1934,69 @@ test('packReconcile healDivergence renders distinct per-leaf sections and Diverg
     fs.rmSync(homeB, { recursive: true, force: true });
   }
 });
+
+test('ingest mailbox ack conflicts between operator params and payload fail closed', () => {
+  const home = makeTempHome('ack-conflict');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    svc.initThread({ projectId: 'proj_ack', threadId: 'thr_ack', mainStreamId: 'strm_main' });
+    const adopt = svc.adoptExternal({
+      projectId: 'proj_ack',
+      threadId: 'thr_ack',
+      sourceLabel: 'ack_ai',
+      streamId: 'strm_ack_worker',
+      rawText: 'assistant: worker seed',
+    });
+    const ckpt = (extra: Record<string, unknown>) => JSON.stringify({
+      threadpass_handoff: true,
+      handoff_mode: 'model_authored',
+      source_label: 'strm_ack_worker',
+      summary_text: 'worker checkpoint with ack evidence',
+      base_anchor_id: adopt.anchor_id,
+      ...extra,
+    });
+
+    // operator-supplied ack batch conflicting with the payload-embedded one is exactly the
+    // staleness/tampering smell the guard exists for: it must fail closed instead of silently
+    // preferring one source (symmetric with base anchor and host_window_epoch conflict guards)
+    assert.throws(
+      () => svc.ingestReply({
+        projectId: 'proj_ack',
+        threadId: 'thr_ack',
+        streamId: 'strm_ack_worker',
+        rawText: ckpt({ mailbox_ack: { batch_id: 'batch_payload', message_ids: ['m1'] } }),
+        ackBatchId: 'batch_operator',
+        ackMessageIds: ['m1'],
+      }),
+      /mailbox acknowledgement conflict.*batch/,
+    );
+
+    // same for message id lists (set-compared: ordering alone is not a conflict)
+    assert.throws(
+      () => svc.ingestReply({
+        projectId: 'proj_ack',
+        threadId: 'thr_ack',
+        streamId: 'strm_ack_worker',
+        rawText: ckpt({ mailbox_ack: { batch_id: 'batch_x', message_ids: ['m1', 'm2'] } }),
+        ackMessageIds: ['m1', 'm3'],
+      }),
+      /mailbox acknowledgement conflict.*message/,
+    );
+
+    // consistent duplicates from both sources are not a conflict: validation proceeds to the
+    // receipt check (which rejects the unknown batch here, proving the conflict gate passed)
+    assert.throws(
+      () => svc.ingestReply({
+        projectId: 'proj_ack',
+        threadId: 'thr_ack',
+        streamId: 'strm_ack_worker',
+        rawText: ckpt({ mailbox_ack: { batch_id: 'batch_same', message_ids: ['m1', 'm2'] } }),
+        ackBatchId: 'batch_same',
+        ackMessageIds: ['m2', 'm1'],
+      }),
+      /Invalid mailbox acknowledgement/,
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
