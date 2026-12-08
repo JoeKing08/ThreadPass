@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalJson, canonicalSha256, newId, sha256Hex } from '../../core/canonical.js';
-import { publishImmutable } from './acl-and-fs.js';
+import { publishImmutable, syncParentDirIfSupported } from './acl-and-fs.js';
 import { canonicalObjectHash } from './crypto-keys.js';
 import type { LocalOfflineEngine } from './txn-engine.js';
 import { admitTrustEvidence, trustAuthorizationPath, trustDomainId, trustTransitionPath, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from './trust-evidence.js';
@@ -575,14 +575,10 @@ export function importSyncPackage(
           fs.closeSync(fd);
         }
         fs.renameSync(tmpPath, ledgerPath);
-        try {
-          const dirFd = fs.openSync(metaDir, 'r');
-          try {
-            fs.fsyncSync(dirFd);
-          } finally {
-            fs.closeSync(dirFd);
-          }
-        } catch { /* directory fsync is unavailable on some platforms — best-effort fence */ }
+        // xiaob 10r-r2: the directory fence must go through the L5 shim — a bare open+fsync
+        // on a directory EPERM-throws on Windows, and swallowing that in a catch made the
+        // fence deterministically never fire there (fail-open, silently).
+        syncParentDirIfSupported(ledgerPath);
       }
     }
     for (const entry of manifest.artifact_entries.filter((e) => e.kind !== 'trust_evidence')) {
