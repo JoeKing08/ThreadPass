@@ -1706,7 +1706,8 @@ export class ThreadPassService {
     const localMach = this.engine.machine;
 
     const opFilePath = normalizeOptionalMetaString(op.transcriptFilePath);
-    const opHostname = normalizeOptionalMetaString(op.machineHostname) ?? localMach.hostname;
+    const opExplicitHostname = normalizeOptionalMetaString(op.machineHostname);
+    const opHostname = opExplicitHostname ?? localMach.hostname;
     const opExplicitFp = normalizeOptionalMetaString(op.machineFingerprint);
     const opSameHostname = opHostname.toLowerCase() === localMach.hostname.toLowerCase();
     const opMachineFp = opSameHostname ? (opExplicitFp ?? localMach.machine_fingerprint) : opExplicitFp;
@@ -1901,6 +1902,10 @@ export class ThreadPassService {
           : mod.transcriptPathOrigin && mod.transcriptPathOrigin !== 'operator_verified'
             ? mod.transcriptPathOrigin
             : undefined;
+      // Operator-explicit machine evidence is stronger than model claims and wins here,
+      // matching both the beacon precedence below and carrier-bearing locators.
+      const phMachineHostname = opExplicitHostname ?? modHostname;
+      const phMachineFingerprint = opExplicitFp ?? modFingerprint;
       pushLocator({
         locator_id: newId('tloc', 8),
         stream_id: params.streamId,
@@ -1912,8 +1917,8 @@ export class ThreadPassService {
         // evidence. The recording machine is already captured by the recorded_by_* stamp; falling
         // back to the local machine here would fabricate machine attribution for a transcript
         // whose location is explicitly unavailable.
-        ...(modHostname ? { machine_hostname: modHostname } : {}),
-        ...(modFingerprint ? { machine_fingerprint: modFingerprint } : {}),
+        ...(phMachineHostname ? { machine_hostname: phMachineHostname } : {}),
+        ...(phMachineFingerprint ? { machine_fingerprint: phMachineFingerprint } : {}),
         ...(opSessionBeacon
           ? { session_beacon: opSessionBeacon, beacon_match_mode: 'operator_explicit' as const }
           : modSessionBeacon

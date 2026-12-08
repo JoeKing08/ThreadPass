@@ -203,6 +203,25 @@ test('operator host identity evidence without transcript carrier reaches placeho
     });
     const mc = modelClaim.transcript_locators[0];
     assert.equal(mc.machine_hostname, 'model-claimed-host', 'model-claimed hostname must be preserved as evidence');
+
+    // operator-explicit machine evidence is the strongest class and must not evaporate either:
+    // with a beacon triggering the placeholder but no transcript carrier, an explicitly passed
+    // machineHostname/machineFingerprint must be recorded (operator wins over model claims,
+    // matching the precedence of carrier-bearing locators)
+    const opMachine = svc.adoptExternal({
+      projectId: 'proj_loc',
+      threadId: 'thr_loc',
+      sourceLabel: 'op_machine_evidence',
+      streamId: 'strm_op_machine',
+      rawText: 'assistant: paste with operator machine evidence but no carrier',
+      sessionBeacon: beacon,
+      machineHostname: 'operator-remote-host',
+      machineFingerprint: 'op-remote-fp-001',
+    });
+    const om = opMachine.transcript_locators[0];
+    assert.equal(om.host_kind, 'placeholder_unavailable');
+    assert.equal(om.machine_hostname, 'operator-remote-host', 'operator-explicit hostname must not evaporate from the placeholder');
+    assert.equal(om.machine_fingerprint, 'op-remote-fp-001', 'operator-explicit fingerprint must not evaporate from the placeholder');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
