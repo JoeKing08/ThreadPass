@@ -4192,6 +4192,38 @@ export async function startThreadPassWeb(
           sendJson(res, 200, svc.getLifecycleStatus(reqBodyStr(body, 'projectId'), reqBodyStr(body, 'threadId'), reqBodyStr(body, 'streamId')));
           return;
         }
+        if (reqUrl.pathname === '/api/hotpath/open') {
+          rejectUnknownShapeKeys('/api/hotpath/open', new Set(['projectId', 'threadId', 'resourceScope']));
+          sendJson(res, 200, svc.openHotPathSession({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            resourceScope: reqBodyStr(body, 'resourceScope'),
+          }));
+          return;
+        }
+        if (reqUrl.pathname === '/api/hotpath/record') {
+          rejectUnknownShapeKeys('/api/hotpath/record', new Set(['projectId', 'threadId', 'resourceScope', 'tick', 'stateRootSha256']));
+          svc.recordHotPathTransition({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            resourceScope: reqBodyStr(body, 'resourceScope'),
+            tick: Number(body.tick),
+            stateRootSha256: reqBodyStr(body, 'stateRootSha256'),
+          });
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (reqUrl.pathname === '/api/hotpath/checkpoint') {
+          rejectUnknownShapeKeys('/api/hotpath/checkpoint', new Set(['projectId', 'threadId', 'streamId', 'resourceScope', 'coveredRecordIds']));
+          sendJson(res, 200, svc.commitHotPathCheckpoint({
+            projectId: reqBodyStr(body, 'projectId'),
+            threadId: reqBodyStr(body, 'threadId'),
+            streamId: reqBodyStr(body, 'streamId'),
+            resourceScope: reqBodyStr(body, 'resourceScope'),
+            coveredRecordIds: Array.isArray(body.coveredRecordIds) ? body.coveredRecordIds.map((x) => String(x)) : [],
+          }));
+          return;
+        }
         if (reqUrl.pathname === '/api/recover') {
           rejectUnknownShapeKeys('/api/recover', new Set(['projectId', 'threadId', 'streamId', 'recoveryStreamId', 'sourceAnchorId', 'reason']));
           sendJson(res, 200, svc.recoverStream({

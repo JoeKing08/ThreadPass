@@ -2345,6 +2345,9 @@ export class ThreadPassService {
     if (!sequencer) {
       throw new Error(`no open hot-path session for scope ${params.resourceScope} — open one before checkpointing`);
     }
+    if (!Array.isArray(params.coveredRecordIds) || params.coveredRecordIds.length === 0 || params.coveredRecordIds.some((id) => typeof id !== 'string' || !id.trim())) {
+      throw new Error('coveredRecordIds must be a non-empty array of record ids — a certificate covering nothing is vacuous weight, not evidence');
+    }
     const seal = sequencer.sealPending();
     if (!seal) throw new Error('nothing to checkpoint: the pending transition range is empty');
     const domain = trustDomainId(params.projectId, params.threadId);

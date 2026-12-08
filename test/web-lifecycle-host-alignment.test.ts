@@ -148,3 +148,43 @@ test('Web parity: lifecycle observe/status, recover, harvest, host diagnostics, 
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('Web parity: hotpath open/record/checkpoint endpoints drive the production wiring end-to-end', async () => {
+  const home = makeTempHome('hotpath');
+  const svc = new ThreadPassService({ homeDir: home });
+  svc.initThread({ projectId: 'proj_hpweb', threadId: 'thr_hpweb', mainStreamId: 'strm_main' });
+  const web = await startThreadPassWeb({ service: svc, idleTimeoutMs: 60_000, confirmationMode: 'legacy_test' });
+  const hdrs = { 'Content-Type': 'application/json', 'X-ThreadPass-Token': web.token };
+  const post = async (endpoint: string, body: Record<string, unknown>) => {
+    const res = await fetch(`http://127.0.0.1:${web.port}${endpoint}`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+  };
+  try {
+    const opened = await post('/api/hotpath/open', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', resourceScope: 'wavevm:test_scope' });
+    assert.equal(opened.status, 200, JSON.stringify(opened.json));
+    assert.equal(opened.json.resumed_from_tick, -1);
+
+    const rec = await post('/api/hotpath/record', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', resourceScope: 'wavevm:test_scope', tick: 0, stateRootSha256: 'ab'.repeat(32) });
+    assert.equal(rec.status, 200, JSON.stringify(rec.json));
+
+    // empty coverage is vacuous weight — rejected honestly
+    const empty = await post('/api/hotpath/checkpoint', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', streamId: 'strm_main', resourceScope: 'wavevm:test_scope', coveredRecordIds: [] });
+    assert.equal(empty.status, 400);
+
+    const cp = await post('/api/hotpath/checkpoint', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', streamId: 'strm_main', resourceScope: 'wavevm:test_scope', coveredRecordIds: ['evt_some_record'] });
+    assert.equal(cp.status, 200, JSON.stringify(cp.json));
+    assert.equal(cp.json.end_tick, 0);
+    assert.ok(typeof cp.json.proof_blob_ref === 'string' && (cp.json.proof_blob_ref as string).length === 64);
+
+    // recording without an open session fails closed
+    const unopened = await post('/api/hotpath/checkpoint', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', streamId: 'strm_main', resourceScope: 'wavevm:never_opened', coveredRecordIds: ['evt_x'] });
+    assert.equal(unopened.status, 400);
+  } finally {
+    await web.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
