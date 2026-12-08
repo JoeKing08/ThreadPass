@@ -152,6 +152,20 @@ test('operator host identity evidence without transcript carrier reaches placeho
     assert.equal(ingest.transcript_locators[0].host_kind, 'placeholder_unavailable');
     assert.equal(ingest.transcript_locators[0].host_session_id, 'hs_bare_ingest_1');
     assert.equal(ingest.transcript_locators[0].locator_origin, 'operator_verified');
+
+    // operator transcriptNote without any carrier is the same evidence class: it must reach
+    // the placeholder instead of evaporating (the placeholder already records opNote whenever
+    // it is triggered by other evidence, so the trigger omission is inconsistent)
+    const noted = svc.ingestReply({
+      projectId: 'proj_loc',
+      threadId: 'thr_loc',
+      streamId: 'strm_main',
+      rawText: 'assistant: reply carrying only an operator note',
+      transcriptNote: 'operator note: transcript lost when the host crashed',
+    });
+    assert.equal(noted.transcript_locators.length, 1, 'bare transcriptNote must record a placeholder locator');
+    assert.equal(noted.transcript_locators[0].host_kind, 'placeholder_unavailable');
+    assert.equal(noted.transcript_locators[0].note, 'operator note: transcript lost when the host crashed');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
