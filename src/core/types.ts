@@ -314,8 +314,29 @@ export interface ConflictReceipt {
   issued_at: string;
 }
 
+/**
+ * A batch-attestation certificate committed as a first-class record (§0.1.2.6 epoch_batch):
+ * declares that the listed records are covered by the referenced batch proof. Coverage is
+ * what lifts an epoch_batch record's grade above the conservative intermediate-state
+ * grading — without a committed certificate naming the record, it is honestly non-final.
+ */
+export interface EpochBatchCertificate {
+  certificate_kind: 'epoch_batch_certificate';
+  trust_domain_id: string;
+  resource_scope: string;
+  proof_algorithm: string;
+  /** sha256 of the batch proof blob — the audit trail for the coverage claim. */
+  proof_blob_ref: string;
+  start_tick: number;
+  end_tick: number;
+  /** The committed record ids this certificate covers. Coverage claims are explicit —
+   *  a record not named here is not covered, however close its tick may be. */
+  covered_record_ids: string[];
+}
+
 export type CoreControlPayload =
   | { type: 'core:anchor'; anchor: LineageAnchor }
+  | { type: 'core:epoch_batch_certificate'; certificate: EpochBatchCertificate }
   | { type: 'core:blob_manifest'; entries: BlobManifestEntry[] }
   | { type: 'core:input_dependency_manifest'; manifest: InputDependencyManifest }
   | { type: 'core:provenance_ref'; ref: ProvenanceRef }

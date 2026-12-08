@@ -68,7 +68,7 @@ import { UndeclaredOperationPolicyError } from '../../core/consistency.js';
 import { coreRecordTypes } from '../../core/core-types.js';
 import { CommitConflictError, TransactionContractError } from '../../core/errors.js';
 import { type ProjectionContext, RecordTypeRegistry } from '../../core/registry.js';
-import { assessEvidence, isLowEvidence } from '../../core/evidence.js';
+import { assessEvidence, assessRecordEvidence, isLowEvidence } from '../../core/evidence.js';
 
 
 function directoryHasAnyFile(dirPath: string): boolean {
@@ -79,6 +79,39 @@ function directoryHasAnyFile(dirPath: string): boolean {
     if (ent.isDirectory() && directoryHasAnyFile(child)) return true;
   }
   return false;
+}
+
+/**
+ * §0.1.2.6 epoch_batch coverage resolution (Gap-3 L1): scan the space's committed lineage
+ * shards for core:epoch_batch_certificate records and collect the record ids they explicitly
+ * cover. Coverage is space-local: a certificate committed in another space does not lift the
+ * grade here. Absence of coverage never upgrades — the conservative intermediate-state
+ * grading stands.
+ */
+function collectEpochBatchCoverage(committedRoot: string): { coveredIds: Set<string>; certificateCount: number } {
+  const coveredIds = new Set<string>();
+  let certificateCount = 0;
+  if (!fs.existsSync(committedRoot)) return { coveredIds, certificateCount };
+  for (const lineageDir of fs.readdirSync(committedRoot)) {
+    const dir = path.join(committedRoot, lineageDir);
+    try {
+      if (!fs.statSync(dir).isDirectory()) continue;
+    } catch { continue; }
+    for (const shard of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl'))) {
+      for (const line of fs.readFileSync(path.join(dir, shard), 'utf8').split(/\r?\n/)) {
+        if (!line.trim() || !line.includes('core:epoch_batch_certificate')) continue;
+        try {
+          const rec = JSON.parse(line) as { kind?: string; payload?: { type?: string; certificate?: { covered_record_ids?: unknown } } };
+          if (rec.kind !== 'control' || rec.payload?.type !== 'core:epoch_batch_certificate') continue;
+          const ids = rec.payload.certificate?.covered_record_ids;
+          if (!Array.isArray(ids)) continue;
+          certificateCount += 1;
+          for (const id of ids) if (typeof id === 'string') coveredIds.add(id);
+        } catch { /* malformed lines are fsck's domain */ }
+      }
+    }
+  }
+  return { coveredIds, certificateCount };
 }
 
 export class FencingViolationError extends Error {
@@ -2430,12 +2463,24 @@ export class LocalOfflineEngine {
       })();
       if (carriesCertifiedRecord) {
         const committedJournal = store.listJournalEvents(spec.space_id);
+        // L1: epoch_batch coverage is resolved once per commit validation — the coverage scan
+        // is space-local and lazy (only when an epoch_batch-typed target is actually resolved).
+        let epochCoverage: Set<string> | null = null;
+        const gradeOfDef = (def: { tiers?: Parameters<typeof assessEvidence>[0] }, targetId: string): string => {
+          if (def.tiers?.attestation !== 'epoch_batch') return assessEvidence(def.tiers).grade;
+          if (!epochCoverage) {
+            epochCoverage = collectEpochBatchCoverage(
+              path.join(this.getLayout(namespaceId, spec.space_id).rootDir, 'history', 'committed'),
+            ).coveredIds;
+          }
+          return assessRecordEvidence(def.tiers, { covered: epochCoverage.has(targetId) }).grade;
+        };
         const journalGradeOf = (targetId: string): { grade: string | null; resolved: boolean } => {
           const rec = committedJournal.find((je) => je.journal_event_id === targetId);
           if (!rec) return { grade: null, resolved: false };
           const def = this.registry.find('journal', rec.event_type);
           if (!def) return { grade: null, resolved: false };
-          return { grade: assessEvidence(def.tiers).grade, resolved: true };
+          return { grade: gradeOfDef(def, targetId), resolved: true };
         };
         const messageGradeOf = (targetId: string): { grade: string | null; resolved: boolean } => {
           const row = store.db.prepare('SELECT payload_json FROM mailbox_proj WHERE message_id = ?').get(targetId) as { payload_json?: string } | undefined;
@@ -2444,7 +2489,7 @@ export class LocalOfflineEngine {
             const type = (JSON.parse(row.payload_json) as { type?: string }).type;
             const def = type ? this.registry.find('event', type) : undefined;
             if (!def) return { grade: null, resolved: false };
-            return { grade: assessEvidence(def.tiers).grade, resolved: true };
+            return { grade: gradeOfDef(def, targetId), resolved: true };
           } catch {
             return { grade: null, resolved: false };
           }
@@ -2465,7 +2510,7 @@ export class LocalOfflineEngine {
                 const type = rec.payload?.type;
                 const def = type ? this.registry.find('event', type) : undefined;
                 if (!def) return { grade: null, resolved: false };
-                return { grade: assessEvidence(def.tiers).grade, resolved: true };
+                return { grade: gradeOfDef(def, targetId), resolved: true };
               } catch { /* malformed lines are fsck's domain */ }
             }
           }
@@ -3248,6 +3293,17 @@ export class LocalOfflineEngine {
 
     const evidenceNotes = new Map<string, { domain: string; type: string; grade: string; reasons: string[] }>();
     const divergenceNotes = new Map<string, { domain: string; type: string; divergences: Array<{ dimension: string; declared: string; delivered: string }> }>();
+    // L1: epoch_batch grading is record-level — collect coverage certificates and the scanned
+    // record ids per epoch_batch type during the pass, then emit per-type evidence notes in
+    // post-processing (certificates may be committed after the records they cover).
+    const epochCoveredIds = new Set<string>();
+    const epochTypeRecords = new Map<string, { domain: string; type: string; tiers?: Parameters<typeof assessEvidence>[0]; ids: string[] }>();
+    const trackEpochRecord = (domain: string, def: { type: string; tiers?: Parameters<typeof assessEvidence>[0] } | undefined, recordId: string | undefined) => {
+      if (!def || def.tiers?.attestation !== 'epoch_batch') return;
+      const key = `${domain}:${def.type}`;
+      if (!epochTypeRecords.has(key)) epochTypeRecords.set(key, { domain, type: def.type, tiers: def.tiers, ids: [] });
+      if (recordId) epochTypeRecords.get(key)!.ids.push(recordId);
+    };
     const noteEvidence = (domain: string, def: { type: string; tiers?: Parameters<typeof assessEvidence>[0] } | undefined) => {
       if (!def) return;
       const key = `${domain}:${def.type}`;
@@ -3263,6 +3319,7 @@ export class LocalOfflineEngine {
       } catch {
         // impossible in committed history (commit path rejects); ignore defensively
       }
+      if (def.tiers?.attestation === 'epoch_batch') return; // record-level grading deferred to post-processing
       const assessment = assessEvidence(def.tiers);
       if (!isLowEvidence(assessment)) return;
       if (!evidenceNotes.has(key)) {
@@ -3427,6 +3484,7 @@ export class LocalOfflineEngine {
             const ep = rec.payload as EventPayload;
             const def = this.registry.find('event', ep.type);
             noteEvidence('event', def);
+            trackEpochRecord('event', def, typeof rec.event_id === 'string' ? rec.event_id : undefined);
             entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(ep) ?? []));
             if (typeof rec.event_id === 'string' && rec.event_id) {
               entry.eventIds.push(rec.event_id);
@@ -3460,6 +3518,10 @@ export class LocalOfflineEngine {
             }
             const def = this.registry.find('control', cp.type);
             noteEvidence('control', def);
+            trackEpochRecord('control', def, typeof rec.control_id === 'string' ? rec.control_id : undefined);
+            if (cp.type === 'core:epoch_batch_certificate') {
+              for (const id of cp.certificate.covered_record_ids) epochCoveredIds.add(id);
+            }
             entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(cp) ?? []));
           }
         }
@@ -3499,7 +3561,9 @@ export class LocalOfflineEngine {
                   break;
                 }
                 if (!incompleteReason) {
-                  noteEvidence('journal', this.registry.find('journal', journalEvent.event_type));
+                  const jDef = this.registry.find('journal', journalEvent.event_type);
+                  noteEvidence('journal', jDef);
+                  trackEpochRecord('journal', jDef, journalEvent.journal_event_id);
                 }
                 if (journalEvent.space_id !== spaceId) {
                   incompleteReason = `Journal event ${journalEvent.journal_event_id} belongs to foreign space ${journalEvent.space_id}`;
@@ -3987,7 +4051,18 @@ export class LocalOfflineEngine {
       divergent_lineage_heads: divergentLineageHeads,
       divergent_journal_heads: divergentJournalHeads,
       journal_conflicts: jProj.conflicts,
-      evidence_notes: [...evidenceNotes.values()].sort((a, b) => a.type.localeCompare(b.type)),
+      evidence_notes: [...evidenceNotes.values(), ...[...epochTypeRecords.values()].flatMap((t) => {
+        const uncovered = t.ids.filter((id) => !epochCoveredIds.has(id));
+        if (uncovered.length > 0) {
+          const a = assessRecordEvidence(t.tiers, { covered: false });
+          return [{ domain: t.domain, type: t.type, grade: a.grade, reasons: [...a.reasons, `epoch coverage: ${uncovered.length}/${t.ids.length} scanned records lack certificate coverage`].filter((r, i, arr) => arr.indexOf(r) === i) }];
+        }
+        if (t.ids.length > 0) {
+          const a = assessRecordEvidence(t.tiers, { covered: true });
+          if (isLowEvidence(a)) return [{ domain: t.domain, type: t.type, grade: a.grade, reasons: a.reasons }];
+        }
+        return [];
+      })].sort((a, b) => a.type.localeCompare(b.type)),
       capability_divergences: [...divergenceNotes.values()].sort((a, b) => a.type.localeCompare(b.type)),
     };
   }

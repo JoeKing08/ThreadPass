@@ -1055,3 +1055,92 @@ test('post-commit mirror failure returns the commit result annotated, never a fa
     fs.rmSync(homeA, { recursive: true, force: true });
   }
 });
+
+test('epoch_batch record grading is coverage-driven in fsck and dependency resolution (L1)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-epochcov-'));
+  try {
+    const epochType = {
+      domain: 'event' as const,
+      type: 'wavevm:epoch_note',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: {
+        attestation: 'epoch_batch' as const,
+        conflict_evidence: 'preserve_receipt' as const,
+        durability: 'certified_durable' as const,
+      },
+    };
+    const svc = new ThreadPassService({ homeDir: home, registry: threadpassRegistry().register(epochType) });
+    const now = new Date().toISOString();
+    const anchor = (id: string, parents: string[] = []) => ({
+      anchor_id: id, space_id: 'thr_ep', lineage_id: 'strm_main', parents,
+      workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+      head_event_ids: [], created_at: now,
+    });
+    const commitTxn = (txnAnchor: ReturnType<typeof anchor>, events: any[], controls: any[], expectedParent: string | null = null) => svc.engine.executeTransaction('proj_ep', {
+      space_id: 'thr_ep',
+      is_new_space: txnAnchor.anchor_id === 'anc_ep_1',
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: expectedParent,
+        anchor: txnAnchor,
+        events,
+        controls,
+      }],
+    });
+    commitTxn(anchor('anc_ep_1'), [{
+      schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_ep_1', lineage_id: 'strm_main', seq: 1,
+      commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+      provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+      created_at: now,
+      payload: { type: 'wavevm:epoch_note', note: 'x' },
+    }], []);
+
+    // before coverage: the epoch reason stands, record-level
+    const before = svc.runFsck('proj_ep', 'thr_ep', { rebuildSqlite: false });
+    const noteBefore = before.evidence_notes.find((n) => n.type === 'wavevm:epoch_note');
+    assert.ok(noteBefore, 'uncovered epoch_batch record must surface as low evidence');
+    assert.equal(noteBefore.grade, 'degraded');
+    assert.ok(noteBefore.reasons.some((r: string) => r.includes('1/1 scanned records lack certificate coverage')), JSON.stringify(noteBefore.reasons));
+
+    // commit a certificate covering the record
+    commitTxn(anchor('anc_ep_2', ['anc_ep_1']), [], [{
+      schema_version: SCHEMA_VERSION, kind: 'control', control_id: 'ctrl_cert_1', lineage_id: 'strm_main',
+      commit_txn_id: 'pending', created_at: now,
+      payload: {
+        type: 'core:epoch_batch_certificate',
+        certificate: {
+          certificate_kind: 'epoch_batch_certificate',
+          trust_domain_id: 'td_test',
+          resource_scope: 'wavevm:epoch_note',
+          proof_algorithm: 'core.batchproof.merkle-sha256',
+          proof_blob_ref: 'ab'.repeat(32),
+          start_tick: 1,
+          end_tick: 1,
+          covered_record_ids: ['evt_ep_1'],
+        },
+      },
+    }], 'anc_ep_1');
+
+    // after coverage: grade lifts — the intermediate-state reason no longer applies
+    const after = svc.runFsck('proj_ep', 'thr_ep', { rebuildSqlite: false });
+    assert.equal(after.evidence_notes.some((n) => n.type === 'wavevm:epoch_note'), false,
+      'covered epoch_batch record must not carry the non-final annotation');
+
+    // negative control: a certificate naming a DIFFERENT record must not lift the grade
+    commitTxn(anchor('anc_ep_3', ['anc_ep_2']), [{
+      schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_ep_2', lineage_id: 'strm_main', seq: 2,
+      commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+      provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+      created_at: now,
+      payload: { type: 'wavevm:epoch_note', note: 'y' },
+    }], [], 'anc_ep_2');
+    const mixed = svc.runFsck('proj_ep', 'thr_ep', { rebuildSqlite: false });
+    const noteMixed = mixed.evidence_notes.find((n) => n.type === 'wavevm:epoch_note');
+    assert.ok(noteMixed, 'partially covered type must still surface');
+    assert.ok(noteMixed.reasons.some((r: string) => r.includes('1/2 scanned records lack certificate coverage')), JSON.stringify(noteMixed.reasons));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

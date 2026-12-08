@@ -34,6 +34,7 @@ const CORE_CONTROL_TYPES: readonly CoreControlPayload['type'][] = [
   'core:session_lifecycle',
   'core:recovery_record',
   'core:durability_evidence',
+  'core:epoch_batch_certificate',
   'core:unknown',
 ];
 
@@ -83,6 +84,27 @@ export function coreRecordTypes(): RecordTypeDefinition[] {
           ? {
               requiredBlobRefs: (payload: { capsule?: { coordinator_snapshot_ref?: string } }) =>
                 payload.capsule?.coordinator_snapshot_ref ? [payload.capsule.coordinator_snapshot_ref] : [],
+            }
+          : {}),
+        ...(type === 'core:epoch_batch_certificate'
+          ? {
+              validate: (payload: { certificate?: Record<string, unknown> }) => {
+                const c = payload.certificate;
+                const hex64 = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+                if (!c ||
+                  c.certificate_kind !== 'epoch_batch_certificate' ||
+                  typeof c.trust_domain_id !== 'string' || !c.trust_domain_id.trim() ||
+                  typeof c.resource_scope !== 'string' || !c.resource_scope.trim() ||
+                  typeof c.proof_algorithm !== 'string' || !c.proof_algorithm.trim() ||
+                  !hex64(c.proof_blob_ref) ||
+                  !Number.isSafeInteger(c.start_tick) || !Number.isSafeInteger(c.end_tick) ||
+                  (c.end_tick as number) < (c.start_tick as number) ||
+                  !Array.isArray(c.covered_record_ids) || c.covered_record_ids.length === 0 ||
+                  (c.covered_record_ids as unknown[]).some((id) => typeof id !== 'string' || !(id as string).trim())
+                ) {
+                  throw new Error('core:epoch_batch_certificate requires a structurally valid EpochBatchCertificate');
+                }
+              },
             }
           : {}),
         ...(type === 'core:durability_evidence'
