@@ -236,7 +236,7 @@ test('registry rejects invalid policy/latency combinations at registration time 
   const base = { domain: 'event' as const, namespace: 'wavevm', contract_version: 'test.1', type: 'wavevm:combo' };
   // certified + async_bounded: certificate-before-activation is a hard contract
   assert.throws(
-    () => new RecordTypeRegistry([{ ...base, policy: { policy: 'certified' as const, latency: 'async_bounded' as const } }]),
+    () => new RecordTypeRegistry([{ ...base, policy: { policy: 'certified' as const, latency: 'async_bounded' as const, arbiter: 'human' as const } }]),
     /certified \+ async_bounded/,
   );
   // requires_certificate + async_bounded: certificate precedence must not be weakened
