@@ -2442,10 +2442,10 @@ export class LocalOfflineEngine {
       }
       // 0.1.2.6 pt.5 execution arm (xiaob review r1-f1): a certified transaction must never
       // treat low-evidence records as trusted causal dependencies silently. For record-typed
-      // dependency references (journal_event / cross_stream_message / event_range — anchors,
-      // blobs and artifacts are not record-typed evidence: the anchor aggregates a lineage
-      // state whose per-record grading is a separate deferred problem, and content-addressed
-      // bytes carry no type) the target's evidence grade is resolved against committed history:
+      // dependency references (journal_event / cross_stream_message / event_range — and anchors,
+      // whose aggregate grade is the weakest ingredient in the causal cone per L4; blobs and
+      // artifacts are content-addressed bytes carrying no type) the target's evidence grade is
+      // resolved against committed history:
       // low-evidence targets REQUIRE an explicit matching target_evidence_grade annotation,
       // unresolved targets require the annotation unconditionally (absence of proof is not
       // proof of full), and a mismatched annotation is evidence fraud wherever resolvable.
@@ -2474,6 +2474,54 @@ export class LocalOfflineEngine {
             ).coveredIds;
           }
           return assessRecordEvidence(def.tiers, { covered: epochCoverage.has(targetId) }).grade;
+        };
+        // L4: anchor aggregate grading — an anchor's evidence grade is the weakest grade of
+        // any record in its causal cone (aggregation can never be stronger than its ingredients).
+        // The cone is resolved by scanning the anchor's own lineage history up to and including
+        // the anchor record; anything unresolvable makes the aggregate unresolvable-adjacent —
+        // graded conservatively as unknown rather than silently full.
+        const GRADE_ORDER: Record<string, number> = { unknown: 0, ephemeral: 1, degraded: 2, full: 3 };
+        const anchorGradeOf = (targetId: string): { grade: string | null; resolved: boolean } => {
+          const committedRoot = path.join(this.getLayout(namespaceId, spec.space_id).rootDir, 'history', 'committed');
+          if (!fs.existsSync(committedRoot)) return { grade: null, resolved: false };
+          for (const lineageDir of fs.readdirSync(committedRoot)) {
+            const dir = path.join(committedRoot, lineageDir);
+            try {
+              if (!fs.statSync(dir).isDirectory()) continue;
+            } catch { continue; }
+            let weakest: string | null = null;
+            let found = false;
+            for (const shard of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort()) {
+              if (found) break;
+              for (const line of fs.readFileSync(path.join(dir, shard), 'utf8').split(/\r?\n/)) {
+                if (!line.trim()) continue;
+                try {
+                  const rec = JSON.parse(line) as {
+                    kind?: string; control_id?: string; event_id?: string;
+                    payload?: { type?: string; anchor?: { anchor_id?: string } };
+                  };
+                  const isAnchorRecord = rec.kind === 'control' && rec.payload?.type === 'core:anchor' && rec.payload.anchor?.anchor_id === targetId;
+                  // The anchor record itself is core-typed (full); what matters is the cone
+                  // it closes over — every record before it in this lineage.
+                  if (rec.kind === 'event' || (rec.kind === 'control' && !isAnchorRecord)) {
+                    const type = rec.payload?.type;
+                    const def = type ? this.registry.find(rec.kind === 'event' ? 'event' : 'control', type) : undefined;
+                    const recordId = rec.kind === 'event' ? rec.event_id : rec.control_id;
+                    const grade = !def
+                      ? 'unknown'
+                      : gradeOfDef(def, recordId ?? '');
+                    if (weakest === null || GRADE_ORDER[grade] < GRADE_ORDER[weakest]) weakest = grade;
+                  }
+                  if (isAnchorRecord) {
+                    found = true;
+                    break;
+                  }
+                } catch { /* malformed lines are fsck's domain */ }
+              }
+            }
+            if (found) return { grade: weakest ?? 'full', resolved: true };
+          }
+          return { grade: null, resolved: false };
         };
         const journalGradeOf = (targetId: string): { grade: string | null; resolved: boolean } => {
           const rec = committedJournal.find((je) => je.journal_event_id === targetId);
@@ -2518,7 +2566,7 @@ export class LocalOfflineEngine {
         };
         for (const idm of spec.input_dependency_manifests ?? []) {
           for (const item of idm.items) {
-            if (item.ref_type === 'anchor' || item.ref_type === 'blob' || item.ref_type === 'artifact') continue;
+            if (item.ref_type === 'blob' || item.ref_type === 'artifact') continue;
             if (item.space_id !== undefined && item.space_id !== spec.space_id) {
               // cross-space references are snapshot-only and unresolvable against this store
               if (!item.target_evidence_grade) {
@@ -2531,6 +2579,7 @@ export class LocalOfflineEngine {
             const resolution =
               item.ref_type === 'journal_event' ? journalGradeOf(item.target_id)
               : item.ref_type === 'cross_stream_message' ? messageGradeOf(item.target_id)
+              : item.ref_type === 'anchor' ? anchorGradeOf(item.target_id)
               : eventGradeOf(item.target_id);
             if (!resolution.resolved) {
               if (!item.target_evidence_grade) {

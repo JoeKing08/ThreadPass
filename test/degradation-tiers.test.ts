@@ -1144,3 +1144,103 @@ test('epoch_batch record grading is coverage-driven in fsck and dependency resol
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('anchor aggregate grading: weakest-ingredient rule enforced on certified dependencies (L4)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-l4anchor-'));
+  try {
+    const lowType = {
+      domain: 'event' as const,
+      type: 'wavevm:l4_low_note',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: {
+        attestation: 'none' as const,
+        conflict_evidence: 'deterministic' as const,
+        durability: 'async_buffered' as const,
+        deterministic_rule_ref: HLC_LWW_RULE_REF,
+        deterministic_justification: 'loss_tolerant' as const,
+      },
+    };
+    const certType = {
+      domain: 'journal' as const,
+      type: 'wavevm:l4_certified_ruling',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'certified' as const, latency: 'sync' as const, arbiter: 'owner_lease' as const },
+      tiers: {
+        attestation: 'per_record' as const,
+        conflict_evidence: 'preserve_receipt' as const,
+        durability: 'certified_durable' as const,
+      },
+    };
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: threadpassRegistry().register(lowType).register(certType) });
+    const now = new Date().toISOString();
+    const wm = { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] };
+    const mkAnchor = (id: string, parents: string[]) => ({
+      anchor_id: id, space_id: 'thr_l4', lineage_id: 'strm_main', parents,
+      workspace_manifest: wm, head_event_ids: [], created_at: now,
+    });
+    const mkJournal = (id: string) => ({
+      schema_version: SCHEMA_VERSION,
+      journal_event_id: id,
+      space_id: 'thr_l4',
+      coordinator_lineage_id: 'strm_main',
+      event_type: 'wavevm:l4_certified_ruling',
+      actor_lineage_id: 'strm_main',
+      causal_predecessors: [],
+      commit_txn_id: 'pending',
+      coordinator_epoch: 1,
+      created_at: now,
+      data: {},
+    });
+    // txn1: plant a low-evidence event — anc_l4_1 closes over it
+    engine.executeTransaction('proj_l4', {
+      space_id: 'thr_l4',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: mkAnchor('anc_l4_1', []),
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_l4_low', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now,
+          payload: { type: 'wavevm:l4_low_note', note: 'x' },
+        }],
+      }],
+    });
+    const mkCertTxn = (depGrade?: string) => ({
+      space_id: 'thr_l4',
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: 'anc_l4_1',
+        anchor: mkAnchor('anc_l4_2', ['anc_l4_1']),
+        events: [],
+      }],
+      journal_events: [mkJournal('je_l4_cert')],
+      input_dependency_manifests: [{
+        input_dependency_id: 'idm_l4',
+        items: [{
+          id: 'dep_a1',
+          ref_type: 'anchor' as const,
+          target_id: 'anc_l4_1',
+          sha256: 'ab'.repeat(32),
+          observability: 'exact' as const,
+          required_for_recovery: false,
+          ...(depGrade ? { target_evidence_grade: depGrade } : {}),
+        }],
+      }],
+    });
+    // fail-before proof shape: before L4 anchor refs were exempt wholesale — no annotation needed ever
+    assert.throws(() => engine.executeTransaction('proj_l4', mkCertTxn() as never), /whose evidence grade is (degraded|unknown)/,
+      'unannotated dependency on an anchor aggregating low-evidence records must be rejected');
+    assert.throws(() => engine.executeTransaction('proj_l4', mkCertTxn('full') as never), /evidence fraud/,
+      'claiming the aggregate is full when the cone contains low-evidence records is evidence fraud');
+    assert.ok(engine.executeTransaction('proj_l4', mkCertTxn('degraded') as never).txn_id,
+      'honest degraded annotation is the legal path');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
