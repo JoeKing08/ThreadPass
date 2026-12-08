@@ -886,7 +886,14 @@ function assertSpecCertificateContracts(registry: RecordTypeRegistry, spec: Tran
     // and the engine's fencing/epoch CAS under the local device owner lease. That implicit
     // path is valid only for synchronous local certification; async certified degradation
     // and explicit certificate-carrying types must register their own verifier.
-    if (def.policy.policy !== 'certified' && !def.policy.requires_certificate) return;
+    // `escrow` takes its certified fallback here: the charter defines escrow as bounded-quota
+    // local progression with escalation to certified beyond quota — the certified path is
+    // therefore always a legal escrow execution. Quota-accelerated admission is unimplemented
+    // in this profile (an honest performance-only omission, never a correctness one), so
+    // every escrow operation must pass the same commit-time certificate contract as certified;
+    // without this gate escrow types (core:dispatch_committed!) received NO verification at
+    // all — neither quota accounting nor certificates (xiaoc 10-round r1 charter-gap finding).
+    if (def.policy.policy !== 'certified' && def.policy.policy !== 'escrow' && !def.policy.requires_certificate) return;
     if (!def.verifyCertificate) {
       if (
         def.policy.requires_certificate ||

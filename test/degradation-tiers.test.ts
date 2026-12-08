@@ -1348,3 +1348,63 @@ test('annotated unattested observations import legally but stay pinned at unknow
     fs.rmSync(transfer, { recursive: true, force: true });
   }
 });
+
+test('escrow operations pass the commit-time certificate contract as their legal certified fallback (10r r1)', () => {
+  // fail-before probe: before the gate fix, escrow types bypassed certificate verification
+  // entirely — an escrow type carrying explicit certificate evidence but no verifier was
+  // silently accepted instead of rejected as unaudited certificate data.
+  const escrowType = {
+    domain: 'journal' as const,
+    type: 'wavevm:r1_escrow_dispatch',
+    namespace: 'wavevm',
+    contract_version: 'wavevm.test.1',
+    policy: { policy: 'escrow' as const, latency: 'sync' as const, arbiter: 'owner_lease' as const },
+    tiers: {
+      attestation: 'per_record' as const,
+      conflict_evidence: 'preserve_receipt' as const,
+      durability: 'certified_durable' as const,
+    },
+  };
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-escrow-'));
+  try {
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: threadpassRegistry().register(escrowType) });
+    const now = new Date().toISOString();
+    const wm = { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] };
+    const mkTxn = (data: Record<string, unknown>, jid: string) => ({
+      space_id: 'thr_esc',
+      is_new_space: jid === 'je_esc_1',
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: jid === 'je_esc_1' ? null : 'anc_esc_1',
+        anchor: {
+          anchor_id: jid === 'je_esc_1' ? 'anc_esc_1' : 'anc_esc_2', space_id: 'thr_esc', lineage_id: 'strm_main',
+          parents: jid === 'je_esc_1' ? [] : ['anc_esc_1'],
+          workspace_manifest: wm, head_event_ids: [], created_at: now,
+        },
+        events: [],
+      }],
+      journal_events: [{
+        schema_version: SCHEMA_VERSION,
+        journal_event_id: jid,
+        space_id: 'thr_esc',
+        coordinator_lineage_id: 'strm_main',
+        event_type: 'wavevm:r1_escrow_dispatch',
+        actor_lineage_id: 'strm_main',
+        causal_predecessors: [],
+        commit_txn_id: 'pending',
+        coordinator_epoch: 1,
+        created_at: now,
+        data,
+      }],
+    });
+    // the implicit owner-lease path certifies the escrow operation — legal execution
+    assert.ok(engine.executeTransaction('proj_esc', mkTxn({}, 'je_esc_1') as never).txn_id);
+    // explicit certificate data without a registered verifier is unaudited — must reject
+    assert.throws(
+      () => engine.executeTransaction('proj_esc', mkTxn({ arbitration_certificate: { fake: true } }, 'je_esc_2') as never),
+      /unaudited certificate data/,
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
