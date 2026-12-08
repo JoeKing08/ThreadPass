@@ -54,6 +54,7 @@ const TRANSCRIPT_FLAGS = [
   'upload-transcript',
   'session-beacon',
   'account-scope',
+  'transcript-note',
 ];
 const INPUT_FLAGS = ['file', 'text'];
 const PACK_FLAGS = ['workspace', 'limit', 'attachment', 'attachment-parts'];
@@ -350,6 +351,7 @@ function readTranscriptOptions(
     uploadedTranscriptFilename,
     sessionBeacon: strFlag(flags, 'session-beacon'),
     accountScope: strFlag(flags, 'account-scope'),
+    transcriptNote: strFlag(flags, 'transcript-note'),
   };
 }
 
@@ -389,7 +391,7 @@ function parseBriefJson(raw: string, index: number): CliBriefSpec {
     throw new Error(`--brief-json #${index} must be a JSON object`);
   }
   const rec = parsed as Record<string, unknown>;
-  const allowed = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'sessionBeacon', 'accountScope', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename']);
+  const allowed = new Set(['taskBrief', 'workerStreamId', 'workspaceDir', 'grantId', 'permissionBoundary', 'expectedArtifacts', 'sessionBeacon', 'accountScope', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename', 'transcriptNote']);
   const unknown = Object.keys(rec).filter((key) => !allowed.has(key));
   if (unknown.length > 0) {
     throw new Error(`--brief-json #${index} has unsupported field(s) ${unknown.join(', ')}; supported fields: ${[...allowed].join(', ')}`);
@@ -411,6 +413,7 @@ function parseBriefJson(raw: string, index: number): CliBriefSpec {
   const hostSessionId = optionalBriefString(rec.hostSessionId, 'hostSessionId', index);
   const uploadedTranscriptText = optionalBriefString(rec.uploadedTranscriptText, 'uploadedTranscriptText', index);
   const uploadedTranscriptFilename = optionalBriefString(rec.uploadedTranscriptFilename, 'uploadedTranscriptFilename', index);
+  const transcriptNote = optionalBriefString(rec.transcriptNote, 'transcriptNote', index);
   return {
     taskBrief,
     ...(workerStreamId ? { workerStreamId } : {}),
@@ -428,6 +431,7 @@ function parseBriefJson(raw: string, index: number): CliBriefSpec {
     ...(hostSessionId ? { hostSessionId } : {}),
     ...(uploadedTranscriptText ? { uploadedTranscriptText } : {}),
     ...(uploadedTranscriptFilename ? { uploadedTranscriptFilename } : {}),
+    ...(transcriptNote ? { transcriptNote } : {}),
   };
 }
 
@@ -489,13 +493,13 @@ Usage:
   thp ingest --project <id> --thread <id> --stream <id> (--file <path>... | --text <str>) [--base-anchor <anchor_id>] [--host-window-epoch <n>] [--authorize] [--ack-batch <batch_id> --ack-msgs m1,m2] [--workspace <dir>] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
   thp out --project <id> --thread <id> [--stream <id>] [--migrate-to-host-session-id <id>] [--source <stream>... | --brief <text>... | --brief-file <path>... | --brief-json <json>...] [--absorb] [--target-stream <id>] [--new-target-stream <id>] [--session-beacon <thp-sid>] [--reuse-session]  # 出：续聊/迁移/合并/拆活
   thp fork batch --project <id> --thread <id> (--brief <text> | --brief-file <path> | --brief-json <json>) [...repeat per brief]
-  --brief-json schema (repeatable): {"taskBrief":"...","workspaceDir":"...","permissionBoundary":["..."],"expectedArtifacts":["..."],"grantId":"...","workerStreamId":"...","sessionBeacon":"thp-sid-...","accountScope":"...","transcriptFilePath":"...","machineHostname":"...","machineFingerprint":"...","cloudProvider":"...","remoteUri":"...","hostSessionId":"...","uploadedTranscriptText":"...","uploadedTranscriptFilename":"..."}; --workspace is the batch fallback when a brief omits workspaceDir.
+  --brief-json schema (repeatable): {"taskBrief":"...","workspaceDir":"...","permissionBoundary":["..."],"expectedArtifacts":["..."],"grantId":"...","workerStreamId":"...","sessionBeacon":"thp-sid-...","accountScope":"...","transcriptFilePath":"...","machineHostname":"...","machineFingerprint":"...","cloudProvider":"...","remoteUri":"...","hostSessionId":"...","uploadedTranscriptText":"...","uploadedTranscriptFilename":"...","transcriptNote":"..."}; --workspace is the batch fallback when a brief omits workspaceDir.
   thp relay prepare --project <id> --thread <id> [--item <label>=<file_or_dir>...] [--source s1,s2,...] [--absorb] [briefs...] [--target-stream <id>] [--new-target-stream <id>] [--goal <text>] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
   thp relay commit --project <id> --thread <id> --pack <envelope_id> [briefs...] [--target-stream <id>] [--new-target-stream <id>] --authorize [--goal <text>] [--require-disaster-redundant] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts]
     两步完成直接合并或合并后再派发：prepare 先校验输入、按需批量导入外部文件并生成合并草稿；commit 由本人确认原样保存并按 briefs 派发子流（不传 brief 则只合并；同时传 --item 与 --source 时一起并入；单流吸收需传 --absorb；不支持 --act-as-main）。
   thp decide --project <id> --thread <id> --decision <branch_abandoned|result_accepted|result_rejected> --stream <id> [--reason <text>] --authorize   # 支线结案（废弃或驳回后不可再并入）
   thp abdicate --project <id> --thread <id> --to <successor_stream> [--reason <text>] --authorize                                                     # 切换主线（把 Main 权限移交给指定流，原流保留）
-  thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--grant <id>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>]
+  thp fork --project <id> --thread <id> --task <brief> [--origin <stream>] [--source-anchor <anchor_id>] [--worker <stream>] [--grant <id>] [--authorize] [--workspace <dir>] [--limit <chars>] [--attachment] [--attachment-parts] [--act-as-main] [--require-disaster-redundant] [--transcript-file <path>] [--machine <host>] [--machine-fingerprint <fp>] [--cloud-host <provider>] [--remote-uri <url>] [--host-session-id <id>] [--upload-transcript <path>] [--transcript-note <text>]
   thp grant issue --project <id> --thread <id> --grantee <stream> --max-spawns <n> [--issuer <stream>] [--parent-grant <id>] [--max-depth <n>] [--can-redelegate] [--authorize]
   thp grant revoke --project <id> --thread <id> --grant <id> [--reason <text>] [--authorize]
   thp mailbox send --project <id> --thread <id> --from <stream> --to <stream> (--text <msg> | --file <path> | stdin) [--authorize]
@@ -1158,6 +1162,7 @@ async function main(): Promise<void> {
           hostSessionId: strFlag(flags, 'host-session-id'),
           uploadedTranscriptSha256: tOpts.uploadedTranscriptText === undefined ? undefined : sha256Hex(tOpts.uploadedTranscriptText),
           uploadedTranscriptFilename: tOpts.uploadedTranscriptFilename,
+          transcriptNote: tOpts.transcriptNote,
         }),
       );
     }

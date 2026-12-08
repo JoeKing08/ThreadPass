@@ -685,9 +685,22 @@ test('CLI exposes thp out and thp fork batch with shape validation', () => {
       hostSessionId: 'host-batch-native-1',
       uploadedTranscriptText: 'user: cli batch seed\nassistant: ready',
       uploadedTranscriptFilename: 'cli-batch-seed.txt',
+      transcriptNote: 'cli batch operator note',
     })]);
     assert.equal(hostBatchRun.status, 0, hostBatchRun.stderr);
     assert.equal((JSON.parse(hostBatchRun.stdout) as { workers: Array<{ worker_stream_id: string }> }).workers[0].worker_stream_id, 'host_batch_cli');
+
+    const noteSingleRun = run([
+      'fork', '--project', 'p_out', '--thread', 't_out',
+      '--worker', 'note_single_cli', '--task', 'single fork with transcript note',
+      '--transcript-file', '/tmp/note-single/transcript.jsonl', '--transcript-note', 'cli single operator note',
+    ]);
+    assert.equal(noteSingleRun.status, 0, noteSingleRun.stderr);
+    assert.equal((JSON.parse(noteSingleRun.stdout) as { worker_stream_id: string }).worker_stream_id, 'note_single_cli');
+    const noteCapsule = capsuleFor(svc, 'note_single_cli');
+    assert.equal(JSON.stringify(noteCapsule).includes('cli single operator note'), false, 'note text itself must not leak into the dispatch capsule');
+    const noteLocatorStream = svc.peekStream('p_out', 't_out', 'note_single_cli');
+    assert.ok(JSON.stringify(noteLocatorStream).includes('cli single operator note'), 'operator transcript note must reach the stream transcript locator');
 
     const outConfigured = run(['out', '--project', 'p_out', '--thread', 't_out', '--brief-json', JSON.stringify({ taskBrief: 'out configured', workspaceDir: explicitWs, permissionBoundary: ['out_boundary'], expectedArtifacts: ['out_receipt'] })]);
     assert.equal(outConfigured.status, 0, outConfigured.stderr);
@@ -727,6 +740,7 @@ test('web brief row parser preserves configured rows instead of silently changin
     hostSessionId: 'native-1',
     uploadedTranscriptText: 'user: seeded\nassistant: ok',
     uploadedTranscriptFilename: 'seed.txt',
+    transcriptNote: 'browser row note',
   }]), [
     {
       taskBrief: 'real task',
@@ -744,6 +758,7 @@ test('web brief row parser preserves configured rows instead of silently changin
       hostSessionId: 'native-1',
       uploadedTranscriptText: 'user: seeded\nassistant: ok',
       uploadedTranscriptFilename: 'seed.txt',
+      transcriptNote: 'browser row note',
     },
   ]);
   assert.throws(
@@ -845,6 +860,7 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       hostSessionId: 'web-batch-native-1',
       uploadedTranscriptText: 'user: batch seed\nassistant: ready',
       uploadedTranscriptFilename: 'batch-seed.txt',
+      transcriptNote: 'web batch operator note',
     };
     const briefOneAuthText = canonicalDispatchBriefText(batchEvidenceBrief);
     const prep = await post('/api/confirm/prepare', { contentText: briefOneAuthText, purpose: 'authorize_instruction' });
@@ -929,9 +945,11 @@ test('Web /api/out parity: handoff, merge, atomic fan-out, and per-brief confirm
       taskBrief: 'web actAsMain host binding',
       hostSessionId: 'web-am-native-1',
       transcriptFilePath: '/tmp/web-am/transcript.jsonl',
+      transcriptNote: 'web actAsMain note',
     });
     assert.equal(amDescA.status, 200, JSON.stringify(amDescA.body));
     assert.ok(String(amDescA.body.authorization_text).includes('"host_session_id":"web-am-native-1"'), 'Web describe endpoint must bind host metadata into actAsMain authorization');
+    assert.ok(String(amDescA.body.authorization_text).includes('"transcript_note":"web actAsMain note"'), 'Web describe endpoint must bind the transcript note into actAsMain authorization');
     const amDescB = await post('/api/fork/describe-act-as-main', {
       projectId: 'p_out',
       threadId: 't_out',

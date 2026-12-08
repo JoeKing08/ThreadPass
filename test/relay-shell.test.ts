@@ -69,6 +69,7 @@ test('Web /api/relay compound gesture: prepare then ceremony commit fans out wor
         hostSessionId: 'relay-native-1',
         uploadedTranscriptText: relayUploadText,
         uploadedTranscriptFilename: 'relay-seed.txt',
+        transcriptNote: 'relay operator note',
       },
       { taskBrief: 'relay worker two' },
     ];
@@ -85,6 +86,7 @@ test('Web /api/relay compound gesture: prepare then ceremony commit fans out wor
     assert.ok(String(prepare.body.receipt_draft).includes('\"account_scope\":\"relay-acct-a\"'), 'relay signing draft must bind the per-brief account scope');
     assert.ok(String(prepare.body.receipt_draft).includes('\"host_session_id\":\"relay-native-1\"'), 'relay signing draft must bind per-brief host routing metadata');
     assert.ok(String(prepare.body.receipt_draft).includes(`\"uploaded_transcript_sha256\":\"${sha256Hex(relayUploadText)}\"`), 'relay signing draft must bind the uploaded transcript hash');
+    assert.ok(String(prepare.body.receipt_draft).includes('\"transcript_note\":\"relay operator note\"'), 'relay signing draft must bind the per-brief transcript note');
 
     // commit without a human ceremony challenge must fail closed even with zero conflicts
     const noProof = await post('/api/relay/commit', {
