@@ -166,6 +166,43 @@ test('operator host identity evidence without transcript carrier reaches placeho
     assert.equal(noted.transcript_locators.length, 1, 'bare transcriptNote must record a placeholder locator');
     assert.equal(noted.transcript_locators[0].host_kind, 'placeholder_unavailable');
     assert.equal(noted.transcript_locators[0].note, 'operator note: transcript lost when the host crashed');
+
+    // a placeholder must never fabricate local machine attribution: machine_* describes the
+    // transcript-host machine and the transcript location is explicitly unavailable, while
+    // recorded_by_* is the honest channel for the recording machine.
+    const bare = svc.adoptExternal({
+      projectId: 'proj_loc',
+      threadId: 'thr_loc',
+      sourceLabel: 'bare_paste_fab',
+      streamId: 'strm_bare_fab',
+      rawText: 'assistant: pure paste, no evidence of any host machine',
+    });
+    const ph = bare.transcript_locators[0];
+    assert.equal(ph.host_kind, 'placeholder_unavailable');
+    assert.equal(ph.machine_hostname, undefined, 'placeholder must not fabricate a local hostname claim');
+    assert.equal(ph.machine_fingerprint, undefined, 'placeholder must not fabricate a local machine fingerprint claim');
+    assert.equal(
+      ph.recorded_by_machine_fingerprint,
+      svc.engine.machine.machine_fingerprint,
+      'recording machine identity belongs in the recorded_by_* stamp',
+    );
+
+    // model-claimed machine metadata is still recorded as (unverified) evidence
+    const modelClaim = svc.adoptExternal({
+      projectId: 'proj_loc',
+      threadId: 'thr_loc',
+      sourceLabel: 'model_claim_host',
+      streamId: 'strm_model_claim',
+      rawText: JSON.stringify({
+        threadpass_handoff: true,
+        host_session_id: 'hs_model_only_1',
+        machine_hostname: 'model-claimed-host',
+        summary_text: 'model claims a hostname but no transcript path',
+        recent_turns: [{ role: 'assistant', text: 'claim' }],
+      }),
+    });
+    const mc = modelClaim.transcript_locators[0];
+    assert.equal(mc.machine_hostname, 'model-claimed-host', 'model-claimed hostname must be preserved as evidence');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

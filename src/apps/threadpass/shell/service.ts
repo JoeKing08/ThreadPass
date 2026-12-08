@@ -1908,8 +1908,12 @@ export class ThreadPassService {
         source_label: params.sourceLabel,
         host_kind: 'placeholder_unavailable',
         ...(phOrigin ? { locator_origin: phOrigin } : {}),
-        machine_hostname: modHostname ?? localMach.hostname,
-        machine_fingerprint: modFingerprint ?? localMach.machine_fingerprint,
+        // machine_* describes the transcript-host machine, so it may only carry actually-claimed
+        // evidence. The recording machine is already captured by the recorded_by_* stamp; falling
+        // back to the local machine here would fabricate machine attribution for a transcript
+        // whose location is explicitly unavailable.
+        ...(modHostname ? { machine_hostname: modHostname } : {}),
+        ...(modFingerprint ? { machine_fingerprint: modFingerprint } : {}),
         ...(opSessionBeacon
           ? { session_beacon: opSessionBeacon, beacon_match_mode: 'operator_explicit' as const }
           : modSessionBeacon
