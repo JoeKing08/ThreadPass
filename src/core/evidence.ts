@@ -65,3 +65,34 @@ export function assessEvidence(tiers: DegradationTiers | undefined): EvidenceAss
 export function isLowEvidence(assessment: EvidenceAssessment): boolean {
   return assessment.grade !== 'full';
 }
+
+/**
+ * Record-level batch-attestation coverage (§0.1.2.6 pt.5): whether THIS record is
+ * already covered by a verified epoch/batch certificate. Type-level grading cannot
+ * know coverage — it is a per-record, per-moment fact.
+ */
+export interface BatchCoverage {
+  covered: boolean;
+  /** sha256 of the covering batch proof blob, when known — audit trail for the coverage claim. */
+  proof_ref?: string;
+}
+
+/**
+ * Record-level evidence grading. Differs from type-level `assessEvidence` only for
+ * `epoch_batch` attestation: a record already covered by a verified batch certificate
+ * is NOT a non-final intermediate state, so the epoch reason is lifted. Without
+ * coverage information the grade is exactly the conservative type-level grade —
+ * absence of coverage evidence must never upgrade the grade.
+ */
+export function assessRecordEvidence(
+  tiers: DegradationTiers | undefined,
+  coverage?: BatchCoverage,
+): EvidenceAssessment {
+  const base = assessEvidence(tiers);
+  if (!tiers || tiers.attestation !== 'epoch_batch' || !coverage?.covered) return base;
+  const epochReason = 'attestation: epoch_batch — intermediate states not yet covered by an epoch certificate are non-final';
+  const reasons = base.reasons.filter((r) => r !== epochReason);
+  if (reasons.length === base.reasons.length) return base;
+  if (reasons.length === 0) return { grade: 'full', reasons: [] };
+  return { grade: 'degraded', reasons };
+}

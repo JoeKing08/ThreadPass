@@ -266,6 +266,14 @@ export function probeHardLinkSupport(baseDir: string): void {
  * Flushes parent directory on POSIX systems.
  * On Windows, `node:fs` does not support fsync on directory handles; durability relies
  * on file-level `FlushFileBuffers` (`fsyncSync`) + NTFS metadata journaling.
+ *
+ * Gap-3(d) probe finding: the gap is a Node API limitation, NOT a platform impossibility.
+ * NTFS directory handles open fine via CreateFile+FILE_FLAG_BACKUP_SEMANTICS and
+ * FlushFileBuffers on them succeeds (probed on Windows Server 2022: open+flush TRUE);
+ * PostgreSQL relies on this exact path for directory fsync in production on Windows.
+ * Parity is therefore achievable through native interop (PowerShell P/Invoke shim or
+ * a node-addon) — the open question is the per-commit cost of the shim, deferred to
+ * the review rounds / user decision rather than silently paying or silently skipping.
  */
 export function syncParentDirIfSupported(targetPath: string): void {
   if (process.platform === 'win32') {
