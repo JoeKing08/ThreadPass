@@ -647,3 +647,21 @@ test('conflict evidence and grant state emission are merge-order invariant (xiao
   const g2 = projectJournalState('thr_1', [grant, rv2, rv1]).grants.get('g1');
   assert.deepEqual(g1?.revoked_by_event_ids, g2?.revoked_by_event_ids);
 });
+
+test('divergent duplicate journal_event_id blocks and excludes both copies; identical retransmission collapses (xiaoc 10r-r8)', () => {
+  const mkReceipt = (id: string, summary: string) => makeJournalEvent({
+    journal_event_id: id,
+    event_type: 'core:result_receipt_recorded',
+    data: { receipt_id: 'rcpt_1', target_id: 'w', source_lineage_id: 'l', source_anchor_id: 'a', summary, artifact_refs: [] },
+  });
+  const a = mkReceipt('je_x', 'alpha');
+  const b = mkReceipt('je_x', 'beta');
+  const fwd = projectJournalState('thr_1', [a, b]);
+  const rev = projectJournalState('thr_1', [b, a]);
+  assert.equal(fwd.conflicts.some((c) => c.kind === 'duplicate_event_identity'), true);
+  assert.equal(fwd.receipts.size, 0, 'both divergent copies must be excluded');
+  assert.deepEqual(fwd.conflicts, rev.conflicts, 'conflict emission must be merge-order invariant');
+  const dup = projectJournalState('thr_1', [a, a]);
+  assert.equal(dup.conflicts.length, 0);
+  assert.equal(dup.receipts.size, 1);
+});

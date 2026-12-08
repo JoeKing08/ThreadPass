@@ -18,7 +18,8 @@ export interface JournalConflict {
     | 'grant_quota_exceeded'
     | 'grant_scope_expanded'
     | 'revoked_grant_used'
-    | 'offline_dispatch_vs_revocation';
+    | 'offline_dispatch_vs_revocation'
+    | 'duplicate_event_identity';
   target_id: string;
   event_ids: string[];
   detail: string;
@@ -92,11 +93,35 @@ export function projectJournalState(
     return visited;
   };
 
-  // Pass 1: Deduplicate by journal_event_id; collect monotone tombstones, main candidates & grants
+  // Pass 1: Deduplicate by journal_event_id; collect monotone tombstones, main candidates & grants.
+  // Dedup is content-aware (xiaoc 10r-r8 probe): byte-identical retransmission of the same
+  // event id collapses silently, but the same id carrying divergent content cannot be
+  // first-wins — that made the retained copy depend on merge order, a semantic-layer
+  // divergence across replicas (worse than the r6/r7 representation-layer ones). The
+  // system cannot distinguish retransmission from forgery, so divergent duplicates are
+  // excluded from projection entirely and surface as a blocking conflict.
+  const eventsById = new Map<string, { canonical: string; event: JournalEventRecord }[]>();
+  for (const ev of events) {
+    if (ev.space_id !== spaceId) continue;
+    const canonical = canonicalJson(ev);
+    const list = eventsById.get(ev.journal_event_id) ?? [];
+    if (!list.some((e) => e.canonical === canonical)) list.push({ canonical, event: ev });
+    eventsById.set(ev.journal_event_id, list);
+  }
   for (const ev of events) {
     if (ev.space_id !== spaceId) continue;
     if (seenEventIds.has(ev.journal_event_id)) continue;
     seenEventIds.add(ev.journal_event_id);
+    const variants = eventsById.get(ev.journal_event_id)!;
+    if (variants.length > 1) {
+      conflicts.push({
+        kind: 'duplicate_event_identity',
+        target_id: ev.journal_event_id,
+        event_ids: [ev.journal_event_id],
+        detail: `journal_event_id ${ev.journal_event_id} carries ${variants.length} divergent contents — retransmission is byte-identical, so divergence is indistinguishable from forgery; all copies excluded from projection`,
+      });
+      continue;
+    }
     uniqueEvents.push(ev);
     journalPredsById.set(ev.journal_event_id, ev.causal_predecessors);
 
@@ -434,11 +459,16 @@ export function projectJournalState(
     gState.children_grant_ids.sort();
     gState.used_dispatch_ids.sort();
   }
+  const canonicalConflicts = [...conflicts].sort((a, b) =>
+    `${a.kind}${a.target_id}${a.event_ids.join(',')}${a.detail}`.localeCompare(
+      `${b.kind}${b.target_id}${b.event_ids.join(',')}${b.detail}`,
+    ),
+  );
   return {
     space_id: spaceId,
-    coordinator_lineage_ids: tipLineages,
-    has_blocking_conflict: conflicts.length > 0,
-    conflicts,
+    coordinator_lineage_ids: tipLineages.sort(),
+    has_blocking_conflict: canonicalConflicts.length > 0,
+    conflicts: canonicalConflicts,
     receipts,
     decisions,
     grants,
