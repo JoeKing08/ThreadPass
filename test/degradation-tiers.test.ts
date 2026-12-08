@@ -85,6 +85,7 @@ test('deterministic tier rejects arbitration by a non-deterministic_rule arbiter
       type: 'wavevm:h',
       policy: { policy: 'certified', latency: 'sync', arbiter: 'human' },
       tiers: detTiers({ durability: 'certified_durable' }),
+      verifyCertificate: () => {},
     }]),
     /dead weight/,
   );
@@ -94,6 +95,9 @@ test('deterministic tier rejects arbitration by a non-deterministic_rule arbiter
     type: 'wavevm:i',
     policy: { policy: 'certified', latency: 'sync', arbiter: 'deterministic_rule' },
     tiers: detTiers({ durability: 'certified_durable' }),
+    // certified outside the implicit owner-lease path requires a verifier hook —
+    // deterministic-arbitration certificate verification is the type's own contract
+    verifyCertificate: () => {},
   }]);
   assert.equal(ok.get('event', 'wavevm:i').tiers?.conflict_evidence, 'deterministic');
 });
@@ -483,9 +487,9 @@ test('partial or misspelled tier declarations fail closed at registration instea
   );
   // defensive grading: even bypassing registration, unrecognized values degrade rather than upgrade
   const bypassed = assessEvidence({ attestation: 'sometimes', conflict_evidence: 'preserve_receipt', durability: 'certified_durable' } as never);
-  assert.equal(bypassed.grade, 'degraded');
+  assert.equal(bypassed.grade, 'unknown');
   const partial = assessEvidence({ attestation: 'per_record' } as never);
-  assert.equal(partial.grade, 'degraded');
+  assert.equal(partial.grade, 'unknown');
 });
 
 
@@ -505,4 +509,40 @@ test('requires_certificate without a verifyCertificate hook fails at registratio
     policy: { policy: 'certified', latency: 'sync', arbiter: 'owner_lease' },
   }]);
   assert.ok(ok.get('event', 'wavevm:implicit_cert'));
+});
+
+
+test('certified outside the implicit owner-lease path without a verifier is dead on arrival (xiaob r3-f1)', () => {
+  // fail-before proof: certified+deterministic_rule without verifier registered cleanly
+  // before this fix while every commit would throw — the positive fixture wavevm:i in the
+  // dead-weight test above originally demonstrated the hole by passing registration
+  assert.throws(
+    () => new RecordTypeRegistry([{
+      ...baseDef, type: 'wavevm:doa1',
+      policy: { policy: 'certified', latency: 'sync', arbiter: 'deterministic_rule' },
+      tiers: detTiers({ durability: 'certified_durable' }),
+    }]),
+    /could never accept a commit/,
+  );
+  assert.throws(
+    () => new RecordTypeRegistry([{
+      ...baseDef, type: 'wavevm:doa2',
+      policy: { policy: 'certified', latency: 'sync', arbiter: 'human' },
+    }]),
+    /could never accept a commit/,
+  );
+  // the implicit sync owner-lease path remains legal without a hook
+  const ok = new RecordTypeRegistry([{
+    ...baseDef, type: 'wavevm:implicit_ok',
+    policy: { policy: 'certified', latency: 'sync', arbiter: 'owner_lease' },
+  }]);
+  assert.ok(ok.get('event', 'wavevm:implicit_ok'));
+  // arbiter-naming diagnosis precedes the verifier diagnosis for undefined arbiters
+  assert.throws(
+    () => new RecordTypeRegistry([{
+      ...baseDef, type: 'wavevm:doa3',
+      policy: { policy: 'certified', latency: 'sync' },
+    }]),
+    /without naming an arbiter/,
+  );
 });

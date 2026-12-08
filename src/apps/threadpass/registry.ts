@@ -73,6 +73,8 @@ const control = <T extends ThpControlType>(
   policy: THREADPASS_CONTROL_POLICIES[type],
   // §0.1.2.6 audit: same basis as core types — signed commit-intent at commit granularity,
   // SQLite synchronous=FULL, conflicts quarantined with participants preserved.
+  // Platform-conditioned durability: see the audit caveat in core-types.ts (Windows commit
+  // point lacks a directory fsync equivalent; detection is fail-closed, parity is Gap-3).
   tiers: { ...HIGHEST_TIERS },
   ...def,
 });

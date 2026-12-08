@@ -74,6 +74,14 @@ export interface RecordTypeDefinition<P = any> {
   /** Single-use confirmation proofs that must be consumed atomically with the record. */
   evidence?(payload: P): ConfirmationProof[];
   /** Required when `policy.requires_certificate`; throws when the record's certificate or epoch claims don't match. */
+  /**
+   * Commit-time certificate verification hook. Structural limitation, honestly noted:
+   * the port receives the payload and epoch claims only — no read access to arbitration
+   * facts or the store — so it cannot verify deterministic-arbitration certificates,
+   * whose correctness is re-running the rule over the competing facts. Until the port
+   * is extended with fact/store access, deterministic-tier types must not rely on this
+   * hook for rule-result verification (baseline §0.1.2.6, review-round ledger).
+   */
   verifyCertificate?(payload: P, claims: readonly EpochClaim[]): void;
   /** Deterministic structural contract check; throws before a malformed record can enter a transaction. */
   validate?(payload: P): void;
@@ -202,8 +210,11 @@ export class RecordTypeRegistry {
     const policy = def.policy;
     if (!policy) return;
     // Mirror of the engine's commit-time rule, enforced at registration per this module's
-    // fail-closed-at-registration principle: requires_certificate without a verifier can
-    // never accept a single write — every commit throws — so the declaration is dead on arrival.
+    // fail-closed-at-registration principle: certificate-requiring declarations without a
+    // verifier can never accept a single write — every commit throws — so they are dead on
+    // arrival. Two dead shapes: requires_certificate with no hook at all, and certified
+    // arbitrated outside the implicit sync owner-lease path with no hook (the engine's
+    // implicit certification exists only for that one path).
     if (policy.requires_certificate === true && !def.verifyCertificate) {
       throw new UndeclaredOperationPolicyError(
         `Record type ${def.type} declares requires_certificate but registers no verifyCertificate hook: the type could never accept a commit`,
@@ -212,6 +223,15 @@ export class RecordTypeRegistry {
     if ((policy.policy === 'certified' || policy.policy === 'escrow') && policy.arbiter === undefined) {
       throw new UndeclaredOperationPolicyError(
         `Record type ${def.type} declares ${policy.policy} without naming an arbiter: certificate-as-commit and escrow accounting semantics are incomplete contracts when the arbitration authority is undeclared`,
+      );
+    }
+    if (
+      policy.policy === 'certified' &&
+      !def.verifyCertificate &&
+      (policy.arbiter !== 'owner_lease' || policy.latency !== 'sync')
+    ) {
+      throw new UndeclaredOperationPolicyError(
+        `Record type ${def.type} declares certified arbitration outside the implicit sync owner-lease path but registers no verifyCertificate hook: the type could never accept a commit`,
       );
     }
     if (policy.latency !== 'async_bounded') return;
