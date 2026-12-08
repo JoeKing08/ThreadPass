@@ -63,6 +63,7 @@ import {
 } from './crypto-keys.js';
 import { isOpaqueBinary, SlidingWindowRedactor } from './redaction.js';
 import { GlobalConfirmationNonceStore, STATE_SCHEMA_DDL, StateStore, SystemClock } from './state-store.js';
+import { assessTierDelivery, LOCAL_OFFLINE_TIER_CAPABILITIES } from './tier-capability.js';
 import { UndeclaredOperationPolicyError } from '../../core/consistency.js';
 import { coreRecordTypes } from '../../core/core-types.js';
 import { CommitConflictError, TransactionContractError } from '../../core/errors.js';
@@ -854,19 +855,29 @@ function assertSpecCertificateContracts(registry: RecordTypeRegistry, spec: Tran
   }
 }
 
+function assertTierDelivery(registry: RecordTypeRegistry, domain: 'journal' | 'control' | 'event', type: string): void {
+  // Gap-3c: a type must never commit with a declared guarantee the profile cannot
+  // deliver — that would be evidence fraud. Over-delivery divergences are returned
+  // by assessTierDelivery for surfacing and intentionally not thrown here.
+  assessTierDelivery(type, registry.get(domain, type).tiers, LOCAL_OFFLINE_TIER_CAPABILITIES);
+}
+
 function assertSpecOperationPolicies(registry: RecordTypeRegistry, spec: TransactionSpec): void {
   assertStagedTransactionContracts(spec);
   for (const je of spec.journal_events ?? []) {
     assertCanonicalWireType('journal', je.event_type);
+    assertTierDelivery(registry, 'journal', je.event_type);
     registry.get('journal', je.event_type).validate?.(je.data);
   }
   for (const sInput of spec.affected_lineages) {
     for (const ev of sInput.events) {
       assertCanonicalWireType('event', ev.payload.type);
+      assertTierDelivery(registry, 'event', ev.payload.type);
       registry.get('event', ev.payload.type).validate?.(ev.payload);
     }
     for (const ctrl of sInput.controls ?? []) {
       assertCanonicalWireType('control', ctrl.payload.type);
+      assertTierDelivery(registry, 'control', ctrl.payload.type);
       registry.get('control', ctrl.payload.type).validate?.(ctrl.payload);
     }
   }

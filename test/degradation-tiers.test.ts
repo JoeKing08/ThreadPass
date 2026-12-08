@@ -253,6 +253,30 @@ test('deterministic arbiter enforces the certified dependency evidence grade flo
   assert.equal(unfloored.arbitrate(ungraded.req, ungraded.evidence).kind, 'arbitration_certificate');
 });
 
+test('tier delivery check rejects under-delivery and reports over-delivery (gap-3c)', async () => {
+  const { assessTierDelivery, LOCAL_OFFLINE_TIER_CAPABILITIES } = await import('../src/profile/local-offline/tier-capability.js');
+  // exact match: no divergences, no throw
+  assert.deepEqual(
+    assessTierDelivery('x:t', { attestation: 'per_record', conflict_evidence: 'preserve_receipt', durability: 'certified_durable' }, LOCAL_OFFLINE_TIER_CAPABILITIES),
+    [],
+  );
+  // over-delivery: declared weaker than delivered — reported, not rejected
+  const div = assessTierDelivery('x:hot', { attestation: 'none', conflict_evidence: 'deterministic', durability: 'ephemeral' }, LOCAL_OFFLINE_TIER_CAPABILITIES);
+  assert.equal(div.length, 2);
+  assert.deepEqual(div[0], { dimension: 'attestation', declared: 'none', delivered: 'per_record' });
+  // under-delivery: declared stronger than deliverable — fail closed
+  assert.throws(
+    () => assessTierDelivery('x:fraud', { attestation: 'per_record', conflict_evidence: 'preserve_receipt', durability: 'certified_durable' }, { attestation: 'none', durability: 'ephemeral' }),
+    /evidence fraud/,
+  );
+  assert.throws(
+    () => assessTierDelivery('x:fraud2', { attestation: 'none', conflict_evidence: 'deterministic', durability: 'certified_durable' }, { attestation: 'per_record', durability: 'async_buffered' }),
+    /durability/,
+  );
+  // undeclared tiers pass through vacuously (legacy transition)
+  assert.deepEqual(assessTierDelivery('x:legacy', undefined, LOCAL_OFFLINE_TIER_CAPABILITIES), []);
+});
+
 test('core record types all carry explicit tier declarations', () => {
   for (const def of coreRecordTypes()) {
     assert.ok(def.tiers, `${def.type} must declare tiers`);
