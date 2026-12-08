@@ -69,6 +69,7 @@ import { coreRecordTypes } from '../../core/core-types.js';
 import { CommitConflictError, TransactionContractError } from '../../core/errors.js';
 import { type ProjectionContext, RecordTypeRegistry } from '../../core/registry.js';
 import { assessEvidence, assessRecordEvidence, isLowEvidence } from '../../core/evidence.js';
+import { UNATTESTED_OBSERVATION_FIELD } from './sync-package.js';
 
 
 function directoryHasAnyFile(dirPath: string): boolean {
@@ -112,6 +113,26 @@ function collectEpochBatchCoverage(committedRoot: string): { coveredIds: Set<str
     }
   }
   return { coveredIds, certificateCount };
+}
+
+/**
+ * L9 pin ledger: record ids imported as unattested observations. The pin is durable space
+ * state written at import time; grading consults it for the record's lifetime — a pinned
+ * record is evidence grade unknown no matter how strongly its type is registered locally,
+ * because the birth attestation reality cannot be retroactively upgraded.
+ */
+function readUnattestedPins(spaceRoot: string): Set<string> {
+  const pins = new Set<string>();
+  const ledgerPath = path.join(spaceRoot, 'sync-meta', 'unattested-observations.jsonl');
+  if (!fs.existsSync(ledgerPath)) return pins;
+  for (const line of fs.readFileSync(ledgerPath, 'utf8').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const id = (JSON.parse(line) as { record_id?: string }).record_id;
+      if (typeof id === 'string' && id) pins.add(id);
+    } catch { /* malformed ledger lines are fsck's domain */ }
+  }
+  return pins;
 }
 
 export class FencingViolationError extends Error {
@@ -2466,6 +2487,7 @@ export class LocalOfflineEngine {
         // L1: epoch_batch coverage is resolved once per commit validation — the coverage scan
         // is space-local and lazy (only when an epoch_batch-typed target is actually resolved).
         let epochCoverage: Set<string> | null = null;
+        let unattestedPins: Set<string> | null = null;
         const gradeOfDef = (def: { tiers?: Parameters<typeof assessEvidence>[0] }, targetId: string): string => {
           if (def.tiers?.attestation !== 'epoch_batch') return assessEvidence(def.tiers).grade;
           if (!epochCoverage) {
@@ -2475,94 +2497,92 @@ export class LocalOfflineEngine {
           }
           return assessRecordEvidence(def.tiers, { covered: epochCoverage.has(targetId) }).grade;
         };
-        // L4: anchor aggregate grading — an anchor's evidence grade is the weakest grade of
-        // any record in its causal cone (aggregation can never be stronger than its ingredients).
-        // The cone is resolved by scanning the anchor's own lineage history up to and including
-        // the anchor record; anything unresolvable makes the aggregate unresolvable-adjacent —
-        // graded conservatively as unknown rather than silently full.
+        // L3+L4: evidence resolution is indexed, not per-lookup linear scans (xiaob review
+        // r2-f3). One build pass over the space's committed history grades every event record
+        // and every anchor's aggregate position; lookups are then O(1) map hits. The index is
+        // lazy — built on first use within this commit validation, never for transactions
+        // without certified records or record-typed dependencies.
         const GRADE_ORDER: Record<string, number> = { unknown: 0, ephemeral: 1, degraded: 2, full: 3 };
-        const anchorGradeOf = (targetId: string): { grade: string | null; resolved: boolean } => {
+        let evidenceIndex: { eventGrades: Map<string, string>; anchorGrades: Map<string, string>; messageGrades: Map<string, string> } | null = null;
+        const getEvidenceIndex = () => {
+          if (evidenceIndex) return evidenceIndex;
           const committedRoot = path.join(this.getLayout(namespaceId, spec.space_id).rootDir, 'history', 'committed');
-          if (!fs.existsSync(committedRoot)) return { grade: null, resolved: false };
-          for (const lineageDir of fs.readdirSync(committedRoot)) {
-            const dir = path.join(committedRoot, lineageDir);
-            try {
-              if (!fs.statSync(dir).isDirectory()) continue;
-            } catch { continue; }
-            let weakest: string | null = null;
-            let found = false;
-            for (const shard of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort()) {
-              if (found) break;
-              for (const line of fs.readFileSync(path.join(dir, shard), 'utf8').split(/\r?\n/)) {
-                if (!line.trim()) continue;
-                try {
-                  const rec = JSON.parse(line) as {
-                    kind?: string; control_id?: string; event_id?: string;
-                    payload?: { type?: string; anchor?: { anchor_id?: string } };
-                  };
-                  const isAnchorRecord = rec.kind === 'control' && rec.payload?.type === 'core:anchor' && rec.payload.anchor?.anchor_id === targetId;
-                  // The anchor record itself is core-typed (full); what matters is the cone
-                  // it closes over — every record before it in this lineage.
-                  if (rec.kind === 'event' || (rec.kind === 'control' && !isAnchorRecord)) {
+          const eventGrades = new Map<string, string>();
+          const anchorGrades = new Map<string, string>();
+          const messageGrades = new Map<string, string>();
+          // coverage first: certificates may be committed after the records they cover
+          if (!epochCoverage) epochCoverage = collectEpochBatchCoverage(committedRoot).coveredIds;
+          if (!unattestedPins) unattestedPins = readUnattestedPins(this.getLayout(namespaceId, spec.space_id).rootDir);
+          if (fs.existsSync(committedRoot)) {
+            for (const lineageDir of fs.readdirSync(committedRoot)) {
+              const dir = path.join(committedRoot, lineageDir);
+              try {
+                if (!fs.statSync(dir).isDirectory()) continue;
+              } catch { continue; }
+              // L4: running weakest-ingredient aggregate over the lineage's ordered history —
+              // an anchor closes over everything before it, so its grade is the aggregate at
+              // its position. Aggregation can never be stronger than its ingredients.
+              let runningWeakest: string | null = null;
+              for (const shard of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort()) {
+                for (const line of fs.readFileSync(path.join(dir, shard), 'utf8').split(/\r?\n/)) {
+                  if (!line.trim()) continue;
+                  try {
+                    const rec = JSON.parse(line) as {
+                      kind?: string; control_id?: string; event_id?: string;
+                      payload?: { type?: string; anchor?: { anchor_id?: string } };
+                    };
+                    if (rec.kind !== 'event' && rec.kind !== 'control') continue;
                     const type = rec.payload?.type;
+                    const isAnchor = rec.kind === 'control' && type === 'core:anchor';
                     const def = type ? this.registry.find(rec.kind === 'event' ? 'event' : 'control', type) : undefined;
                     const recordId = rec.kind === 'event' ? rec.event_id : rec.control_id;
-                    const grade = !def
-                      ? 'unknown'
-                      : gradeOfDef(def, recordId ?? '');
-                    if (weakest === null || GRADE_ORDER[grade] < GRADE_ORDER[weakest]) weakest = grade;
-                  }
-                  if (isAnchorRecord) {
-                    found = true;
-                    break;
-                  }
-                } catch { /* malformed lines are fsck's domain */ }
+                    // L9: an unattested-observation pin holds the record at unknown for its
+                    // lifetime — the birth attestation reality cannot be retroactively
+                    // upgraded by any local registration, however strong.
+                    const pinned = !!recordId && unattestedPins!.has(recordId);
+                    const grade = pinned || !def ? 'unknown' : gradeOfDef(def, recordId ?? '');
+                    if (rec.kind === 'event' && recordId) eventGrades.set(recordId, grade);
+                    if (rec.kind === 'event' && type === 'core:cross_stream_message') {
+                      const mid = (rec.payload as { message_id?: string }).message_id;
+                      if (typeof mid === 'string' && mid) messageGrades.set(mid, grade);
+                    }
+                    if (!isAnchor) {
+                      if (runningWeakest === null || GRADE_ORDER[grade] < GRADE_ORDER[runningWeakest]) runningWeakest = grade;
+                    } else {
+                      const anchorId = rec.payload?.anchor?.anchor_id;
+                      if (anchorId) anchorGrades.set(anchorId, runningWeakest ?? 'full');
+                    }
+                  } catch { /* malformed lines are fsck's domain */ }
+                }
               }
             }
-            if (found) return { grade: weakest ?? 'full', resolved: true };
           }
-          return { grade: null, resolved: false };
+          evidenceIndex = { eventGrades, anchorGrades, messageGrades };
+          return evidenceIndex;
         };
+        const anchorGradeOf = (targetId: string): { grade: string | null; resolved: boolean } => {
+          const grade = getEvidenceIndex().anchorGrades.get(targetId);
+          return grade === undefined ? { grade: null, resolved: false } : { grade, resolved: true };
+        };
+        const journalById = new Map(committedJournal.map((je) => [je.journal_event_id, je]));
         const journalGradeOf = (targetId: string): { grade: string | null; resolved: boolean } => {
-          const rec = committedJournal.find((je) => je.journal_event_id === targetId);
+          const rec = journalById.get(targetId) as ({ event_type: string } & Record<string, unknown>) | undefined;
           if (!rec) return { grade: null, resolved: false };
           const def = this.registry.find('journal', rec.event_type);
           if (!def) return { grade: null, resolved: false };
+          if (!unattestedPins) unattestedPins = readUnattestedPins(this.getLayout(namespaceId, spec.space_id).rootDir);
+          if (unattestedPins.has(targetId)) {
+            return { grade: 'unknown', resolved: true };
+          }
           return { grade: gradeOfDef(def, targetId), resolved: true };
         };
         const messageGradeOf = (targetId: string): { grade: string | null; resolved: boolean } => {
-          const row = store.db.prepare('SELECT payload_json FROM mailbox_proj WHERE message_id = ?').get(targetId) as { payload_json?: string } | undefined;
-          if (!row?.payload_json) return { grade: null, resolved: false };
-          try {
-            const type = (JSON.parse(row.payload_json) as { type?: string }).type;
-            const def = type ? this.registry.find('event', type) : undefined;
-            if (!def) return { grade: null, resolved: false };
-            return { grade: gradeOfDef(def, targetId), resolved: true };
-          } catch {
-            return { grade: null, resolved: false };
-          }
+          const grade = getEvidenceIndex().messageGrades.get(targetId);
+          return grade === undefined ? { grade: null, resolved: false } : { grade, resolved: true };
         };
         const eventGradeOf = (targetId: string): { grade: string | null; resolved: boolean } => {
-          const fps = store.lookupEventFingerprints([targetId]);
-          const fp = fps.find((f) => f.space_id === spec.space_id);
-          if (!fp) return { grade: null, resolved: false };
-          const layout = this.getLayout(namespaceId, spec.space_id);
-          const dir = path.join(layout.rootDir, 'history', 'committed', fp.lineage_id);
-          if (!fs.existsSync(dir)) return { grade: null, resolved: false };
-          for (const shard of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort()) {
-            for (const line of fs.readFileSync(path.join(dir, shard), 'utf8').split(/\r?\n/)) {
-              if (!line.trim() || !line.includes(targetId)) continue;
-              try {
-                const rec = JSON.parse(line) as { kind?: string; event_id?: string; payload?: { type?: string } };
-                if (rec.kind !== 'event' || rec.event_id !== targetId) continue;
-                const type = rec.payload?.type;
-                const def = type ? this.registry.find('event', type) : undefined;
-                if (!def) return { grade: null, resolved: false };
-                return { grade: gradeOfDef(def, targetId), resolved: true };
-              } catch { /* malformed lines are fsck's domain */ }
-            }
-          }
-          return { grade: null, resolved: false };
+          const grade = getEvidenceIndex().eventGrades.get(targetId);
+          return grade === undefined ? { grade: null, resolved: false } : { grade, resolved: true };
         };
         for (const idm of spec.input_dependency_manifests ?? []) {
           for (const item of idm.items) {
@@ -3345,6 +3365,18 @@ export class LocalOfflineEngine {
     // L1: epoch_batch grading is record-level — collect coverage certificates and the scanned
     // record ids per epoch_batch type during the pass, then emit per-type evidence notes in
     // post-processing (certificates may be committed after the records they cover).
+    // L9: records carrying the structural unattested-observation annotation are pinned at
+    // unknown for their lifetime — surface them per type regardless of how strongly the
+    // type is registered locally.
+    const unattestedObservations = new Map<string, { domain: string; type: string; count: number }>();
+    const trackUnattested = (domain: string, def: { type: string } | undefined, annotated: boolean) => {
+      if (!def || !annotated) return;
+      const key = `${domain}:${def.type}`;
+      const entry = unattestedObservations.get(key) ?? { domain, type: def.type, count: 0 };
+      entry.count += 1;
+      unattestedObservations.set(key, entry);
+    };
+    const fsckUnattestedPins = readUnattestedPins(layout.rootDir);
     const epochCoveredIds = new Set<string>();
     const epochTypeRecords = new Map<string, { domain: string; type: string; tiers?: Parameters<typeof assessEvidence>[0]; ids: string[] }>();
     const trackEpochRecord = (domain: string, def: { type: string; tiers?: Parameters<typeof assessEvidence>[0] } | undefined, recordId: string | undefined) => {
@@ -3534,6 +3566,7 @@ export class LocalOfflineEngine {
             const def = this.registry.find('event', ep.type);
             noteEvidence('event', def);
             trackEpochRecord('event', def, typeof rec.event_id === 'string' ? rec.event_id : undefined);
+            trackUnattested('event', def, typeof rec.event_id === 'string' && fsckUnattestedPins.has(rec.event_id));
             entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(ep) ?? []));
             if (typeof rec.event_id === 'string' && rec.event_id) {
               entry.eventIds.push(rec.event_id);
@@ -3568,6 +3601,7 @@ export class LocalOfflineEngine {
             const def = this.registry.find('control', cp.type);
             noteEvidence('control', def);
             trackEpochRecord('control', def, typeof rec.control_id === 'string' ? rec.control_id : undefined);
+            trackUnattested('control', def, typeof rec.control_id === 'string' && fsckUnattestedPins.has(rec.control_id));
             if (cp.type === 'core:epoch_batch_certificate') {
               for (const id of cp.certificate.covered_record_ids) epochCoveredIds.add(id);
             }
@@ -3613,6 +3647,7 @@ export class LocalOfflineEngine {
                   const jDef = this.registry.find('journal', journalEvent.event_type);
                   noteEvidence('journal', jDef);
                   trackEpochRecord('journal', jDef, journalEvent.journal_event_id);
+                  trackUnattested('journal', jDef, fsckUnattestedPins.has(journalEvent.journal_event_id));
                 }
                 if (journalEvent.space_id !== spaceId) {
                   incompleteReason = `Journal event ${journalEvent.journal_event_id} belongs to foreign space ${journalEvent.space_id}`;
@@ -4100,7 +4135,12 @@ export class LocalOfflineEngine {
       divergent_lineage_heads: divergentLineageHeads,
       divergent_journal_heads: divergentJournalHeads,
       journal_conflicts: jProj.conflicts,
-      evidence_notes: [...evidenceNotes.values(), ...[...epochTypeRecords.values()].flatMap((t) => {
+      evidence_notes: [...evidenceNotes.values(), ...[...unattestedObservations.values()].map((u) => ({
+        domain: u.domain,
+        type: u.type,
+        grade: 'unknown',
+        reasons: [`unattested observation: ${u.count} record(s) crossed a trust boundary without birth attestation — pinned at unknown for their lifetime regardless of local registration strength`],
+      })), ...[...epochTypeRecords.values()].flatMap((t) => {
         const uncovered = t.ids.filter((id) => !epochCoveredIds.has(id));
         if (uncovered.length > 0) {
           const a = assessRecordEvidence(t.tiers, { covered: false });

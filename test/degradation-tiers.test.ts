@@ -299,7 +299,7 @@ test('core record types all carry explicit tier declarations', () => {
 });
 
 
-test('sync export fails closed when attestation:none records would cross the trust boundary', () => {
+test('sync export annotates attestation:none records as unattested observations instead of refusing (L9)', () => {
   const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tier-export-'));
   const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-tier-export-out-'));
   try {
@@ -362,21 +362,23 @@ test('sync export fails closed when attestation:none records would cross the tru
         data: {},
       } as never],
     });
-    assert.throws(
-      () => exportSyncPackage(engineA, 'proj_tier', 'thr_tier', path.join(transfer, 'pkg')),
-      /attestation:none.*trust domain/s,
-    );
-    // all three registry lookup branches (event / control / journal) contribute offenders
-    try {
-      exportSyncPackage(engineA, 'proj_tier', 'thr_tier', path.join(transfer, 'pkg'));
-    } catch (err) {
-      const msg = (err as Error).message;
-      assert.ok(msg.includes('wavevm:hot_page_status'), 'event domain lookup missing');
-      assert.ok(msg.includes('wavevm:hot_control'), 'control domain lookup missing');
-      assert.ok(msg.includes('wavevm:hot_journal'), 'journal domain lookup missing');
+    // L9 path 2: export no longer refuses — it annotates unattested records structurally,
+    // across all three registry lookup branches (event / control / journal)
+    const report = exportSyncPackage(engineA, 'proj_tier', 'thr_tier', path.join(transfer, 'pkg'));
+    assert.ok(report.package_id);
+    const manifest = JSON.parse(fs.readFileSync(path.join(transfer, 'pkg', 'sync-package.manifest.json'), 'utf8'));
+    const refs = manifest.unattested_observation_records ?? [];
+    const annotatedTypes = [...new Set(refs.map((r: { type: string }) => r.type))].sort();
+    assert.ok(annotatedTypes.includes('wavevm:hot_page_status'), `event domain annotation missing: ${annotatedTypes}`);
+    assert.ok(annotatedTypes.includes('wavevm:hot_control'), 'control domain annotation missing');
+    assert.ok(annotatedTypes.includes('wavevm:hot_journal'), 'journal domain annotation missing');
+    // amended shape: record bytes stay byte-identical to the committed closure — the
+    // annotation binds by content hash in the manifest, never by mutation
+    assert.ok(refs.every((r: { content_sha256: string }) => /^[0-9a-f]{64}$/.test(r.content_sha256)), 'content-hash binding required');
+    for (const rel of fs.readdirSync(path.join(transfer, 'pkg', 'history', 'committed', 'strm_main'))) {
+      const content = fs.readFileSync(path.join(transfer, 'pkg', 'history', 'committed', 'strm_main', rel), 'utf8');
+      assert.equal(content.includes('unattested_observation'), false, 'no inline mutation of committed bytes');
     }
-    // the staging directory must be cleaned up by the failure path (no partial package left behind)
-    assert.equal(fs.existsSync(path.join(transfer, 'pkg')), false);
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });
     fs.rmSync(transfer, { recursive: true, force: true });
@@ -1000,8 +1002,15 @@ test('certified outside the implicit owner-lease path without a verifier is dead
 });
 
 
-test('post-commit mirror failure returns the commit result annotated, never a false-failure throw (xiaoc s2-r1)', () => {
-  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-mirror-fail-'));
+test('mirror succeeds for attestation:none types through the L9 annotation path (was: failure-injection vehicle)', () => {
+  // Before L9 the export boundary refused attestation:none records outright, which this test
+  // used as a deterministic post-commit mirror failure injection. L9's adjudicated semantics
+  // annotate instead of refusing, so the mirror legitimately succeeds now — the correctness
+  // regression coverage is that mirroring unattested types works end-to-end and the exported
+  // package carries the structural annotation. The post-commit error-annotation machinery
+  // itself (s2-r1) is unchanged but no longer covered here — no deterministic in-process
+  // failure injection point remains after the whitelist pre-filters broken transactions.
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-mirror-l9-'));
   try {
     const hotType = {
       domain: 'event' as const,
@@ -1018,8 +1027,6 @@ test('post-commit mirror failure returns the commit result annotated, never a fa
       },
     };
     const svc = new ThreadPassService({ homeDir: homeA, registry: threadpassRegistry().register(hotType) });
-    // mirroring exports through the sync package machinery, and the boundary refuses
-    // attestation:none records — a deterministic mirror failure AFTER the commit succeeds
     setSpaceProfile(homeA, 'proj_mirror', 'thr_mirror', 'online-consensus');
     const now = new Date().toISOString();
     const result = svc.engine.executeTransaction('proj_mirror', {
@@ -1041,16 +1048,10 @@ test('post-commit mirror failure returns the commit result annotated, never a fa
           payload: { type: 'wavevm:hot_mirror_probe', page_id: 'pg1', state: 'resident' },
         }],
       }],
-    }) as { txn_id: string; deployment_profile_mirror?: { status?: string; error?: string } };
-    // the commit succeeded and the caller can see that — no false-failure exception
+    }) as { txn_id: string; deployment_profile_mirror?: { status?: string; imported_txn_count?: number } };
     assert.ok(result.txn_id, 'commit result must reach the caller');
-    assert.equal(result.deployment_profile_mirror?.status, 'error');
-    assert.match(result.deployment_profile_mirror?.error ?? '', /mirror failed after local commit/);
-    // the annotation must not claim guaranteed recording — only a best-effort attempt (xiaob s2-r1-f1)
-    assert.match(result.deployment_profile_mirror?.error ?? '', /attempted best-effort/);
-    assert.equal((result.deployment_profile_mirror?.error ?? '').includes('is recorded as error'), false);
-    // and the error status is durably recorded in the space config
-    assert.equal(getSpaceProfile(homeA, 'proj_mirror', 'thr_mirror').last_mirror?.status, 'error');
+    assert.notEqual(result.deployment_profile_mirror?.status, 'error', 'annotated unattested records mirror legally under L9');
+    assert.equal(getSpaceProfile(homeA, 'proj_mirror', 'thr_mirror').last_mirror?.status, 'ok');
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });
   }
@@ -1242,5 +1243,108 @@ test('anchor aggregate grading: weakest-ingredient rule enforced on certified de
       'honest degraded annotation is the legal path');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('annotated unattested observations import legally but stay pinned at unknown even under stronger local registration (L9)', () => {
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-l9-src-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-l9-dst-'));
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-l9-out-'));
+  try {
+    const noneType = {
+      domain: 'event' as const,
+      type: 'wavevm:l9_note',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: {
+        attestation: 'none' as const,
+        conflict_evidence: 'deterministic' as const,
+        durability: 'async_buffered' as const,
+        deterministic_rule_ref: HLC_LWW_RULE_REF,
+        deterministic_justification: 'loss_tolerant' as const,
+      },
+    };
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: threadpassRegistry().register(noneType) });
+    const now = new Date().toISOString();
+    engineA.executeTransaction('proj_l9', {
+      space_id: 'thr_l9',
+      is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main',
+        expected_parent_head: null,
+        anchor: {
+          anchor_id: 'anc_l9_1', space_id: 'thr_l9', lineage_id: 'strm_main', parents: [],
+          workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+          head_event_ids: [], created_at: now,
+        },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: 'evt_l9_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now,
+          payload: { type: 'wavevm:l9_note', note: 'crossing' },
+        }],
+      }],
+    });
+    const pkg = exportSyncPackage(engineA, 'proj_l9', 'thr_l9', path.join(transfer, 'pkg'));
+
+    // the importer registers the SAME type much stronger — per_record attestation.
+    // The annotation must pin the imported records at unknown regardless.
+    const strongType = {
+      ...noneType,
+      tiers: {
+        attestation: 'per_record' as const,
+        conflict_evidence: 'preserve_receipt' as const,
+        durability: 'certified_durable' as const,
+      },
+    };
+    const svcB = new ThreadPassService({ homeDir: homeB, registry: threadpassRegistry().register(strongType) });
+    pinTrustedDeviceKey(homeB, {
+      device_id: engineA.identity.device_id,
+      namespace_id: 'proj_l9',
+      public_key_spki_b64: engineA.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    const report = svcB.importSyncPackage('proj_l9', 'thr_l9', pkg.package_dir);
+    assert.notEqual(report.status, 'import_invalid', `annotated crossing must be legal: ${report.errors.join('; ')}`);
+
+    const fsck = svcB.runFsck('proj_l9', 'thr_l9', { rebuildSqlite: false });
+    const note = fsck.evidence_notes.find((n) => n.type === 'wavevm:l9_note');
+    assert.ok(note, 'the pinned annotation must surface in fsck even though the type is locally registered at highest tier');
+    assert.equal(note.grade, 'unknown');
+    assert.ok(note.reasons.some((r: string) => r.includes('unattested observation')), JSON.stringify(note.reasons));
+
+    // negative control: stripping the annotation from the package makes the crossing illegal again
+    const transfer2 = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-l9-strip-'));
+    try {
+      fs.cpSync(pkg.package_dir, path.join(transfer2, 'pkg'), { recursive: true });
+      // stripping the manifest annotation turns the records back into un-annotated crossings
+      const manifestPath = path.join(transfer2, 'pkg', 'sync-package.manifest.json');
+      const m2 = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+      delete m2.unattested_observation_records;
+      fs.writeFileSync(manifestPath, JSON.stringify(m2));
+      const homeD = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-l9-d-'));
+      try {
+        const svcD = new ThreadPassService({ homeDir: homeD, registry: threadpassRegistry().register(noneType) });
+        pinTrustedDeviceKey(homeD, {
+          device_id: engineA.identity.device_id,
+          namespace_id: 'proj_l9',
+          public_key_spki_b64: engineA.identity.public_key_spki_b64,
+          status: 'active',
+        });
+        const strippedReport = svcD.importSyncPackage('proj_l9', 'thr_l9', path.join(transfer2, 'pkg'));
+        assert.equal(strippedReport.status, 'import_invalid',
+          'un-annotated attestation:none crossing must fail closed even when the package claims legitimacy');
+      } finally {
+        fs.rmSync(homeD, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(transfer2, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
   }
 });

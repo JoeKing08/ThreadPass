@@ -24,6 +24,11 @@ export interface SyncPackageManifest {
   included_txn_ids: string[];
   excluded: Array<{ ref: string; reason: string }>;
   trust_evidence_refs: string[];
+  /** L9 structural wire annotation: records crossing the boundary as unattested observations,
+   *  content-hash bound to their exact wire lines. Import pins these records at evidence grade
+   *  unknown for their lifetime — the birth attestation reality cannot be retroactively
+   *  upgraded by any local registration, however strong. */
+  unattested_observation_records?: UnattestedObservationRef[];
   closure_sha256: string;
 }
 
@@ -147,12 +152,70 @@ function scanPackageRecords(engine: LocalOfflineEngine, root: string, visit: (de
   }
 }
 
-function collectUnattestedRecords(engine: LocalOfflineEngine, root: string): Map<string, number> {
-  const offenders = new Map<string, number>();
-  scanPackageRecords(engine, root, (def) => {
-    if (def.tiers?.attestation === 'none') {
-      offenders.set(def.type, (offenders.get(def.type) ?? 0) + 1);
+export const UNATTESTED_OBSERVATION_FIELD = 'unattested_observation';
+
+export interface UnattestedObservationRef {
+  record_id: string;
+  type: string;
+  /** sha256 of the exact wire line carrying the record — binds the annotation to the content. */
+  content_sha256: string;
+}
+
+/**
+ * §0.1.2.6 pt.5 export boundary, path 2 of the adjudicated semantics (L9, amended shape —
+ * xiaob-approved after probe evidence): records of types declared attestation:none cross the
+ * trust boundary only as explicitly annotated unattested observations. The annotation is a
+ * structural wire section of the package manifest — NOT a mutation of the record bytes,
+ * because shard content hashes are bound into the transaction closure at commit time and
+ * committed artifacts are immutable (probe-verified: in-place rewriting breaks the shard
+ * sha256 chain). Binding is by content hash of the exact wire line. Stripping the annotation
+ * only turns the record back into an un-annotated crossing, which import refuses — there is
+ * no profitable forgery direction for a downgrade.
+ */
+function collectUnattestedObservationRefs(engine: LocalOfflineEngine, root: string): UnattestedObservationRef[] {
+  const refs: UnattestedObservationRef[] = [];
+  scanPackageRecordLines(root, (line, rec, domain, type, recordId) => {
+    const def = engine.registry.find(domain, type);
+    if (def?.tiers?.attestation !== 'none' || !recordId) return;
+    refs.push({ record_id: recordId, type, content_sha256: sha256Hex(Buffer.from(`${line}\n`, 'utf8')) });
+  });
+  return refs.sort((a, b) => a.record_id.localeCompare(b.record_id));
+}
+
+/** Line-level package record walker shared by the boundary checks. */
+function scanPackageRecordLines(
+  root: string,
+  visit: (line: string, rec: { kind?: string; payload?: { type?: string }; event_type?: string; event_id?: string; control_id?: string; journal_event_id?: string }, domain: 'journal' | 'event' | 'control', type: string, recordId: string | undefined) => void,
+): void {
+  for (const rel of listFiles(root).filter((r) => r.endsWith('.jsonl') && !r.startsWith('trust-evidence/'))) {
+    const isJournal = rel.startsWith('coordination/journal/');
+    for (const line of fs.readFileSync(path.join(root, rel), 'utf8').split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const rec = JSON.parse(line) as { kind?: string; payload?: { type?: string }; event_type?: string; event_id?: string; control_id?: string; journal_event_id?: string };
+        const type = isJournal && rec.event_type ? rec.event_type : (rec.kind === 'event' || rec.kind === 'control') ? rec.payload?.type : undefined;
+        if (!type) continue;
+        const domain = isJournal ? 'journal' as const : (rec.kind as 'event' | 'control');
+        const recordId = isJournal ? rec.journal_event_id : rec.kind === 'event' ? rec.event_id : rec.control_id;
+        visit(line, rec, domain, type, recordId);
+      } catch { /* malformed pieces are fsck's domain, not the boundary checker's */ }
     }
+  }
+}
+
+/**
+ * Import-side fail-closed check: records of types THIS device declares attestation:none must
+ * carry the structural annotation (manifest membership by record_id), or the crossing is a
+ * contract violation — the export-side annotation cannot be relied upon (the exporter's
+ * registry may not declare the type, or the package may be hand-crafted).
+ */
+function collectUnannotatedUnattestedRecords(engine: LocalOfflineEngine, root: string, annotatedIds: Set<string>): Map<string, number> {
+  const offenders = new Map<string, number>();
+  scanPackageRecordLines(root, (_line, _rec, domain, type, recordId) => {
+    const def = engine.registry.find(domain, type);
+    if (def?.tiers?.attestation !== 'none') return;
+    if (recordId && annotatedIds.has(recordId)) return;
+    offenders.set(type, (offenders.get(type) ?? 0) + 1);
   });
   return offenders;
 }
@@ -176,13 +239,8 @@ function collectVolatileRecords(engine: LocalOfflineEngine, root: string): Map<s
 function boundaryError(direction: string, offenders: Map<string, number>): Error {
   const detail = [...offenders.entries()].map(([t, n]) => `${t} (${n} record(s))`).join(', ');
   return new Error(
-    `sync ${direction} refuses trust-boundary crossing: record type(s) declared attestation:none are confined to a single physical trust domain and no re-endorsement machinery exists yet — ${detail}`,
+    `sync ${direction} refuses trust-boundary crossing: record type(s) declared attestation:none are confined to a single physical trust domain and crossed without the structural unattested-observation annotation — ${detail}`,
   );
-}
-
-function assertNoUnattestedRecordsCrossBoundary(engine: LocalOfflineEngine, root: string, direction: 'export' | 'import'): void {
-  const offenders = collectUnattestedRecords(engine, root);
-  if (offenders.size > 0) throw boundaryError(direction, offenders);
 }
 
 export function exportSyncPackage(
@@ -245,7 +303,8 @@ export function exportSyncPackage(
         }
       }
     }
-    assertNoUnattestedRecordsCrossBoundary(engine, stagingDir, 'export');
+    // L9 path 2: collect the annotation set for the manifest instead of refusing.
+    const observationRefs = collectUnattestedObservationRefs(engine, stagingDir);
     entries.sort((a, b) => a.path.localeCompare(b.path));
     const included = [...new Set(entries.filter((e) => e.txn_id && e.kind !== 'trust_evidence').map((e) => e.txn_id!))].sort();
     const manifest: SyncPackageManifest = {
@@ -260,6 +319,7 @@ export function exportSyncPackage(
       included_txn_ids: included,
       excluded,
       trust_evidence_refs: [...new Set(trustRefs)].sort(),
+      ...(observationRefs.length > 0 ? { unattested_observation_records: observationRefs } : {}),
       closure_sha256: entryClosure(entries),
     };
     fs.writeFileSync(path.join(stagingDir, 'sync-package.manifest.json'), `${canonicalJson(manifest)}\n`, { mode: 0o600 });
@@ -435,7 +495,11 @@ export function importSyncPackage(
   // of types THIS device declares attestation:none must fail closed before any artifact
   // is published — the export-side check cannot be relied upon (the exporter's registry
   // may not declare the type, or the package may be hand-crafted).
-  const inboundOffenders = collectUnattestedRecords(engine, packageDir);
+  // L9: annotated unattested observations are legal crossings; UN-annotated attestation:none
+  // records fail closed. The annotation set travels with every package — idempotent re-import
+  // re-validates against the same complete set (xiaob amendment confirmation point).
+  const annotatedIds = new Set((manifest.unattested_observation_records ?? []).map((r) => r.record_id));
+  const inboundOffenders = collectUnannotatedUnattestedRecords(engine, packageDir, annotatedIds);
   if (inboundOffenders.size > 0) {
     errors.push(boundaryError('import', inboundOffenders).message);
     return { ...baseReport, package_id: manifest.package_id, status: 'import_invalid' };
@@ -460,6 +524,28 @@ export function importSyncPackage(
       const bytes = fs.readFileSync(path.join(packageDir, ...entry.path.split('/')));
       const result = publishImmutable(importStaging, path.join(layout.rootDir, ...entry.path.split('/')), bytes, entry.sha256);
       if (result.status === 'created') imported++; else idempotent++;
+    }
+    // L9 pin persistence: the annotation must outlive the package — merge the annotated
+    // record refs into the space's durable pin ledger. Grading consults this ledger for
+    // the record's lifetime; the pin is idempotent under re-import by record_id.
+    const refs = manifest.unattested_observation_records ?? [];
+    if (refs.length > 0) {
+      const metaDir = path.join(layout.rootDir, 'sync-meta');
+      fs.mkdirSync(metaDir, { recursive: true });
+      const ledgerPath = path.join(metaDir, 'unattested-observations.jsonl');
+      const existing = new Set<string>();
+      if (fs.existsSync(ledgerPath)) {
+        for (const line of fs.readFileSync(ledgerPath, 'utf8').split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          try {
+            existing.add((JSON.parse(line) as { record_id?: string }).record_id ?? '');
+          } catch { /* ignore malformed ledger lines */ }
+        }
+      }
+      const additions = refs.filter((r) => !existing.has(r.record_id));
+      if (additions.length > 0) {
+        fs.appendFileSync(ledgerPath, additions.map((r) => JSON.stringify(r)).join('\n') + '\n', { mode: 0o600 });
+      }
     }
   } catch (error) {
     errors.push((error as Error).message);
