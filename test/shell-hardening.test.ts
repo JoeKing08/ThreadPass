@@ -917,9 +917,15 @@ test('Windows exclusive ACL strips pre-existing non-owner entries instead of onl
     const currentSid = whoami.stdout.match(/"([^"]+)","(S-1-[^"]+)"/)?.[2];
     assert.ok(currentSid, whoami.stderr);
     const ownerCommand = "$paths = $env:THREADPASS_ACL_TARGETS -split '\\|'; foreach ($p in $paths) { (Get-Acl -LiteralPath $p).GetOwner([System.Security.Principal.SecurityIdentifier]).Value }";
+    // Windows PowerShell 5.1 must not inherit a PSModulePath containing PowerShell 7 module
+    // dirs (as on GitHub-hosted Windows runners): it would resolve Microsoft.PowerShell.Security
+    // to the incompatible 7.x copy and Get-Acl fails with CouldNotAutoloadMatchingModule.
+    // Dropping the variable lets powershell.exe construct its own compatible module path.
+    const powershellEnv: NodeJS.ProcessEnv = { ...process.env, THREADPASS_ACL_TARGETS: [dir, file, fullControlDir].join('|') };
+    delete powershellEnv.PSModulePath;
     const owners = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ownerCommand], {
       encoding: 'utf8',
-      env: { ...process.env, THREADPASS_ACL_TARGETS: [dir, file, fullControlDir].join('|') },
+      env: powershellEnv,
     });
     assert.equal(owners.status, 0, owners.stderr);
     assert.deepEqual(
