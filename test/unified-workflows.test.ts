@@ -476,6 +476,28 @@ test('handoff pack CLI: plain pack without migrate id, and web save/batch-pack A
       assert.equal(updated.status, 200);
       assert.equal(updated.json.route, 'ingest');
 
+      // /api/save must fail closed on silently-meaningless shape fields like sibling mutation endpoints
+      const junkSave = await post('/api/save', {
+        projectId: 'proj_hu', threadId: 'thr_hu',
+        rawText: handoffJson('web_ai', 'web save junk'),
+        junkField: 'swallow-me',
+      });
+      assert.equal(junkSave.status, 400, 'unknown shape fields must be rejected instead of silently dropped');
+      const typoSave = await post('/api/save', {
+        projectId: 'proj_hu', threadId: 'thr_hu',
+        rawText: handoffJson('web_ai', 'web save typo'),
+        expectedBaseAnchor: 'anc_typoed_field_name',
+      });
+      assert.equal(typoSave.status, 400, 'a misspelled concurrency-control field must fail closed rather than degrade to unprotected save');
+      // service-supported parameters must be consumed, not silently dropped
+      const badEpoch = await post('/api/save', {
+        projectId: 'proj_hu', threadId: 'thr_hu',
+        rawText: handoffJson('web_ai', 'web save epoch'),
+        hostWindowEpoch: 'not-a-number',
+      });
+      assert.equal(badEpoch.status, 400, 'hostWindowEpoch must be validated instead of silently dropped');
+      assert.match(String(badEpoch.json.error), /hostWindowEpoch must be a non-negative integer/);
+
       const batch = await post('/api/reconcile/batch-pack', {
         projectId: 'proj_hu', threadId: 'thr_hu',
         items: [

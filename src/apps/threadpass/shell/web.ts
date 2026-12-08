@@ -3983,6 +3983,7 @@ export async function startThreadPassWeb(
             }));
             return;
           }
+          rejectUnknownShapeKeys('/api/save', new Set(['projectId', 'threadId', 'rawText', 'sourceLabel', 'streamId', 'expectedBaseAnchorId', 'hostWindowEpoch', 'ackBatchId', 'ackMessageIds', 'allowForeignCanonical', 'workspaceDir', 'confirmChallengeId', 'confirmContentSha256', 'confirmAuthorize', 'fromHost', 'transcriptFilePath', 'machineHostname', 'machineFingerprint', 'cloudProvider', 'remoteUri', 'hostSessionId', 'uploadedTranscriptText', 'uploadedTranscriptFilename', 'transcriptNote', 'sessionBeacon', 'accountScope']));
           const rawText = String(body.rawText ?? '');
           const proof = consumeWebChallengeProof(svc, body, rawText);
           sendJson(res, 200, svc.saveUnified({
@@ -3992,6 +3993,11 @@ export async function startThreadPassWeb(
             sourceLabel: trimStr(body.sourceLabel),
             streamId: trimStr(body.streamId),
             expectedBaseAnchorId: trimStr(body.expectedBaseAnchorId),
+            hostWindowEpoch: parseWebHostWindowEpoch(body.hostWindowEpoch),
+            ackBatchId: trimStr(body.ackBatchId),
+            ackMessageIds: Array.isArray(body.ackMessageIds)
+              ? body.ackMessageIds.map(String)
+              : undefined,
             allowForeignCanonical: body.allowForeignCanonical === true ? true : undefined,
             confirmationProof: proof,
             workspaceDir: trimStr(body.workspaceDir),
