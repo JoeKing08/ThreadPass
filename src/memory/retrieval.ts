@@ -109,11 +109,49 @@ export function scoreEntry(entry: MemoryEntry, queryTokens: Set<string>, nowMs: 
   return { entry, score, matched_tokens: matched.sort() };
 }
 
+/**
+ * Trust-tier ceiling policy (charter §11.5 invariant 7, retrieval-side half):
+ * self-claimed importance is a hint, never a fact — the effective importance of an
+ * entry is min(claimed, ceiling(tier)) where the tier derives from verifiable
+ * provenance evidence (see memory/trust.ts). revoked_untrusted content is excluded
+ * entirely: it is adversarial-grade, and recall has no legitimate use for it.
+ * Entries WITHOUT tier annotation (hand-constructed in tests, or stores that do not
+ * derive provenance) are uncapped — the single-owner TCB assumption documented in
+ * the usage guide; federated deployments must never run unannotated.
+ */
+export const TRUST_TIER_IMPORTANCE_CEILING: Readonly<Record<string, number>> = {
+  human_authority: 1000,
+  owner_self: 1000,
+  device_verified: 700,
+  retired_legacy: 600,
+  unverified_import: 300,
+  revoked_untrusted: 0,
+};
+
+export function applyTrustCeiling(entries: readonly MemoryEntry[]): MemoryEntry[] {
+  const out: MemoryEntry[] = [];
+  for (const entry of entries) {
+    const tier = (entry as { trust_tier?: string }).trust_tier;
+    if (!tier) {
+      out.push(entry as MemoryEntry);
+      continue;
+    }
+    const ceiling = TRUST_TIER_IMPORTANCE_CEILING[tier] ?? 0;
+    if (ceiling <= 0) continue; // revoked / unknown-tier — excluded, not silently neutered
+    if (entry.importance > ceiling) {
+      out.push({ ...entry, importance: ceiling } as MemoryEntry);
+    } else {
+      out.push(entry as MemoryEntry);
+    }
+  }
+  return out;
+}
+
 /** rank live memories for a user input — pure function, store-agnostic */
 export function rankForInput(entries: readonly MemoryEntry[], input: string, options: InjectOptions = {}): ScoredMemory[] {
   const nowMs = options.nowMs ?? Date.now();
   const queryTokens = tokenize(input);
-  const scored = entries.map((entry) => {
+  const scored = applyTrustCeiling(entries).map((entry) => {
     const lexical = scoreEntry(entry, queryTokens, nowMs);
     if (!options.semanticScorer || !entry.content) return lexical;
     const similarity = options.semanticScorer(`${entry.content} ${entry.tags.join(' ')} ${entry.category}`, input);
@@ -179,7 +217,13 @@ export function formatInjectionBlock(ranked: readonly ScoredMemory[]): string {
     if (safeContent.length > INJECTION_ENTRY_CHAR_CAP) {
       safeContent = `${safeContent.slice(0, INJECTION_ENTRY_CHAR_CAP)}… [truncated — full text in memory store]`;
     }
-    const line = `- memory entry [category=${entry.category}, importance=${entry.importance}/1000, recorded=${when}]${matchNote}\n  data: """${safeContent}"""`;
+    const tier = (entry as { trust_tier?: string }).trust_tier;
+    const downgradedFrom = (entry as { downgraded_from?: string }).downgraded_from;
+    const tierNote = tier ? `, trust=${tier}` : '';
+    // downgrade visibility (F2 discipline): attack evidence in history must surface —
+    // a chain whose tip lost trust relative to its own past is marked, not silent
+    const downgradeNote = downgradedFrom ? `, DOWNGRADED from ${downgradedFrom}` : '';
+    const line = `- memory entry [category=${entry.category}, importance=${entry.importance}/1000, recorded=${when}${tierNote}${downgradeNote}]${matchNote}\n  data: """${safeContent}"""`;
     if (lines.length > 0 && line.length > budget) {
       omittedEntries += 1;
       continue;

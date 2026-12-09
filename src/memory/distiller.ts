@@ -1,0 +1,163 @@
+/**
+ * distiller — the semi-passive write path (third write path alongside realtime
+ * memory_write and the future operator-ceremony confirmation).
+ *
+ * Shape: a host Stop/session-end hook feeds the just-finished conversation transcript
+ * to this module; a configurable LLM endpoint extracts memory-worthy facts; each
+ * candidate is dedup-checked against the existing bank BEFORE writing (recall-first —
+ * realtime write + distillation must not produce revision noise for the same fact).
+ *
+ * Trust semantics (provenance v2): distilled memories are agent-inference products,
+ * NOT user statements — they derive their tier from the writing device like any other
+ * write, and retrieval-side policy may further discount category='distilled' content.
+ * This is deliberate: the user never said these things, the model inferred them.
+ *
+ * Cost discipline: the distiller is OFF unless THP_MEMORY_DISTILL_URL is configured;
+ * transcript input is capped; extraction failure is honest silence (no fabricated
+ * memories), never an error that breaks the host hook.
+ */
+
+import fs from 'node:fs';
+import { MemoryBank } from './bank.js';
+import { rankForInput } from './retrieval.js';
+
+export interface DistilledCandidate {
+  content: string;
+  category: string;
+  importance: number;
+  tags: string[];
+}
+
+export interface DistillResult {
+  candidates: number;
+  written: string[];
+  skipped_duplicates: string[];
+  rejected: Array<{ content: string; reason: string }>;
+  extraction_status: 'ok' | 'disabled' | 'endpoint_error' | 'parse_error' | 'empty';
+}
+
+const TRANSCRIPT_CHAR_CAP = 24000;
+
+function extractionPrompt(transcript: string): string {
+  return [
+    'You are a memory extraction filter. Read the conversation transcript below and extract',
+    'ONLY facts worth persisting long-term about the user or their projects: durable preferences,',
+    'stated facts about the user, decisions made, bugs fixed and how, project direction changes.',
+    'Do NOT extract: small talk, transient task state, anything already obvious, speculation.',
+    'Return STRICT JSON array only, no prose: [{"content":"...","category":"...","importance":0-1000,"tags":["..."]}]',
+    'importance guide: user health/safety facts 900+, explicit user decisions 700-850, preferences 400-700, minor context 200-400.',
+    'If nothing is memory-worthy, return [].',
+    '',
+    'TRANSCRIPT:',
+    transcript,
+  ].join('\n');
+}
+
+async function callExtractionEndpoint(transcript: string): Promise<{ status: DistillResult['extraction_status']; candidates: DistilledCandidate[] }> {
+  const url = process.env.THP_MEMORY_DISTILL_URL;
+  if (!url) return { status: 'disabled', candidates: [] };
+  const model = process.env.THP_MEMORY_DISTILL_MODEL ?? 'gpt-4o-mini';
+  const key = process.env.THP_MEMORY_DISTILL_KEY;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(key ? { authorization: `Bearer ${key}` } : {}),
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'user', content: extractionPrompt(transcript) }],
+        temperature: 0,
+      }),
+    });
+    if (!res.ok) return { status: 'endpoint_error', candidates: [] };
+    const body = await res.json() as { choices?: Array<{ message?: { content?: string } }> };
+    const text = body.choices?.[0]?.message?.content?.trim() ?? '';
+    if (!text) return { status: 'empty', candidates: [] };
+    const jsonText = text.startsWith('[') ? text : (text.match(/\[[\s\S]*\]/)?.[0] ?? '');
+    if (!jsonText) return { status: 'parse_error', candidates: [] };
+    const parsed = JSON.parse(jsonText) as Array<Partial<DistilledCandidate>>;
+    const candidates: DistilledCandidate[] = [];
+    for (const c of parsed) {
+      if (typeof c.content !== 'string' || c.content.trim().length < 8) continue;
+      candidates.push({
+        content: c.content.trim(),
+        category: typeof c.category === 'string' && c.category ? c.category : 'distilled',
+        importance: Number.isInteger(c.importance) ? Math.max(0, Math.min(1000, c.importance as number)) : 400,
+        tags: Array.isArray(c.tags) ? c.tags.filter((t): t is string => typeof t === 'string').slice(0, 8) : ['distilled'],
+      });
+    }
+    return { status: candidates.length > 0 ? 'ok' : 'empty', candidates };
+  } catch {
+    return { status: 'endpoint_error', candidates: [] };
+  }
+}
+
+/**
+ * Dedup gate: a candidate is a duplicate when retrieval against the existing bank
+ * finds an entry whose token overlap is strong — the same fact already lives in the
+ * bank (possibly worded differently). v1 uses the lexical scorer; false negatives
+ * (missed duplicates) cost one redundant memory, false positives (wrong skips) cost
+ * a lost fact — so the threshold errs toward writing.
+ */
+export function isDuplicate(bank: MemoryBank, candidateContent: string): boolean {
+  const probe = candidateContent.slice(0, 200);
+  const ranked = rankForInput(bank.scan(), probe, { topK: 1 });
+  if (ranked.length === 0) return false;
+  const top = ranked[0];
+  return top.score >= 0.55 && top.matched_tokens.length >= 3;
+}
+
+export async function distillTranscript(bank: MemoryBank, transcript: string): Promise<DistillResult> {
+  const result: DistillResult = { candidates: 0, written: [], skipped_duplicates: [], rejected: [], extraction_status: 'empty' };
+  const capped = transcript.length > TRANSCRIPT_CHAR_CAP ? transcript.slice(-TRANSCRIPT_CHAR_CAP) : transcript;
+  if (!capped.trim()) return result;
+  const { status, candidates } = await callExtractionEndpoint(capped);
+  result.extraction_status = status;
+  result.candidates = candidates.length;
+  for (const c of candidates) {
+    if (isDuplicate(bank, c.content)) {
+      result.skipped_duplicates.push(c.content.slice(0, 60));
+      continue;
+    }
+    try {
+      const w = bank.write({ content: c.content, category: c.category, importance: c.importance, tags: [...c.tags, 'distilled'] });
+      result.written.push(w.memory_id);
+    } catch (err) {
+      result.rejected.push({ content: c.content.slice(0, 60), reason: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return result;
+}
+
+/**
+ * Parse a Claude Code Stop-hook payload: the hook passes JSON on stdin with a
+ * transcript_path pointing at the session JSONL. We read only the tail turns —
+ * distillation scope is the just-finished session, not the archive.
+ */
+export function transcriptFromHookPayload(rawStdin: string, tailLines = 80): string | null {
+  try {
+    const payload = JSON.parse(rawStdin) as { transcript_path?: string };
+    if (!payload.transcript_path) return null;
+    if (!fs.existsSync(payload.transcript_path)) return null;
+    const lines = fs.readFileSync(payload.transcript_path, 'utf8').split(/\r?\n/).filter((l) => l.trim());
+    const tail = lines.slice(-tailLines);
+    const parts: string[] = [];
+    for (const line of tail) {
+      try {
+        const rec = JSON.parse(line) as { type?: string; message?: { role?: string; content?: unknown } };
+        const role = rec.message?.role ?? rec.type ?? '';
+        const content = typeof rec.message?.content === 'string'
+          ? rec.message.content
+          : Array.isArray(rec.message?.content)
+            ? (rec.message.content as Array<{ type?: string; text?: string }>).filter((b) => b.type === 'text').map((b) => b.text ?? '').join(' ')
+            : '';
+        if (content.trim()) parts.push(`${role}: ${content.slice(0, 2000)}`);
+      } catch { /* skip malformed transcript lines */ }
+    }
+    return parts.length > 0 ? parts.join('\n') : null;
+  } catch {
+    return null;
+  }
+}

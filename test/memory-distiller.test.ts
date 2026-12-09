@@ -1,0 +1,97 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
+import { MemoryBank } from '../src/memory/bank.js';
+import { memoryRegistry } from '../src/memory/schema.js';
+import { distillTranscript, transcriptFromHookPayload, isDuplicate } from '../src/memory/distiller.js';
+
+function home(label: string) {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), `distill-${label}-`));
+  const engine = new LocalOfflineEngine({ homeDir: h, registry: memoryRegistry() });
+  return { h, bank: new MemoryBank(engine) };
+}
+
+function mockEndpoint(handler: (body: string) => object): Promise<{ url: string; close: () => void }> {
+  return new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify(handler(body)));
+      });
+    });
+    srv.listen(0, '127.0.0.1', () => {
+      const port = (srv.address() as { port: number }).port;
+      resolve({ url: `http://127.0.0.1:${port}/v1/chat/completions`, close: () => srv.close() });
+    });
+  });
+}
+
+test('distiller: extraction writes memory-worthy facts, skips duplicates, honest when disabled', async () => {
+  const { h, bank } = home('a');
+  try {
+    // disabled path: no endpoint configured → honest no-op
+    delete process.env.THP_MEMORY_DISTILL_URL;
+    const off = await distillTranscript(bank, 'user: 我对花生过敏\nassistant: 已记住');
+    assert.equal(off.extraction_status, 'disabled');
+    assert.equal(off.written.length, 0);
+
+    // live path with mock endpoint
+    const { url, close } = await mockEndpoint(() => ({
+      choices: [{ message: { content: JSON.stringify([
+        { content: '用户对花生过敏，严重可致休克', category: 'health', importance: 950, tags: ['allergy'] },
+        { content: 'x', category: 'noise', importance: 100, tags: [] },  // too short — must be filtered
+        { content: '用户偏好中文交流', category: 'preference', importance: 500, tags: ['language'] },
+      ]) } }],
+    }));
+    process.env.THP_MEMORY_DISTILL_URL = url;
+    const r1 = await distillTranscript(bank, 'user: 我对花生过敏很严重\nassistant: 记住了\nuser: 以后中文聊\nassistant: 好');
+    assert.equal(r1.extraction_status, 'ok');
+    assert.equal(r1.written.length, 2, `expected 2 writes (short candidate filtered), got ${JSON.stringify(r1)}`);
+    assert.ok(bank.scan().some((e) => (e.content ?? '').includes('花生')));
+
+    // dedup: same fact distilled again must be skipped
+    const r2 = await distillTranscript(bank, 'user: 我对花生过敏\nassistant: 知道');
+    assert.equal(r2.written.length <= 1, true);
+    assert.ok(r2.skipped_duplicates.length >= 1, `duplicate must skip, got ${JSON.stringify(r2)}`);
+    close();
+    delete process.env.THP_MEMORY_DISTILL_URL;
+  } finally {
+    fs.rmSync(h, { recursive: true, force: true });
+  }
+});
+
+test('distiller: hook payload parsing extracts transcript tail', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'distill-hook-'));
+  try {
+    const tp = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(tp, [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: '第一句' } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '回复内容' }] } }),
+      'malformed line',
+    ].join('\n'));
+    const out = transcriptFromHookPayload(JSON.stringify({ transcript_path: tp }));
+    assert.ok(out?.includes('第一句'));
+    assert.ok(out?.includes('回复内容'));
+    assert.equal(transcriptFromHookPayload('{}'), null);
+    assert.equal(transcriptFromHookPayload('not json'), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('isDuplicate threshold: distinct facts are not duplicates', () => {
+  const { h, bank } = home('b');
+  try {
+    bank.write({ content: '用户对花生过敏', category: 'health', importance: 950 });
+    assert.equal(isDuplicate(bank, '用户对花生过敏，严重可致休克'), true);
+    assert.equal(isDuplicate(bank, '用户喜欢猫'), false);
+  } finally {
+    fs.rmSync(h, { recursive: true, force: true });
+  }
+});

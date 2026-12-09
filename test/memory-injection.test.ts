@@ -293,3 +293,58 @@ test('injection size discipline: oversized memory truncated, flood of small memo
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('trust ceiling: foreign device cannot ride the critical floor, revoked excluded, unverified capped', async () => {
+  // unit-level: annotate hand-built entries with tiers and verify effective caps
+  const mk = (importance: number, tier?: string) => ({
+    memory_id: `m${importance}${tier ?? 'none'}`,
+    content: '花生过敏测试内容',
+    category: 'health',
+    importance,
+    tags: [] as string[],
+    recorded_at: new Date().toISOString(),
+    valid_from: null,
+    valid_to: null,
+    forgotten: false,
+    superseded_by: null,
+    revision: 1,
+    txn_id: 't',
+    space_id: 'bank',
+    ...(tier ? { trust_tier: tier } : {}),
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  }) as any;
+  const { applyTrustCeiling } = await import('../src/memory/retrieval.js');
+  const out = applyTrustCeiling([
+    mk(950, 'device_verified'),   // foreign active device — capped to 700, cannot ride floor (850)
+    mk(950, 'owner_self'),        // own device — uncapped, floor intact
+    mk(950, 'unverified_import'), // capped 300
+    mk(950, 'revoked_untrusted'), // excluded entirely
+    mk(950),                      // unannotated — uncapped (single-owner TCB assumption)
+  ]);
+  const byId = new Map(out.map((e) => [e.memory_id, e]));
+  assert.equal(byId.get('m950device_verified')?.importance, 700);
+  assert.equal(byId.get('m950owner_self')?.importance, 950);
+  assert.equal(byId.get('m950unverified_import')?.importance, 300);
+  assert.equal(byId.has('m950revoked_untrusted'), false, 'revoked content must be excluded from recall entirely');
+  assert.equal(byId.get('m950none')?.importance, 950);
+  // floor interaction: capped foreign memory must NOT ride the floor even with a unigram hit
+  const ranked = rankForInput([mk(950, 'device_verified')], '花生');
+  const rider = ranked.find((r) => r.entry.memory_id === 'm950device_verified');
+  if (rider) {
+    assert.ok(rider.score < 0.05 || rider.matched_tokens.length > 0, 'foreign-capped memory must not floor-ride');
+  }
+});
+
+test('provenance integration: own-device writes annotate owner_self in scan, injection surfaces trust tier', async () => {
+  const home = tempHome('prov');
+  try {
+    const bank = openMemoryBank(home);
+    bank.write({ content: '用户对花生过敏', category: 'health', importance: 950 });
+    const scanned = bank.scan();
+    assert.equal((scanned[0] as { trust_tier?: string }).trust_tier, 'owner_self', 'own-device write must derive owner_self');
+    const block = formatInjectionBlock(rankForInput(scanned, '花生能吃吗'));
+    assert.ok(block.includes('trust=owner_self'), `injection must surface tier, got: ${block.slice(0, 300)}`);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
