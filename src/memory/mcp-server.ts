@@ -399,7 +399,12 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
           // uppercase YES required for high-value targets. Compliance erasure is unaffected:
           // the operator confirms, or uses the CLI directly.
           const mid = String(args.memory_id ?? '');
-          const target = bank.read(mid);
+          // conflict-tolerant lookup (round-10): bank.read throws on divergent chains, which
+          // made conflicted memories UNFORGETTABLE through this path — compliance erasure
+          // blocked exactly in the federated shape where erasure matters most. scan() does
+          // not throw on conflicts; use it. Forgetting is a tombstone over the whole chain,
+          // not a read of any particular branch.
+          const target = bank.scan({}).find((e) => e.memory_id === mid && !e.superseded) ?? null;
           if (target) {
             const tier = (target as { trust_tier?: string }).trust_tier;
             // owner_self is deliberately NOT gated: it is the mundane default tier of

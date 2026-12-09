@@ -53,3 +53,34 @@ test('MCP e2e: official SDK client drives the memory server end-to-end (peanut f
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('round-10: conflicted high-value memory is forgettable through MCP — compliance erasure must not deadlock', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-r10-'));
+  try {
+    const { LocalOfflineEngine } = await import('../src/profile/local-offline/txn-engine.js');
+    const { MemoryBank } = await import('../src/memory/bank.js');
+    const { memoryRegistry } = await import('../src/memory/schema.js');
+    const { encryptMemoryContent } = await import('../src/memory/keys.js');
+    const { createMemoryMcpHandler } = await import('../src/memory/mcp-server.js');
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: memoryRegistry() });
+    const bank = new MemoryBank(engine);
+    const w = bank.write({ content: 'critical health fact', importance: 950, category: 'health' });
+    // fork the chain at revision 1 — concurrent cross-device update shape
+    const key = (bank as unknown as { keys: { readKey(s: string, m: string): Buffer } }).keys.readKey('bank', w.memory_id);
+    const enc = encryptMemoryContent(key, 'CONCURRENT critical variant', ['mem:update', w.memory_id, '1']);
+    (bank as unknown as { commitMemRecords(p: unknown[]): void }).commitMemRecords([{
+      type: 'mem:update', memory_id: w.memory_id, revision: 1, supersedes_revision: 0, ...enc,
+      encoding: 'utf8', importance: 950, category: 'health', tags: [], valid_from: null, valid_to: null,
+    }]);
+    const handler = createMemoryMcpHandler(bank, home, engine, []);
+    // gate still fires: high-value conflicted memory requires YES
+    const noConfirm = await handler('memory_forget', { memory_id: w.memory_id, reason: 'compliance' });
+    assert.ok(noConfirm.isError, 'gate must still fire for conflicted high-value targets');
+    // with YES the erasure completes — read() throwing must not deadlock compliance
+    const confirmed = await handler('memory_forget', { memory_id: w.memory_id, reason: 'compliance', confirmation: 'YES' });
+    assert.equal(confirmed.isError, undefined, `forget conflicted failed: ${JSON.stringify(confirmed).slice(0, 200)}`);
+    assert.ok((confirmed.content[0]?.text ?? '').includes('forgotten'));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
