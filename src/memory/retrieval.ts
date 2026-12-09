@@ -343,10 +343,31 @@ export function selectCoordinationEntries(
   // (unresolved divergence is the highest-priority coordination state there is), then newest
   // first. Display order below stays ascending — reading order is a presentation concern,
   // eviction is a survival concern, and they must not share one sort.
-  const conflicted = active.filter((e) => e.conflicted === true);
-  const rest = active.filter((e) => e.conflicted !== true);
+  // recorded_at discipline (round-12): string comparison is wrong across timezone offsets
+  // (same defect class as valid-time pre-r11), and the timestamps are SIGNER-CLAIMED —
+  // the offline ledger has no trusted clock. A hostile pinned device can write far-future
+  // recorded_at and permanently dominate survival priority, evicting every legitimate
+  // entry from the guaranteed channel. Numeric parse; garbage is corruption evidence and
+  // fails closed; future-dating beyond honest skew is clock manipulation evidence and is
+  // excluded from the guaranteed channel (still visible in full scan — exclusion here is
+  // a channel-integrity decision, never erasure).
+  const CLOCK_SKEW_TOLERANCE_MS = 10 * 60 * 1000;
+  const parseableHonest = (e: CoordinationEntryLike): boolean => {
+    const t = Date.parse(e.recorded_at);
+    if (Number.isNaN(t)) return false;
+    if (t > nowMs + CLOCK_SKEW_TOLERANCE_MS) return false;
+    return true;
+  };
+  const conflictedAll = active.filter((e) => e.conflicted === true);
+  const restAll = active.filter((e) => e.conflicted !== true);
+  // conflicted entries keep their never-evicted priority but are NOT exempt from the
+  // clock-integrity gate — a fabricated-timestamp conflict is still fabricated evidence
+  const conflicted = conflictedAll.filter(parseableHonest);
+  const rest = restAll.filter(parseableHonest);
   rest.sort((a, b) => {
-    if (a.recorded_at !== b.recorded_at) return a.recorded_at > b.recorded_at ? -1 : 1;
+    const ta = Date.parse(a.recorded_at);
+    const tb = Date.parse(b.recorded_at);
+    if (ta !== tb) return tb - ta; // newest first for survival priority
     return a.memory_id < b.memory_id ? -1 : 1;
   });
   const survivors = [...conflicted, ...rest].slice(0, COORDINATION_ENTRY_CAP);
@@ -354,7 +375,9 @@ export function selectCoordinationEntries(
   survivors.sort((a, b) => {
     const r = rank(a.category) - rank(b.category);
     if (r !== 0) return r;
-    if (a.recorded_at !== b.recorded_at) return a.recorded_at < b.recorded_at ? -1 : 1;
+    const ta = Date.parse(a.recorded_at);
+    const tb = Date.parse(b.recorded_at);
+    if (ta !== tb) return ta - tb; // ascending for display
     return a.memory_id < b.memory_id ? -1 : 1;
   });
   return survivors;

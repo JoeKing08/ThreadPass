@@ -178,3 +178,43 @@ test('round-11: cap eviction keeps NEWEST + conflicted entries never evicted (wa
   const order = sel2.map((e) => e.recorded_at);
   assert.deepEqual([...order].sort(), order, 'display order stays ascending within category');
 });
+
+test('round-12: future-dated and garbage recorded_at are clock-integrity failures — excluded from the guaranteed channel', () => {
+  const mk = (id: string, extra: object) => ({
+    memory_id: id,
+    category: 'claim',
+    content: id,
+    recorded_at: '2026-12-09T19:00:00Z',
+    trust_tier: 'owner_self',
+    ...extra,
+  });
+  const now = '2026-12-09T20:00:00.000Z';
+  const entries = [
+    // hostile pinned device future-dates to dominate survival priority forever
+    mk('drop-future-domination', { recorded_at: '2027-06-01T00:00:00Z' }),
+    mk('drop-garbage', { recorded_at: 'garbage' }),
+    // honest small skew tolerated (within 10 minutes)
+    mk('keep-honest-skew', { recorded_at: '2026-12-09T20:05:00Z' }),
+    mk('keep-normal', {}),
+  ];
+  const selected = selectCoordinationEntries(entries as never, now).map((e) => e.memory_id).sort();
+  assert.deepEqual(selected, ['keep-honest-skew', 'keep-normal']);
+});
+
+test('round-12: mixed-timezone recorded_at orders numerically — newest survives eviction regardless of string form', () => {
+  const mk = (id: string, recorded_at: string) => ({
+    memory_id: id,
+    category: 'task-state' as const,
+    content: id,
+    recorded_at,
+    trust_tier: 'owner_self',
+  });
+  // same instant, different string forms — offset form sorts lexicographically WRONG
+  const entries = Array.from({ length: COORDINATION_ENTRY_CAP + 2 }, (_, i) =>
+    mk(`m${String(i).padStart(2, '0')}`, `2026-12-09T${String(10 + (i % 8)).padStart(2, '0')}:00:00Z`),
+  );
+  // the truly newest entry written with a +08:00 offset — lexicographically 'small' but numerically newest
+  entries.push(mk('newest-offset-form', '2026-12-10T04:00:00+08:00')); // == 2026-12-09T20:00:00Z, newest of all
+  const selected = selectCoordinationEntries(entries as never, '2026-12-09T20:30:00.000Z').map((e) => e.memory_id);
+  assert.ok(selected.includes('newest-offset-form'), 'numerically newest must survive eviction regardless of string form');
+});
