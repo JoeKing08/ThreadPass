@@ -178,3 +178,28 @@ Q2: A9 裁决（delegated 写入忽略 ceremony）是否过强？反方：operat
 distiller 的具体提炼产物是合法的升级路径——仪式对象是该 revision 明文，
 内容绑定机器已经保证"确认的就是写入的"。我倾向 A9 维持（仪式 UX 不该发生在
 distiller 流水线内），但承认反方论证有力。
+
+## Addendum (r4 containment, implemented in cf8b194-followup)
+
+Probe-empiricized critical escalation: a delegate (or any trusted-active device) could
+self-mint a certificate — `owner_device_id` naming itself, `tier_ceiling` claiming
+`human_authority` — and scan verification accepted it, because verification checked only
+that the issuer key is trusted-active, not that the issuer is the actual authority root.
+Any trusted key signs validly; scan has no root-of-authority fact to check against.
+
+Containment (downward-only, implemented):
+1. `owner_device_id === delegate_device_id` invalidates the chain — the self-mint shape
+   itself is evidence-corrupted.
+2. `tier_ceiling` is hard-capped at `owner_delegated` regardless of what the cert claims.
+   Delegation is authority REDUCTION, never full transfer; full transfer is key copying
+   and must be done as key copying. Consequence: the `--confirm-high-ceiling` escape
+   hatch in the init tool mints certs that now derive no higher than owner_delegated —
+   the hatch is dead weight and should be removed or re-scoped (open design ruling).
+
+Residual hole (open, design-level): a foreign trusted device minting certs naming the
+REAL owner as issuer — or itself as issuer for another delegate — still validates at up
+to owner_delegated (800). Scan cannot distinguish legit owner-issued certs in transit
+from attacker-minted ones, because the ledger records no root-of-authority fact. The
+critical floor (850) is unreachable through this path, so blast radius is bounded to
+non-floor injection influence — but the correct fix needs a scan-verifiable authority
+root fact (design ruling pending).

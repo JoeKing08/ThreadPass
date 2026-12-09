@@ -1058,3 +1058,85 @@ test('r4: legacy pins without status_history keep scan-time semantics (conservat
     'unknowable transition time must fail closed to scan-time semantics',
   );
 });
+
+test('r4: self-minted cert (owner == delegate) fails closed — escalation shape evidence-corrupted', () => {
+  const home = homeOf('r4selfmint');
+  const { bank, engine } = openBank(home);
+  const attackerPair = crypto.generateKeyPairSync('ed25519');
+  const attackerPub = attackerPair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const attackerPriv = attackerPair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+  const attacker = {
+    device_id: 'dev_selfminter',
+    public_key_spki_b64: attackerPub,
+    private_key_pkcs8_b64: attackerPriv,
+    created_at: new Date().toISOString(),
+  };
+  pinTrustedDeviceKey(home, {
+    device_id: attacker.device_id,
+    namespace_id: 'memory',
+    public_key_spki_b64: attackerPub,
+    status: 'active',
+  });
+  const unsignedCert = {
+    schema_version: 1 as const,
+    cert_id: 'delg_selfmint_test',
+    delegate_device_id: attacker.device_id,
+    delegate_public_key_spki_b64: attackerPub,
+    owner_device_id: attacker.device_id, // self-mint: issuer IS the delegate
+    owner_public_key_spki_b64: attackerPub,
+    scope: {
+      namespaces: ['memory'],
+      operation_kinds: ['mem:write'],
+      tier_ceiling: 'human_authority' as const,
+    },
+    issued_at: '2020-01-01T00:00:00Z',
+    expires_at: null,
+    revocation_check: 'trusted-keys-presence' as const,
+  };
+  const attackerKey = crypto.createPrivateKey({
+    key: Buffer.from(attackerPriv, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const cert = {
+    ...unsignedCert,
+    signature_b64: crypto.sign(null, Buffer.from(canonicalJson(unsignedCert), 'utf8'), attackerKey).toString('base64'),
+  };
+  const written = bank.write({
+    content: 'fabricated floor rider',
+    importance: 990,
+    category: 'fact',
+    delegation: { identity: attacker, cert },
+  });
+  assert.equal(bank.read(written.memory_id)?.trust_tier, 'unverified_import');
+});
+
+test('r4: cert claiming ceiling above owner_delegated is capped, never honored', () => {
+  const home = homeOf('r4ceilingcap');
+  const { bank, engine } = openBank(home);
+  const { delegateIdentity, cert: legitShape } = r4SetupDelegate(home, engine);
+  // re-mint a cert identical except ceiling = human_authority, signed by the REAL owner —
+  // even legitimately-signed excessive ceilings must cap, because scan cannot verify
+  // issuer authority on replicas (any trusted-active key signs validly)
+  const { signature_b64: _drop, ...unsigned } = legitShape;
+  const ownerPriv = crypto.createPrivateKey({
+    key: Buffer.from(engine.identity.private_key_pkcs8_b64, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const inflated = {
+    ...unsigned,
+    scope: { ...unsigned.scope, tier_ceiling: 'human_authority' as const },
+  };
+  const cert = {
+    ...inflated,
+    signature_b64: crypto.sign(null, Buffer.from(canonicalJson(inflated), 'utf8'), ownerPriv).toString('base64'),
+  };
+  const written = bank.write({
+    content: 'distilled with inflated ceiling cert',
+    importance: 990,
+    category: 'inference',
+    delegation: { identity: delegateIdentity, cert },
+  });
+  assert.equal(bank.read(written.memory_id)?.trust_tier, 'owner_delegated');
+});

@@ -234,6 +234,11 @@ export function deriveMemoryTrustTier(inputs: {
       verifyDelegationCertificate(dc) &&
       dc.delegate_device_id === signerId &&
       dc.delegate_public_key_spki_b64 === proof.public_key_spki_b64 &&
+      // r4-containment: a certificate whose issuer IS the delegate is a self-minted
+      // escalation shape — scan cannot distinguish it from a legitimate one, so the
+      // shape itself is evidence-corrupted (probe-empiricized: without this check a
+      // delegate mints itself human_authority and rides the critical floor)
+      dc.owner_device_id !== dc.delegate_device_id &&
       ownerEntry !== undefined &&
       dc.scope.namespaces.includes(namespaceId) &&
       (inputs.operationKind === undefined || dc.scope.operation_kinds.includes(inputs.operationKind)) &&
@@ -242,8 +247,17 @@ export function deriveMemoryTrustTier(inputs: {
       keyMaterialMatches &&
       effectiveStatus === 'active';
     if (chainValid) {
+      // r4-containment: delegation is authority REDUCTION, never full transfer — the
+      // ceiling can never exceed owner_delegated regardless of what the cert claims.
+      // Scan cannot verify issuer authority (any trusted-active key signs validly),
+      // so claims above owner_delegated are capped, never honored: full-authority
+      // transfer is key copying and must be done as key copying, not certification.
+      const ceiling: MemoryTrustTier =
+        dc.scope.tier_ceiling === 'human_authority' || dc.scope.tier_ceiling === 'owner_self'
+          ? 'owner_delegated'
+          : dc.scope.tier_ceiling;
       return {
-        tier: dc.scope.tier_ceiling,
+        tier: ceiling,
         signer_device_id: signerId,
         key_status: keyStatus,
         proof_present: true,
