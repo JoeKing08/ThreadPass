@@ -37,6 +37,47 @@ function realBundle(home: string): { bundle: CloudTransactionBundle; cleanup: ()
   };
 }
 
+
+test('divergent continuations with independent-device fencing clocks must never both enter the log (xiaoc 10r2-r3 probe)', async () => {
+  const homeA = tempHome('div-a');
+  const homeB = tempHome('div-b');
+  try {
+    const svcA = new ThreadPassService({ homeDir: homeA });
+    const init = svcA.initThread({ projectId: 'proj_cloud', threadId: 'thr_cloud', mainStreamId: 'strm_main' });
+    fs.cpSync(homeA, homeB, { recursive: true });
+    const svcB = new ThreadPassService({ homeDir: homeB });
+    const obsA = svcA.observeLifecycle({ projectId: 'proj_cloud', threadId: 'thr_cloud', streamId: 'strm_main', state: 'active', source: 'probeA', evidence: { purpose: 'divergent A' } });
+    const obsB = svcB.observeLifecycle({ projectId: 'proj_cloud', threadId: 'thr_cloud', streamId: 'strm_main', state: 'active', source: 'probeB', evidence: { purpose: 'divergent B' } });
+    const bundleA = bundleForTxn(svcA, homeA, obsA.txn_id);
+    const bundleB = bundleForTxn(svcB, homeB, obsB.txn_id);
+    // independent-writer shape: B's local fencing clock is naturally ahead (it committed
+    // other work before syncing this lineage) — honestly re-signed with B's own device key,
+    // exactly what such a device would produce; fencing epochs are per-device local clocks
+    // and carry no cross-device ordering meaning
+    const { signCommitIntentProof, loadOrCreateDeviceIdentity } = await import('../src/profile/local-offline/crypto-keys.js');
+    const identityB = loadOrCreateDeviceIdentity(homeB);
+    const proofB = bundleB.certificate.commit_intent_proof;
+    const { signature_b64: _sig, proof_type: _pt, mode: _md, signer_device_id: _sd, public_key_spki_b64: _pk, ...fields } = proofB;
+    bundleB.certificate.commit_intent_proof = signCommitIntentProof(identityB, { ...fields, fencing_epoch: proofB.fencing_epoch + 10 });
+    const backend = new MemoryCloudBackend();
+    const profile = new SharedLogCloudObjectProfile(backend);
+    profile.setActivationTrustedKeys(bundleA.trustedKeys);
+    profile.submitTransaction(bundleForTxn(svcA, homeA, init.txn_id));
+    profile.activate('proj_cloud', 'thr_cloud', init.txn_id);
+    // first continuation enters the log
+    profile.submitTransaction(bundleA);
+    // the divergent sibling — pre-fix it passed fencing (higher epoch) and the unmoved head
+    // check (A not yet activated), landing a second conflicting intent in the log; post-fix
+    // the claimed-position scan rejects it before any write
+    assert.throws(() => profile.submitTransaction(bundleB), CloudCasConflictError);
+    // winner still activates cleanly
+    assert.equal(profile.activate('proj_cloud', 'thr_cloud', obsA.txn_id).state, 'local_observed');
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
 test('cloud backend enforces conditional write, no-replace, log sequence, and unavailability contracts', () => {
   const backend = new MemoryCloudBackend();
   const bytes = new TextEncoder().encode('object');

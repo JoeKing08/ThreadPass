@@ -151,6 +151,38 @@ export class SharedLogCloudObjectProfile implements StoragePort, SyncTransportPo
       }
       return { txn_id: m.txn_id, intent_seq: existingIntent.seq, finalize_seq: existingFinalize.seq, state: 'finalized' };
     }
+    // xiaoc 10r2-r3 probe: the fencing gate is the ONLY thing that was stopping divergent
+    // continuations from both landing intents — and it is meaningless across independent
+    // devices because fencing epochs are per-device local clocks. Probe construction: device
+    // B clones post-genesis state, then honestly re-signs its divergent continuation with its
+    // own key at a naturally-ahead epoch (the exact shape of an independent writer whose
+    // clock advanced on other work before syncing in this lineage). Both intents landed in
+    // the log; whichever activated first won and the loser was committed-to-log but
+    // permanently unactivatable — the log itself contained the conflict it exists to
+    // serialize. Mirror the online-consensus fix: positions claimed by pending intents count
+    // as occupied, evaluated on the replicated log before any write.
+    for (const [lineageId, expectedHead] of Object.entries(m.expected_parent_heads)) {
+      const claimed = priorIntents.some((entry) => {
+        const heads = (entry as { expected_heads?: Record<string, string | null> }).expected_heads;
+        return heads?.[lineageId] === expectedHead;
+      });
+      if (claimed) {
+        throw new CloudCasConflictError(
+          `${logId}/claimed_position:${lineageId}:${expectedHead} — a pending intent already claims this head position; divergent continuations must never both enter the log`,
+        );
+      }
+    }
+    if (m.journal_shard) {
+      const journalClaimed = priorIntents.some((entry) => {
+        const ejh = (entry as { expected_journal_head?: string | null }).expected_journal_head;
+        return ejh !== undefined && ejh === (m.expected_journal_head ?? null);
+      });
+      if (journalClaimed) {
+        throw new CloudCasConflictError(
+          `${logId}/claimed_journal_position:${m.expected_journal_head ?? 'null'} — a pending intent already claims this journal head position`,
+        );
+      }
+    }
     const highestFenceEpoch = priorIntents.reduce((max, entry) => Math.max(max, Number(entry.fencing_epoch ?? 0)), 0);
     if (bundle.certificate.commit_intent_proof.fencing_epoch <= highestFenceEpoch) {
       throw new CloudCasConflictError(`${logId}/fencing_epoch`);
