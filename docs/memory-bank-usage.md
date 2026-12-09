@@ -178,3 +178,11 @@ node <repo>/dist/src/memory/memory-cli.js write --home ~/.thp-memory \
 ```
 
 为什么不能跟 AI 说"帮我记"？因为 scan 无法区分"用户逐字口述"与"模型自行推断"——两者都经模型手中转。这不是不信任 AI，是信任必须建立在可验证事实上。致命事实值得一次亲手敲击的仪式成本。
+
+## 回填仪式（接入前的历史记忆）
+
+记忆库只覆盖接入之后的新记忆——接入前的历史需要**你显式触发一次回填仪式**（charter 路径四）。形态：AI 自己当执行者，不是工具替你翻文件。
+
+在挂好 MCP 的会话里对 AI 说："执行 thp-memory 的 backfill prompt"（或直接调 prompts/get backfill 展开）。仪式是六步原子 checklist，弱模型也能机械执行：列出它能触及的记忆通道→逐通道逐条 memory_write（tag backfill+通道名）→逐通道汇报。server 侧容错兜底：重复自动吸收、格式错误回灌、信任帽防爆。
+
+**回填后必做**：核对带 backfill 标签的条目（`memory-cli list --query` 或 recall），把重要的用 `memory-cli write` 亲手重写一遍——回填内容是 owner_delegated 推断级（帽 800），只有你亲手重写的才升 owner_self 够格骑地板。这是设计不是麻烦：AI 自述的记忆不等于你说过的话。

@@ -404,7 +404,7 @@ export function serveMemoryMcp(homeDir: string): void {
         id,
         result: {
           protocolVersion: PROTOCOL_VERSION,
-          capabilities: { tools: {} },
+          capabilities: { tools: {}, prompts: {} },
           serverInfo: { name: 'thp-memory', version: '0.1.0' },
         },
       });
@@ -412,6 +412,34 @@ export function serveMemoryMcp(homeDir: string): void {
     }
     if (req.method === 'tools/list') {
       send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+      return;
+    }
+    if (req.method === 'prompts/list') {
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          prompts: [{
+            name: 'backfill',
+            description: 'Memory backfill ritual (charter path 4): you — the AI — are the backfill operator. Atomic-step checklist, one action per step. Dumps every memory channel you can reach into the memory bank.',
+          }],
+        },
+      });
+      return;
+    }
+    if (req.method === 'prompts/get') {
+      const params = (req.params ?? {}) as { name?: string };
+      if (params.name !== 'backfill') {
+        send({ jsonrpc: '2.0', id, error: { code: -32602, message: `unknown prompt: ${params.name}` } });
+        return;
+      }
+      send({ jsonrpc: '2.0', id, result: {
+        description: 'memory backfill ritual — atomic steps, execute exactly in order',
+        messages: [{
+          role: 'user',
+          content: { type: 'text', text: BACKFILL_RITUAL },
+        }],
+      } });
       return;
     }
     if (req.method === 'tools/call') {
@@ -426,6 +454,36 @@ export function serveMemoryMcp(homeDir: string): void {
     }
   });
 }
+
+/**
+ * The backfill ritual (charter §11.6 path 4). Design constraints:
+ * weak-model-proof — every step is ONE mechanical action; stopping rules explicit;
+ * no judgment calls beyond "is this a durable fact" (and even that errs toward writing,
+ * because the server-side dedup/update/tier-cap absorb mistakes).
+ */
+const BACKFILL_RITUAL = `You are performing a memory backfill ritual. Follow these steps EXACTLY in order. Each step is one action. Do not skip steps. Do not improvise.
+
+STEP 1 — list your memory channels.
+Write down a numbered list of every memory source you can access right now. Examples: your vendor memory feature (saved memories about the user), project note files you can read, workspace instruction files, earlier conversation summaries visible to you. Output ONLY the numbered list.
+
+STEP 2 — pick channel 1.
+Read its contents. If you cannot access it, mark it SKIPPED and move to the next channel.
+
+STEP 3 — extract facts one at a time.
+For EACH discrete durable fact in the current channel (user preferences, personal facts, decisions, project directions):
+- call memory_write with the fact as content
+- set tags to ["backfill", "<channel-name>"]
+- set importance: 900+ only for health/safety facts the user stated, 700-850 for explicit decisions, 400-700 for preferences, else 300
+One memory_write call per fact. Do not batch. Do not merge facts.
+
+STEP 4 — repeat step 3 until the channel is exhausted.
+
+STEP 5 — move to the next channel, go back to step 2. When all channels are done, go to step 6.
+
+STEP 6 — report.
+Output one line per channel: "<channel>: N facts written" or "<channel>: SKIPPED". Then stop.
+
+Rules: never invent facts you cannot point to in a channel. Never write the same fact twice — if unsure whether it is already written, write it anyway; the bank absorbs duplicates. Facts you are uncertain about still get written with lower importance.`;
 
 const invokedDirectly = process.argv[1]?.replace(/\\/g, '/').includes('memory/mcp-server');
 if (invokedDirectly) {
