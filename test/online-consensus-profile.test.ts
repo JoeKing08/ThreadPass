@@ -29,6 +29,28 @@ function realBundle(home: string): { bundle: ConsensusTransactionBundle; svc: Th
 
 
 
+
+test('head and anchor queries reconstruct from replicated truth post-restart (xiaoc 10r2-r5 probe)', () => {
+  const home = makeHome();
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_online', threadId: 'thr_online', mainStreamId: 'strm_main' });
+    const backend = MemoryQuorumBackend.create(3);
+    const p1 = new OnlineConsensusProfile(backend);
+    const gb = bundleForTxn(svc, home, init.txn_id);
+    p1.setActivationTrustedKeys(gb.trustedKeys);
+    p1.submitTransaction(gb);
+    p1.activate('proj_online', 'thr_online', init.txn_id);
+    const head = p1.getLineageHead('strm_main');
+    assert.ok(head);
+    const p2 = new OnlineConsensusProfile(backend);
+    p2.setActivationTrustedKeys(gb.trustedKeys);
+    assert.equal(p2.getLineageHead('strm_main'), head);
+    assert.equal(p2.getJournalHead('thr_online'), p1.getJournalHead('thr_online'));
+    assert.equal(p2.getAnchor(head)?.anchor_id, head);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test('activation re-drive of a superseded txn is honest idempotent success, not false conflict (xiaoc 10r2-r4 probe)', () => {
   const home = makeHome();
   try {

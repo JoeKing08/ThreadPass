@@ -475,24 +475,59 @@ export class SharedLogCloudObjectProfile implements StoragePort, SyncTransportPo
 
   getLineageHead(lineageId: string): string | null {
     for (const [key, head] of this.lineageHeads) if (key.endsWith(`/${lineageId}`)) return head;
+    // xiaoc 10r2-r5 probe: memory-only head queries lied post-restart — the head objects are
+    // replicated truth in the cloud store, memory is a fast path only. Reconstruct on miss.
+    try {
+      for (const obj of this.backend.list('spaces/')) {
+        if (!obj.key.endsWith(`/heads/${lineageId}`)) continue;
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(obj.bytes)) as { head_anchor_id?: string };
+          if (parsed.head_anchor_id) return parsed.head_anchor_id;
+        } catch { /* not a head object */ }
+      }
+    } catch { /* backend unavailable: conservative null, never a lie about availability itself */ }
     return null;
   }
   getJournalHead(spaceId: string): string | null {
     for (const [key, head] of this.journalHeads) if (key.endsWith(`/${spaceId}`)) return head;
+    try {
+      for (const obj of this.backend.list(`spaces/`)) {
+        if (!obj.key.endsWith('/heads/__journal__') || !obj.key.includes(`/${spaceId}/`)) continue;
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(obj.bytes)) as { journal_head_id?: string };
+          if (parsed.journal_head_id) return parsed.journal_head_id;
+        } catch { /* not a journal head object */ }
+      }
+    } catch { /* backend unavailable: conservative null */ }
     return null;
   }
   getAnchor(anchorId: string): LineageAnchor | null {
-    for (const bundle of this.activated.values()) {
-      for (const shard of bundle.manifest.shards) {
-        for (const line of new TextDecoder().decode(bundle.objects[shard.relative_path]).trim().split(/\r?\n/)) {
+    const fromLines = (lines: string[]): LineageAnchor | null => {
+      for (const line of lines) {
+        try {
           const rec = JSON.parse(line) as LineageShardLine;
           if (rec.kind === 'control' && rec.payload.type === 'core:anchor') {
             const anchor = (rec.payload as { anchor: LineageAnchor }).anchor;
             if (anchor.anchor_id === anchorId) return anchor;
           }
-        }
+        } catch { /* malformed lines are not anchors */ }
+      }
+      return null;
+    };
+    for (const bundle of this.activated.values()) {
+      for (const shard of bundle.manifest.shards) {
+        const hit = fromLines(new TextDecoder().decode(bundle.objects[shard.relative_path]).trim().split(/\r?\n/));
+        if (hit) return hit;
       }
     }
+    // post-restart reconstruction: shards are immutable replicated objects — scan the store
+    try {
+      for (const obj of this.backend.list('spaces/')) {
+        if (!obj.key.includes('/history/committed/') || !obj.key.endsWith('.jsonl')) continue;
+        const hit = fromLines(new TextDecoder().decode(obj.bytes).trim().split(/\r?\n/));
+        if (hit) return hit;
+      }
+    } catch { /* backend unavailable: conservative null */ }
     return null;
   }
   readShardLines(relativePath: string): LineageShardLine[] {

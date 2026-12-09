@@ -78,6 +78,30 @@ test('divergent continuations with independent-device fencing clocks must never 
   }
 });
 
+
+test('head and anchor queries reconstruct from replicated truth post-restart, not memory (xiaoc 10r2-r5 probe)', () => {
+  const home = tempHome('restart-q');
+  const { bundle, cleanup, txnId, mainStreamId } = realBundle(home);
+  try {
+    const backend = new MemoryCloudBackend();
+    const p1 = new SharedLogCloudObjectProfile(backend);
+    p1.setActivationTrustedKeys(bundle.trustedKeys);
+    p1.submitTransaction(bundle);
+    p1.activate('proj_cloud', 'thr_cloud', txnId);
+    const head = p1.getLineageHead(mainStreamId);
+    const journalHead = p1.getJournalHead('thr_cloud');
+    assert.ok(head);
+    // restart shape: fresh profile over the same replicated backend, empty memory maps
+    const p2 = new SharedLogCloudObjectProfile(backend);
+    p2.setActivationTrustedKeys(bundle.trustedKeys);
+    assert.equal(p2.getLineageHead(mainStreamId), head);
+    assert.equal(p2.getJournalHead('thr_cloud'), journalHead);
+    assert.equal(p2.getAnchor(head)?.anchor_id, head);
+  } finally {
+    cleanup();
+  }
+});
+
 test('cloud backend enforces conditional write, no-replace, log sequence, and unavailability contracts', () => {
   const backend = new MemoryCloudBackend();
   const bytes = new TextEncoder().encode('object');

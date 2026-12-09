@@ -277,22 +277,63 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
     }
     return false;
   }
-  getLineageHead(lineageId: string): string | null { for (const [k, v] of this.lineageHeads) if (k.endsWith(`/${lineageId}`)) return v; return null; }
-  getJournalHead(spaceId: string): string | null { for (const [k, v] of this.journalHeads) if (k.endsWith(`/${spaceId}`)) return v; return null; }
+  getLineageHead(lineageId: string): string | null {
+    for (const [k, v] of this.lineageHeads) if (k.endsWith(`/${lineageId}`)) return v;
+    // xiaoc 10r2-r5 probe: same memory-lie class as the shared-log profile — reconstruct
+    // from the replicated head objects on miss, conservative null when the quorum is down.
+    try {
+      for (const row of this.backend.listObjects('spaces/').value) {
+        if (!row.key.endsWith(`/heads/${lineageId}`)) continue;
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(row.bytes)) as { head_anchor_id?: string };
+          if (parsed.head_anchor_id) return parsed.head_anchor_id;
+        } catch { /* not a head object */ }
+      }
+    } catch { /* quorum unavailable: conservative null */ }
+    return null;
+  }
+  getJournalHead(spaceId: string): string | null {
+    for (const [k, v] of this.journalHeads) if (k.endsWith(`/${spaceId}`)) return v;
+    try {
+      for (const row of this.backend.listObjects('spaces/').value) {
+        if (!row.key.endsWith('/heads/__journal__') || !row.key.includes(`/${spaceId}/`)) continue;
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(row.bytes)) as { journal_head_id?: string };
+          if (parsed.journal_head_id) return parsed.journal_head_id;
+        } catch { /* not a journal head object */ }
+      }
+    } catch { /* quorum unavailable: conservative null */ }
+    return null;
+  }
   getAnchor(anchorId: string): LineageAnchor | null {
-    for (const bundle of this.activated.values()) {
-      for (const shard of bundle.manifest.shards) {
-        const bytes = bundle.objects[shard.relative_path];
-        if (!bytes) continue;
-        for (const line of new TextDecoder().decode(bytes).trim().split(/\r?\n/).filter(Boolean)) {
+    const fromBytes = (bytes: Uint8Array): LineageAnchor | null => {
+      for (const line of new TextDecoder().decode(bytes).trim().split(/\r?\n/).filter(Boolean)) {
+        try {
           const rec = JSON.parse(line) as LineageShardLine;
           if (rec.kind === 'control' && rec.payload.type === 'core:anchor') {
             const anchor = (rec.payload as { anchor: LineageAnchor }).anchor;
             if (anchor.anchor_id === anchorId) return anchor;
           }
-        }
+        } catch { /* malformed lines are not anchors */ }
+      }
+      return null;
+    };
+    for (const bundle of this.activated.values()) {
+      for (const shard of bundle.manifest.shards) {
+        const bytes = bundle.objects[shard.relative_path];
+        if (!bytes) continue;
+        const hit = fromBytes(bytes);
+        if (hit) return hit;
       }
     }
+    // post-restart reconstruction: shards are immutable replicated objects — scan the store
+    try {
+      for (const row of this.backend.listObjects('spaces/').value) {
+        if (!row.key.includes('/history/committed/') || !row.key.endsWith('.jsonl')) continue;
+        const hit = fromBytes(row.bytes);
+        if (hit) return hit;
+      }
+    } catch { /* quorum unavailable: conservative null */ }
     return null;
   }
 }
