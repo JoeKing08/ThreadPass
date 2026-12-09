@@ -530,6 +530,10 @@ ${block}`);
             summary_content: String(args.summary_content ?? ''),
             importance: typeof args.importance === 'number' ? args.importance : undefined,
             tags: ['mcp-compression'],
+            // round-7: compression is distiller-driven — the projection must carry the
+            // same delegation evidence as every other model-mediated write, or summaries
+            // mint owner_self while hiding the originals they cover
+            ...(delegation ? { delegation } : {}),
           });
           return textResult(`projection ${result.projection_id} committed (txn ${result.txn_id})`);
         }

@@ -524,6 +524,10 @@ export class MemoryBank {
     summary_content: string;
     importance?: number;
     tags?: string[];
+    delegation?: {
+      identity: import('../profile/local-offline/crypto-keys.js').LocalDeviceIdentity;
+      cert: import('./trust.js').DelegationCertificate;
+    };
   }): { projection_id: string; txn_id: string } {
     if (spec.memory_ids.length === 0) throw new Error('projection must cover at least one memory');
     const covers = spec.memory_ids.map((id) => {
@@ -547,7 +551,23 @@ export class MemoryBank {
       valid_from: null,
       valid_to: null,
     };
-    const res = this.commitMemRecords([payload]);
+    // delegation plumbing (round-7 — same structural hole class as r13 resolveConflict):
+    // compression is the distiller's primary workflow by design; projections signed with
+    // the owner key would mint owner_self-tier distiller-authored summaries that REPLACE
+    // the owner_self originals they cover in the projected view — invisible trust laundering
+    if (spec.delegation) {
+      if (spec.delegation.cert.delegate_device_id !== spec.delegation.identity.device_id) {
+        throw new Error(
+          'delegation cert/identity mismatch — the cert must bind the exact delegate device signing this write; mixed evidence is corruption, not configuration',
+        );
+      }
+      assertDelegationClockValid(spec.delegation.cert);
+      payload.delegation_cert = spec.delegation.cert;
+    }
+    const res = this.commitMemRecords(
+      [payload],
+      spec.delegation ? { signer_override: spec.delegation.identity } : undefined,
+    );
     return { projection_id: projectionId, txn_id: res.txn_id };
   }
 
@@ -1350,7 +1370,17 @@ export class MemoryBank {
         entry.content ?? null,
         proofCache,
         trustedKeys,
-        { operationKind: pr.payload.type, committedAt: pr.recorded_at },
+        {
+          // round-7 completion: the projection derivation previously omitted BOTH the cert
+          // and the endorsement facts — even a correctly plumbed delegated projection would
+          // fall through to device_verified (cert evidence invisible to scan). The r3-fix
+          // comment above described exactly this hole class for ceilings; the delegation
+          // inputs were equally at hand
+          ...(pr.payload.delegation_cert ? { delegationCert: pr.payload.delegation_cert } : {}),
+          operationKind: pr.payload.type,
+          committedAt: pr.recorded_at,
+          endorsements: endorseFacts,
+        },
       );
       entry.trust_tier = projEvidence.tier;
       liveProjections.push(entry);

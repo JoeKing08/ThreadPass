@@ -1274,3 +1274,46 @@ test('round-4: resolveConflict enforces the delegation clock — no half-covered
     'expired cert must not resolve conflicts any more than it may write',
   );
 });
+
+test('round-7: delegated projection caps at owner_delegated — compression cannot launder distiller trust into owner_self', () => {
+  const home = homeOf('projdel');
+  const { bank, engine } = openBank(home);
+  const delegatePair = crypto.generateKeyPairSync('ed25519');
+  const delegatePub = delegatePair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const delegatePriv = delegatePair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+  const delegateIdentity = {
+    device_id: 'dev_proj_test',
+    public_key_spki_b64: delegatePub,
+    private_key_pkcs8_b64: delegatePriv,
+    created_at: new Date().toISOString(),
+  };
+  pinTrustedDeviceKey(home, { device_id: delegateIdentity.device_id, namespace_id: 'memory', public_key_spki_b64: delegatePub, status: 'active' });
+  const owner = engine.identity;
+  const unsignedCert = {
+    schema_version: 1 as const,
+    cert_id: 'delg_proj1',
+    delegate_device_id: delegateIdentity.device_id,
+    delegate_public_key_spki_b64: delegatePub,
+    owner_device_id: owner.device_id,
+    owner_public_key_spki_b64: owner.public_key_spki_b64,
+    scope: { namespaces: ['memory'], operation_kinds: ['mem:write', 'mem:update', 'mem:projection'], tier_ceiling: 'owner_delegated' as const },
+    issued_at: '2020-01-01T00:00:00Z',
+    expires_at: null,
+    revocation_check: 'trusted-keys-presence' as const,
+  };
+  const ownerPriv = crypto.createPrivateKey({ key: Buffer.from(owner.private_key_pkcs8_b64, 'base64'), format: 'der', type: 'pkcs8' });
+  const cert = { ...unsignedCert, signature_b64: crypto.sign(null, Buffer.from(canonicalJson(unsignedCert), 'utf8'), ownerPriv).toString('base64') };
+  bank.endorseDelegation(cert);
+  const delegation = { identity: delegateIdentity, cert };
+
+  const src = bank.write({ content: 'aging detail one', importance: 300, category: 'fact' });
+  // delegated projection — summary must scan as owner_delegated, never owner_self
+  const proj = bank.project({ memory_ids: [src.memory_id], summary_content: 'distilled summary of details', delegation });
+  const projected = bank.scan({ view: 'projected' }).find((e) => e.memory_id === proj.projection_id);
+  assert.ok(projected, 'projection visible in projected view');
+  assert.equal((projected as { trust_tier?: string }).trust_tier, 'owner_delegated', 'delegated projection capped at owner_delegated');
+  // owner-signed projection (no delegation) still scans owner_self — gate is surgical
+  const proj2 = bank.project({ memory_ids: [src.memory_id], summary_content: 'owner-authored summary' });
+  const projected2 = bank.scan({ view: 'projected' }).find((e) => e.memory_id === proj2.projection_id);
+  assert.equal((projected2 as { trust_tier?: string }).trust_tier, 'owner_self', 'owner projection keeps owner_self');
+});

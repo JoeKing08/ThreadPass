@@ -82,6 +82,11 @@ export interface MemProjectionPayload {
   valid_from: string | null;
   valid_to: string | null;
   source?: string;
+  /**
+   * Delegated compression evidence (round-7): projections are the distiller's main
+   * battlefield — without cert plumbing they sign owner_self and launder trust.
+   */
+  delegation_cert?: import('./trust.js').DelegationCertificate;
 }
 
 /**
@@ -215,7 +220,11 @@ export const MEMORY_RECORD_TYPES: readonly RecordTypeDefinition[] = [
         (c) => boundedString(c?.memory_id, 128) && Number.isSafeInteger(c?.up_to_revision) && c.up_to_revision >= 1,
       ) &&
       validateEncryptedBody(payload) &&
-      validateMetadata(payload);
+      validateMetadata(payload) &&
+      (payload.delegation_cert === undefined ||
+        (typeof payload.delegation_cert === 'object' && payload.delegation_cert !== null &&
+          boundedString((payload.delegation_cert as { delegate_device_id?: unknown }).delegate_device_id, 128) &&
+          typeof (payload.delegation_cert as { signature_b64?: unknown }).signature_b64 === 'string'));
     if (!ok) throw new Error('mem:projection requires a structurally valid projection payload');
   }) as never),
   memControl<MemEndorsePayload>(MEM_ENDORSE, ((payload: MemEndorsePayload): void => {
