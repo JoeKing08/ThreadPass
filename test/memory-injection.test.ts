@@ -203,3 +203,22 @@ test('two-phase compression through MCP: plan hands entries to the client, proje
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('noise budget: floor-riding criticals capped, strong hits never crowded out', () => {
+  const home = tempHome('noise');
+  try {
+    const bank = openMemoryBank(home);
+    // five safety-critical memories that would all ride the floor on a food-domain query
+    for (let i = 0; i < 5; i++) {
+      bank.write({ content: `过敏原${i}号：严重反应`, category: 'health', importance: 950, tags: ['吃'] });
+    }
+    bank.write({ content: '花生酱的品牌偏好是幼滑型', category: 'preference', importance: 500, tags: ['花生'] });
+    const ranked = rankForInput(bank.scan(), '花生酱拌面能吃吗', { topK: 5 });
+    const strongHit = ranked.find((r) => r.entry.content?.includes('品牌偏好'));
+    assert.ok(strongHit, 'genuine lexical hit must survive the floor crowd');
+    const riders = ranked.filter((r) => r.entry.content?.includes('过敏原') && r.score <= 0.05 + 1e-9);
+    assert.equal(riders.length <= 3, true, `floor riders must be budget-capped, got ${riders.length}`);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -127,11 +127,25 @@ export function rankForInput(entries: readonly MemoryEntry[], input: string, opt
     if (semantic <= lexical.score) return lexical;
     return { entry, score: semantic, matched_tokens: [...lexical.matched_tokens, 'semantic'] as const };
   });
-  return scored
+  const topK = options.topK ?? 5;
+  const passing = scored
     .filter((s) => s.score >= (options.minScore ?? 0.05))
+    .sort((a, b) => b.score - a.score);
+  // noise budget (charter §11.4 route-2 governor): floor-riding critical memories —
+  // entries that only cleared the bar because of the critical-importance floor —
+  // never occupy more than FLOOR_NOISE_BUDGET slots, so genuine hits are never
+  // crowded out as the safety-critical memory population grows. Strong hits always
+  // rank first; the budget caps only the weak-signal riders.
+  const strong = passing.filter((s) => s.score > CRITICAL_SCORE_FLOOR);
+  const floorRiders = passing.filter((s) => s.score <= CRITICAL_SCORE_FLOOR);
+  const budgeted = floorRiders.slice(0, Math.max(0, FLOOR_NOISE_BUDGET));
+  return [...strong, ...budgeted]
     .sort((a, b) => b.score - a.score)
-    .slice(0, options.topK ?? 5);
+    .slice(0, topK);
 }
+
+/** maximum floor-riding critical memories per injection — the ratified noise budget */
+export const FLOOR_NOISE_BUDGET = 3;
 
 /**
  * The injection artifact: a context block ready to precede the user's message.
