@@ -122,10 +122,35 @@ export class SharedLogCloudObjectProfile implements StoragePort, SyncTransportPo
       resource_epoch_claims: bundle.resource_epoch_claims ?? [],
       fencing_epoch: bundle.certificate.commit_intent_proof.fencing_epoch,
     };
-    const priorIntents = logEntries.map((entry) => {
-      try { return JSON.parse(new TextDecoder().decode(entry.bytes)) as { kind?: unknown; fencing_epoch?: unknown }; }
-      catch { return {}; }
-    }).filter((entry) => entry.kind === 'commit_intent');
+    const parsedEntries = logEntries.map((entry) => {
+      let parsed: { kind?: unknown; fencing_epoch?: unknown; txn_id?: unknown; manifest_hash?: unknown };
+      try { parsed = JSON.parse(new TextDecoder().decode(entry.bytes)) as typeof parsed; }
+      catch { parsed = {}; }
+      return { seq: entry.seq, parsed };
+    });
+    const priorIntents = parsedEntries.map((e) => e.parsed).filter((entry) => entry.kind === 'commit_intent');
+    // xiaob 10r2-r3 probe: exactly-once requires an idempotent retry short-circuit keyed by
+    // transaction identity, evaluated BEFORE the fencing gate — otherwise a crash-recovery
+    // resubmission of the very transaction that established the highest fencing epoch is
+    // rejected by that epoch itself (probe-verified false positive, same class as the
+    // online-consensus occupancy-scan false positive). Same txn_id + same manifest_hash is
+    // the original submission succeeding again: return the existing sequencing without
+    // re-appending. Same txn_id + different hash is conflicting content under one identity —
+    // never a retry.
+    const priorEntriesForTxn = parsedEntries.filter((e) => e.parsed.txn_id === m.txn_id);
+    const existingIntent = priorEntriesForTxn.find((e) => e.parsed.kind === 'commit_intent');
+    if (existingIntent) {
+      if (existingIntent.parsed.manifest_hash !== m.manifest_hash) {
+        throw new CloudCasConflictError(`${logId}/txn_identity:${m.txn_id}`);
+      }
+      const existingFinalize = priorEntriesForTxn.find((e) => e.parsed.kind === 'finalize' && e.parsed.manifest_hash === m.manifest_hash);
+      if (!existingFinalize) {
+        // incomplete closure: unreachable in the synchronous memory backend (intent+finalize
+        // are one uninterrupted flow), fail closed rather than guess at recovery semantics
+        throw new CloudCasConflictError(`${logId}/incomplete_closure:${m.txn_id}`);
+      }
+      return { txn_id: m.txn_id, intent_seq: existingIntent.seq, finalize_seq: existingFinalize.seq, state: 'finalized' };
+    }
     const highestFenceEpoch = priorIntents.reduce((max, entry) => Math.max(max, Number(entry.fencing_epoch ?? 0)), 0);
     if (bundle.certificate.commit_intent_proof.fencing_epoch <= highestFenceEpoch) {
       throw new CloudCasConflictError(`${logId}/fencing_epoch`);

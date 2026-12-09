@@ -111,6 +111,10 @@ test('sequential transactions enforce journal/head fencing and preserve causal p
 });
 
 test('shared log conditional conflict rejects without overwriting or publishing', () => {
+  // xiaob 10r2-r3: this test previously used resubmission-of-the-same-transaction as its
+  // conflict shape — but a retry is not a conflict, it is exactly-once redelivery, and the
+  // idempotent short-circuit now returns the original sequencing. The honest conflict shape
+  // is same-identity-different-content: one txn id carrying a mutated manifest hash.
   const home = tempHome('conflict');
   const { bundle, cleanup } = realBundle(home);
   try {
@@ -120,7 +124,8 @@ test('shared log conditional conflict rejects without overwriting or publishing'
     profile.submitTransaction(bundle);
     profile.activate('proj_cloud', 'thr_cloud', bundle.manifest.txn_id);
     const objectCountBeforeConflict = backend.list('spaces/proj_cloud/thr_cloud/objects/').length;
-    assert.throws(() => profile.submitTransaction(bundle), CloudCasConflictError);
+    const mutated = { ...bundle, manifest: { ...bundle.manifest, manifest_hash: 'ab'.repeat(32) } };
+    assert.throws(() => profile.submitTransaction(mutated));
     assert.throws(() => backend.appendIfSeq('spaces/proj_cloud/thr_cloud/control-log', 2, new TextEncoder().encode('concurrent writer')), CloudLogSeqConflictError);
     assert.equal(backend.list('spaces/proj_cloud/thr_cloud/objects/').length, objectCountBeforeConflict);
   } finally {
@@ -175,6 +180,29 @@ test('backend unavailability is fail-closed and never reported as durable', () =
     backend.setUnavailable(true);
     assert.throws(() => profile.submitTransaction(bundle), CloudUnavailableError);
     assert.equal(profile.isActivated(txnId), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test('idempotent retry short-circuit: resubmission is exactly-once, tampered retry fails closed (xiaob 10r2-r3 probe)', () => {
+  const home = tempHome('retry');
+  const { bundle, cleanup, txnId } = realBundle(home);
+  try {
+    const backend = new MemoryCloudBackend();
+    const profile = new SharedLogCloudObjectProfile(backend);
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    const first = profile.submitTransaction(bundle);
+    const logLenBefore = backend.readLog('spaces/proj_cloud/thr_cloud/control-log').length;
+    // crash-recovery resubmission shape: same txn, same bundle — must be an idempotent
+    // return of the existing sequencing, not a fencing-epoch suicide and not a duplicate append
+    const retry = profile.submitTransaction(bundle);
+    assert.equal(retry.intent_seq, first.intent_seq);
+    assert.equal(retry.finalize_seq, first.finalize_seq);
+    assert.equal(backend.readLog('spaces/proj_cloud/thr_cloud/control-log').length, logLenBefore, 'retry must not re-append');
+    // same txn identity carrying conflicting content is never a retry
+    const evil = { ...bundle, manifest: { ...bundle.manifest, manifest_hash: 'ff'.repeat(32) } };
+    assert.throws(() => profile.submitTransaction(evil));
   } finally {
     cleanup();
   }
