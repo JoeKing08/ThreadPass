@@ -137,6 +137,7 @@ export function createMemoryMcpHandler(bank: MemoryBank) {
         }
         case 'memory_forget': {
           const result = bank.forget(String(args.memory_id ?? ''), String(args.reason ?? 'requested'));
+          if (result.already_forgotten) return textResult('already forgotten — no-op (idempotent)');
           return textResult(`forgotten — key shredded, content unrecoverable (txn ${result.txn_id})`);
         }
         case 'memory_recall': {
