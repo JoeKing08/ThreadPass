@@ -116,10 +116,17 @@ const TOOLS = [
   },
   {
     name: 'memory_forget',
-    description: 'Cryptographically erase a memory: its key is shredded and content becomes permanently unrecoverable. For privacy/compliance erasure — irreversible.',
+    description:
+      'Cryptographically erase a memory: its key is shredded and content becomes permanently unrecoverable. For privacy/compliance erasure — irreversible. ' +
+      'High-value targets (importance >= 850, or trust human_authority) require explicit user confirmation: show the user the memory content, ask YES or NO, ' +
+      'and only on exact uppercase YES re-call with confirmation="YES". Anything else means NO — never shred critical memories on your own judgment.',
     inputSchema: {
       type: 'object',
-      properties: { memory_id: { type: 'string' }, reason: { type: 'string' } },
+      properties: {
+        memory_id: { type: 'string' },
+        reason: { type: 'string' },
+        confirmation: { type: 'string', description: 'required exactly uppercase YES for high-value memories' },
+      },
       required: ['memory_id', 'reason'],
     },
   },
@@ -384,7 +391,33 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
           return textResult(`updated ${result.memory_id} -> revision ${result.revision}`);
         }
         case 'memory_forget': {
-          const result = bank.forget(String(args.memory_id ?? ''), String(args.reason ?? 'requested'));
+          // destruction governance (round-9): forgetting is irreversible crypto-shredding,
+          // yet the model-driven path previously shredded ANY memory with zero ceremony —
+          // a confused or hostile model could erase critical/operator-confirmed memories
+          // (the exact content the trust machinery exists to protect) as easily as trivia.
+          // Same discipline as memory_confirm_upgrade: anti-dumb, zero anti-evil — exact
+          // uppercase YES required for high-value targets. Compliance erasure is unaffected:
+          // the operator confirms, or uses the CLI directly.
+          const mid = String(args.memory_id ?? '');
+          const target = bank.read(mid);
+          if (target) {
+            const tier = (target as { trust_tier?: string }).trust_tier;
+            // owner_self is deliberately NOT gated: it is the mundane default tier of
+            // everything written on the owner device — gating it would ceremony-lock every
+            // forget and make the tool unusable. The protection targets what the trust
+            // machinery actually ratified: floor-riding critical facts (importance >= 850)
+            // and ceremony-confirmed human_authority memories.
+            const highValue = target.importance >= 850 || tier === 'human_authority';
+            if (highValue && args.confirmation !== 'YES') {
+              return textResult(
+                `refused — memory ${mid} is high-value (importance ${target.importance}/1000, trust ${tier ?? 'unknown'}). ` +
+                  'Forgetting is irreversible crypto-shredding: the key is destroyed and content is unrecoverable FOREVER. ' +
+                  'If the user explicitly confirmed erasure of THIS memory, re-call with confirmation exactly uppercase YES. Anything else means NO.',
+                true,
+              );
+            }
+          }
+          const result = bank.forget(mid, String(args.reason ?? 'requested'));
           if (result.already_forgotten) return textResult('already forgotten — no-op (idempotent)');
           return textResult(`forgotten — key shredded, content unrecoverable (txn ${result.txn_id})`);
         }

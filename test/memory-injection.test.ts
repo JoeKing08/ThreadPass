@@ -362,3 +362,34 @@ test('valid-time window: expired and not-yet-valid memories are excluded from re
   assert.ok(!ids.includes('expired'), 'expired entry excluded — dead fact must not inject as live truth');
   assert.ok(!ids.includes('future'), 'not-yet-valid entry excluded');
 });
+
+test('round-9: memory_forget governance — high-value memories require YES confirmation, trivia forgets freely (anti-dumb ceremony)', async () => {
+  const home = tempHome('forgetgate');
+  try {
+    const handler = createMemoryMcpHandler(openMemoryBank(home));
+    // high-importance write — owner_self tier (no delegation configured in this home)
+    const wr = await handler('memory_write', { content: 'critical medical fact', category: 'health', importance: 950 });
+    const mid = /stored (mem[A-Za-z0-9_-]+)/.exec(wr.content[0]?.text ?? '')?.[1] ?? '';
+    assert.ok(mid, 'write returned an id');
+    // bare forget must be REFUSED for high-value memory
+    const bare = await handler('memory_forget', { memory_id: mid, reason: 'model self-initiated cleanup' });
+    assert.equal(bare.isError, true, 'high-value forget without YES must fail');
+    assert.ok((bare.content[0]?.text ?? '').includes('YES'), 'refusal explains the ceremony');
+    // memory still readable — nothing shredded
+    const recall = await handler('memory_recall', { query: 'critical medical' });
+    assert.ok((recall.content[0]?.text ?? '').includes('critical medical fact'), 'refused forget leaves memory intact');
+    // wrong-case yes also refused (exact uppercase discipline)
+    const lower = await handler('memory_forget', { memory_id: mid, reason: 'x', confirmation: 'yes' });
+    assert.equal(lower.isError, true, 'lowercase yes means NO');
+    // exact YES completes the erasure
+    const yes = await handler('memory_forget', { memory_id: mid, reason: 'user confirmed erasure', confirmation: 'YES' });
+    assert.equal(yes.isError, undefined, 'YES-confirmed forget succeeds');
+    // trivia (low importance) forgets without ceremony
+    const wr2 = await handler('memory_write', { content: 'trivial lunch note', category: 'fact', importance: 200 });
+    const mid2 = /stored (mem[A-Za-z0-9_-]+)/.exec(wr2.content[0]?.text ?? '')?.[1] ?? '';
+    const trivial = await handler('memory_forget', { memory_id: mid2, reason: 'cleanup' });
+    assert.equal(trivial.isError, undefined, 'trivia forget needs no ceremony');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
