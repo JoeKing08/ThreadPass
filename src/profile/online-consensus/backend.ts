@@ -275,6 +275,30 @@ export class MemoryQuorumBackend {
     if (!this.verifyCertificate(cert, candidate.subject)) throw new QuorumCertificateError('reconfiguration is not certified by old quorum');
     const expected = canonicalSha256({ kind: 'quorum_reconfiguration', new_config_hash: configHash(candidate.config), from_quorum_epoch: this.config.quorum_epoch });
     if (cert.subject_hash !== expected) throw new QuorumCertificateError('reconfiguration subject mismatch');
+    // xiaoc 10r2-r6 probe: reconfiguration without state transfer is total committed-state
+    // amnesia — objects and logs are keyed per member, so brand-new members start empty and
+    // every read path iterating the new config sees nothing. Probe-verified consequences:
+    // post-reconfig a fresh reader reports committed+activated transactions as never
+    // activated and heads as absent; worse, the ORIGINAL genesis re-certifies at seq=1
+    // (idempotency scan blind, null-parent preconditions match the empty state) and
+    // re-activates — the consensus log restarts from scratch and history forks. State
+    // continuity across membership change is THE safety property of reconfiguration, so the
+    // new members must catch up with the union of all prior replicas before serving.
+    const unionObjects = new Map<string, { bytes: Uint8Array; certificate_hash: string }>();
+    for (const memberObjects of this.objects.values()) {
+      for (const [key, value] of memberObjects) if (!unionObjects.has(key)) unionObjects.set(key, value);
+    }
+    const unionLogs = new Map<string, Array<{ bytes: Uint8Array; certificate_hash: string }>>();
+    for (const memberLogs of this.logs.values()) {
+      for (const [id, entries] of memberLogs) {
+        const current = unionLogs.get(id) ?? [];
+        if (entries.length > current.length) unionLogs.set(id, entries);
+      }
+    }
+    for (const member of candidate.members) {
+      this.objects.set(member.member_id, new Map([...unionObjects].map(([key, value]) => [key, { bytes: new Uint8Array(value.bytes), certificate_hash: value.certificate_hash }])));
+      this.logs.set(member.member_id, new Map([...unionLogs].map(([id, entries]) => [id, entries.map((entry) => ({ bytes: new Uint8Array(entry.bytes), certificate_hash: entry.certificate_hash }))])));
+    }
     this.config = structuredClone(candidate.config);
     this.identities = new Map(candidate.members.map((m) => [m.member_id, m]));
     this.reachable = new Set(candidate.members.map((m) => m.member_id));

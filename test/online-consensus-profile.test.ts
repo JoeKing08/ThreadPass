@@ -286,6 +286,42 @@ test('quorum loss serves certified snapshot only as stale read/as-of evidence', 
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+
+test('reconfiguration preserves committed replicated state — no amnesia, no history rewrite (xiaoc 10r2-r6 probe)', () => {
+  const home = makeHome();
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_online', threadId: 'thr_online', mainStreamId: 'strm_main' });
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    const gb = bundleForTxn(svc, home, init.txn_id);
+    profile.setActivationTrustedKeys(gb.trustedKeys);
+    profile.submitTransaction(gb);
+    profile.activate('proj_online', 'thr_online', init.txn_id);
+    const headBefore = profile.getLineageHead('strm_main');
+    // certified reconfiguration — new members must catch up with the union of prior replicas
+    const candidate = backend.makeReconfiguration(3);
+    backend.applyReconfiguration(candidate, backend.requestCertificate(candidate.subject));
+    // fresh reader over the reconfigured quorum: committed truth must survive
+    const fresh = new OnlineConsensusProfile(backend);
+    fresh.setActivationTrustedKeys(gb.trustedKeys);
+    assert.equal(fresh.isActivated(init.txn_id), true);
+    assert.equal(fresh.getLineageHead('strm_main'), headBefore);
+    // resubmitting the original genesis is an idempotent retry, not a fork: no duplicate entries
+    const logBefore = backend.readLog('spaces/proj_online/thr_online/consensus-log').value.length;
+    const retry = fresh.submitTransaction(gb);
+    assert.equal(retry.intent_seq, 1);
+    assert.equal(backend.readLog('spaces/proj_online/thr_online/consensus-log').value.length, logBefore);
+    // re-activation is the honest recorded-activation short-circuit
+    assert.deepEqual(fresh.activate('proj_online', 'thr_online', init.txn_id), { state: 'active_committed', stale_read: false });
+    // and new certified work still sequences after the preserved history
+    const obs = svc.observeLifecycle({ projectId: 'proj_online', threadId: 'thr_online', streamId: 'strm_main', state: 'active', source: 'probe', evidence: { purpose: 'post-reconfig continuation' } });
+    const cont = bundleForTxn(svc, home, obs.txn_id);
+    const r = fresh.submitTransaction(cont);
+    assert.ok(r.intent_seq > logBefore);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test('reconfiguration requires old quorum certificate chain and old epoch certificates stop verifying', () => {
   const backend = MemoryQuorumBackend.create(3);
   const candidate = backend.makeReconfiguration(3);
