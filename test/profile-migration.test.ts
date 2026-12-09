@@ -7,7 +7,41 @@ import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
 import { MemoryQuorumBackend } from '../src/profile/online-consensus/backend.js';
 import { OnlineConsensusProfile } from '../src/profile/online-consensus/profile.js';
-import { exportConsensusArtifacts, importSyncPackageToConsensus, verifyRoundTripArtifacts } from '../src/profile/migration.js';
+import { exportConsensusArtifacts, importSyncPackageToConsensus, importSyncPackageToSharedLog, verifyRoundTripArtifacts } from '../src/profile/migration.js';
+import { MemoryCloudBackend } from '../src/profile/shared-log-cloud-object/backend.js';
+import { SharedLogCloudObjectProfile } from '../src/profile/shared-log-cloud-object/profile.js';
+
+
+test('multi-lineage forked thread migration reconstructs commit order under journal+fencing constraints (xiaoc 10r2-r7 probe)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-mig-multiline-'));
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    svc.initThread({ projectId: 'proj_mig', threadId: 'thr_mig', mainStreamId: 'strm_main' });
+    svc.forkDispatch({ projectId: 'proj_mig', threadId: 'thr_mig', workerStreamId: 'wrk_mig', taskBrief: 'fork work', expectedArtifacts: ['x.md'] });
+    svc.observeLifecycle({ projectId: 'proj_mig', threadId: 'thr_mig', streamId: 'strm_main', state: 'active', source: 'probe', evidence: { purpose: 'main-1' } });
+    svc.observeLifecycle({ projectId: 'proj_mig', threadId: 'thr_mig', streamId: 'wrk_mig', state: 'active', source: 'probe', evidence: { purpose: 'fork-1' } });
+    svc.observeLifecycle({ projectId: 'proj_mig', threadId: 'thr_mig', streamId: 'strm_main', state: 'active', source: 'probe', evidence: { purpose: 'main-2' } });
+    const exportDir = path.join(home, 'sync-export');
+    const report = svc.exportSyncPackage('proj_mig', 'thr_mig', exportDir);
+    assert.ok(report.included_txn_ids.length >= 5);
+    const keys = loadTrustedDeviceKeys(home).keys;
+    // honest order — pre-fix this already failed on the journal head CAS because
+    // lineage-causal ordering admits interleavings the linear journal chain forbids
+    const profile1 = new SharedLogCloudObjectProfile(new MemoryCloudBackend());
+    const mig1 = importSyncPackageToSharedLog(exportDir, profile1, keys, ['core:', 'threadpass:']);
+    assert.equal(mig1.activated_txn_ids.length, report.included_txn_ids.length);
+    // shuffled order — the schedule must derive from constraints, not input order
+    const manifestPath = path.join(exportDir, 'sync-package.manifest.json');
+    const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    pkg.included_txn_ids = [...pkg.included_txn_ids].reverse();
+    fs.writeFileSync(manifestPath, JSON.stringify(pkg, null, 2));
+    const profile2 = new SharedLogCloudObjectProfile(new MemoryCloudBackend());
+    const mig2 = importSyncPackageToSharedLog(exportDir, profile2, keys, ['core:', 'threadpass:']);
+    assert.equal(mig2.activated_txn_ids.length, report.included_txn_ids.length);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test('Local-Offline to Online-Consensus migration round-trip preserves immutable artifacts byte-for-byte', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-profile-migration-'));

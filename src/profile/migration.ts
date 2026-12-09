@@ -50,16 +50,62 @@ function anchorsIn(bundle: ConsensusTransactionBundle): Set<string> {
   return out;
 }
 
+function lastJournalEventId(bundle: ConsensusTransactionBundle): string | null {
+  if (!bundle.manifest.journal_shard) return null;
+  const bytes = bundle.objects[bundle.manifest.journal_shard.relative_path];
+  if (!bytes) return null;
+  const lines = new TextDecoder().decode(bytes).trim().split(/\r?\n/).filter(Boolean);
+  if (lines.length === 0) return null;
+  try {
+    return (JSON.parse(lines[lines.length - 1]) as { journal_event_id?: string }).journal_event_id ?? null;
+  } catch { return null; }
+}
+
 function causalOrder(bundles: ConsensusTransactionBundle[]): ConsensusTransactionBundle[] {
+  // xiaoc 10r2-r7 probe: lineage-parent constraints alone do not determine a migratable
+  // order. The journal head chain is linear in the source's commit order and every submit
+  // enforces it strictly — so a multi-lineage package (the fork shapes that are the normal
+  // workflow, not an edge case) migrated in merely lineage-causal order fails with a journal
+  // head CAS conflict even when the export order is the honest commit order, because the
+  // lineage constraints admit interleavings the journal chain forbids. The journal chain is
+  // therefore a first-class ordering constraint: a bundle expecting journal head H must be
+  // emitted after the bundle whose journal shard ends at H, when that producer is in the
+  // package. (A producer outside the package means the migration target cannot reconstruct
+  // the chain from scratch either way — the submit-time check reports that honestly.)
+  const journalProducer = new Map<string, number>();
+  bundles.forEach((bundle, idx) => {
+    const last = lastJournalEventId(bundle);
+    if (last) journalProducer.set(last, idx);
+  });
   const remaining = [...bundles];
   const produced = new Set<string>();
+  const producedJournal = new Set<string>();
   const out: ConsensusTransactionBundle[] = [];
   while (remaining.length > 0) {
-    const index = remaining.findIndex((bundle) => Object.values(bundle.manifest.expected_parent_heads).every((head) => head === null || produced.has(head)));
+    // The shared-log fencing gate (strictly increasing epochs along the log) adds a third
+    // implicit constraint: wherever the causal constraints admit several candidates, the
+    // lowest-epoch one must go first or any inversion is rejected outright. For the normal
+    // single-device package this reconstructs exactly the source commit order, since the
+    // device clock is the commit order. Cross-device packages with colliding/interleaving
+    // epoch sequences can be genuinely unschedulable — that is the fencing gate's documented
+    // cross-device meaninglessness (10r2-r3 family), not something migration order can fix.
+    let index = -1;
+    let bestEpoch = Infinity;
+    for (let i = 0; i < remaining.length; i++) {
+      const bundle = remaining[i];
+      const parentsOk = Object.values(bundle.manifest.expected_parent_heads).every((head) => head === null || produced.has(head));
+      if (!parentsOk) continue;
+      const expectedJournal = bundle.manifest.expected_journal_head ?? null;
+      if (expectedJournal !== null && journalProducer.has(expectedJournal) && !producedJournal.has(expectedJournal)) continue;
+      const epoch = Number(bundle.certificate.commit_intent_proof.fencing_epoch ?? Infinity);
+      if (epoch < bestEpoch) { bestEpoch = epoch; index = i; }
+    }
     if (index < 0) throw new Error('migration artifact causal closure is cyclic or incomplete');
     const [next] = remaining.splice(index, 1);
     out.push(next);
     for (const anchor of anchorsIn(next)) produced.add(anchor);
+    const last = lastJournalEventId(next);
+    if (last) producedJournal.add(last);
   }
   return out;
 }
