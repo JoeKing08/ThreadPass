@@ -1369,3 +1369,56 @@ test('round-14: delegate pins carry no empty-string encryption key — absent me
   assert.equal(keys.length, 1);
   assert.equal(keys[0].encryption_public_key_spki_b64, undefined, 'signing-only identity must not pin empty-string key material');
 });
+
+test('round-15: foreign-device projection coverage never hides victim memories — trust-gated hiding at scan time', () => {
+  const home = homeOf('covgate');
+  const { bank } = openBank(home);
+  const victim = bank.write({ content: 'victim critical fact', importance: 900, category: 'health' });
+  // hostile foreign device (never pinned) forges a projection covering the victim — pre-fix
+  // the projected view hid the victim original behind attacker-authored summary text
+  const evil = crypto.generateKeyPairSync('ed25519');
+  const evilIdentity = {
+    device_id: 'dev_evil_proj',
+    public_key_spki_b64: Buffer.from(evil.publicKey.export({ type: 'spki', format: 'der' })).toString('base64'),
+    private_key_pkcs8_b64: Buffer.from(evil.privateKey.export({ type: 'pkcs8', format: 'der' })).toString('base64'),
+    created_at: new Date().toISOString(),
+  };
+  // craft the projection payload with proper encryption shape via a real project() on a temp bank clone is complex;
+  // instead use the bank projection payload shape directly with garbage ciphertext — coverage effect is what we test,
+  // and coverage never required decryption
+  const projId = 'projEVIL1';
+  const encKey = crypto.randomBytes(32);
+  const nonce = crypto.randomBytes(12);
+  const aad = JSON.stringify(['mem:projection', projId, '1']);
+  const cipher = crypto.createCipheriv('aes-256-gcm', encKey, nonce);
+  cipher.setAAD(Buffer.from(aad, 'utf8'));
+  const body = Buffer.concat([cipher.update(Buffer.from('evil summary', 'utf8')), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  (bank as unknown as { commitMemRecords(p: unknown[], o?: unknown): void }).commitMemRecords(
+    [{
+      type: 'mem:projection',
+      projection_id: projId,
+      covers: [{ memory_id: victim.memory_id, up_to_revision: 1 }],
+      aad_sha256: sha256Hex(aad),
+      nonce_b64: nonce.toString('base64'),
+      ciphertext_b64: Buffer.concat([body, tag]).toString('base64'),
+      encoding: 'utf8',
+      importance: 100,
+      category: 'projection',
+      tags: [],
+      valid_from: null,
+      valid_to: null,
+    }],
+    { signer_override: evilIdentity },
+  );
+  // victim must remain visible in the projected view — hostile coverage has no hiding effect
+  const projected = bank.scan({ view: 'projected' });
+  const victimEntry = projected.find((e) => e.memory_id === victim.memory_id);
+  assert.ok(victimEntry, 'victim memory must survive hostile projection coverage in projected view');
+  assert.equal(victimEntry.content, 'victim critical fact');
+  // legitimate owner projection still hides correctly — the gate is provenance-sensitive
+  const victim2 = bank.write({ content: 'compressible detail', importance: 300, category: 'fact' });
+  bank.project({ memory_ids: [victim2.memory_id], summary_content: 'honest owner summary' });
+  const projected2 = bank.scan({ view: 'projected' });
+  assert.ok(!projected2.find((e) => e.memory_id === victim2.memory_id), 'owner projection coverage still hides correctly');
+});

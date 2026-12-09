@@ -870,11 +870,15 @@ export class MemoryBank {
    */
   private liveCoverage(folded: {
     forgotten: Map<string, MemForgetPayload>;
-    projections: Array<{ payload: MemProjectionPayload; recorded_at: string }>;
+    projections: Array<{ payload: MemProjectionPayload; recorded_at: string; coverageTrusted?: boolean }>;
   }): Map<string, number> {
     const coverage = new Map<string, number>();
     for (const pr of folded.projections) {
       if (folded.forgotten.has(pr.payload.projection_id)) continue;
+      // round-15: untrusted projections never hide anything — the entries stay visible
+      // as trust-annotated evidence but their coverage effect is structural hiding,
+      // which requires device_verified-or-better provenance (same class as forget)
+      if (pr.coverageTrusted === false) continue;
       for (const c of pr.payload.covers) {
         coverage.set(c.memory_id, Math.max(coverage.get(c.memory_id) ?? 0, c.up_to_revision));
       }
@@ -887,7 +891,7 @@ export class MemoryBank {
     revisions: Map<string, Array<{ payload: MemWritePayload; control_id: string; commit_txn_id: string; recorded_at: string }>>;
     recordedAt: Map<string, string>;
     forgotten: Map<string, MemForgetPayload>;
-    projections: Array<{ payload: MemProjectionPayload; recorded_at: string; commit_txn_id: string }>;
+    projections: Array<{ payload: MemProjectionPayload; recorded_at: string; commit_txn_id: string; coverageTrusted?: boolean }>;
     endorsements: Array<{ payload: MemEndorsePayload; commit_txn_id: string; recorded_at: string }>;
     quarantined: MemoryEntry[];
     commitTxns: Map<string, string>;
@@ -898,7 +902,7 @@ export class MemoryBank {
     const commitTxns = new Map<string, string>();
     const forgotten = new Map<string, MemForgetPayload>();
     const rawForgets: Array<{ payload: MemForgetPayload; commit_txn_id: string; recorded_at: string }> = [];
-    const projections: Array<{ payload: MemProjectionPayload; recorded_at: string; commit_txn_id: string }> = [];
+    const projections: Array<{ payload: MemProjectionPayload; recorded_at: string; commit_txn_id: string; coverageTrusted?: boolean }> = [];
     const endorsements: Array<{ payload: MemEndorsePayload; commit_txn_id: string; recorded_at: string }> = [];
     const quarantined: MemoryEntry[] = [];
     for (const rec of this.scanRawRecords()) {
@@ -1000,6 +1004,23 @@ export class MemoryBank {
           forgotten.set(f.payload.memory_id, f.payload);
         }
         // rejected forgets stay in history as evidence — they simply never take effect
+      }
+      // round-15: projection COVERAGE is the same structural-effect class as forget —
+      // a hostile foreign device could write projections covering arbitrary victim
+      // memory_ids with inflated up_to_revision, hiding victim originals from the
+      // projected view (the recall path) behind attacker-authored summaries. The
+      // projection entries themselves stay visible as trust-annotated evidence, but
+      // their hiding effect applies only when the projection commit derives
+      // device_verified-or-better — same acceptance set as the forget gate.
+      for (const pr of projections) {
+        const ev = this.deriveTrust(pr.commit_txn_id, undefined, null, proofCache, trustedKeys, {
+          operationKind: MEM_PROJECTION,
+          memoryId: pr.payload.projection_id,
+          committedAt: pr.recorded_at,
+          endorsements: endorseFacts,
+          ...(pr.payload.delegation_cert ? { delegationCert: pr.payload.delegation_cert } : {}),
+        });
+        pr.coverageTrusted = ACCEPT.has(ev.tier);
       }
     }
     return { revisions, recordedAt, commitTxns, forgotten, projections, endorsements, quarantined, conflicts };
