@@ -119,3 +119,42 @@ node <repo>/dist/src/memory/delegate-init.js --home ~/.thp-memory --days 90
 ```
 
 产出 `<home>/delegate/`（子身份私钥+证书，0600 ACL）。distill-shim 自动拾取，无需改任何配置。90 天到期后重跑即可续期；吊销 = 在 trusted-keys 里把该设备标记 revoked（前向单向）。**委托私钥不要出现在不做提炼的机器上**——物理隔离即语义隔离。
+
+## 多机多 agent 集群配方
+
+架构答案先于配置：**分会话隔离是错误方向**（记忆的全部意义是跨会话），正确的分维度是——
+
+| 维度 | 机制 | 何时用 |
+|---|---|---|
+| 领域/项目 | `spaceId` 多库 | personal / work / project-x 分离 |
+| agent 身份 | sub-delegation tier | 区分「用户直述」与「agent 推断」 |
+| 信任层级 | retrieval ceiling | 低信任来源帽 importance |
+
+### 单机多 client（最常见）
+
+同一 `--home` 挂进所有 client。所有写入落同库，所有召回共享全集——这正是你要的。
+
+### 多机同步（PCA）
+
+各机各挂各的 MCP server，各自 `--home`。同步走 `sync-package`：
+
+1. 密钥包裹已通：记忆密钥按设备公钥 wrap，sync 包只带密文+wrapped keys
+2. 任一机器写入后导出 delta package，其他机器导入即合并（immutable shard 天然幂等，重复导入零副作用）
+3. 冲突语义诚实：跨机并发改同一条记忆 → scan 双 branch 露出标 `conflicted:true`，`resolveConflict` 显式消解——**永不静默选边**
+
+### 每 agent 一库+联邦（多 agent 协作集群）
+
+```
+agent-a: --home ~/thp-agent-a    THP_MEMORY_BANKS=shared,a
+agent-b: --home ~/thp-agent-b    THP_MEMORY_BANKS=shared,b
+shared:  公共库（any agent 可读，写入走各自 sub-delegation 身份）
+```
+
+- `THP_MEMORY_BANKS` 召回跨库联扫（`scanAcrossBanks`），写入仍单库——归属清晰
+- 每个 agent 的 distiller 持**各自** delegate-init 证书：scan 时不仅知道「这是推断非直述」，还知道「这是哪个 agent 的推断」（`delegate_device_id` 在 cert 里）
+- 公共库的写入约定：只有 operator 直述或仪式确认的事实落 shared，agent 私有推断落自家库——这是约定级纪律，验证级执行靠 tier 帽值（owner_delegated 800 骑不了地板，骑地板的事实必然来自 operator）
+
+### 规模诚实边界
+
+- 检索全扫描线性：几千条无压力，十万条级需索引工程（已知课题）
+- 多机同步是**异步**合并非实时一致性——秒级延迟内两台机器召回结果可能不同，这是 PCA 拓扑的固有性质不是 bug
