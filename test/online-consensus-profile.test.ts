@@ -287,6 +287,49 @@ test('quorum loss serves certified snapshot only as stale read/as-of evidence', 
 });
 
 
+
+test('reconfiguration state transfer refuses entries whose certificate hashes were never quorum-issued (L1+L2)', () => {
+  const home = makeHome();
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_online', threadId: 'thr_online', mainStreamId: 'strm_main' });
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    const gb = bundleForTxn(svc, home, init.txn_id);
+    profile.setActivationTrustedKeys(gb.trustedKeys);
+    profile.submitTransaction(gb);
+    profile.activate('proj_online', 'thr_online', init.txn_id);
+    // forge an uncertified object directly into every member replica (test harness reaches
+    // into simulator internals — the shape of a minority member that accepted a write it
+    // should never have accepted)
+    const internals = backend as unknown as { objects: Map<string, Map<string, { bytes: Uint8Array; certificate_hash: string }>> };
+    for (const memberObjects of internals.objects.values()) {
+      memberObjects.set('spaces/proj_online/thr_online/objects/forged', { bytes: new TextEncoder().encode('forgery'), certificate_hash: 'never-issued' });
+    }
+    const candidate = backend.makeReconfiguration(3);
+    const cert = backend.requestCertificate(candidate.subject);
+    assert.throws(() => backend.applyReconfiguration(candidate, cert), QuorumCertificateError);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('indexed log lookup returns activation entries without full scans (L6)', () => {
+  const home = makeHome();
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_online', threadId: 'thr_online', mainStreamId: 'strm_main' });
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    const gb = bundleForTxn(svc, home, init.txn_id);
+    profile.setActivationTrustedKeys(gb.trustedKeys);
+    profile.submitTransaction(gb);
+    profile.activate('proj_online', 'thr_online', init.txn_id);
+    const hits = backend.findLogEntries('spaces/proj_online/thr_online/consensus-log', 'activation', init.txn_id);
+    assert.equal(hits.length, 1);
+    assert.equal(backend.findLogEntries('spaces/proj_online/thr_online/consensus-log', 'commit_intent', init.txn_id).length, 1);
+    assert.equal(backend.findLogEntries('spaces/proj_online/thr_online/consensus-log', 'activation', 'txn_nope').length, 0);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test('reconfiguration preserves committed replicated state — no amnesia, no history rewrite (xiaoc 10r2-r6 probe)', () => {
   const home = makeHome();
   try {

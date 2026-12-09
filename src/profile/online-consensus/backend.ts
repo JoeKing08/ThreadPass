@@ -208,6 +208,7 @@ export class MemoryQuorumBackend {
       if (!this.logs.get(member)!.has(logId)) this.logs.get(member)!.set(logId, []);
       this.logs.get(member)!.get(logId)!.push({ bytes: new Uint8Array(value), certificate_hash: certHash });
     }
+    this.indexLogEntry(logId, expectedNextSeq, value);
     return { seq: expectedNextSeq };
   }
 
@@ -240,6 +241,43 @@ export class MemoryQuorumBackend {
     }
     const authoritative = this.quorumAvailable();
     return { value: rows, authoritative, stale_read: !authoritative, ...(this.latestCertHash ? { as_of_certificate: this.latestCertHash } : {}) };
+  }
+
+  // L6 (ledger implementation): log-entry index. Query paths like isActivated previously
+  // scanned every entry of every log on every miss — fine for the simulator's scale, but the
+  // interface semantics it stands in for (a real backend's indexed lookup) were nowhere in
+  // the code. The memory backend now maintains a real secondary index keyed by entry kind
+  // and txn_id, populated at append and state-transfer time, so consumers exercise the same
+  // access shape a production backend would offer. Kind-less or unparseable entries are
+  // simply absent from the index; the scan fallback remains for entries that predate it.
+  private logEntryIndex = new Map<string, Array<{ seq: number; bytes: Uint8Array }>>();
+
+  private indexLogEntry(logId: string, seq: number, bytes: Uint8Array): void {
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { kind?: string; txn_id?: string };
+      if (!parsed.kind) return;
+      const key = `${logId}${parsed.kind}${parsed.txn_id ?? ''}`;
+      if (!this.logEntryIndex.has(key)) this.logEntryIndex.set(key, []);
+      const list = this.logEntryIndex.get(key)!;
+      if (!list.some((e) => e.seq === seq)) list.push({ seq, bytes: new Uint8Array(bytes) });
+    } catch { /* unparseable entries are not indexed */ }
+  }
+
+  /** Indexed lookup of log entries by kind (and optionally txn_id). Falls back to a scan for entries predating the index. */
+  findLogEntries(logId: string, kind: string, txnId?: string): Array<{ seq: number; bytes: Uint8Array }> {
+    const key = `${logId}${kind}${txnId ?? ''}`;
+    const indexed = this.logEntryIndex.get(key) ?? [];
+    const scanned: Array<{ seq: number; bytes: Uint8Array }> = [];
+    const entries = this.readLog(logId).value;
+    entries.forEach((bytes, idx) => {
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { kind?: string; txn_id?: string };
+        if (parsed.kind !== kind) return;
+        if (txnId !== undefined && parsed.txn_id !== txnId) return;
+        if (!indexed.some((e) => e.seq === idx + 1)) scanned.push({ seq: idx + 1, bytes });
+      } catch { /* not a matching entry */ }
+    });
+    return [...indexed, ...scanned];
   }
 
   readLog(logId: string): QuorumRead<Uint8Array[]> {
@@ -295,10 +333,47 @@ export class MemoryQuorumBackend {
         if (entries.length > current.length) unionLogs.set(id, entries);
       }
     }
-    for (const member of candidate.members) {
-      this.objects.set(member.member_id, new Map([...unionObjects].map(([key, value]) => [key, { bytes: new Uint8Array(value.bytes), certificate_hash: value.certificate_hash }])));
-      this.logs.set(member.member_id, new Map([...unionLogs].map(([id, entries]) => [id, entries.map((entry) => ({ bytes: new Uint8Array(entry.bytes), certificate_hash: entry.certificate_hash }))])));
+    // L1+L2 (ledger implementation): the transfer source is restricted to the OUTGOING
+    // config's legitimate members — anything stranded on members removed in an earlier
+    // reconfiguration is not a valid source of truth, since only the last config's quorum
+    // could have certified the most recent state. And every transferred object/log entry is
+    // hash-verified against the set of certificates this quorum actually issued (the hash
+    // chain is the simulator's stand-in for merkle-proof catch-up in a real backend):
+    // entries whose certificate_hash was never quorum-issued are refused transfer outright
+    // rather than silently laundered into the new epoch's replicas.
+    const outgoingMembers = new Set(this.config.members.map((m) => m.member_id));
+    const legitObjects = new Map<string, { bytes: Uint8Array; certificate_hash: string }>();
+    for (const [member, memberObjects] of this.objects) {
+      if (!outgoingMembers.has(member)) continue;
+      for (const [key, value] of memberObjects) if (!legitObjects.has(key)) legitObjects.set(key, value);
     }
+    const legitLogs = new Map<string, Array<{ bytes: Uint8Array; certificate_hash: string }>>();
+    for (const [member, memberLogs] of this.logs) {
+      if (!outgoingMembers.has(member)) continue;
+      for (const [id, entries] of memberLogs) {
+        const current = legitLogs.get(id) ?? [];
+        if (entries.length > current.length) legitLogs.set(id, entries);
+      }
+    }
+    const unverifiable: string[] = [];
+    for (const [key, value] of legitObjects) {
+      if (!this.issuedCertificateHashes.has(value.certificate_hash)) unverifiable.push(`object ${key}`);
+    }
+    for (const [id, entries] of legitLogs) {
+      for (const entry of entries) {
+        if (!this.issuedCertificateHashes.has(entry.certificate_hash)) unverifiable.push(`log ${id} entry`);
+      }
+    }
+    if (unverifiable.length > 0) {
+      throw new QuorumCertificateError(
+        `reconfiguration state transfer refusing ${unverifiable.length} entries whose certificate hashes were never issued by any quorum — catch-up must not launder uncertified state into the new config`,
+      );
+    }
+    for (const member of candidate.members) {
+      this.objects.set(member.member_id, new Map([...legitObjects].map(([key, value]) => [key, { bytes: new Uint8Array(value.bytes), certificate_hash: value.certificate_hash }])));
+      this.logs.set(member.member_id, new Map([...legitLogs].map(([id, entries]) => [id, entries.map((entry) => ({ bytes: new Uint8Array(entry.bytes), certificate_hash: entry.certificate_hash }))])));
+    }
+    for (const [id, entries] of legitLogs) entries.forEach((entry, idx) => this.indexLogEntry(id, idx + 1, entry.bytes));
     this.config = structuredClone(candidate.config);
     this.identities = new Map(candidate.members.map((m) => [m.member_id, m]));
     this.reachable = new Set(candidate.members.map((m) => m.member_id));

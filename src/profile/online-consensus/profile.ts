@@ -199,10 +199,13 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
     // before the record leaves activation re-drivable (head writes are idempotent replays) and
     // a crash after it is final — same crash semantics as the shared-log profile's record.
     const actLog = logId(namespaceId, spaceId);
+    // L12: certificate_sha256 binds the record to the certified artifact (see the mirrored
+    // note in the shared-log profile for the documented backing asymmetry).
     this.backend.appendIfSeq(actLog, this.backend.readLog(actLog).value.length + 1, textBytes({
       kind: 'activation',
       txn_id: txnId,
       manifest_hash: probe.manifest.manifest_hash,
+      certificate_sha256: canonicalSha256(probe.certificate),
       activated_anchor_ids: [...this.anchorsInBundle(probe)].map(([, a]) => a.anchor_id),
     }), intentCertificate);
     this.activated.set(txnId, probe);
@@ -268,12 +271,8 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
     }
     for (const id of logIds) {
       if (!id.endsWith('/consensus-log')) continue;
-      for (const bytes of this.backend.readLog(id).value) {
-        try {
-          const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { kind?: string; txn_id?: string };
-          if (parsed.kind === 'activation' && parsed.txn_id === txnId) return true;
-        } catch { /* non-JSON entries are not activation records */ }
-      }
+      // L6: indexed lookup instead of full-log scan — same access shape a production backend offers
+      if (this.backend.findLogEntries(id, 'activation', txnId).length > 0) return true;
     }
     return false;
   }

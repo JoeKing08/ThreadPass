@@ -102,6 +102,26 @@ test('head and anchor queries reconstruct from replicated truth post-restart, no
   }
 });
 
+
+test('activation record carries certificate_sha256 binding (L12 symmetric binding)', () => {
+  const home = tempHome('l12');
+  const { bundle, cleanup, txnId } = realBundle(home);
+  try {
+    const backend = new MemoryCloudBackend();
+    const profile = new SharedLogCloudObjectProfile(backend);
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    profile.submitTransaction(bundle);
+    profile.activate('proj_cloud', 'thr_cloud', txnId);
+    const acts = backend.readLog('spaces/proj_cloud/thr_cloud/control-log')
+      .map((e) => JSON.parse(new TextDecoder().decode(e.bytes)) as { kind?: string; certificate_sha256?: string })
+      .filter((e) => e.kind === 'activation');
+    assert.equal(acts.length, 1);
+    assert.ok(acts[0].certificate_sha256 && acts[0].certificate_sha256.length === 64);
+  } finally {
+    cleanup();
+  }
+});
+
 test('cloud backend enforces conditional write, no-replace, log sequence, and unavailability contracts', () => {
   const backend = new MemoryCloudBackend();
   const bytes = new TextEncoder().encode('object');

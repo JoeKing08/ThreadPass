@@ -333,10 +333,17 @@ export class SharedLogCloudObjectProfile implements StoragePort, SyncTransportPo
     // a crash after it is final. The record is what lets later re-drives and observers tell
     // committed-and-activated apart from committed-but-never-activated.
     const actLogId = logIdFor(namespaceId, spaceId);
+    // L12 (symmetric binding): both profiles' activation records now carry the finalization
+    // certificate hash, binding the decision record to the certified artifact it activates.
+    // Honest asymmetry, documented rather than forced into false sameness: the online-consensus
+    // record is appended under a quorum-issued certificate the backend verifies, while this
+    // backend has no certificate concept — the record here is backed by the conditional-write
+    // log itself (append authority IS the trust boundary in the shared-log model).
     this.backend.appendIfSeq(actLogId, this.backend.readLog(actLogId).length + 1, textBytes({
       kind: 'activation',
       txn_id: txnId,
       manifest_hash: probe.manifest.manifest_hash,
+      certificate_sha256: canonicalSha256(probe.certificate),
       activated_anchor_ids: [...this.anchorsInBundle(probe)].map(([, a]) => a.anchor_id),
     }));
     this.activated.set(txnId, probe);
