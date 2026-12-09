@@ -19,7 +19,7 @@
 
 import fs from 'node:fs';
 import { MemoryBank } from './bank.js';
-import { rankForInput } from './retrieval.js';
+import { rankForInput, tokenize } from './retrieval.js';
 
 export interface DistilledCandidate {
   content: string;
@@ -101,12 +101,32 @@ async function callExtractionEndpoint(transcript: string): Promise<{ status: Dis
  * (missed duplicates) cost one redundant memory, false positives (wrong skips) cost
  * a lost fact — so the threshold errs toward writing.
  */
+/**
+ * v2 — symmetric containment, NOT the recall scorer. Real-e2e finding: rankForInput
+ * is recall-shaped for SHORT queries against a LONG store — its unigram discount
+ * inverts when the probe itself is a long Chinese text, scoring a byte-near-identical
+ * twin at 0.49 and letting the duplicate through. Deduplication is a symmetric
+ * similarity problem: containment of the entry's salient tokens in the candidate.
+ * Threshold direction per charter invariant 10: err toward writing — but a twin
+ * sharing >=70% of its tokens is not a near-neighbor fact, it IS the same fact.
+ */
 export function isDuplicate(bank: MemoryBank, candidateContent: string): boolean {
-  const probe = candidateContent.slice(0, 200);
-  const ranked = rankForInput(bank.scan(), probe, { topK: 1 });
-  if (ranked.length === 0) return false;
-  const top = ranked[0];
-  return top.score >= 0.55 && top.matched_tokens.length >= 3;
+  const candTokens = tokenize(candidateContent);
+  if (candTokens.size === 0) return false;
+  for (const entry of bank.scan({})) {
+    if (!entry.content) continue;
+    const entryTokens = tokenize(`${entry.content} ${entry.tags.join(' ')}`);
+    if (entryTokens.size === 0) continue;
+    let contained = 0;
+    for (const t of entryTokens) {
+      if (candTokens.has(t)) contained += 1;
+    }
+    const containment = contained / entryTokens.size;
+    // length sanity: a short generic entry ("用户过敏") is contained in many things —
+    // require the entry to carry enough substance that containment means identity
+    if (containment >= 0.7 && entryTokens.size >= 5) return true;
+  }
+  return false;
 }
 
 export async function distillTranscript(bank: MemoryBank, transcript: string): Promise<DistillResult> {
