@@ -159,25 +159,21 @@ shared:  公共库（any agent 可读，写入走各自 sub-delegation 身份）
 - 检索全扫描线性：几千条无压力，十万条级需索引工程（已知课题）
 - 多机同步是**异步**合并非实时一致性——秒级延迟内两台机器召回结果可能不同，这是 PCA 拓扑的固有性质不是 bug
 
-## 两条写入通道的信任语义（验证级）
+## YES/NO 确认升级仪式（唯一升级通道）
 
-`delegate-init` 之后，写入通道决定信任 tier——这是可验证事实不是自觉声明：
+`delegate-init` 之后，凡经 MCP 的写入帽 800、永不骑关键地板（850）。升级的**唯一**通道是用户确认仪式：
 
-| 通道 | tier | 天花板 | 能骑关键地板(850)？ |
-|---|---|---|---|
-| memory-cli（人亲手敲） | owner_self | 1000 | 能 |
-| 仪式确认 | human_authority | 1000 | 能 |
-| MCP（模型中转） | owner_delegated | 800 | 永不能 |
-| distiller 提炼 | owner_delegated | 800 | 永不能 |
+1. AI 把记忆内容逐字给你看，问"确认这是你本人的意思吗？YES/NO"
+2. 你**逐字大写**回 `YES`——小写、近似、沉默、模糊回答一律视为 NO
+3. AI 调 `memory_confirm_upgrade`，该记忆重写为 owner_self（内容逐字不变——确认的就是那条事实本身，借机改写即仪式失效）
 
-**花生过敏类致命事实的正确录入方式**：
+| 通道 | tier | 天花板 |
+|---|---|---|
+| YES 确认升级后 | owner_self | 1000，可骑地板 |
+| MCP 写入（未确认） | owner_delegated | 800，永不骑地板 |
+| distiller 提炼 | owner_delegated | 800，永不骑地板 |
 
-```bash
-node <repo>/dist/src/memory/memory-cli.js write --home ~/.thp-memory \
-  --content "我对花生过敏，严重可致休克" --category health --importance 950 --tags allergy
-```
-
-为什么不能跟 AI 说"帮我记"？因为 scan 无法区分"用户逐字口述"与"模型自行推断"——两者都经模型手中转。这不是不信任 AI，是信任必须建立在可验证事实上。致命事实值得一次亲手敲击的仪式成本。
+设计诚实边界：此仪式防"蠢"不防"坏"——恶意模型理论上可伪造确认调用，但危害上限被 tier cap 锁死；仪式真正保证的是**蠢模型+模糊用户不会误升级**（非 YES 即 NO，fail-closed）。0.5B 小模型出错时失败方向是不升级而非乱升级。
 
 ## 回填仪式（接入前的历史记忆）
 
@@ -185,4 +181,4 @@ node <repo>/dist/src/memory/memory-cli.js write --home ~/.thp-memory \
 
 在挂好 MCP 的会话里对 AI 说："执行 thp-memory 的 backfill prompt"（或直接调 prompts/get backfill 展开）。仪式是六步原子 checklist，弱模型也能机械执行：列出它能触及的记忆通道→逐通道逐条 memory_write（tag backfill+通道名）→逐通道汇报。server 侧容错兜底：重复自动吸收、格式错误回灌、信任帽防爆。
 
-**回填后必做**：核对带 backfill 标签的条目（`memory-cli list --query` 或 recall），把重要的用 `memory-cli write` 亲手重写一遍——回填内容是 owner_delegated 推断级（帽 800），只有你亲手重写的才升 owner_self 够格骑地板。这是设计不是麻烦：AI 自述的记忆不等于你说过的话。
+**回填后必做**：核对带 backfill 标签的条目（`memory-cli list --query` 或 recall），重要的条目逐一过 YES/NO 确认升级（见上节）——回填内容是 owner_delegated 推断级（帽 800），只有经你确认才升 owner_self 够格骑地板。这是设计不是麻烦：AI 自述的记忆不等于你说过的话。

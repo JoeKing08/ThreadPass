@@ -109,6 +109,18 @@ const TOOLS = [
     },
   },
   {
+    name: 'memory_confirm_upgrade',
+    description: 'Upgrade a memory to owner-verified trust after the USER explicitly confirms it. Protocol: show the user the exact memory content, ask them to reply YES or NO. Only if the user replies with uppercase YES exactly, call this tool with confirmation="YES". Anything else — lowercase, approximate, silence, ambiguity — means NO: do not call. The rewrite is verbatim; the content cannot change during upgrade.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        memory_id: { type: 'string' },
+        confirmation: { type: 'string', description: 'must be exactly uppercase YES' },
+      },
+      required: ['memory_id', 'confirmation'],
+    },
+  },
+  {
     name: 'memory_recall',
     description: 'Actively search memories relevant to a query. Prefer memory_inject for input-triggered passive recall.',
     inputSchema: {
@@ -153,8 +165,8 @@ const TOOLS = [
   },
 ];
 
-function textResult(text: string): { content: Array<{ type: 'text'; text: string }> } {
-  return { content: [{ type: 'text', text }] };
+function textResult(text: string, isError = false): { content: Array<{ type: 'text'; text: string }>; isError?: boolean } {
+  return isError ? { content: [{ type: 'text', text }], isError: true } : { content: [{ type: 'text', text }] };
 }
 
 /**
@@ -328,6 +340,32 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
           const result = bank.forget(String(args.memory_id ?? ''), String(args.reason ?? 'requested'));
           if (result.already_forgotten) return textResult('already forgotten — no-op (idempotent)');
           return textResult(`forgotten — key shredded, content unrecoverable (txn ${result.txn_id})`);
+        }
+        case 'memory_confirm_upgrade': {
+          // YES/NO ceremony (charter §11.6): anti-dumb not anti-evil — a malicious model could
+          // forge the call, but its blast radius stays capped by tier ceilings regardless.
+          // The ceremony's real function is making mistaken upgrades and mistaken
+          // non-upgrades impossible for weak models and vague users: exact uppercase YES
+          // or nothing, fail-closed.
+          if (args.confirmation !== 'YES') {
+            return textResult('not upgraded — confirmation must be exactly uppercase YES; anything else means NO. This is fail-closed by design.', true);
+          }
+          const mid = String(args.memory_id ?? '');
+          const current = bank.read(mid);
+          if (!current || !current.content) {
+            return textResult(`not upgraded — memory ${mid} missing or forgotten`, true);
+          }
+          // verbatim rewrite WITHOUT the delegation field: signs with the owner device key,
+          // so scan derives owner_self. Content byte-identical — confirmation affirms THAT
+          // fact; altering content during upgrade voids the ceremony (charter constraint 3).
+          const u = bank.update(mid, {
+            content: current.content,
+            importance: current.importance,
+            category: current.category,
+            tags: current.tags,
+            source: 'user-confirmed',
+          });
+          return textResult(`upgraded ${mid} -> revision ${u.revision}: now owner_self tier, eligible for the critical floor. The user confirmed this exact content with YES.`);
         }
         case 'memory_recall': {
           const { ranked } = await rankWithOptionalSemantic(bank, String(args.query ?? ''), typeof args.top_k === 'number' ? args.top_k : 5, homeDir, scanSpaces, engine);

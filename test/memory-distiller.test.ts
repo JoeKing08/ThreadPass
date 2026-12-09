@@ -162,3 +162,31 @@ test('r3 handoff: MCP-mediated writes sign delegated when cert present; operator
     fs.rmSync(h, { recursive: true, force: true });
   }
 });
+
+test('YES/NO ceremony: exact uppercase YES upgrades to owner_self verbatim; all else fail-closed', async () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-yesno-'));
+  try {
+    const { initDelegate } = await import('../src/memory/delegate-init.js');
+    initDelegate(h, { days: 90 });
+    const { createMemoryMcpHandler } = await import('../src/memory/mcp-server.js');
+    const engine = new LocalOfflineEngine({ homeDir: h, registry: memoryRegistry() });
+    const bank = new MemoryBank(engine);
+    const handler = createMemoryMcpHandler(bank, h, engine);
+    const w = await handler('memory_write', { content: '用户对花生过敏严重可致休克', category: 'health', importance: 950 });
+    const mid = (w.content[0] as { text: string }).text.match(/mem_\w+/)?.[0] ?? '';
+    for (const bad of ['yes', 'Yes', 'YES!', '', '是']) {
+      const r = await handler('memory_confirm_upgrade', { memory_id: mid, confirmation: bad });
+      assert.ok((r as { isError?: boolean }).isError, `must reject ${JSON.stringify(bad)}`);
+    }
+    const before = bank.read(mid);
+    assert.equal(before?.trust_tier, 'owner_delegated');
+    const ok = await handler('memory_confirm_upgrade', { memory_id: mid, confirmation: 'YES' });
+    assert.ok(!(ok as { isError?: boolean }).isError, 'exact YES must upgrade');
+    const after = bank.read(mid);
+    assert.equal(after?.trust_tier, 'owner_self', 'upgraded tip signs owner');
+    assert.equal(after?.content, '用户对花生过敏严重可致休克', 'verbatim — content cannot change during upgrade');
+    assert.equal(after?.revision, (before?.revision ?? 0) + 1, 'supersede chain advance');
+  } finally {
+    fs.rmSync(h, { recursive: true, force: true });
+  }
+});
