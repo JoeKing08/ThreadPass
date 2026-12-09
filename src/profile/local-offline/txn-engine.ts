@@ -2448,6 +2448,61 @@ export class LocalOfflineEngine {
           }
         }
       }
+      // Escrow quota admission enforcement (10r+5r r1 probe): before this gate the quota
+      // was enforced ONLY as post-hoc projection conflict — an over-quota dispatch was
+      // committed first and flagged later, but a real-world spawn cannot be un-spawned by
+      // a conflict receipt. The charter's bounded-quota escalation semantics require the
+      // bound to hold at admission: simulate grant consumption over committed journal state
+      // plus this transaction's staged events in causal/commit order and refuse any
+      // dispatch that would drive a grant negative. Offline/concurrent revocation interplay
+      // remains post-hoc conflict domain (unknowable at admission); what IS knowable —
+      // committed-state quota arithmetic — is enforced here.
+      {
+        const committedEvents = store.listJournalEvents(spec.space_id);
+        const stagedEvents = spec.journal_events ?? [];
+        if (stagedEvents.some((je) => je.event_type === 'core:dispatch_committed')) {
+          const projected = projectJournalState(spec.space_id, committedEvents);
+          // grant consumption accounting mirrors projectJournalState's subtraction, applied
+          // to staged events in commit order (the transaction is one linear commit unit —
+          // order within is the staging order, which is what projection will see)
+          const simRemaining = new Map<string, number>();
+          const simKnownGrants = new Set<string>();
+          for (const [gid, g] of projected.grants) {
+            simRemaining.set(gid, g.remaining_spawns);
+            simKnownGrants.add(gid);
+          }
+          for (const je of stagedEvents) {
+            if (je.event_type === 'core:grant_issued') {
+              const data = je.data as { grant_id?: string; max_total_spawns?: number };
+              if (typeof data.grant_id === 'string' && typeof data.max_total_spawns === 'number') {
+                // nested grants consume parent quota exactly like the projection does
+                simKnownGrants.add(data.grant_id);
+                simRemaining.set(data.grant_id, data.max_total_spawns);
+                const parentId = (je.data as { parent_grant_id?: string }).parent_grant_id;
+                if (parentId && simRemaining.has(parentId)) {
+                  simRemaining.set(parentId, (simRemaining.get(parentId) ?? 0) - data.max_total_spawns);
+                }
+              }
+            } else if (je.event_type === 'core:dispatch_committed') {
+              const data = je.data as { dispatch_id?: string; grant_id?: string };
+              if (data.grant_id) {
+                if (!simKnownGrants.has(data.grant_id)) {
+                  throw new TransactionContractError(
+                    `Dispatch ${data.dispatch_id} references unknown grant ${data.grant_id} — escrow admission is fail-closed (write-time quota enforcement)`,
+                  );
+                }
+                const remaining = (simRemaining.get(data.grant_id) ?? 0) - 1;
+                simRemaining.set(data.grant_id, remaining);
+                if (remaining < 0) {
+                  throw new TransactionContractError(
+                    `Dispatch ${data.dispatch_id} exceeds escrow quota on grant ${data.grant_id}: the bounded-quota contract is enforced at admission because a committed spawn cannot be un-spawned by post-hoc conflict detection — escalate to a new grant or certified path instead`,
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
       // Write-time causal existence for input dependencies (spec §1.1): a required_for_recovery
       // dependency is the causal claim "this object existed before me", subject to the same
       // causality-inversion ban as anchor parents. Validation is scoped to same-space references —
