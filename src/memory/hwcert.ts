@@ -100,7 +100,18 @@ export function verifyAssertion(inputs: {
     if (clientData.challenge !== expectedChallenge) {
       return { ok: false, failure: 'challenge mismatch — proof does not bind this content' };
     }
-    if (typeof clientData.origin !== 'string' || !clientData.origin.startsWith('http://localhost')) {
+    // exact-host origin check — startsWith('http://localhost') would pass
+    // 'http://localhost.evil.com' (xiaob r6): the origin binds the ceremony to the
+    // bank-driven page (A1 relay-substitution defense — the user must see bank-rendered
+    // content, not a lookalike page that hosts a ceremony for a different display).
+    // URL-parse rather than string-prefix; failure to parse fails closed.
+    let originHost = '';
+    try {
+      originHost = new URL(typeof clientData.origin === 'string' ? clientData.origin : '').hostname;
+    } catch {
+      return { ok: false, failure: 'origin unparseable' };
+    }
+    if (originHost !== 'localhost' && originHost !== '127.0.0.1') {
       return { ok: false, failure: 'origin not the bank-driven localhost ceremony page' };
     }
 
