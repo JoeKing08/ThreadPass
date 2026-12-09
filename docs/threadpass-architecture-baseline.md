@@ -1048,6 +1048,12 @@ Coordinator Journal 是协作空间级的不可变协调事实日志，与 Main 
 
 黑板模型要求记忆条目表达能力覆盖协作语义，方向性条目类型扩展（事实之外）：**任务状态**（谁在做/做到哪/阻塞于什么）、**工作声明**（intent/claim，防多 agent 撞车）、**决策记录**（方向拍板+理由）。多机同步从手动 export/import 向**自动 sync** 演进是集群前提；分片储存为后续规模课题。这些扩展全部发生在应用层与 profile，core 零改动是验收硬条件。
 
+### 12.4.1 协作语义裁决（2026-12-09 对抗复核闭环）
+
+1. **协调条目保证可见性由脚手架承担**。协调关键类目（task-state/claim/decision）不得依赖联想排序的概率性召回——inject-shim 必须在联想注入区之外设**确定性区段**，全量列出 active 状态协调条目（硬帽防爆，如 20 条/2KB）。保证可见性的保证者是脚手架不是模型，与被动注入哲学同构。联想区与确定区必须视觉可分。
+2. **claim 是 advisory evidence 不是锁**。最终一致性下撞车窗口=sync 间隔，结构性不可预防只可事后检测（既有 revision 冲突机器）。任何文档不得声称 claim"防止"撞车；自动 sync 落地后窗口收窄的声明须保持诚实。
+3. **零新 record type**。协作语义复用 mem:write+保留 category 值（'task-state'/'claim'/'decision'）：TTL 由 valid_from/valid_to 原生承载，快速更替由 revision/supersede 机器原生承载，新类型会分叉 dedupe/conflict/投影全部机器路径且违反 core/schema 最小化精神。
+
 ### 12.5 转型执行纪律
 
 纲领先于代码（本章即纲领）；废弃与扩展完成后，双侧各十轮对抗审查，全面检查未实现项（补实现）与 bug（修复）。审查纪律沿用 §对抗家训：负面先证、真实问题不凑数、environment 申报、共同上游 origin/main 为对照锚。
