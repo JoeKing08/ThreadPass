@@ -215,7 +215,9 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
       ...listed,
       value: {
         keys: listed.value.map((row) => row.key),
-        activated_txn_count: [...this.activated.values()].filter((b) => b.manifest.namespace_id === namespaceId && b.manifest.space_id === spaceId).length,
+        activated_txn_count: this.backend.readLog(logId(namespaceId, spaceId)).value
+          .map((bytes) => { try { return JSON.parse(new TextDecoder().decode(bytes)) as { kind?: string }; } catch { return null; } })
+          .filter((entry) => entry?.kind === 'activation').length,
       },
     };
   }
@@ -254,7 +256,27 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
     return out;
   }
 
-  isActivated(txnId: string): boolean { return this.activated.has(txnId); }
+  isActivated(txnId: string): boolean {
+    // xiaob 10r2-r5 probe: memory-only query lied post-restart; activation records in the
+    // replicated quorum log are the truth, memory is a fast path.
+    if (this.activated.has(txnId)) return true;
+    let logIds: string[];
+    try {
+      logIds = this.backend.listLogIds();
+    } catch {
+      return false; // backend unavailable: cannot affirm activation — conservative false, never a lie
+    }
+    for (const id of logIds) {
+      if (!id.endsWith('/consensus-log')) continue;
+      for (const bytes of this.backend.readLog(id).value) {
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { kind?: string; txn_id?: string };
+          if (parsed.kind === 'activation' && parsed.txn_id === txnId) return true;
+        } catch { /* non-JSON entries are not activation records */ }
+      }
+    }
+    return false;
+  }
   getLineageHead(lineageId: string): string | null { for (const [k, v] of this.lineageHeads) if (k.endsWith(`/${lineageId}`)) return v; return null; }
   getJournalHead(spaceId: string): string | null { for (const [k, v] of this.journalHeads) if (k.endsWith(`/${spaceId}`)) return v; return null; }
   getAnchor(anchorId: string): LineageAnchor | null {

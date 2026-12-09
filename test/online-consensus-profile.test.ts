@@ -75,6 +75,10 @@ test('activation is restart-safe — certificate sourced from the replicated log
     // from the log's own quorum-signed intent entry
     const restarted = new OnlineConsensusProfile(backend);
     restarted.setActivationTrustedKeys(gb.trustedKeys);
+    // pure query with no re-drive: activation truth comes from the replicated log,
+    // not memory (xiaob 10r2-r5 probe)
+    assert.equal(restarted.isActivated(init.txn_id), true, 'pure post-restart query must reflect the replicated activation record');
+    assert.equal(restarted.isActivated('txn_never_existed'), false);
     assert.deepEqual(restarted.activate('proj_online', 'thr_online', obs.txn_id), { state: 'active_committed', stale_read: false });
     assert.equal(restarted.isActivated(obs.txn_id), true);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }

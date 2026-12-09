@@ -450,7 +450,28 @@ export class SharedLogCloudObjectProfile implements StoragePort, SyncTransportPo
     return out;
   }
 
-  isActivated(txnId: string): boolean { return this.activated.has(txnId); }
+  isActivated(txnId: string): boolean {
+    // xiaob 10r2-r5 probe: the memory map alone made the query restart-lying — post-restart a
+    // committed+activated txn reported false. Activation records are the replicated truth;
+    // memory is only a fast path.
+    if (this.activated.has(txnId)) return true;
+    let logIds: string[];
+    try {
+      logIds = this.backend.listLogIds();
+    } catch {
+      return false; // backend unavailable: cannot affirm activation — conservative false, never a lie
+    }
+    for (const id of logIds) {
+      if (!id.endsWith('/control-log')) continue;
+      for (const entry of this.backend.readLog(id)) {
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(entry.bytes)) as { kind?: string; txn_id?: string };
+          if (parsed.kind === 'activation' && parsed.txn_id === txnId) return true;
+        } catch { /* non-JSON entries are not activation records */ }
+      }
+    }
+    return false;
+  }
 
   getLineageHead(lineageId: string): string | null {
     for (const [key, head] of this.lineageHeads) if (key.endsWith(`/${lineageId}`)) return head;

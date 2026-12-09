@@ -97,6 +97,11 @@ export class MemoryCloudBackend {
     return (this.logs.get(logId) ?? []).map((entry) => ({ ...entry, bytes: new Uint8Array(entry.bytes) }));
   }
 
+  listLogIds(): string[] {
+    this.available();
+    return [...this.logs.keys()];
+  }
+
   /** Marks an object as copied to the durable replica set; until then reads are only local observations. */
   markReplicated(key: string): void { this.localOnly.delete(key); }
   replicationState(key: string): 'missing' | 'local_observed' | 'durable_replicated' {

@@ -255,6 +255,12 @@ export class MemoryQuorumBackend {
     return { value: best.map((entry) => new Uint8Array(entry.bytes)), authoritative, stale_read: !authoritative, ...(this.latestCertHash ? { as_of_certificate: this.latestCertHash } : {}) };
   }
 
+  listLogIds(): string[] {
+    const ids = new Set<string>();
+    for (const memberLogs of this.logs.values()) for (const id of memberLogs.keys()) ids.add(id);
+    return [...ids];
+  }
+
   makeReconfiguration(memberCount = this.config.members.length): { config: ConsensusConfig; members: ConsensusMemberIdentity[]; subject: unknown } {
     const members = Array.from({ length: memberCount }, () => makeMember());
     const config: ConsensusConfig = {

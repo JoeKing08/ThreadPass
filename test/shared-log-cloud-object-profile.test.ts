@@ -281,3 +281,23 @@ test('activation re-drive of a superseded transaction is an honest idempotent su
     cleanup();
   }
 });
+
+test('isActivated is restart-safe — pure query reads the replicated activation record, not memory (xiaob 10r2-r5 probe)', () => {
+  const home = tempHome('actquery');
+  const { bundle, cleanup, txnId } = realBundle(home);
+  try {
+    const backend = new MemoryCloudBackend();
+    const profile = new SharedLogCloudObjectProfile(backend);
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    profile.submitTransaction(bundle);
+    profile.activate('proj_cloud', 'thr_cloud', txnId);
+    // fresh instance over the same backend, pure query with no activation re-drive:
+    // pre-fix the memory-only map reported false for a committed+activated txn
+    const restarted = new SharedLogCloudObjectProfile(backend);
+    restarted.setActivationTrustedKeys(bundle.trustedKeys);
+    assert.equal(restarted.isActivated(txnId), true);
+    assert.equal(restarted.isActivated('txn_never_existed'), false);
+  } finally {
+    cleanup();
+  }
+});
