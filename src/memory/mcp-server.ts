@@ -372,11 +372,13 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
           return textResult(`forgotten — key shredded, content unrecoverable (txn ${result.txn_id})`);
         }
         case 'memory_confirm_upgrade': {
-          // YES/NO ceremony (charter §11.6): anti-dumb not anti-evil — a malicious model could
-          // forge the call, but its blast radius stays capped by tier ceilings regardless.
-          // The ceremony's real function is making mistaken upgrades and mistaken
-          // non-upgrades impossible for weak models and vague users: exact uppercase YES
-          // or nothing, fail-closed.
+          // YES/NO ceremony (charter §11.6): anti-dumb ONLY, zero anti-evil defense —
+          // honest per charter R2 fix: a malicious model forging this call completes the
+          // upgrade BY DESIGN (owner_self bypasses the 800 cap it rode in on); the tier
+          // ceiling does NOT contain a forged upgrade. The ceremony's entire value is
+          // making mistaken upgrades/non-upgrades impossible for weak models and vague
+          // users: exact uppercase YES or nothing, fail-closed. Adversarial-grade upgrade
+          // exists only through memory_hardware_upgrade (physical touch unforgeable).
           if (args.confirmation !== 'YES') {
             return textResult('not upgraded — confirmation must be exactly uppercase YES; anything else means NO. This is fail-closed by design.', true);
           }
