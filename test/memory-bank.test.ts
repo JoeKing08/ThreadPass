@@ -822,6 +822,7 @@ test('sub-delegation: distilled writes cap at owner_delegated, forged cert fails
   });
   const certSig = crypto.sign(null, Buffer.from(canonicalJson(unsignedCert), 'utf8'), ownerPriv).toString('base64');
   const cert = { ...unsignedCert, signature_b64: certSig };
+  bank.endorseDelegation(cert);
   const delegation = { identity: delegateIdentity, cert };
 
   // distilled write → capped at owner_delegated, NEVER owner_self despite running on owner device
@@ -992,6 +993,7 @@ test('r4: pre-revocation delegated write keeps owner_delegated after key revocat
   const home = homeOf('r4pre-revoke');
   const { bank, engine } = openBank(home);
   const { delegateIdentity, cert } = r4SetupDelegate(home, engine);
+  bank.endorseDelegation(cert);
   const written = bank.write({
     content: 'distilled before revocation',
     importance: 500,
@@ -1012,6 +1014,7 @@ test('r4: write committed after revocation degrades to revoked_untrusted', async
   const home = homeOf('r4post-revoke');
   const { bank, engine } = openBank(home);
   const { delegateIdentity, cert } = r4SetupDelegate(home, engine);
+  bank.endorseDelegation(cert);
   updateTrustedDeviceKeyStatus(home, delegateIdentity.device_id, 'memory', 'revoked');
   await sleepMs(5);
   const written = bank.write({
@@ -1039,6 +1042,7 @@ test('r4: legacy pins without status_history keep scan-time semantics (conservat
   const home = homeOf('r4legacy');
   const { bank, engine } = openBank(home);
   const { delegateIdentity, cert } = r4SetupDelegate(home, engine);
+  bank.endorseDelegation(cert);
   const written = bank.write({
     content: 'distilled with legacy pin',
     importance: 500,
@@ -1132,6 +1136,7 @@ test('r4: cert claiming ceiling above owner_delegated is capped, never honored',
     ...inflated,
     signature_b64: crypto.sign(null, Buffer.from(canonicalJson(inflated), 'utf8'), ownerPriv).toString('base64'),
   };
+  bank.endorseDelegation(cert);
   const written = bank.write({
     content: 'distilled with inflated ceiling cert',
     importance: 990,

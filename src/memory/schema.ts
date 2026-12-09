@@ -11,6 +11,7 @@ export const MEM_WRITE = 'mem:write';
 export const MEM_UPDATE = 'mem:update';
 export const MEM_FORGET = 'mem:forget';
 export const MEM_PROJECTION = 'mem:projection';
+export const MEM_ENDORSE = 'mem:endorse';
 
 export const MEMORY_NAMESPACE = 'memory';
 export const MEMORY_DEFAULT_SPACE = 'bank';
@@ -23,6 +24,7 @@ export const MEM_CONTROL_POLICIES = {
   [MEM_UPDATE]: monotonic,
   [MEM_FORGET]: monotonic,
   [MEM_PROJECTION]: monotonic,
+  [MEM_ENDORSE]: monotonic,
 } as const satisfies Record<string, OperationPolicy>;
 
 export interface MemWritePayload {
@@ -80,7 +82,23 @@ export interface MemProjectionPayload {
   source?: string;
 }
 
-export type MemControlPayload = MemWritePayload | MemUpdatePayload | MemForgetPayload | MemProjectionPayload;
+/**
+ * Owner endorsement of a delegation certificate (r4 endorsement ruling, xiaob refinement):
+ * a committed record embedding the cert_id, signed by the cert's owner device itself.
+ * Scan accepts a delegation cert only when its endorsement exists in history — minting
+ * one is cryptographically impossible without the owner key, and a self-endorsed attack
+ * cert delegates authority the attacker already had (zero incremental grant). Carries no
+ * memory content: never enters recall, projections or the live bank view.
+ */
+export interface MemEndorsePayload {
+  type: 'mem:endorse';
+  cert_id: string;
+  delegate_device_id: string;
+  owner_device_id: string;
+  endorsed_at: string;
+}
+
+export type MemControlPayload = MemWritePayload | MemUpdatePayload | MemForgetPayload | MemProjectionPayload | MemEndorsePayload;
 
 const hex64 = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 const isoOrNull = (v: unknown): boolean =>
@@ -191,6 +209,15 @@ export const MEMORY_RECORD_TYPES: readonly RecordTypeDefinition[] = [
       validateEncryptedBody(payload) &&
       validateMetadata(payload);
     if (!ok) throw new Error('mem:projection requires a structurally valid projection payload');
+  }) as never),
+  memControl<MemEndorsePayload>(MEM_ENDORSE, ((payload: MemEndorsePayload): void => {
+    const ok =
+      payload.type === MEM_ENDORSE &&
+      boundedString(payload.cert_id, 128) &&
+      boundedString(payload.delegate_device_id, 128) &&
+      boundedString(payload.owner_device_id, 128) &&
+      boundedString(payload.endorsed_at, 64);
+    if (!ok) throw new Error('mem:endorse requires a structurally valid endorsement payload');
   }) as never),
 ];
 

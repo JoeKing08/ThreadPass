@@ -17,6 +17,9 @@ import path from 'node:path';
 import { loadOrCreateDeviceIdentity, pinTrustedDeviceKey } from '../profile/local-offline/crypto-keys.js';
 import { canonicalJson, newId } from '../core/canonical.js';
 import type { DelegationCertificate, MemoryTrustTier } from './trust.js';
+import { LocalOfflineEngine } from '../profile/local-offline/txn-engine.js';
+import { MemoryBank } from './bank.js';
+import { memoryRegistry } from './schema.js';
 
 export interface DelegateInitResult {
   delegate_device_id: string;
@@ -99,6 +102,14 @@ export function initDelegate(homeDir: string, options: {
   const certPath = path.join(dir, 'delegate-cert.json');
   fs.writeFileSync(identityPath, JSON.stringify(delegateIdentity, null, 2), { mode: 0o600 });
   fs.writeFileSync(certPath, JSON.stringify(cert, null, 2), { mode: 0o600 });
+
+  // r4 endorsement ruling: commit the owner-signed mem:endorse record as part of the
+  // ceremony itself — scan accepts the cert only when this endorsement exists in history.
+  // Signed by the ephemeral engine's identity, which IS the owner key on this node, so the
+  // endorsement is unforgeable; without it every delegated write degrades to unverified_import.
+  const engine = new LocalOfflineEngine({ homeDir, registry: memoryRegistry() });
+  new MemoryBank(engine).endorseDelegation(cert);
+
   return {
     delegate_device_id: delegateIdentity.device_id,
     cert_id: cert.cert_id,

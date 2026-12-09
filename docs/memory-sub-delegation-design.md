@@ -196,6 +196,20 @@ Containment (downward-only, implemented):
    hatch in the init tool mints certs that now derive no higher than owner_delegated —
    the hatch is dead weight and should be removed or re-scoped (open design ruling).
 
+Endorsement ruling (xiaob, implemented): the residual hole is closed by self-rooted
+certificate pinning — scan accepts a delegation cert ONLY when a mem:endorse record
+embedding its cert_id exists in committed history, signed by the cert's owner key itself
+(signer facts derived from the commit-intent proof, never payload self-claims). Minting
+the endorsement without the owner key is cryptographically impossible; a self-endorsed
+attacker cert delegates only authority the attacker already had (zero incremental grant).
+mem:endorse is a new control record type carrying no memory content — never enters recall,
+projections or the live bank view. initDelegate commits the endorsement as part of the
+ceremony. Residual bounded shape (accepted): a colluding foreign device can inflate its
+writes from device_verified (700) to owner_delegated (800) via self-issued certs — capped
+below the critical floor, documented honestly.
+
+Earlier residual-hole note preserved below for the record:
+
 Residual hole (open, design-level): a foreign trusted device minting certs naming the
 REAL owner as issuer — or itself as issuer for another delegate — still validates at up
 to owner_delegated (800). Scan cannot distinguish legit owner-issued certs in transit

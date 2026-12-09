@@ -15,11 +15,13 @@ import {
   MEMORY_NAMESPACE,
   MEM_FORGET,
   MEM_PROJECTION,
+  MEM_ENDORSE,
   MEM_UPDATE,
   MEM_WRITE,
   type MemControlPayload,
   type MemForgetPayload,
   type MemProjectionPayload,
+  type MemEndorsePayload,
   type MemWritePayload,
 } from './schema.js';
 import {
@@ -571,13 +573,78 @@ export class MemoryBank {
    * Derive trust evidence for one entry. Downward-only: missing proofs degrade, never throw.
    * Cache scopes to one scan call — many entries share committing txns in practice.
    */
+  /**
+   * Resolve endorsement signer facts from commit proofs (r4 endorsement ruling). Facts are
+   * scan-derived, never trusted from payload self-claims — the signer identity comes from
+   * the commit-intent proof, not the endorsement record's own fields.
+   */
+  private endorsementFacts(
+    raw: ReadonlyArray<{ payload: MemEndorsePayload; commit_txn_id: string; recorded_at: string }>,
+    cache: Map<string, ReturnType<typeof loadCommitIntentProof>>,
+  ): Array<{
+    cert_id: string;
+    delegate_device_id: string;
+    owner_device_id: string;
+    signer_device_id: string | null;
+    signer_public_key_spki_b64: string | null;
+    committedAt: string;
+  }> {
+    const layout = this.engine.getLayout(this.namespaceId, this.spaceId);
+    return raw.map((r) => {
+      let proof: ReturnType<typeof loadCommitIntentProof> = null;
+      if (r.commit_txn_id && r.commit_txn_id !== 'pending') {
+        if (!cache.has(r.commit_txn_id)) {
+          cache.set(r.commit_txn_id, loadCommitIntentProof(layout.rootDir, r.commit_txn_id));
+        }
+        proof = cache.get(r.commit_txn_id) ?? null;
+      }
+      return {
+        cert_id: r.payload.cert_id,
+        delegate_device_id: r.payload.delegate_device_id,
+        owner_device_id: r.payload.owner_device_id,
+        signer_device_id: proof?.signer_device_id ?? null,
+        signer_public_key_spki_b64: proof?.public_key_spki_b64 ?? null,
+        committedAt: r.recorded_at,
+      };
+    });
+  }
+
+  /**
+   * Owner-side endorsement write (r4 endorsement ruling): the operator's init ceremony
+   * commits a mem:endorse record embedding the cert identity. Signed by the engine identity
+   * — which IS the owner key on the operator's node — making the endorsement unforgeable.
+   * Endorsements carry no memory content: they never enter recall or the live bank view.
+   */
+  endorseDelegation(cert: import('./trust.js').DelegationCertificate): void {
+    const payload: MemEndorsePayload = {
+      type: MEM_ENDORSE,
+      cert_id: cert.cert_id,
+      delegate_device_id: cert.delegate_device_id,
+      owner_device_id: cert.owner_device_id,
+      endorsed_at: new Date().toISOString(),
+    };
+    this.commitMemRecords([payload]);
+  }
+
   private deriveTrust(
     commitTxnId: string | undefined,
     confirmationProof: import('../core/types.js').ConfirmationProof | undefined,
     decryptedContent: string | null,
     cache: Map<string, ReturnType<typeof loadCommitIntentProof>>,
     trustedKeys: readonly import('../core/types.js').TrustedDeviceKey[],
-    extra?: { delegationCert?: import('./trust.js').DelegationCertificate; operationKind?: string; committedAt?: string },
+    extra?: {
+      delegationCert?: import('./trust.js').DelegationCertificate;
+      operationKind?: string;
+      committedAt?: string;
+      endorsements?: ReadonlyArray<{
+        cert_id: string;
+        delegate_device_id: string;
+        owner_device_id: string;
+        signer_device_id: string | null;
+        signer_public_key_spki_b64: string | null;
+        committedAt?: string;
+      }>;
+    },
   ): MemoryTrustEvidence {
     const layout = this.engine.getLayout(this.namespaceId, this.spaceId);
     let proof: ReturnType<typeof loadCommitIntentProof> = null;
@@ -598,6 +665,7 @@ export class MemoryBank {
       ...(extra?.delegationCert ? { delegationCert: extra.delegationCert } : {}),
       ...(extra?.operationKind ? { operationKind: extra.operationKind } : {}),
       ...(extra?.committedAt ? { committedAt: extra.committedAt } : {}),
+      ...(extra?.endorsements ? { endorsements: extra.endorsements } : {}),
     });
   }
 
@@ -627,6 +695,7 @@ export class MemoryBank {
     recordedAt: Map<string, string>;
     forgotten: Map<string, MemForgetPayload>;
     projections: Array<{ payload: MemProjectionPayload; recorded_at: string; commit_txn_id: string }>;
+    endorsements: Array<{ payload: MemEndorsePayload; commit_txn_id: string; recorded_at: string }>;
     commitTxns: Map<string, string>;
     conflicts: Map<string, number[]>;
   } {
@@ -635,6 +704,7 @@ export class MemoryBank {
     const commitTxns = new Map<string, string>();
     const forgotten = new Map<string, MemForgetPayload>();
     const projections: Array<{ payload: MemProjectionPayload; recorded_at: string; commit_txn_id: string }> = [];
+    const endorsements: Array<{ payload: MemEndorsePayload; commit_txn_id: string; recorded_at: string }> = [];
     for (const rec of this.scanRawRecords()) {
       const p = rec.payload;
       if (p.type === MEM_WRITE || p.type === MEM_UPDATE) {
@@ -650,6 +720,8 @@ export class MemoryBank {
         forgotten.set(p.memory_id, p);
       } else if (p.type === MEM_PROJECTION) {
         projections.push({ payload: p, recorded_at: rec.created_at, commit_txn_id: rec.commit_txn_id });
+      } else if (p.type === MEM_ENDORSE) {
+        endorsements.push({ payload: p, recorded_at: rec.created_at, commit_txn_id: rec.commit_txn_id });
       }
     }
     const conflicts = new Map<string, number[]>();
@@ -668,11 +740,11 @@ export class MemoryBank {
       const activeDupes = dupes.filter((d) => d === maxRev);
       if (activeDupes.length > 0) conflicts.set(id, activeDupes);
     }
-    return { revisions, recordedAt, commitTxns, forgotten, projections, conflicts };
+    return { revisions, recordedAt, commitTxns, forgotten, projections, endorsements, conflicts };
   }
 
   read(memoryId: string): MemoryEntry | null {
-    const { revisions, recordedAt, forgotten, projections, conflicts } = this.fold();
+    const { revisions, recordedAt, forgotten, projections, conflicts, endorsements } = this.fold();
     if (conflicts.has(memoryId)) {
       throw new MemoryConflictError(memoryId, conflicts.get(memoryId) ?? []);
     }
@@ -692,6 +764,7 @@ export class MemoryBank {
     // trust annotation — same derivation contract as scan (downgrade visibility included)
     const trustedKeys = loadTrustedDeviceKeys(this.engine.homeDir).keys;
     const proofCache = new Map<string, ReturnType<typeof loadCommitIntentProof>>();
+    const endorseFacts = this.endorsementFacts(endorsements, proofCache);
     const strengthOf = (t: MemoryTrustTier | undefined) => (t ? TIER_STRENGTH.indexOf(t) : -1);
     const tierOf = new Map<string, MemoryTrustTier>();
     for (const node of chain) {
@@ -710,6 +783,7 @@ export class MemoryBank {
           ...(node.payload.delegation_cert ? { delegationCert: node.payload.delegation_cert } : {}),
           operationKind: node.payload.type,
           committedAt: node.recorded_at,
+          endorsements: endorseFacts,
         }).tier,
       );
     }
@@ -723,6 +797,7 @@ export class MemoryBank {
         ...(latest.payload.delegation_cert ? { delegationCert: latest.payload.delegation_cert } : {}),
         operationKind: latest.payload.type,
         committedAt: latest.recorded_at,
+        endorsements: endorseFacts,
       },
     );
     entry.trust_tier = evidence.tier;
@@ -985,7 +1060,7 @@ export class MemoryBank {
   }
 
   scan(filter: MemoryScanFilter = {}): MemoryEntry[] {
-    const { revisions, recordedAt, forgotten, projections, conflicts } = this.fold();
+    const { revisions, recordedAt, forgotten, projections, conflicts, endorsements } = this.fold();
     const view = filter.view ?? 'full';
     const out: MemoryEntry[] = [];
 
@@ -993,6 +1068,7 @@ export class MemoryBank {
     const coverage = this.liveCoverage({ forgotten, projections });
     const trustedKeys = loadTrustedDeviceKeys(this.engine.homeDir).keys;
     const proofCache = new Map<string, ReturnType<typeof loadCommitIntentProof>>();
+    const endorseFacts = this.endorsementFacts(endorsements, proofCache);
     const liveProjections: MemoryEntry[] = [];
     for (const pr of projections) {
       if (forgotten.has(pr.payload.projection_id)) continue;
@@ -1047,6 +1123,7 @@ export class MemoryBank {
             ...(node.payload.delegation_cert ? { delegationCert: node.payload.delegation_cert } : {}),
             operationKind: node.payload.type,
             committedAt: node.recorded_at,
+            endorsements: endorseFacts,
           },
         );
         tierOf.set(node.control_id, ev.tier);
@@ -1093,6 +1170,7 @@ export class MemoryBank {
             ...(p.delegation_cert ? { delegationCert: p.delegation_cert } : {}),
             operationKind: p.type,
             committedAt: node.recorded_at,
+            endorsements: endorseFacts,
           },
         );
         entry.trust_tier = evidence.tier;

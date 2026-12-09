@@ -162,6 +162,21 @@ export function deriveMemoryTrustTier(inputs: {
   delegationCert?: DelegationCertificate;
   operationKind?: string;
   committedAt?: string;
+  /**
+   * Owner-endorsement facts collected across the scan (r4 endorsement ruling): each entry
+   * is a committed mem:endorse record with its commit-proof signer facts. A delegation cert
+   * is accepted only when an endorsement exists binding THIS cert_id, signed by the cert's
+   * owner key — minting one without the owner key is cryptographically impossible, and a
+   * self-endorsed attacker cert delegates only authority the attacker already had.
+   */
+  endorsements?: ReadonlyArray<{
+    cert_id: string;
+    delegate_device_id: string;
+    owner_device_id: string;
+    signer_device_id: string | null;
+    signer_public_key_spki_b64: string | null;
+    committedAt?: string;
+  }>;
 }): MemoryTrustEvidence {
   const { proof, trustedKeys, namespaceId, spaceId, ownDeviceId } = inputs;
   if (!proof || !proof.signer_device_id) {
@@ -239,6 +254,17 @@ export function deriveMemoryTrustTier(inputs: {
       // shape itself is evidence-corrupted (probe-empiricized: without this check a
       // delegate mints itself human_authority and rides the critical floor)
       dc.owner_device_id !== dc.delegate_device_id &&
+      // endorsement: the cert must be backed by an owner-signed mem:endorse record in
+      // committed history — binding cert_id + owner key material. Absent endorsement the
+      // cert is an unbacked claim and the chain fails closed
+      (inputs.endorsements ?? []).some(
+        (e) =>
+          e.cert_id === dc.cert_id &&
+          e.delegate_device_id === dc.delegate_device_id &&
+          e.owner_device_id === dc.owner_device_id &&
+          e.signer_device_id === dc.owner_device_id &&
+          e.signer_public_key_spki_b64 === dc.owner_public_key_spki_b64,
+      ) &&
       ownerEntry !== undefined &&
       dc.scope.namespaces.includes(namespaceId) &&
       (inputs.operationKind === undefined || dc.scope.operation_kinds.includes(inputs.operationKind)) &&
