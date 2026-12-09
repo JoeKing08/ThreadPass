@@ -75,7 +75,6 @@ async function callExtractionEndpoint(transcript: string): Promise<{ status: Dis
     // on timeout, configurable for slow local models.
     const timeoutMs = Number(process.env.THP_MEMORY_DISTILL_TIMEOUT_MS ?? 30000);
     const res = await fetch(url, {
-      signal: AbortSignal.timeout(30_000),
       method: 'POST',
       headers: {
         'content-type': 'application/json',
