@@ -144,7 +144,7 @@ function resolveDeterministicHead(
 // inclusion folding), and cryptographically binds the claimed id. Anything less is a claim
 // without evidence. Used by both the commit-time grading scan and the fsck evidence path.
 function filterCreditableCoverageIds(
-  cert: { proof_blob_ref?: unknown; covered_record_ids?: unknown },
+  cert: { proof_blob_ref?: unknown; covered_record_ids?: unknown; trust_domain_id?: unknown; resource_scope?: unknown; start_tick?: unknown; end_tick?: unknown },
   spaceRoot: string,
 ): string[] {
   const ids = cert.covered_record_ids;
@@ -159,9 +159,26 @@ function filterCreditableCoverageIds(
   if (createHash('sha256').update(blobBytes).digest('hex') !== ref) return [];
   if (!verifyProofBlobDeep(new Uint8Array(blobBytes)).ok) return [];
   let blobCovered: string[] = [];
+  let blobIdentity: { trust_domain_id?: unknown; resource_scope?: unknown; start_tick?: unknown; end_tick?: unknown } = {};
   try {
-    blobCovered = (JSON.parse(blobBytes.toString('utf8')) as { covered_record_ids?: string[] }).covered_record_ids ?? [];
+    const parsed = JSON.parse(blobBytes.toString('utf8')) as { covered_record_ids?: string[]; trust_domain_id?: unknown; resource_scope?: unknown; start_tick?: unknown; end_tick?: unknown };
+    blobCovered = parsed.covered_record_ids ?? [];
+    blobIdentity = parsed;
   } catch { return []; }
+  // xiaob 5r-r5-f1: the proof must attest THIS certificate's facts, not some other
+  // domain's. A certificate may reference a perfectly valid blob that covers the right
+  // ids — but if the blob's trust domain, resource scope or tick range diverges from the
+  // certificate's own claims, the proof attests a different resource in a different trust
+  // domain and the coverage is laundered across the boundary. Identity binding is exact
+  // equality on all four fields; a mismatch earns zero credit.
+  if (
+    blobIdentity.trust_domain_id !== cert.trust_domain_id ||
+    blobIdentity.resource_scope !== cert.resource_scope ||
+    blobIdentity.start_tick !== cert.start_tick ||
+    blobIdentity.end_tick !== cert.end_tick
+  ) {
+    return [];
+  }
   const bound = new Set(blobCovered);
   return ids.filter((id): id is string => typeof id === 'string' && bound.has(id));
 }

@@ -1963,6 +1963,65 @@ test('non-deterministic lineage with mixed types keeps honest divergent_heads bl
   }
 });
 
+test('coverage laundering across scope/domain/tick identity earns zero credit (xiaob 5r r5 f1)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-launder-'));
+  try {
+    const epochType = {
+      domain: 'event' as const, type: 'wavevm:ld_note', namespace: 'wavevm', contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: { attestation: 'epoch_batch' as const, conflict_evidence: 'preserve_receipt' as const, durability: 'certified_durable' as const },
+    };
+    const svc = new ThreadPassService({ homeDir: home, registry: threadpassRegistry().register(epochType) });
+    const now = new Date().toISOString();
+    const anchor = (id: string, parents: string[] = []) => ({
+      anchor_id: id, space_id: 'thr_ld', lineage_id: 'strm_main', parents,
+      workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+      head_event_ids: [], created_at: now,
+    });
+    const commitTxn = (txnAnchor: ReturnType<typeof anchor>, events: any[], controls: any[], expectedParent: string | null = null, blobs?: Record<string, { bytes: string }>) => svc.engine.executeTransaction('proj_ld', {
+      space_id: 'thr_ld',
+      is_new_space: txnAnchor.anchor_id === 'anc_ld_1',
+      affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: expectedParent, anchor: txnAnchor, events, controls }],
+      ...(blobs ? { blobs } : {}),
+    });
+    commitTxn(anchor('anc_ld_1'), [{
+      schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_ld_1', lineage_id: 'strm_main', seq: 1,
+      commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+      provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+      created_at: now, payload: { type: 'wavevm:ld_note', note: 'x' },
+    }], []);
+    const proof = mkValidProofBlob('scope_A', ['evt_ld_1']);
+    const certControl = (id: string, scope: string, td: string) => ({
+      schema_version: SCHEMA_VERSION, kind: 'control', control_id: id, lineage_id: 'strm_main',
+      commit_txn_id: 'pending', created_at: now,
+      payload: {
+        type: 'core:epoch_batch_certificate',
+        certificate: {
+          certificate_kind: 'epoch_batch_certificate', trust_domain_id: td, resource_scope: scope,
+          proof_algorithm: 'core.batchproof.sha256-binary-merkle.1', proof_blob_ref: proof.sha,
+          start_tick: 1, end_tick: 1, covered_record_ids: ['evt_ld_1'],
+        },
+      },
+    });
+    // laundering: blob says td_test/scope_A — cert claims scope_B: zero credit despite valid blob
+    commitTxn(anchor('anc_ld_2', ['anc_ld_1']), [], [certControl('ctrl_launder', 'scope_B', 'td_test')], 'anc_ld_1', { proof: { bytes: proof.bytes } });
+    const laundered = svc.runFsck('proj_ld', 'thr_ld', { rebuildSqlite: false });
+    assert.ok(
+      laundered.evidence_notes.some((n) => n.type === 'wavevm:ld_note'),
+      'cert mismatching the blob identity must not lift the low-evidence note',
+    );
+    // identity-matched: credit applies
+    commitTxn(anchor('anc_ld_3', ['anc_ld_2']), [], [certControl('ctrl_legit', 'scope_A', 'td_test')], 'anc_ld_2');
+    const legit = svc.runFsck('proj_ld', 'thr_ld', { rebuildSqlite: false });
+    assert.equal(
+      legit.evidence_notes.some((n) => n.type === 'wavevm:ld_note'), false,
+      'identity-matched cert must credit coverage',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('epoch certificate with dangling proof blob ref is refused at admission (xiaoc 5r r2)', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-escq-'));
   try {
