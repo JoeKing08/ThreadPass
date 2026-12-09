@@ -12,7 +12,7 @@
  *   node dist/src/memory/memory-sync.js export --home ~/.thp-memory --out <dir>
  *       [--target-device <id> --recipient-pub <spki-b64>] [--skip-manifest <file>]
  *     Export sync package; optionally write X25519-wrapped memory keys for the target
- *     device into the SIBLING directory <out>-wraps/ (raw keys never leave device).
+ *     device into the sibling <out>-wraps/*.wrap.json (raw keys never leave device).
  *     Wraps must not live inside the package — import validation treats unknown pieces
  *     as unexpected and fails the whole package.
  *   node dist/src/memory/memory-sync.js import --home ~/.thp-memory --pkg <dir>

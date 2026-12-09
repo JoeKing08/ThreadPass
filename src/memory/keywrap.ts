@@ -11,8 +11,11 @@
  * - Unwrap is fail-closed: GCM failure, wrong target device, or key-content conflict
  *   with an existing local key all refuse — never silently overwrite.
  *
- * Wire placement (xiaoB sync integration): one JSON artifact per memory key at
- * `memory-keys-wrapped/<memory_id>.<target_device_id>.wrap` inside the sync package.
+ * Wire placement: one JSON artifact per memory key at
+ * `<pkg>-wraps/<memory_id>.<target_device_id>.wrap.json` — a SIBLING of the sync package,
+ * never inside it: import validation treats unknown package pieces as unexpected and
+ * would poison the whole package (xiaoB sync-integration fix; an earlier version of
+ * this docstring described the poisonous in-package placement).
  */
 import crypto from 'node:crypto';
 import { canonicalJson, sha256Hex } from '../core/canonical.js';
@@ -153,13 +156,3 @@ export function unwrapMemoryKey(params: {
   }
 }
 
-/** Canonical wrap artifact filename inside a sync package (xiaoB integration point). */
-export function wrapArtifactName(memoryId: string, targetDeviceId: string): string {
-  return `memory-keys-wrapped/${memoryId}.${targetDeviceId}.wrap`;
-}
-
-export function parseWrapArtifactName(basename: string): { memory_id: string; target_device_id: string } | null {
-  const m = /^(mem_[A-Za-z0-9_-]+)\.(dev_[A-Za-z0-9_-]+)\.wrap$/.exec(basename);
-  if (!m) return null;
-  return { memory_id: m[1], target_device_id: m[2] };
-}

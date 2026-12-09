@@ -951,8 +951,8 @@ export class MemoryBank {
    * bank's local key tree (live or not — sync carries full history ciphertexts,
    * so the recipient needs keys for every decryptable entry, including superseded
    * revisions; forgotten keys are absent by construction and cannot leak here).
-   * xiaoB sync integration point: serialize each wrap JSON into the sync package at
-   * `memory-keys-wrapped/<memory_id>.<target_device_id>.wrap`.
+   * Wire placement: serialize each wrap JSON into the `<out>-wraps/` SIBLING directory
+   * (never inside the sync package — unknown pieces poison import validation).
    */
   exportWrappedKeys(params: {
     targetDeviceId: string;
@@ -982,9 +982,8 @@ export class MemoryBank {
    * Import wrapped keys targeted at this device. Fail-closed per entry: wrong-target,
    * tampered, or conflicting wraps throw rather than silently merging. Returns the
    * per-entry outcome for honestly reporting partial application to the caller.
-   * xiaoB sync integration point: after the sync package verifies and imports, call
-   * this with every wrap artifact found under `memory-keys-wrapped/` whose target
-   * device id matches this device's identity.
+   * Import path: after the sync package verifies and imports, call this with every
+   * wrap artifact found under `<pkg>-wraps/` — wrong-target entries skip, never throw.
    */
   importWrappedKeys(wraps: WrappedMemoryKey[]): {
     imported: string[];

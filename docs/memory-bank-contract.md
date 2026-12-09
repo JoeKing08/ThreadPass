@@ -156,7 +156,7 @@ cross-protocol key reuse is an attack surface, not a shortcut.
   Default export set: every key in the local tree. Forgotten keys are absent by construction
   (the shred precedes any possible export), so erasure can never leak through the wrap channel.
 - Sync integration point: one JSON artifact per key at
-  `memory-keys-wrapped/<memory_id>.<target_device_id>.wrap` inside the sync package.
+  `<pkg>-wraps/<memory_id>.<target_device_id>.wrap.json` in the package's SIBLING directory (in-package placement poisons import validation — unknown pieces are unexpected).
 - `bank.importWrappedKeys(wraps)` → per-entry outcomes `{imported, identical,
   skipped_wrong_target, conflicts}`. Fail-closed: wrong target is skipped (packages may carry
   wraps for several devices), but tampering, cross-bank application, or key-content conflict
