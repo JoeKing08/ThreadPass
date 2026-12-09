@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import url from 'node:url';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { MemoryBank, scanAcrossBanks } from '../src/memory/bank.js';
 import { memoryRegistry } from '../src/memory/schema.js';
@@ -673,14 +674,19 @@ test('cross-process concurrent writers: CAS retry serializes independent facts, 
     "console.log('okcount', out.filter(Boolean).length);",
   ].join('\n');
 
-  const dist = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'src');
+  // fileURLToPath, never .pathname: on Windows the latter yields a leading-slash
+  // pseudo-path (/C:/...) whose dirname is garbage — probe-verified xproc failure
+  const dist = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..', 'src');
   const scriptPath = path.join(home, 'xproc-writer.mjs');
+  // ESM on Windows requires file:// URLs for absolute module paths — a bare
+  // C:\ path fails with ERR_UNSUPPORTED_ESM_URL_SCHEME in the spawned worker
+  const asFileUrl = (p: string) => url.pathToFileURL(p).href;
   fs.writeFileSync(
     scriptPath,
     writerScript
-      .replaceAll('threadpass/txn-engine.js', path.join(dist, 'profile/local-offline/txn-engine.js'))
-      .replaceAll('threadpass/memory/bank.js', path.join(dist, 'memory/bank.js'))
-      .replaceAll('threadpass/memory/schema.js', path.join(dist, 'memory/schema.js')),
+      .replaceAll('threadpass/txn-engine.js', asFileUrl(path.join(dist, 'profile/local-offline/txn-engine.js')))
+      .replaceAll('threadpass/memory/bank.js', asFileUrl(path.join(dist, 'memory/bank.js')))
+      .replaceAll('threadpass/memory/schema.js', asFileUrl(path.join(dist, 'memory/schema.js'))),
   );
 
   const N = 10;
