@@ -118,6 +118,27 @@ test('delegate-init → distilled write caps at owner_delegated 800 below floor 
   
 });
 
+test('round-13: real delegate-init cert covers mem:projection — compression path scans owner_delegated end-to-end', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-projscope-'));
+  try {
+    const { initDelegate, loadDelegation } = await import('../src/memory/delegate-init.js');
+    initDelegate(home, { days: 90 });
+    const delegation = loadDelegation(home);
+    assert.ok(delegation, 'delegate identity+cert load');
+    // negative-first evidence: the scope must actually list mem:projection
+    assert.ok(delegation.cert.scope.operation_kinds.includes('mem:projection'), 'cert scope covers projections');
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: memoryRegistry() });
+    const bank = new MemoryBank(engine);
+    const src = bank.write({ content: 'aging detail for compression scope test', category: 'fact', importance: 300 });
+    const proj = bank.project({ memory_ids: [src.memory_id], summary_content: 'compressed by distiller', delegation });
+    const projected = bank.scan({ view: 'projected' }).find((e) => e.memory_id === proj.projection_id);
+    assert.equal((projected as { trust_tier?: string } | undefined)?.trust_tier, 'owner_delegated',
+      'real-cert delegated projection scans owner_delegated, never unverified_import');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('invariant 10: refinement of an existing fact UPDATES the same id instead of skipping or twinning', async () => {
   const { h, bank } = home('refine');
   try {
