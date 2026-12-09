@@ -150,14 +150,28 @@ async function embedTexts(texts: string[]): Promise<number[][] | null> {
   }
 }
 
-async function rankWithOptionalSemantic(bank: MemoryBank, input: string, topK: number) {
+export interface RankedWithPath {
+  readonly ranked: ReturnType<typeof rankForInput>;
+  readonly retrieval_path: 'semantic' | 'lexical_fallback' | 'lexical_only';
+  readonly degraded_reason?: string;
+}
+
+async function rankWithOptionalSemantic(bank: MemoryBank, input: string, topK: number): Promise<RankedWithPath> {
   const entries = bank.scan();
   if (!process.env.THP_MEMORY_EMBED_URL || entries.length === 0) {
-    return rankForInput(entries, input, { topK });
+    return { ranked: rankForInput(entries, input, { topK }), retrieval_path: 'lexical_only' };
   }
   const texts = [input, ...entries.map((e) => `${e.content ?? ''} ${e.tags.join(' ')} ${e.category}`)];
   const vectors = await embedTexts(texts);
-  if (!vectors || vectors.length !== texts.length) return rankForInput(entries, input, { topK });
+  if (!vectors || vectors.length !== texts.length) {
+    // explicit degraded state, never silent: the caller surfaces this in the injection
+    // provenance because a weak model most needs to know when recall quality dropped
+    return {
+      ranked: rankForInput(entries, input, { topK }),
+      retrieval_path: 'lexical_fallback',
+      degraded_reason: 'embedding endpoint unreachable or malformed response — lexical retrieval only',
+    };
+  }
   const [queryVec, ...entryVecs] = vectors;
   // key by the exact entryText the scorer will be invoked with — invocation-order
   // coupling would silently corrupt scores if the caller interleaves anything
@@ -166,10 +180,13 @@ async function rankWithOptionalSemantic(bank: MemoryBank, input: string, topK: n
     const text = `${entry.content ?? ''} ${entry.tags.join(' ')} ${entry.category}`;
     byText.set(text, Math.max(0, cosine(queryVec, entryVecs[i]))); // cosine clamped into 0..1
   });
-  return rankForInput(entries, input, {
-    topK,
-    semanticScorer: (entryText) => byText.get(entryText) ?? null,
-  });
+  return {
+    ranked: rankForInput(entries, input, {
+      topK,
+      semanticScorer: (entryText) => byText.get(entryText) ?? null,
+    }),
+    retrieval_path: 'semantic',
+  };
 }
 
 export function createMemoryMcpHandler(bank: MemoryBank) {
@@ -204,16 +221,21 @@ export function createMemoryMcpHandler(bank: MemoryBank) {
           return textResult(`forgotten — key shredded, content unrecoverable (txn ${result.txn_id})`);
         }
         case 'memory_recall': {
-          const ranked = await rankWithOptionalSemantic(bank, String(args.query ?? ''), typeof args.top_k === 'number' ? args.top_k : 5);
+          const { ranked } = await rankWithOptionalSemantic(bank, String(args.query ?? ''), typeof args.top_k === 'number' ? args.top_k : 5);
           if (ranked.length === 0) return textResult('no relevant memories');
           return textResult(
             ranked.map((r) => `${r.entry.memory_id} [${r.entry.category}, score ${r.score.toFixed(3)}] ${r.entry.content}`).join('\n'),
           );
         }
         case 'memory_inject': {
-          const ranked = await rankWithOptionalSemantic(bank, String(args.input ?? ''), typeof args.top_k === 'number' ? args.top_k : 5);
+          const { ranked, retrieval_path, degraded_reason } = await rankWithOptionalSemantic(bank, String(args.input ?? ''), typeof args.top_k === 'number' ? args.top_k : 5);
           const block = formatInjectionBlock(ranked);
-          return textResult(block.length > 0 ? block : '');
+          if (block.length === 0) return textResult('');
+          // provenance header: downstream always knows which retrieval path produced
+          // this context and whether recall quality is degraded (charter §5 ruling)
+          const provenance = `[memory recall path: ${retrieval_path}${degraded_reason ? ` — degraded: ${degraded_reason}` : ''}]`;
+          return textResult(`${provenance}
+${block}`);
         }
         default:
           return { ...textResult(`unknown tool: ${name}`), isError: true };
