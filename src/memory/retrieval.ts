@@ -122,6 +122,7 @@ export function scoreEntry(entry: MemoryEntry, queryTokens: Set<string>, nowMs: 
 export const TRUST_TIER_IMPORTANCE_CEILING: Readonly<Record<string, number>> = {
   human_authority: 1000,
   owner_self: 1000,
+  owner_delegated: 800,
   device_verified: 700,
   retired_legacy: 600,
   unverified_import: 300,

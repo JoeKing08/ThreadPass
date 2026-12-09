@@ -8,6 +8,7 @@ import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { MemoryBank } from '../src/memory/bank.js';
 import { memoryRegistry } from '../src/memory/schema.js';
 import { distillTranscript, transcriptFromHookPayload, isDuplicate } from '../src/memory/distiller.js';
+import { applyTrustCeiling } from '../src/memory/retrieval.js';
 
 function home(label: string) {
   const h = fs.mkdtempSync(path.join(os.tmpdir(), `distill-${label}-`));
@@ -94,4 +95,25 @@ test('isDuplicate threshold: distinct facts are not duplicates', () => {
   } finally {
     fs.rmSync(h, { recursive: true, force: true });
   }
+});
+
+test('delegate-init → distilled write caps at owner_delegated 800 below floor (verification-grade demotion, F2 close)', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-deleg-'));
+  const { initDelegate, loadDelegation } = await import('../src/memory/delegate-init.js');
+  initDelegate(home, { days: 90 });
+  const delegation = loadDelegation(home);
+  assert.ok(delegation, 'delegate identity+cert load');
+  const engine = new LocalOfflineEngine({ homeDir: home, registry: memoryRegistry() });
+  const bank = new MemoryBank(engine);
+  bank.write({ content: 'delegated distilled fact sample text', category: 'fact', importance: 1000, delegation });
+  bank.write({ content: 'owner direct fact sample text', category: 'fact', importance: 1000 });
+  const scan = bank.scan({});
+  const delegated = scan.find((e) => (e.content ?? "").includes('delegated'));
+  const direct = scan.find((e) => (e.content ?? "").includes('direct'));
+  assert.equal(delegated?.trust_tier, 'owner_delegated', 'delegated write scan-time distinguishable');
+  assert.equal(direct?.trust_tier, 'owner_self', 'direct write stays owner_self');
+  const capped = applyTrustCeiling(scan);
+  const eff = capped.find((e) => (e.content ?? "").includes('delegated'));
+  assert.ok(eff && eff.importance <= 800, `delegated recall capped at 800 got ${eff?.importance}`);
+  
 });

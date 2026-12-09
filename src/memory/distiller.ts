@@ -129,7 +129,12 @@ export function isDuplicate(bank: MemoryBank, candidateContent: string): boolean
   return false;
 }
 
-export async function distillTranscript(bank: MemoryBank, transcript: string): Promise<DistillResult> {
+export async function distillTranscript(bank: MemoryBank, transcript: string, options: {
+  /** delegated sub-identity (owner-local verification-grade demotion, F2 fix):
+   *  when present, distiller writes sign with the delegate key and scan-time tier
+   *  caps at owner_delegated 800 — below the critical floor, forever */
+  delegation?: Parameters<MemoryBank['write']>[0]['delegation'];
+} = {}): Promise<DistillResult> {
   const result: DistillResult = { candidates: 0, written: [], skipped_duplicates: [], rejected: [], extraction_status: 'empty' };
   const capped = transcript.length > TRANSCRIPT_CHAR_CAP ? transcript.slice(-TRANSCRIPT_CHAR_CAP) : transcript;
   if (!capped.trim()) return result;
@@ -142,7 +147,7 @@ export async function distillTranscript(bank: MemoryBank, transcript: string): P
       continue;
     }
     try {
-      const w = bank.write({ content: c.content, category: c.category, importance: c.importance, tags: [...c.tags, 'distilled'] });
+      const w = bank.write({ content: c.content, category: c.category, importance: c.importance, tags: [...c.tags, 'distilled'], ...(options.delegation ? { delegation: options.delegation } : {}) });
       result.written.push(w.memory_id);
     } catch (err) {
       result.rejected.push({ content: c.content.slice(0, 60), reason: err instanceof Error ? err.message : String(err) });

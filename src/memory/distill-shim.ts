@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { openMemoryBank } from './mcp-server.js';
 import { distillTranscript, transcriptFromHookPayload } from './distiller.js';
+import { loadDelegation } from './delegate-init.js';
 
 export async function runDistillHook(homeDir: string, rawStdin: string): Promise<string> {
   if (!process.env.THP_MEMORY_DISTILL_URL) return ''; // cost gate: honest silence, zero side effects
@@ -25,7 +26,10 @@ export async function runDistillHook(homeDir: string, rawStdin: string): Promise
   const transcript = transcriptFromHookPayload(rawStdin);
   if (!transcript) return '';
   const bank = openMemoryBank(homeDir);
-  const result = await distillTranscript(bank, transcript);
+  // verification-grade trust demotion when the operator ran delegate-init —
+  // otherwise convention-level only (distilled tag), honestly documented
+  const delegation = loadDelegation(homeDir) ?? undefined;
+  const result = await distillTranscript(bank, transcript, delegation ? { delegation } : {});
   if (result.written.length === 0 && result.skipped_duplicates.length === 0) return '';
   // output is diagnostic only — Stop hook stdout does not enter model context
   return `distiller: ${result.written.length} written, ${result.skipped_duplicates.length} duplicates skipped, ${result.rejected.length} rejected`;
