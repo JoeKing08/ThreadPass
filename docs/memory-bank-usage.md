@@ -158,3 +158,23 @@ shared:  公共库（any agent 可读，写入走各自 sub-delegation 身份）
 
 - 检索全扫描线性：几千条无压力，十万条级需索引工程（已知课题）
 - 多机同步是**异步**合并非实时一致性——秒级延迟内两台机器召回结果可能不同，这是 PCA 拓扑的固有性质不是 bug
+
+## 两条写入通道的信任语义（验证级）
+
+`delegate-init` 之后，写入通道决定信任 tier——这是可验证事实不是自觉声明：
+
+| 通道 | tier | 天花板 | 能骑关键地板(850)？ |
+|---|---|---|---|
+| memory-cli（人亲手敲） | owner_self | 1000 | 能 |
+| 仪式确认 | human_authority | 1000 | 能 |
+| MCP（模型中转） | owner_delegated | 800 | 永不能 |
+| distiller 提炼 | owner_delegated | 800 | 永不能 |
+
+**花生过敏类致命事实的正确录入方式**：
+
+```bash
+node <repo>/dist/src/memory/memory-cli.js write --home ~/.thp-memory \
+  --content "我对花生过敏，严重可致休克" --category health --importance 950 --tags allergy
+```
+
+为什么不能跟 AI 说"帮我记"？因为 scan 无法区分"用户逐字口述"与"模型自行推断"——两者都经模型手中转。这不是不信任 AI，是信任必须建立在可验证事实上。致命事实值得一次亲手敲击的仪式成本。

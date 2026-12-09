@@ -319,14 +319,14 @@ test('trust ceiling: foreign device cannot ride the critical floor, revoked excl
     mk(950, 'owner_self'),        // own device — uncapped, floor intact
     mk(950, 'unverified_import'), // capped 300
     mk(950, 'revoked_untrusted'), // excluded entirely
-    mk(950),                      // unannotated — uncapped (single-owner TCB assumption)
+    mk(950),                      // unannotated — capped DOWN to 300 (downward-only discipline, xiaoc r3)
   ]);
   const byId = new Map(out.map((e) => [e.memory_id, e]));
   assert.equal(byId.get('m950device_verified')?.importance, 700);
   assert.equal(byId.get('m950owner_self')?.importance, 950);
   assert.equal(byId.get('m950unverified_import')?.importance, 300);
   assert.equal(byId.has('m950revoked_untrusted'), false, 'revoked content must be excluded from recall entirely');
-  assert.equal(byId.get('m950none')?.importance, 950);
+  assert.equal(byId.get('m950none')?.importance, 300, 'missing tier caps down to unverified_import, never open');
   // floor interaction: capped foreign memory must NOT ride the floor even with a unigram hit
   const ranked = rankForInput([mk(950, 'device_verified')], '花生');
   const rider = ranked.find((r) => r.entry.memory_id === 'm950device_verified');

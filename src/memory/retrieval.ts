@@ -115,9 +115,10 @@ export function scoreEntry(entry: MemoryEntry, queryTokens: Set<string>, nowMs: 
  * entry is min(claimed, ceiling(tier)) where the tier derives from verifiable
  * provenance evidence (see memory/trust.ts). revoked_untrusted content is excluded
  * entirely: it is adversarial-grade, and recall has no legitimate use for it.
- * Entries WITHOUT tier annotation (hand-constructed in tests, or stores that do not
- * derive provenance) are uncapped — the single-owner TCB assumption documented in
- * the usage guide; federated deployments must never run unannotated.
+ * Entries WITHOUT tier annotation cap DOWN to unverified_import (300) — downward-only
+ * discipline (xiaoc r3 handoff 1, ratified): absent evidence is weak evidence, never
+ * license. The single-owner TCB assumption covers derivation honesty, not the direction
+ * of the default; federated deployments must never run unannotated regardless.
  */
 export const TRUST_TIER_IMPORTANCE_CEILING: Readonly<Record<string, number>> = {
   human_authority: 1000,
@@ -134,7 +135,15 @@ export function applyTrustCeiling(entries: readonly MemoryEntry[]): MemoryEntry[
   for (const entry of entries) {
     const tier = (entry as { trust_tier?: string }).trust_tier;
     if (!tier) {
-      out.push(entry as MemoryEntry);
+      // missing tier caps DOWN to unverified_import, never open — v2 downward-only
+      // discipline (xiaoc r3 handoff 1): absent evidence is weak evidence, not license.
+      // Single-owner TCB assumption documented in RETRIEVAL-BOUNDARY.md is unaffected:
+      // that assumption covers derivation honesty, not the direction of the default.
+      if (entry.importance > 300) {
+        out.push({ ...entry, importance: 300 } as MemoryEntry);
+      } else {
+        out.push(entry as MemoryEntry);
+      }
       continue;
     }
     const ceiling = TRUST_TIER_IMPORTANCE_CEILING[tier] ?? 0;

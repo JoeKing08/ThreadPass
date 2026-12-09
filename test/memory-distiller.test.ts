@@ -117,3 +117,48 @@ test('delegate-init → distilled write caps at owner_delegated 800 below floor 
   assert.ok(eff && eff.importance <= 800, `delegated recall capped at 800 got ${eff?.importance}`);
   
 });
+
+test('invariant 10: refinement of an existing fact UPDATES the same id instead of skipping or twinning', async () => {
+  const { h, bank } = home('refine');
+  try {
+    bank.write({ content: '用户喜欢喝浓缩咖啡不加糖', category: 'preference', importance: 500 });
+    const { url, close } = await mockEndpoint(() => ({
+      choices: [{ message: { content: JSON.stringify([
+        { content: '用户喜欢喝浓缩咖啡加奶不加糖', category: 'preference', importance: 500, tags: [] },
+      ]) } }],
+    }));
+    process.env.THP_MEMORY_DISTILL_URL = url;
+    const r = await distillTranscript(bank, 'user: 其实我现在喜欢加奶的浓缩\nassistant: 记下了');
+    assert.equal(r.updated.length, 1, `refinement routes to update, got ${JSON.stringify(r)}`);
+    assert.equal(r.written.length, 0, 'no stale-twin created');
+    const scan = bank.scan({});
+    assert.equal(scan.length, 1, 'still one memory — same id superseded');
+    assert.ok((scan[0].content ?? '').includes('加奶'), 'tip carries refined content');
+    close();
+    delete process.env.THP_MEMORY_DISTILL_URL;
+  } finally {
+    fs.rmSync(h, { recursive: true, force: true });
+  }
+});
+
+test('r3 handoff: MCP-mediated writes sign delegated when cert present; operator path stays owner_self', async () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-mcpdelg-'));
+  try {
+    const { initDelegate, loadDelegation } = await import('../src/memory/delegate-init.js');
+    initDelegate(h, { days: 90 });
+    const { createMemoryMcpHandler } = await import('../src/memory/mcp-server.js');
+    const engine = new LocalOfflineEngine({ homeDir: h, registry: memoryRegistry() });
+    const bank = new MemoryBank(engine);
+    const handler = createMemoryMcpHandler(bank, h, engine);
+    await handler('memory_write', { content: 'agent mediated fact sample text', category: 'fact', importance: 950 });
+    // operator-direct write (what memory-cli does): no delegation field
+    bank.write({ content: 'operator typed fact sample text', category: 'health', importance: 950 });
+    const scan = bank.scan({});
+    const mediated = scan.find((e) => (e.content ?? '').includes('mediated'));
+    const direct = scan.find((e) => (e.content ?? '').includes('typed'));
+    assert.equal(mediated?.trust_tier, 'owner_delegated', 'MCP write must cap as delegated');
+    assert.equal(direct?.trust_tier, 'owner_self', 'operator write keeps floor-worthy tier');
+  } finally {
+    fs.rmSync(h, { recursive: true, force: true });
+  }
+});

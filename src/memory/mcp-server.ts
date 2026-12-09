@@ -27,6 +27,7 @@ import { sha256Hex } from '../core/canonical.js';
 import { MemoryBank, scanAcrossBanks } from './bank.js';
 import { memoryRegistry } from './schema.js';
 import { formatInjectionBlock, rankForInput } from './retrieval.js';
+import { loadDelegation } from './delegate-init.js';
 
 const PROTOCOL_VERSION = '2024-11-05';
 
@@ -290,6 +291,12 @@ export async function rankWithOptionalSemantic(bank: MemoryBank, input: string, 
 }
 
 export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engine?: LocalOfflineEngine, scanSpaces?: readonly string[]) {
+  // verification-grade provenance (xiaoc r3 handoff 4): when the operator ran delegate-init,
+  // every MCP write signs with the sub-identity — scan-time owner_delegated cap 800. Rationale:
+  // MCP content is model-mediated; scan cannot distinguish user-dictated-verbatim from
+  // model-inferred, and pretending otherwise is tag pollution. The floor-worthy channel is
+  // the operator CLI (memory-cli.js) where the human types, or the confirmation ceremony.
+  const delegation = homeDir ? loadDelegation(homeDir) ?? undefined : undefined;
   return async function handleToolCall(name: string, args: Record<string, unknown>): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
     try {
       switch (name) {
@@ -302,6 +309,7 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
             valid_from: typeof args.valid_from === 'string' ? args.valid_from : null,
             valid_to: typeof args.valid_to === 'string' ? args.valid_to : null,
             source: 'mcp-client',
+            ...(delegation ? { delegation } : {}),
           });
           return textResult(`stored ${result.memory_id} (revision 1, txn ${result.txn_id})`);
         }
@@ -312,6 +320,7 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
             category: typeof args.category === 'string' ? args.category : undefined,
             tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
             source: 'mcp-client',
+            ...(delegation ? { delegation } : {}),
           });
           return textResult(`updated ${result.memory_id} -> revision ${result.revision}`);
         }
