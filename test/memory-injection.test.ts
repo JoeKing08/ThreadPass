@@ -267,3 +267,29 @@ test('injection fencing: instruction-shaped memory content cannot escape its dat
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('injection size discipline: oversized memory truncated, flood of small memories capped, both honestly marked', async () => {
+  const home = tempHome('sizecap');
+  try {
+    const bank = openMemoryBank(home);
+    bank.write({ content: `花生过敏 ${'细节'.repeat(600)}`, category: 'health', importance: 950 });
+    const block = formatInjectionBlock(rankForInput(bank.scan(), '花生能吃吗'));
+    assert.ok(block.includes('[truncated'), 'oversized entry must be marked truncated');
+    assert.ok(block.length < 3000, `single-entry block must stay bounded, got ${block.length}`);
+
+    const home2 = tempHome('sizecap2');
+    try {
+      const bank2 = openMemoryBank(home2);
+      for (let i = 0; i < 30; i++) {
+        bank2.write({ content: `花生相关事项编号${i} ${'内容填充'.repeat(40)}`, category: 'misc', importance: 800 });
+      }
+      const flood = formatInjectionBlock(rankForInput(bank2.scan(), '花生', { topK: 30 }));
+      assert.ok(flood.length <= 4500, `flood block must respect cap, got ${flood.length}`);
+      assert.ok(flood.includes('omitted') || flood.split('memory entry').length - 1 < 30, 'omission must be honestly marked');
+    } finally {
+      fs.rmSync(home2, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
