@@ -125,6 +125,14 @@ export interface LocalDeviceIdentity {
   public_key_spki_b64: string;
   private_key_pkcs8_b64: string;
   created_at: string;
+  /**
+   * X25519 encryption keypair for receiving wrapped memory keys (memory bank v1.1).
+   * Separate from the Ed25519 signing identity on purpose: cross-protocol key reuse
+   * (signing key doubling as a DH key via edwards-to-montgomery conversion) is a
+   * known cross-protocol attack surface. Lazily backfilled for pre-v1.1 identities.
+   */
+  encryption_public_key_spki_b64?: string;
+  encryption_private_key_pkcs8_b64?: string;
 }
 
 export interface TrustedKeysRegistry {
@@ -139,15 +147,35 @@ export function loadOrCreateDeviceIdentity(
   ensureExclusiveAcl(keysDir, 'dir');
   const idFile = path.join(keysDir, 'device-key.json');
   if (fs.existsSync(idFile)) {
-    return JSON.parse(fs.readFileSync(idFile, 'utf8')) as LocalDeviceIdentity;
+    const loaded = JSON.parse(fs.readFileSync(idFile, 'utf8')) as LocalDeviceIdentity;
+    // lazy backfill: pre-v1.1 identities gain their encryption keypair on first load
+    if (!loaded.encryption_public_key_spki_b64 || !loaded.encryption_private_key_pkcs8_b64) {
+      const enc = generateKeyPairSync('x25519');
+      loaded.encryption_public_key_spki_b64 = Buffer.from(
+        enc.publicKey.export({ type: 'spki', format: 'der' }),
+      ).toString('base64');
+      loaded.encryption_private_key_pkcs8_b64 = Buffer.from(
+        enc.privateKey.export({ type: 'pkcs8', format: 'der' }),
+      ).toString('base64');
+      fs.writeFileSync(idFile, JSON.stringify(loaded, null, 2), 'utf8');
+      ensureExclusiveAcl(idFile, 'file');
+    }
+    return loaded;
   }
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const pubDer = publicKey.export({ type: 'spki', format: 'der' });
   const privDer = privateKey.export({ type: 'pkcs8', format: 'der' });
+  const enc = generateKeyPairSync('x25519');
   const identity: LocalDeviceIdentity = {
     device_id: newId('dev', 8),
     public_key_spki_b64: Buffer.from(pubDer).toString('base64'),
     private_key_pkcs8_b64: Buffer.from(privDer).toString('base64'),
+    encryption_public_key_spki_b64: Buffer.from(
+      enc.publicKey.export({ type: 'spki', format: 'der' }),
+    ).toString('base64'),
+    encryption_private_key_pkcs8_b64: Buffer.from(
+      enc.privateKey.export({ type: 'pkcs8', format: 'der' }),
+    ).toString('base64'),
     created_at: new Date().toISOString(),
   };
   fs.writeFileSync(idFile, JSON.stringify(identity, null, 2), 'utf8');

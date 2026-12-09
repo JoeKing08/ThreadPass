@@ -119,11 +119,30 @@ interface MemoryEntry {
 - Expected injection scale v1: single-node scan is O(entries) with metadata pre-filtering;
   decryption cost only for survivors.
 
-## Known v1 boundaries (honest)
+## Cross-device key distribution (v1.1)
 
-- Key tree is local-only in v1: sync carries encrypted entries fine, but key distribution across
-  devices is a v1.1 item (needs device-key wrapping). Cross-device reads of synced memory are
-  undecryptable until then — fail-closed, not silent.
+Device identities carry a dedicated **X25519 encryption keypair** alongside the Ed25519 signing
+identity (lazily backfilled for pre-v1.1 identity files). Signing keys are never reused for DH —
+cross-protocol key reuse is an attack surface, not a shortcut.
+
+- `bank.exportWrappedKeys({targetDeviceId, recipientEncryptionPubB64, memoryIds?})` → wrap
+  artifacts (ephemeral-static ECDH + HKDF-SHA256 + AES-256-GCM, AAD-bound to
+  memory_id/space/target_device — a wrap cannot replay onto the wrong memory, bank, or device).
+  Default export set: every key in the local tree. Forgotten keys are absent by construction
+  (the shred precedes any possible export), so erasure can never leak through the wrap channel.
+- Sync integration point: one JSON artifact per key at
+  `memory-keys-wrapped/<memory_id>.<target_device_id>.wrap` inside the sync package.
+- `bank.importWrappedKeys(wraps)` → per-entry outcomes `{imported, identical,
+  skipped_wrong_target, conflicts}`. Fail-closed: wrong target is skipped (packages may carry
+  wraps for several devices), but tampering, cross-bank application, or key-content conflict
+  with an existing local key all throw — a disagreement about the same memory's key is evidence
+  of corruption or attack, never a mergeable difference.
+
+## Known v1.1 boundaries (honest)
+
+- Recipient encryption public keys must reach the exporter through a trusted channel — the
+  pinning flow carries them; a wrap produced for a wrong/adversarial key is confidentiality lost
+  at pin time, which is why pinning remains a trust-editing operation.
 - Key shredding is overwrite+unlink — on copy-on-write/SSD media physical erasure is
   best-effort (standard crypto-shredding caveat; the threat model it defeats is any
   *logical* read path, including backups taken after the shred).

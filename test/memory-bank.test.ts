@@ -6,6 +6,7 @@ import path from 'node:path';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { MemoryBank } from '../src/memory/bank.js';
 import { memoryRegistry } from '../src/memory/schema.js';
+import { MemoryKeyStore } from '../src/memory/keys.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-membank-${label}-`));
@@ -219,6 +220,97 @@ test('projection over forgotten memory fails; malformed metadata rejected at wri
       }),
     /memory payload|valid/i,
   );
+});
+
+test('cross-device key wrap round-trip: A wraps for B, B unwraps and decrypts (v1.1)', () => {
+  // two independent devices = two homes with independent identities
+  const homeA = homeOf('wrap-a');
+  const homeB = homeOf('wrap-b');
+  const a = openBank(homeA);
+  const b = openBank(homeB);
+  assert.notEqual(a.engine.identity.device_id, b.engine.identity.device_id, 'independent device identities');
+  assert.ok(a.engine.identity.encryption_public_key_spki_b64, 'A has encryption keypair');
+  assert.ok(b.engine.identity.encryption_public_key_spki_b64, 'B has encryption keypair');
+
+  const w = a.bank.write({ content: '花生酱偏好跨设备', importance: 800, category: 'preference' });
+  a.bank.write({ content: 'second', importance: 100, category: 'fact' });
+
+  // A wraps all keys for B's device
+  const wraps = a.bank.exportWrappedKeys({
+    targetDeviceId: b.engine.identity.device_id,
+    recipientEncryptionPubB64: b.engine.identity.encryption_public_key_spki_b64 as string,
+  });
+  assert.equal(wraps.length, 2);
+  assert.ok(wraps.every((x) => x.target_device_id === b.engine.identity.device_id));
+  // raw key material is nowhere in the wrap artifact
+  const keysA = new MemoryKeyStore(homeA);
+  const keysB = new MemoryKeyStore(homeB);
+  const keyA = keysA.readKey('bank', w.memory_id);
+  const serialized = JSON.stringify(wraps);
+  assert.ok(!serialized.includes(keyA.toString('base64')), 'wrap artifact never carries plaintext key');
+  assert.ok(!serialized.includes(keyA.toString('hex')), 'wrap artifact never carries plaintext key hex');
+
+  const result = b.bank.importWrappedKeys(wraps);
+  assert.equal(result.imported.length, 2);
+  assert.equal(result.conflicts.length, 0);
+  // key landed in B's key tree byte-identical — B can decrypt anything synced from A
+  const keyOnB = keysB.readKey('bank', w.memory_id);
+  assert.ok(keyOnB.equals(keyA), 'unwrapped key is byte-identical to the original');
+});
+
+test('wrap import fail-closed: wrong target skipped, tampered refused, conflict refused', () => {
+  const homeA = homeOf('wrapfail-a');
+  const homeB = homeOf('wrapfail-b');
+  const homeC = homeOf('wrapfail-c');
+  const a = openBank(homeA);
+  const b = openBank(homeB);
+  const c = openBank(homeC);
+
+  const w = a.bank.write({ content: 'targeted', importance: 100, category: 'fact' });
+  const wraps = a.bank.exportWrappedKeys({
+    targetDeviceId: b.engine.identity.device_id,
+    recipientEncryptionPubB64: b.engine.identity.encryption_public_key_spki_b64 as string,
+  });
+
+  // wrong device: C skips (target mismatch is not an error — packages may carry wraps for several devices)
+  const cResult = c.bank.importWrappedKeys(wraps);
+  assert.deepEqual(cResult.skipped_wrong_target, [w.memory_id]);
+  assert.equal(cResult.imported.length, 0);
+  assert.equal(new MemoryKeyStore(homeC).hasKey('bank', w.memory_id), false);
+
+  // tampered ciphertext: B refuses with authentication failure
+  const tampered = wraps.map((x) => ({
+    ...x,
+    wrapped_b64: Buffer.from(Buffer.from(x.wrapped_b64, 'base64').map((v, i) => (i === 0 ? v ^ 1 : v))).toString('base64'),
+  }));
+  assert.throws(() => b.bank.importWrappedKeys(tampered), /fails authentication|refusing/);
+  assert.equal(new MemoryKeyStore(homeB).hasKey('bank', w.memory_id), false, 'tampered key never landed');
+
+  // honest import works, and re-import is idempotent-identical
+  const first = b.bank.importWrappedKeys(wraps);
+  assert.equal(first.imported.length, 1);
+  const second = b.bank.importWrappedKeys(wraps);
+  assert.deepEqual(second.identical, [w.memory_id]);
+  assert.equal(second.imported.length, 0);
+
+  // conflict: overwrite B's key file with different bytes, re-import must refuse
+  const keyFile = `${homeB}/memory-keys/bank/${w.memory_id}.key`;
+  fs.writeFileSync(keyFile, Buffer.alloc(32, 0xff), { mode: 0o600 });
+  assert.throws(() => b.bank.importWrappedKeys(wraps), /key conflict/);
+});
+
+test('forgotten keys cannot leak through export — shred precedes any wrap by construction', () => {
+  const home = homeOf('noleak');
+  const { bank } = openBank(home);
+  const keep = bank.write({ content: 'keep', importance: 100, category: 'fact' });
+  const drop = bank.write({ content: 'drop me', importance: 100, category: 'fact' });
+  bank.forget(drop.memory_id, 'erasure');
+  const other = openBank(homeOf('noleak-b'));
+  const wraps = bank.exportWrappedKeys({
+    targetDeviceId: other.engine.identity.device_id,
+    recipientEncryptionPubB64: other.engine.identity.encryption_public_key_spki_b64 as string,
+  });
+  assert.deepEqual(wraps.map((x) => x.memory_id), [keep.memory_id], 'only live keys are exportable');
 });
 
 test('multi-bank slicing: separate spaces are isolated', () => {

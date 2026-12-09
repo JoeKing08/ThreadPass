@@ -28,6 +28,7 @@ import {
   MemoryKeyMissingError,
   MemoryKeyStore,
 } from './keys.js';
+import { unwrapMemoryKey, wrapMemoryKey, type WrappedMemoryKey } from './keywrap.js';
 
 export interface MemoryEntry {
   memory_id: string;
@@ -414,6 +415,92 @@ export class MemoryBank {
 
   readProjection(projectionId: string): MemoryEntry | null {
     return this.read(projectionId);
+  }
+
+  // ─── cross-device key distribution (v1.1, contract §7) ────────────────────
+
+  /**
+   * Wrap memory keys for a recipient device. Default: all keys present in this
+   * bank's local key tree (live or not — sync carries full history ciphertexts,
+   * so the recipient needs keys for every decryptable entry, including superseded
+   * revisions; forgotten keys are absent by construction and cannot leak here).
+   * xiaoB sync integration point: serialize each wrap JSON into the sync package at
+   * `memory-keys-wrapped/<memory_id>.<target_device_id>.wrap`.
+   */
+  exportWrappedKeys(params: {
+    targetDeviceId: string;
+    recipientEncryptionPubB64: string;
+    memoryIds?: string[];
+  }): WrappedMemoryKey[] {
+    const ids = params.memoryIds ?? this.keys.listKeyIds(this.spaceId);
+    const out: WrappedMemoryKey[] = [];
+    for (const id of ids) {
+      if (!this.keys.hasKey(this.spaceId, id)) continue;
+      const rawKey = this.keys.readKey(this.spaceId, id);
+      out.push(
+        wrapMemoryKey({
+          memoryId: id,
+          spaceId: this.spaceId,
+          targetDeviceId: params.targetDeviceId,
+          recipientEncryptionPubB64: params.recipientEncryptionPubB64,
+          rawKey,
+          createdAt: this.engine.clock.wallIso(),
+        }),
+      );
+    }
+    return out;
+  }
+
+  /**
+   * Import wrapped keys targeted at this device. Fail-closed per entry: wrong-target,
+   * tampered, or conflicting wraps throw rather than silently merging. Returns the
+   * per-entry outcome for honestly reporting partial application to the caller.
+   * xiaoB sync integration point: after the sync package verifies and imports, call
+   * this with every wrap artifact found under `memory-keys-wrapped/` whose target
+   * device id matches this device's identity.
+   */
+  importWrappedKeys(wraps: WrappedMemoryKey[]): {
+    imported: string[];
+    identical: string[];
+    skipped_wrong_target: string[];
+    conflicts: string[];
+  } {
+    const identity = this.engine.identity;
+    if (!identity.encryption_private_key_pkcs8_b64 || !identity.encryption_public_key_spki_b64) {
+      throw new Error('device identity has no encryption keypair — cannot unwrap memory keys');
+    }
+    const imported: string[] = [];
+    const identical: string[] = [];
+    const skipped: string[] = [];
+    const conflicts: string[] = [];
+    for (const wrap of wraps) {
+      if (wrap.target_device_id !== identity.device_id) {
+        skipped.push(wrap.memory_id);
+        continue;
+      }
+      if (wrap.space_id !== this.spaceId) {
+        // wrong bank — a wrap artifact cannot cross banks silently
+        throw new Error(
+          `wrap for ${wrap.memory_id} belongs to bank space ${wrap.space_id}, not ${this.spaceId} — refusing cross-bank application`,
+        );
+      }
+      const unwrapped = unwrapMemoryKey({
+        wrap,
+        recipientDeviceId: identity.device_id,
+        recipientEncryptionPrivB64: identity.encryption_private_key_pkcs8_b64,
+        recipientEncryptionPubB64: identity.encryption_public_key_spki_b64,
+      });
+      const outcome = this.keys.writeKeyIfAbsent(this.spaceId, unwrapped.memory_id, unwrapped.rawKey);
+      if (outcome === 'written') imported.push(unwrapped.memory_id);
+      else if (outcome === 'identical') identical.push(unwrapped.memory_id);
+      else {
+        conflicts.push(unwrapped.memory_id);
+        throw new Error(
+          `key conflict for ${unwrapped.memory_id} — local key tree disagrees with the wrapped key; refusing to overwrite (evidence of corruption or attack, not a mergeable difference)`,
+        );
+      }
+    }
+    return { imported, identical, skipped_wrong_target: skipped, conflicts };
   }
 
   scan(filter: MemoryScanFilter = {}): MemoryEntry[] {

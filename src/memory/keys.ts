@@ -73,6 +73,36 @@ export class MemoryKeyStore {
     return fs.existsSync(this.keyPath(spaceId, memoryId));
   }
 
+  /** All memory ids with a local key in this space's key tree. */
+  listKeyIds(spaceId: string): string[] {
+    assertSafeKeyComponent(spaceId, 'space_id');
+    const dir = path.join(this.homeDir, 'memory-keys', spaceId);
+    if (!fs.existsSync(dir)) return [];
+    return fs.readdirSync(dir)
+      .filter((f) => f.endsWith('.key'))
+      .map((f) => f.slice(0, -'.key'.length))
+      .sort();
+  }
+
+  /**
+   * Write a key received through the wrap channel. Fail-closed conflict semantics:
+   * an existing key with DIFFERENT content is never overwritten (the two devices
+   * disagree about the same memory's key — that is evidence of corruption or attack,
+   * not a mergeable difference). Identical content is an idempotent no-op.
+   */
+  writeKeyIfAbsent(spaceId: string, memoryId: string, key: Buffer): 'written' | 'identical' | 'conflict' {
+    if (key.length !== KEY_LEN) throw new MemoryContentIntegrityError(memoryId);
+    const p = this.keyPath(spaceId, memoryId);
+    if (fs.existsSync(p)) {
+      const existing = fs.readFileSync(p);
+      if (existing.length === KEY_LEN && existing.equals(key)) return 'identical';
+      return 'conflict';
+    }
+    fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(p, key, { mode: 0o600 });
+    return 'written';
+  }
+
   /**
    * Crypto-shred: overwrite with random bytes, fsync, unlink. Best-effort physical erasure
    * (CoW/SSD caveat documented in the contract) — the guarantee is logical unrecoverability
