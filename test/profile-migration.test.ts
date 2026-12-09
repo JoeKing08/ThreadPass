@@ -7,7 +7,7 @@ import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
 import { MemoryQuorumBackend } from '../src/profile/online-consensus/backend.js';
 import { OnlineConsensusProfile } from '../src/profile/online-consensus/profile.js';
-import { exportConsensusArtifacts, importSyncPackageToConsensus, importSyncPackageToSharedLog, verifyRoundTripArtifacts } from '../src/profile/migration.js';
+import { exportConsensusArtifacts, exportConsensusArtifactsAsSyncPackage, importSyncPackageToConsensus, importSyncPackageToSharedLog, verifyRoundTripArtifacts } from '../src/profile/migration.js';
 import { MemoryCloudBackend } from '../src/profile/shared-log-cloud-object/backend.js';
 import { SharedLogCloudObjectProfile } from '../src/profile/shared-log-cloud-object/profile.js';
 
@@ -88,5 +88,42 @@ test('consensus artifact export is fail-closed on non-authoritative reads — no
     backend.resetReachable();
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('L7: cloud-to-local return path — consensus export as sync package imports into a fresh local home (xiaob ledger-12)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-l7-src-'));
+  const homeBack = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-l7-back-'));
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    svc.initThread({ projectId: 'proj_mig', threadId: 'thr_mig', mainStreamId: 'strm_main' });
+    const exportDir = path.join(home, 'sync-export');
+    const report = svc.exportSyncPackage('proj_mig', 'thr_mig', exportDir);
+    // forward: local → consensus cloud
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    const keys = loadTrustedDeviceKeys(home).keys;
+    importSyncPackageToConsensus(exportDir, profile, keys, ['core:', 'threadpass:']);
+    // return: cloud → sync-package envelope → fresh local home
+    const returnDir = path.join(home, 'return-export');
+    const pkg = exportConsensusArtifactsAsSyncPackage(profile, 'proj_mig', 'thr_mig', returnDir, {
+      createdByDeviceId: svc.engine.identity.device_id,
+      sourceFormatFingerprint: svc.engine.getFormatFingerprint(),
+    });
+    assert.deepEqual(pkg.included_txn_ids, report.included_txn_ids);
+    assert.ok(fs.existsSync(path.join(returnDir, 'sync-package.manifest.json')));
+    assert.ok(fs.existsSync(path.join(returnDir, '.complete')));
+    const svcBack = new ThreadPassService({ homeDir: homeBack });
+    svcBack.initThread({ projectId: 'proj_mig', threadId: 'thr_mig', mainStreamId: 'strm_main' });
+    // the importing home must trust the original device's key material out-of-band —
+    // mirror the trust pin exactly like device-to-device sync does
+    const srcKeys = loadTrustedDeviceKeys(home).keys;
+    assert.ok(srcKeys.length > 0);
+    fs.copyFileSync(path.join(home, 'trusted-device-keys.json'), path.join(homeBack, 'trusted-device-keys.json'));
+    const importReport = svcBack.importSyncPackage('proj_mig', 'thr_mig', returnDir);
+    assert.notEqual(importReport.status, 'import_invalid', importReport.errors?.join(';') ?? '');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(homeBack, { recursive: true, force: true });
   }
 });

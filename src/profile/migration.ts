@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { TrustedDeviceKey, LineageAnchor, LineageShardLine, TransactionFinalizationCertificate, TransactionManifest } from '../core/types.js';
-import type { SyncPackageManifest } from './local-offline/sync-package.js';
+import { entryClosure, kindForPath, txnForPath, type SyncPackageManifest } from './local-offline/sync-package.js';
+import { canonicalJson, canonicalSha256, sha256Hex } from '../core/canonical.js';
 import type { ConsensusTransactionBundle, OnlineConsensusProfile } from './online-consensus/profile.js';
 import { SharedLogCloudObjectProfile, type CloudTransactionBundle } from './shared-log-cloud-object/profile.js';
 
@@ -240,11 +241,86 @@ export function exportConsensusArtifacts(profile: OnlineConsensusProfile, namesp
 
 /** Byte-for-byte round-trip check: every packaged immutable artifact must survive migration unchanged. */
 export function verifyRoundTripArtifacts(packageDir: string, exportedDir: string): boolean {
+  // L8 ledger: bidirectional — the packaged set must survive unchanged AND the export must
+  // not carry extra files. A superset export is not benign noise: migration input consumers
+  // treat every file as authoritative history, so unaccounted content is exactly the shape
+  // smuggled or stale artifacts would take.
   const manifest = readJson<SyncPackageManifest>(path.join(packageDir, 'sync-package.manifest.json'));
-  for (const entry of manifest.artifact_entries.filter((e) => e.kind !== 'trust_evidence')) {
-    const target = path.join(exportedDir, ...entry.path.split('/'));
+  const packaged = new Set(manifest.artifact_entries.filter((e) => e.kind !== 'trust_evidence').map((e) => e.path));
+  for (const rel of packaged) {
+    const target = path.join(exportedDir, ...rel.split('/'));
     if (!fs.existsSync(target)) return false;
-    if (!fs.readFileSync(target).equals(fs.readFileSync(packagePath(packageDir, entry.path)))) return false;
+    if (!fs.readFileSync(target).equals(fs.readFileSync(packagePath(packageDir, rel)))) return false;
   }
+  const exported = new Set<string>();
+  const walk = (dir: string, relPrefix: string): void => {
+    if (!fs.existsSync(dir)) return;
+    for (const name of fs.readdirSync(dir)) {
+      const full = path.join(dir, name);
+      const rel = relPrefix ? `${relPrefix}/${name}` : name;
+      if (fs.statSync(full).isDirectory()) walk(full, rel);
+      else exported.add(rel);
+    }
+  };
+  walk(exportedDir, '');
+  for (const rel of exported) if (!packaged.has(rel)) return false;
   return true;
+}
+
+/**
+ * L7 ledger: cloud-to-local return path. `exportConsensusArtifacts` produces a bare artifact
+ * tree that no sync-package consumer can read — the "round-trip" was one-way-only. This
+ * envelope upgrade writes the SAME authoritative artifacts in full sync-package format
+ * (manifest + closure + .complete marker), so a cloud-resident thread can migrate back into
+ * a local-offline home through the standard `importSyncPackage` path.
+ *
+ * Honest boundary: trust evidence does not live in the cloud object store at all (it is
+ * home-local material by design), so the package carries an empty trust-evidence set and the
+ * importing side must supply trust roots out-of-band — exactly like the forward direction
+ * already requires trustedKeys as an explicit parameter. Exclusion bookkeeping is thinner
+ * than the local export's by construction: unfinalized content never reaches cloud object
+ * storage, so the excluded list is honestly empty rather than copied.
+ */
+export function exportConsensusArtifactsAsSyncPackage(
+  profile: OnlineConsensusProfile,
+  namespaceId: string,
+  spaceId: string,
+  outDir: string,
+  meta: { createdByDeviceId: string; sourceFormatFingerprint: string },
+): { package_id: string; artifact_count: number; included_txn_ids: string[] } {
+  const files = exportConsensusArtifacts(profile, namespaceId, spaceId, outDir);
+  const entries: SyncPackageManifest['artifact_entries'] = [];
+  const included: string[] = [];
+  for (const rel of files) {
+    const kind = kindForPath(rel);
+    if (!kind) throw new Error(`non-canonical artifact path in cloud export: ${rel}`);
+    const bytes = fs.readFileSync(path.join(outDir, ...rel.split('/')));
+    const txnId = txnForPath(rel);
+    entries.push({
+      path: rel,
+      sha256: sha256Hex(bytes),
+      byte_length: bytes.length,
+      kind,
+      ...(txnId ? { txn_id: txnId } : {}),
+    });
+    if (kind === 'transaction_manifest' && txnId) included.push(txnId);
+  }
+  const packageId = `syncpkg_cloud_${Date.now().toString(16)}`;
+  const manifest: SyncPackageManifest = {
+    schema_version: 'threadpass.syncpkg.1',
+    package_id: packageId,
+    namespace_id: namespaceId,
+    space_id: spaceId,
+    created_by_device_id: meta.createdByDeviceId,
+    created_at: new Date().toISOString(),
+    source_format_fingerprint: meta.sourceFormatFingerprint,
+    artifact_entries: entries,
+    included_txn_ids: [...new Set(included)].sort(),
+    excluded: [],
+    trust_evidence_refs: [],
+    closure_sha256: entryClosure(entries),
+  };
+  fs.writeFileSync(path.join(outDir, 'sync-package.manifest.json'), `${canonicalJson(manifest)}\n`, { mode: 0o600 });
+  fs.writeFileSync(path.join(outDir, '.complete'), `${canonicalSha256(manifest)}\n`, { mode: 0o600 });
+  return { package_id: packageId, artifact_count: entries.length, included_txn_ids: manifest.included_txn_ids };
 }

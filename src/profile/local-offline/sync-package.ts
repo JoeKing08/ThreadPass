@@ -70,7 +70,7 @@ function safeRelPath(value: string): boolean {
     !value.split('/').some((part) => !part || part === '.' || part === '..' || /[\u0000-\u001f\u007f]/.test(part));
 }
 
-function kindForPath(rel: string): SyncPackageManifest['artifact_entries'][number]['kind'] | null {
+export function kindForPath(rel: string): SyncPackageManifest['artifact_entries'][number]['kind'] | null {
   if (/^transactions\/committed\/[^/]+\.manifest\.json$/.test(rel)) return 'transaction_manifest';
   if (/^transactions\/committed\/[^/]+\.finalized\.json$/.test(rel)) return 'finalization_certificate';
   if (/^history\/committed\/[^/]+\/[^/]+\.jsonl$/.test(rel)) return 'history_shard';
@@ -80,7 +80,7 @@ function kindForPath(rel: string): SyncPackageManifest['artifact_entries'][numbe
   return null;
 }
 
-function txnForPath(rel: string): string | undefined {
+export function txnForPath(rel: string): string | undefined {
   const base = path.posix.basename(rel);
   const m = /^(.+?)\.(?:manifest|finalized)\.json$/.exec(base) ?? /^[0-9]+_(.+?)\.jsonl$/.exec(base);
   return m?.[1];
@@ -93,7 +93,7 @@ function copyFileAtomicBytes(src: string, dst: string): void {
   fs.renameSync(tmp, dst);
 }
 
-function entryClosure(entries: SyncPackageManifest['artifact_entries']): string {
+export function entryClosure(entries: SyncPackageManifest['artifact_entries']): string {
   return canonicalSha256(entries.map((e) => ({ ...e })).sort((a, b) => a.path.localeCompare(b.path)));
 }
 
