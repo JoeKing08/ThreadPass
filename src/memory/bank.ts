@@ -196,6 +196,15 @@ function assertDelegationClockValid(cert: { issued_at: string; expires_at: strin
   }
 }
 
+/**
+ * Tiers whose commits may take EFFECT on what is seen (round-16 unified visibility gate):
+ * tip selection, forget tombstones, and projection coverage all consume this one set.
+ * revoked_untrusted and unverified_import are excluded — evidence visible, effect denied.
+ * retired_legacy is included: point-in-time doctrine says writes made while the key was
+ * active age honestly; excluding them would make routine key rotation a recall freeze.
+ */
+const EFFECTIVE_TRUST_TIERS = new Set(['retired_legacy', 'device_verified', 'owner_delegated', 'owner_self', 'human_authority']);
+
 export class MemoryBank {
   private readonly keys: MemoryKeyStore;
   private readonly namespaceId: string;
@@ -398,14 +407,25 @@ export class MemoryBank {
     if (!current) {
       throw new Error(`cannot update ${memoryId} — memory is missing or forgotten`);
     }
-    const revision = current.revision + 1;
+    // revision numbers are STRUCTURAL chain positions, not effect positions (round-16
+    // consequence): read() returns the visibility-gated tip, but the next revision number
+    // must clear the chain's structural maximum — otherwise an untrusted trailing revision
+    // the gate displaced would be duplicated, minting an accidental false conflict.
+    // Content/metadata inheritance correctly follows the gated tip (never attacker content).
+    const chainMax = (this.fold().revisions.get(memoryId) ?? []).reduce((m, n) => Math.max(m, n.payload.revision), 0);
+    const revision = Math.max(chainMax, current.revision) + 1;
     const key = this.keys.getOrCreateKey(this.spaceId, memoryId);
     const enc = encryptMemoryContent(key, spec.content, [MEM_UPDATE, memoryId, String(revision)]);
     const payload: MemWritePayload = {
       type: MEM_UPDATE,
       memory_id: memoryId,
       revision,
-      supersedes_revision: current.revision,
+      // strictly consecutive chain structure (schema-enforced): supersedes is always the
+      // structural predecessor — even when that predecessor is untrusted trailing evidence.
+      // Effect inheritance still follows the gated tip via `current`; the structure merely
+      // chains positions. The trusted write displaces attacker effect by existing, not by
+      // pretending the attacker revision is not in the chain.
+      supersedes_revision: revision - 1,
       ...enc,
       encoding: 'utf8',
       importance: spec.importance ?? current.importance,
@@ -992,7 +1012,7 @@ export class MemoryBank {
       const trustedKeys = loadTrustedDeviceKeys(this.engine.homeDir).keys;
       const proofCache = new Map<string, ReturnType<typeof loadCommitIntentProof>>();
       const endorseFacts = this.endorsementFacts(endorsements, proofCache);
-      const ACCEPT = new Set(['device_verified', 'owner_delegated', 'owner_self', 'human_authority']);
+      const ACCEPT = EFFECTIVE_TRUST_TIERS;
       for (const f of rawForgets) {
         const ev = this.deriveTrust(f.commit_txn_id, undefined, null, proofCache, trustedKeys, {
           operationKind: MEM_FORGET,
@@ -1042,9 +1062,10 @@ export class MemoryBank {
     if (proj) return stamp(this.decryptProjection(proj.payload, proj.recorded_at));
     const chain = revisions.get(memoryId);
     if (!chain || chain.length === 0) return null;
-    const latest = chain[chain.length - 1];
-    const entry = stamp(this.decryptEntry(latest.payload, latest.recorded_at));
-    if (!entry) return null;
+    // trust derivation precedes tip selection (round-16): the gated tip is the newest
+    // revision clearing EFFECTIVE_TRUST_TIERS — untrusted trailing revisions are evidence
+    // in history, never what read() returns. Fallback to the ungated tip only when NO
+    // revision clears the bar (import-discovery shape — attenuated cap-300, never invisible).
     // trust annotation — same derivation contract as scan (downgrade visibility included)
     const trustedKeys = loadTrustedDeviceKeys(this.engine.homeDir).keys;
     const proofCache = new Map<string, ReturnType<typeof loadCommitIntentProof>>();
@@ -1073,6 +1094,13 @@ export class MemoryBank {
         }).tier,
       );
     }
+    const trustedNode = [...chain].reverse().find((n) => {
+      const t = tierOf.get(n.control_id);
+      return t !== undefined && EFFECTIVE_TRUST_TIERS.has(t);
+    });
+    const latest = trustedNode ?? chain[chain.length - 1];
+    const entry = stamp(this.decryptEntry(latest.payload, latest.recorded_at));
+    if (!entry) return null;
     const evidence = this.deriveTrust(
       latest.commit_txn_id,
       latest.payload.confirmation_proof,
@@ -1438,7 +1466,7 @@ export class MemoryBank {
     for (const [memoryId, chain] of revisions) {
       const isForgotten = forgotten.has(memoryId);
       const conflicted = conflicts.has(memoryId);
-      const latestRev = chain[chain.length - 1].payload.revision;
+      let latestRev = chain[chain.length - 1].payload.revision;
       // per-revision tier derivation for downgrade visibility (xiaob F2): historical maximum
       // tier vs each entry's own tier — evidence on the surface, not just in history
       const tierOf = new Map<string, MemoryTrustTier>();
@@ -1474,9 +1502,26 @@ export class MemoryBank {
         tierOf.set(node.control_id, ev.tier);
       }
       const chainMaxStrength = Math.max(...chain.map((n) => strengthOf(tierOf.get(n.control_id))), -1);
+      // visibility-gated tip (round-16 — the third form of the trust-blind-effect hole):
+      // an unverified/revoked revision may sit in history as evidence but must never
+      // BECOME the tip — otherwise foreign content silently replaces the victim's own
+      // words at recall time. Symmetric with the forget and coverage gates: effect on
+      // what is seen requires EFFECTIVE_TRUST_TIERS provenance. Fallback when NO revision
+      // clears the bar: the import-discovery shape (honest foreign chain not yet pinned)
+      // keeps the ungated tip — attenuated at cap-300 as before, never invisible.
+      {
+        const trustedTip = [...chain].reverse().find((n) => {
+          const t = tierOf.get(n.control_id);
+          return t !== undefined && EFFECTIVE_TRUST_TIERS.has(t);
+        });
+        if (trustedTip) latestRev = trustedTip.payload.revision;
+      }
       for (const node of chain) {
         const p = node.payload;
-        const superseded = p.revision < latestRev;
+        // revisions trailing past the gated tip are necessarily the below-bar evidence the
+        // gate displaced — for live-view purposes they are superseded (effect denied), while
+        // include_history scan still shows them with their true tier annotation
+        const superseded = p.revision !== latestRev;
         // conflict branches: never silently drop one side of a divergence —
         // a same-revision sibling is conflict evidence, not history
         const isConflictBranch = conflicted && chain.some((q) => q !== node && q.payload.revision === p.revision);

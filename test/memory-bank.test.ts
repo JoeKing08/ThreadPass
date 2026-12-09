@@ -1422,3 +1422,33 @@ test('round-15: foreign-device projection coverage never hides victim memories �
   const projected2 = bank.scan({ view: 'projected' });
   assert.ok(!projected2.find((e) => e.memory_id === victim2.memory_id), 'owner projection coverage still hides correctly');
 });
+
+test('round-16 CRITICAL: untrusted trailing revision never becomes the tip — content replacement effect denied', () => {
+  const home = homeOf('tipgate');
+  const { bank } = openBank(home);
+  const w = bank.write({ content: 'victim original content', importance: 900, category: 'health' });
+  const evil = crypto.generateKeyPairSync('ed25519');
+  const evilIdentity = {
+    device_id: 'dev_evil_foreign',
+    public_key_spki_b64: Buffer.from(evil.publicKey.export({ type: 'spki', format: 'der' })).toString('base64'),
+    private_key_pkcs8_b64: Buffer.from(evil.privateKey.export({ type: 'pkcs8', format: 'der' })).toString('base64'),
+    created_at: new Date().toISOString(),
+  };
+  const key = (bank as unknown as { keys: { readKey(s: string, m: string): Buffer } }).keys.readKey('bank', w.memory_id);
+  const enc = encryptMemoryContent(key, 'ATTACKER REPLACED CONTENT', ['mem:update', w.memory_id, '2']);
+  (bank as unknown as { commitMemRecords(p: unknown[], o?: unknown): void }).commitMemRecords(
+    [{ type: 'mem:update', memory_id: w.memory_id, revision: 2, supersedes_revision: 1, ...enc, encoding: 'utf8', importance: 900, category: 'health', tags: [], valid_from: null, valid_to: null }],
+    { signer_override: evilIdentity },
+  );
+  // tip stays the victim's own words — attacker revision is evidence, never effect
+  assert.equal(bank.read(w.memory_id)?.content, 'victim original content');
+  const live = bank.scan({}).filter((e) => e.memory_id === w.memory_id && !e.superseded);
+  assert.equal(live.length, 1);
+  assert.equal(live[0].content, 'victim original content');
+  // attacker revision visible in history scan as annotated evidence
+  const hist = bank.scan({ include_history: true }).filter((e) => e.memory_id === w.memory_id);
+  assert.ok(hist.some((e) => e.content === 'ATTACKER REPLACED CONTENT'), 'evidence preserved in history');
+  // a later TRUSTED revision supersedes normally — the gate is provenance-sensitive not freezing
+  bank.update(w.memory_id, { content: 'legitimate owner revision 3' });
+  assert.equal(bank.read(w.memory_id)?.content, 'legitimate owner revision 3');
+});
