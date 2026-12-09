@@ -38,7 +38,7 @@ import {
   type MemoryTrustEvidence,
   type MemoryTrustTier,
 } from './trust.js';
-import { loadHardwareCredentials as hwcertLoadCredentials, consumeCeremony as hwcertConsumeCeremony, issueCeremony as hwcertIssueCeremony, verifyAssertion as hwcertVerifyAssertion } from './hwcert.js';
+import { loadHardwareCredentials as hwcertLoadCredentials, consumeCeremony as hwcertConsumeCeremony, issueCeremony as hwcertIssueCeremony, verifyAssertion as hwcertVerifyAssertion, peekCeremony as hwcertPeekCeremony } from './hwcert.js';
 import { loadTrustedDeviceKeys } from '../profile/local-offline/crypto-keys.js';
 
 export class MemoryConflictError extends Error {
@@ -718,9 +718,14 @@ export class MemoryBank {
     memoryId: string,
     proof: import('./hwcert.js').HardwareProof,
   ): { memory_id: string; revision: number; txn_id: string } {
-    const consumed = hwcertConsumeCeremony(this.engine.homeDir, memoryId); // throws if none pending — single use
-    if (proof.nonce !== consumed.nonce || proof.issued_at !== consumed.issued_at) {
-      throw new Error('hardware proof does not match the consumed ceremony — wrong challenge');
+    // verify-before-consume (round-6): the previous consume-FIRST order was a nonce-burn
+    // DoS — the model holds the ceremony URL+token (returned in the MCP tool result) and
+    // could POST junk proofs that consumed the nonce without writing, burning the operator's
+    // in-flight touch and making hardware upgrade impossible while the model is active.
+    // Only a cryptographically VALID proof — which requires the physical touch — may consume.
+    const pending = hwcertPeekCeremony(this.engine.homeDir, memoryId); // throws if none pending
+    if (proof.nonce !== pending.nonce || proof.issued_at !== pending.issued_at) {
+      throw new Error('hardware proof does not match the pending ceremony — wrong challenge');
     }
     const entry = this.read(memoryId);
     if (!entry || entry.content == null) {
@@ -743,6 +748,10 @@ export class MemoryBank {
     if (!verdict.ok) {
       throw new Error(`hardware proof invalid — refusing to commit junk revision: ${verdict.failure ?? 'verification failed'}`);
     }
+    // consumption is the point of no return: everything verifiable has verified. A write
+    // failure after this burns a valid ceremony (operator re-touches) — rare and honest,
+    // the inverse ordering was exploitable.
+    hwcertConsumeCeremony(this.engine.homeDir, memoryId);
     // verbatim rewrite WITHOUT delegation — the owner device signs, exactly like the typed-YES path
     return this.update(
       memoryId,

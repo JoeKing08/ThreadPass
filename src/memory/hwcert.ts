@@ -211,6 +211,16 @@ export function consumeCeremony(homeDir: string, memoryId: string): { nonce: str
   return { nonce, issued_at };
 }
 
+/** Non-consuming read of the pending ceremony (round-6: verify-before-consume ordering). */
+export function peekCeremony(homeDir: string, memoryId: string): { nonce: string; issued_at: string } {
+  const state = loadState(homeDir);
+  if (!state.pending || state.pending.memory_id !== memoryId) {
+    throw new Error(`no pending ceremony for memory ${memoryId}`);
+  }
+  const { nonce, issued_at } = state.pending;
+  return { nonce, issued_at };
+}
+
 /** Scan-time replay check: a nonce in consumed_nonces may legitimately appear exactly once in history. */
 export function nonceConsumed(homeDir: string, nonce: string): boolean {
   return loadState(homeDir).consumed_nonces.includes(nonce);

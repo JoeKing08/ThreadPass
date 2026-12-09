@@ -196,9 +196,13 @@ test('serial enforcement: second begin while pending throws; nonce mismatch at c
     nonce: 'wrong-nonce',
     issued_at: 'wrong-time',
   };
-  assert.throws(() => bank.completeHardwareUpgrade(w1.memory_id, bogus), /does not match the consumed ceremony/);
-  // single use: the ceremony is now consumed — a second completion attempt finds nothing pending
-  assert.throws(() => bank.completeHardwareUpgrade(w1.memory_id, bogus), /no pending ceremony/);
+  assert.throws(() => bank.completeHardwareUpgrade(w1.memory_id, bogus), /does not match the (consumed|pending) ceremony/);
+  // round-6 regression: the junk attempt must NOT have consumed the nonce — verify-before-consume
+  // ordering means only a cryptographically valid proof (physical touch) burns the ceremony.
+  // The model holds the ceremony URL+token and could otherwise nonce-burn every upgrade (DoS).
+  assert.throws(() => bank.beginHardwareUpgrade(w1.memory_id), /serial|already pending/, 'ceremony still pending after junk completion attempt — nonce not burned');
+  // junk never consumes: repeated junk attempts keep failing the same way, the ceremony survives
+  assert.throws(() => bank.completeHardwareUpgrade(w1.memory_id, bogus), /does not match the (consumed|pending) ceremony/);
 });
 
 test('hardware upgrade without enrollment: proof references unknown credential — degrades, never throws', () => {
