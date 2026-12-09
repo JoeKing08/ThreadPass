@@ -169,12 +169,12 @@ export function rankForInput(entries: readonly MemoryEntry[], input: string, opt
   const inWindow = entries.filter((entry) => {
     if (entry.valid_to) {
       const end = Date.parse(entry.valid_to);
-      if (!Number.isNaN(end) && nowMs > end) return false;
+      if (Number.isNaN(end) || nowMs > end) return false; // garbage timestamp = corruption evidence, fail closed (round-2 symmetry)
     }
     const vf = (entry as { valid_from?: string | null }).valid_from;
     if (vf) {
       const start = Date.parse(vf);
-      if (!Number.isNaN(start) && nowMs < start) return false;
+      if (Number.isNaN(start) || nowMs < start) return false;
     }
     return true;
   });
@@ -308,13 +308,18 @@ export function selectCoordinationEntries(
   // a not-yet-valid claim riding the GUARANTEED channel is strictly worse than an
   // associative miss, because deterministic injection is unconditional.
   const inWindow = (e: CoordinationEntryLike): boolean => {
+    // unparseable timestamps fail CLOSED here (round-2 adversarial on r11): write-time
+    // schema validation only constrains honest writers — a compromised-but-pinned device
+    // (device_verified passes the trust gate) can commit garbage valid_to that survives
+    // sync. xiaob's own argument applies: the guaranteed channel is where absent/broken
+    // evidence must not ride, and a broken clock claim IS absent evidence.
     if (e.valid_to) {
       const end = Date.parse(e.valid_to);
-      if (!Number.isNaN(end) && nowMs > end) return false;
+      if (Number.isNaN(end) || nowMs > end) return false;
     }
     if (e.valid_from) {
       const start = Date.parse(e.valid_from);
-      if (!Number.isNaN(start) && nowMs < start) return false;
+      if (Number.isNaN(start) || nowMs < start) return false;
     }
     return true;
   };

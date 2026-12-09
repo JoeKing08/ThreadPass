@@ -132,3 +132,23 @@ test('valid-time symmetry with associative recall: valid_from excluded pre-windo
   const selected = selectCoordinationEntries(entries, now).map((e) => e.memory_id).sort();
   assert.deepEqual(selected, ['keep-offset-live', 'keep-started']);
 });
+
+test('round-2: garbage valid-time strings fail CLOSED in the deterministic channel — hostile-federation shape', () => {
+  const mk = (id: string, extra: object) => ({
+    memory_id: id,
+    category: 'claim',
+    content: id,
+    recorded_at: '2026-01-01T00:00:00Z',
+    trust_tier: 'owner_self',
+    ...extra,
+  });
+  const entries = [
+    mk('drop-garbage-to', { valid_to: 'not-a-date' }),
+    mk('drop-garbage-from', { valid_from: '###' }),
+    mk('keep-live', { valid_to: '2027-01-01T00:00:00Z' }),
+  ];
+  // a compromised-but-pinned device (device_verified passes the trust gate) can commit
+  // garbage timestamps that survive sync — unparseable must never ride guaranteed injection
+  const selected = selectCoordinationEntries(entries as never, '2026-12-09T20:00:00.000Z').map((e) => e.memory_id);
+  assert.deepEqual(selected, ['keep-live']);
+});
