@@ -162,6 +162,22 @@ interface RawMemRecord {
  */
 function assertDelegationClockValid(cert: { issued_at: string; expires_at: string | null }): void {
   const now = Date.now();
+  // garbage timestamps fail CLOSED (round-4): xiaob round-3's NaN-skips fail-open was
+  // inconsistent with its own rationale — the future-issued case correctly calls
+  // clock anomalies "evidence corruption deserving a loud stop", and an unparseable
+  // expires_at is exactly that: the cert file is operator-ceremony-produced, so garbage
+  // means tampering or corruption, never a legitimate configuration. Same spirit as
+  // round-2 valid-time fail-closed.
+  if (cert.expires_at !== null) {
+    const parsed = Date.parse(cert.expires_at);
+    if (Number.isNaN(parsed)) {
+      throw new Error('delegation certificate expires_at is unparseable — evidence corruption, refusing to write');
+    }
+  }
+  const issuedParsed = Date.parse(cert.issued_at);
+  if (Number.isNaN(issuedParsed)) {
+    throw new Error('delegation certificate issued_at is unparseable — evidence corruption, refusing to write');
+  }
   const expires = cert.expires_at === null ? null : Date.parse(cert.expires_at);
   if (expires !== null && !Number.isNaN(expires) && now > expires) {
     throw new Error(
@@ -1224,6 +1240,11 @@ export class MemoryBank {
     // both branches from scan and inject their judgment.
     if (!resolution.merge_content || !resolution.merge_content.trim()) {
       throw new Error('resolveConflict requires non-empty merge_content — reconciliation content is always caller-injected');
+    }
+    // evidence validation precedes state checks: a corrupted/expired cert is a loud stop
+    // regardless of whether the target memory happens to be conflicted right now
+    if (resolution.delegation) {
+      assertDelegationClockValid(resolution.delegation.cert);
     }
     const folded = this.fold();
     const dupes = folded.conflicts.get(memoryId);

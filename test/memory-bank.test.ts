@@ -1241,3 +1241,36 @@ test('round-3: write-time delegation clock enforcement — expired cert write re
   const w2 = bank.write({ content: 'null-expiry write', importance: 100, category: 'fact', delegation: { identity: delegateIdentity, cert: neverExpires } });
   assert.ok(w2.memory_id, 'null-expiry cert writes normally');
 });
+
+test('round-4: garbage cert timestamps fail CLOSED at write time — evidence corruption is a loud stop', () => {
+  const home = homeOf('garbagecert');
+  const { bank, engine } = openBank(home);
+  const { delegateIdentity, cert } = r4SetupDelegate(home, engine);
+  bank.endorseDelegation(cert);
+  const badExpiry = { ...cert, expires_at: 'not-a-timestamp' };
+  assert.throws(
+    () => bank.write({ content: 'x', importance: 100, category: 'fact', delegation: { identity: delegateIdentity, cert: badExpiry } }),
+    /unparseable|evidence corruption/,
+    'garbage expires_at must refuse loudly, not silently pass',
+  );
+  const badIssued = { ...cert, expires_at: null, issued_at: '###' };
+  assert.throws(
+    () => bank.write({ content: 'x', importance: 100, category: 'fact', delegation: { identity: delegateIdentity, cert: badIssued } }),
+    /unparseable/,
+  );
+  // sanity: the untampered cert still writes fine
+  bank.write({ content: 'x', importance: 100, category: 'fact', delegation: { identity: delegateIdentity, cert } });
+});
+
+test('round-4: resolveConflict enforces the delegation clock — no half-covered enforcement', () => {
+  const home = homeOf('resolveclock');
+  const { bank, engine } = openBank(home);
+  const { delegateIdentity, cert } = r4SetupDelegate(home, engine);
+  bank.endorseDelegation(cert);
+  const expired = { ...cert, expires_at: '2020-06-01T00:00:00Z' };
+  assert.throws(
+    () => bank.resolveConflict('mem_nonexistent', { merge_content: 'merged', delegation: { identity: delegateIdentity, cert: expired } }),
+    /expired|refusing/,
+    'expired cert must not resolve conflicts any more than it may write',
+  );
+});
