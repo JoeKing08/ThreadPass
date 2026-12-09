@@ -3322,7 +3322,7 @@ export class LocalOfflineEngine {
       isProcessAlive?: (pid: number) => boolean;
       forceReclaimUnknown?: boolean;
     } = {},
-  ): { rolledForward: string[]; aborted: string[]; keptPreparing: string[] } {
+  ): { rolledForward: string[]; aborted: string[]; keptPreparing: string[]; blocked: Array<{ txn_id: string; reason: string }> } {
     const layout = this.getLayout(namespaceId, spaceId);
     const store = options.store ?? this.openStore(namespaceId, spaceId);
     const ownStore = !options.store;
@@ -3330,6 +3330,15 @@ export class LocalOfflineEngine {
     const rolledForward: string[] = [];
     const aborted: string[] = [];
     const keptPreparing: string[] = [];
+    // L9 ledger: recovery-blocked txns must be loud and isolated, never silent wedges.
+    // Before this, one corrupt pending txn's exception escaped the loop and blocked the
+    // recovery of EVERY other pending txn in the space (whole-space collateral), and the
+    // staging-closure-missing shape hit a silent `continue` — the txn spun in
+    // committed_pending_publish forever, locking its stream with no signal. Per-txn
+    // isolation: a blocked txn is reported with its reason, the loop proceeds, and because
+    // the state honestly remains committed_pending_publish, a later recovery pass re-attempts
+    // it — operator restoration of the missing files is self-healing.
+    const blocked: Array<{ txn_id: string; reason: string }> = [];
 
     try {
       const pending = store.listPendingTxns();
@@ -3383,6 +3392,7 @@ export class LocalOfflineEngine {
         }
 
         if (row.state === 'committed_pending_publish') {
+          try {
           const finalCertPath = path.join(layout.txnsCommittedDir, `${row.txn_id}.finalized.json`);
           const committedManifestPath = path.join(layout.txnsCommittedDir, `${row.txn_id}.manifest.json`);
 
@@ -3455,6 +3465,10 @@ export class LocalOfflineEngine {
           const stagedManifestPath = path.join(layout.txnsStagingDir, `${row.txn_id}.manifest.json`);
           const stagedIntentPath = path.join(layout.txnsStagingDir, `${row.txn_id}.intent.json`);
           if (!fs.existsSync(stagedManifestPath) || !fs.existsSync(stagedIntentPath)) {
+            blocked.push({
+              txn_id: row.txn_id,
+              reason: 'staging closure missing (neither committed certificate/manifest nor staged re-derivable publication exists) — the transaction cannot be rolled forward locally; restore the space from sync/backup and recovery will re-attempt it',
+            });
             continue;
           }
 
@@ -3529,9 +3543,15 @@ export class LocalOfflineEngine {
           };
           this.finalizeTransaction(store, fakeCtx);
           rolledForward.push(row.txn_id);
+          } catch (err) {
+            blocked.push({
+              txn_id: row.txn_id,
+              reason: err instanceof Error ? err.message.slice(0, 300) : String(err),
+            });
+          }
         }
       }
-      return { rolledForward, aborted, keptPreparing };
+      return { rolledForward, aborted, keptPreparing, blocked };
     } finally {
       if (ownStore) store.close();
     }

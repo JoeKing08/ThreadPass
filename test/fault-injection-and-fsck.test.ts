@@ -675,10 +675,13 @@ test('recoverPendingTransactions fails-closed on tampered .finalized.json before
     certObj.commit_intent_proof.signature_b64 = Buffer.from('forged-sig').toString('base64');
     fs.writeFileSync(certPath, JSON.stringify(certObj), 'utf8');
 
-    assert.throws(
-      () => svc.engine.recoverPendingTransactions('proj_tc1', 'thr_tc1'),
-      /Fail-closed recovery abort/,
-    );
+    // L9 semantics: fail-closed is preserved (the corrupt txn never reaches projection and its
+    // stream stays locked), but the wedge is loud-and-isolated in the blocked report instead of
+    // a loop-killing exception that would collateral-block every other pending txn in the space
+    const rec = svc.engine.recoverPendingTransactions('proj_tc1', 'thr_tc1');
+    assert.equal(rec.rolledForward.length, 0);
+    assert.equal(rec.blocked.length, 1);
+    assert.match(rec.blocked[0]!.reason, /Fail-closed recovery abort/);
     const storeAfter = svc.engine.openStore('proj_tc1', 'thr_tc1');
     assert.equal(storeAfter.getLineage(init.main_stream_id)!.head_anchor_id, headBefore);
     storeAfter.close();
@@ -3503,5 +3506,138 @@ test('packReconcile fail-closes on divergent_heads merge target (xaudit8 r3)', (
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });
     fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('L9: recovery isolates wedged txns loudly instead of throwing or silently spinning (xiaob ledger-12)', () => {
+  const home = makeTempHome('l9-wedge');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_l9', threadId: 'thr_l9' });
+    const store = svc.engine.openStore('proj_l9', 'thr_l9');
+    const headBefore = store.getLineage(init.main_stream_id)!.head_anchor_id!;
+    store.close();
+
+    const newAnc = {
+      anchor_id: 'anc_l9_fwd',
+      space_id: 'thr_l9',
+      lineage_id: init.main_stream_id,
+      parents: [headBefore],
+      workspace_manifest: {
+        schema_version: SCHEMA_VERSION,
+        workspace_id: 'ws_none',
+        workspace_kind: 'none' as const,
+        vcs: 'none' as const,
+        dirty_files: [],
+        untracked_files: [],
+        ignored_files: [],
+        manifest_hash: '0'.repeat(64),
+        captured_at: new Date().toISOString(),
+      },
+      hlc: { wall_ms: Date.now(), counter: 0, node_id: 'test' },
+      created_at: new Date().toISOString(),
+    };
+    // crash shape: cert linked, sqlite commit never happened → committed_pending_publish
+    assert.throws(
+      () =>
+        svc.engine.executeTransaction(
+          'proj_l9',
+          {
+            space_id: 'thr_l9',
+            affected_lineages: [
+              {
+                lineage_id: init.main_stream_id,
+                expected_parent_head: headBefore,
+                anchor: newAnc as never,
+                events: [
+                  {
+                    schema_version: SCHEMA_VERSION,
+                    kind: 'event',
+                    event_id: 'evt_l9_1',
+                    lineage_id: init.main_stream_id,
+                    seq: 2,
+                    commit_txn_id: 'pending',
+                    trust_tier: 'human_authority',
+                    provenance: {
+                      capture_origin: 'test',
+                      verification_method: 'local_cli_direct',
+                      source_event_ref: '1',
+                      adapter_version: '0.1.0',
+                    },
+                    created_at: new Date().toISOString(),
+                    payload: { type: 'threadpass:human_message', text: 'wedge test' } as ThreadPassEventRecord['payload'],
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            afterFinalizedLinkBeforeSqliteCommit: () => {
+              throw new SimulatedCrashError('simulated crash');
+            },
+          },
+        ),
+      SimulatedCrashError,
+    );
+
+    const layout = svc.engine.getLayout('proj_l9', 'thr_l9');
+    const committedDir = layout.txnsCommittedDir;
+    const stuckTxn = fs.readdirSync(committedDir).find((f) => f.endsWith('.finalized.json') && !f.startsWith(init.txn_id))!;
+    const stuckTxnId = stuckTxn.replace('.finalized.json', '');
+
+    // shape 1: corrupt the committed manifest — pre-fix recovery threw and wedged the whole loop;
+    // post-fix the txn is reported blocked and the loop completes honestly
+    const manifestPath = path.join(committedDir, `${stuckTxnId}.manifest.json`);
+    const corrupted = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    corrupted.txn_id = 'txn_evil_tamper';
+    fs.writeFileSync(manifestPath, JSON.stringify(corrupted));
+    const rec1 = svc.engine.recoverPendingTransactions('proj_l9', 'thr_l9');
+    assert.equal(rec1.rolledForward.length, 0);
+    assert.equal(rec1.blocked.length, 1);
+    assert.equal(rec1.blocked[0]!.txn_id, stuckTxnId);
+    assert.match(rec1.blocked[0]!.reason, /corrupted manifest or certificate/i);
+
+    // shape 2: cert+manifest+staging all gone — the old silent-continue shape is now loud
+    fs.rmSync(manifestPath, { force: true });
+    fs.rmSync(path.join(committedDir, `${stuckTxnId}.finalized.json`), { force: true });
+    for (const d of [layout.blobsStagingDir, layout.historyStagingDir]) {
+      fs.rmSync(path.join(d, stuckTxnId), { recursive: true, force: true });
+    }
+    for (const f of [
+      path.join(layout.journalStagingDir, `${stuckTxnId}.jsonl`),
+      path.join(layout.txnsStagingDir, `${stuckTxnId}.manifest.json`),
+      path.join(layout.txnsStagingDir, `${stuckTxnId}.intent.json`),
+    ]) fs.rmSync(f, { force: true });
+    const rec2 = svc.engine.recoverPendingTransactions('proj_l9', 'thr_l9');
+    assert.equal(rec2.blocked.length, 1);
+    assert.match(rec2.blocked[0]!.reason, /staging closure missing/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('L10: retiring a device key auto-pins its locally certified txns — certification is a point-in-time fact (xiaob ledger-12)', () => {
+  const home = makeTempHome('l10-retire');
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_l10', threadId: 'thr_l10', mainStreamId: 'strm_main' });
+    const obs = svc.observeLifecycle({
+      projectId: 'proj_l10', threadId: 'thr_l10', streamId: 'strm_main',
+      state: 'active', source: 'probe', evidence: { purpose: 'pre-retire commit' },
+    });
+    const deviceId = svc.engine.identity.device_id;
+    const desc = svc.describeDeviceRevokeOperation({ projectId: 'proj_l10', deviceId, status: 'retired' });
+    svc.revokeOrRetireDeviceKey(
+      'proj_l10', deviceId, 'retired', [],
+      svc.issueConfirmationProofForTrustedChannel(desc.authorization_text, 'authorize_instruction', 'local_cli'),
+    );
+    const stored = loadTrustedDeviceKeys(home).keys.find((k) => k.device_id === deviceId && k.namespace_id === 'proj_l10')!;
+    assert.equal(stored.status, 'retired');
+    // both the init txn and the observe txn were certified by this device while active —
+    // benign rotation must not retro-actively wedge their recovery/verification
+    assert.ok(stored.pinned_txn_ids.includes(init.txn_id), 'init txn auto-pinned');
+    assert.ok(stored.pinned_txn_ids.includes(obs.txn_id), 'observe txn auto-pinned');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

@@ -9291,9 +9291,21 @@ export class ThreadPassService {
       device_id: params.deviceId,
       status: params.status,
       ...(params.threadId ? { space_id: params.threadId } : {}),
-      pinned_txn_ids: [...(params.pinnedTxnIds ?? [])].sort(),
+      pinned_txn_ids: [...this.effectiveRetirePinnedTxnIds(params.projectId, params.deviceId, params.status, params.pinnedTxnIds ?? [], params.threadId)].sort(),
     });
     return { authorization_text, content_sha256: sha256Hex(normalizeConfirmationText(authorization_text)) };
+  }
+
+  /** L10: retire auto-pins this device's locally certified txns; revoke keeps operator-explicit pinning. */
+  private effectiveRetirePinnedTxnIds(
+    projectId: string,
+    deviceId: string,
+    status: 'retired' | 'revoked',
+    pinnedTxnIds: readonly string[],
+    threadId?: string,
+  ): string[] {
+    if (status !== 'retired') return [...pinnedTxnIds];
+    return [...new Set([...pinnedTxnIds, ...this.collectCommittedTxnsSignedByDevice(projectId, deviceId, threadId)])].sort();
   }
 
   pinDeviceKey(
@@ -9334,6 +9346,31 @@ export class ThreadPassService {
     return out;
   }
 
+  /** All locally committed txn ids whose commit-intent proof was signed by this device. */
+  private collectCommittedTxnsSignedByDevice(projectId: string, deviceId: string, threadId?: string): string[] {
+    const out: string[] = [];
+    const threads = threadId ? [threadId] : this.listThreads(projectId);
+    for (const tid of threads) {
+      let layout;
+      try {
+        layout = this.engine.getLayout(projectId, tid);
+      } catch {
+        continue;
+      }
+      if (!fs.existsSync(layout.txnsCommittedDir)) continue;
+      for (const f of fs.readdirSync(layout.txnsCommittedDir)) {
+        if (!f.endsWith('.finalized.json')) continue;
+        try {
+          const cert = JSON.parse(fs.readFileSync(path.join(layout.txnsCommittedDir, f), 'utf8')) as { txn_id?: string; commit_intent_proof?: { signer_device_id?: string } };
+          if (cert.commit_intent_proof?.signer_device_id === deviceId && typeof cert.txn_id === 'string') out.push(cert.txn_id);
+        } catch {
+          // unreadable certs are fsck's domain, not pinning's
+        }
+      }
+    }
+    return out.sort();
+  }
+
   revokeOrRetireDeviceKey(
     projectId: string,
     deviceId: string,
@@ -9343,7 +9380,17 @@ export class ThreadPassService {
     threadId?: string,
   ) {
     if (threadId) assertSafeIdentifier('thread_id', threadId);
-    const desc = this.describeDeviceRevokeOperation({ projectId, deviceId, status, pinnedTxnIds, threadId });
+    // L10 ledger: certification is a point-in-time fact — a txn certified while the key was
+    // trusted does not become invalid because the key is LATER retired. Before this, retiring
+    // a device key without hand-enumerating every historical txn id made crash recovery of
+    // those txns fail forever (the verifier only accepts retired-key certs for pinned txns),
+    // an availability wedge operators could not realistically escape by hand. The correct
+    // split by lifecycle semantics: RETIRE is benign rotation — all locally committed txns
+    // certified by this device are auto-pinned (nothing about retirement impeaches them).
+    // REVOKE is compromise response — auto-pinning would defeat its purpose, because the
+    // compromise may predate the revocation; revoke keeps explicit operator-audited pinning.
+    const effectivePinnedTxnIds = this.effectiveRetirePinnedTxnIds(projectId, deviceId, status, pinnedTxnIds, threadId);
+    const desc = this.describeDeviceRevokeOperation({ projectId, deviceId, status, pinnedTxnIds: effectivePinnedTxnIds, threadId });
     const proof = this.requireOperationProof(undefined, projectId, threadId ?? '', operationProof, desc.authorization_text, 'device_revoke_or_retire');
     this.consumeStandaloneOperationProof(projectId, threadId ?? '', proof, 'device_revoke_or_retire');
     const allKeys = loadTrustedDeviceKeys(this.engine.homeDir).keys;
@@ -9356,7 +9403,7 @@ export class ThreadPassService {
       deviceId,
       projectId,
       status,
-      pinnedTxnIds,
+      effectivePinnedTxnIds,
       threadId,
     );
     const evidenceSpaceId = threadId ?? out.space_id;
@@ -9371,12 +9418,12 @@ export class ThreadPassService {
         transition: status === 'retired' ? 'retire' : 'revoke',
         fromStatus: previous?.status,
         toStatus: status,
-        pinnedTxnIds: [...pinnedTxnIds],
+        pinnedTxnIds: [...effectivePinnedTxnIds],
       });
     }
     this.appendDeviceKeyAuditEvent(
       'device_revoke_or_retire',
-      { namespace_id: projectId, device_id: deviceId, status, pinned_txn_ids: [...pinnedTxnIds].sort() },
+      { namespace_id: projectId, device_id: deviceId, status, pinned_txn_ids: [...effectivePinnedTxnIds].sort() },
       desc.authorization_text,
       proof,
     );
