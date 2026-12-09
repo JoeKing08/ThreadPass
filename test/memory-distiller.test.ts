@@ -27,7 +27,7 @@ function mockEndpoint(handler: (body: string) => object): Promise<{ url: string;
     });
     srv.listen(0, '127.0.0.1', () => {
       const port = (srv.address() as { port: number }).port;
-      resolve({ url: `http://127.0.0.1:${port}/v1/chat/completions`, close: () => srv.close() });
+      resolve({ url: `http://127.0.0.1:${port}/v1/chat/completions`, close: () => { srv.close(); srv.closeAllConnections?.(); } });
     });
   });
 }

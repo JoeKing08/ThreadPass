@@ -26,7 +26,12 @@ let cachedWindowsUserIdentity: WindowsUserIdentity | undefined;
 
 function currentWindowsUserIdentity(): WindowsUserIdentity {
   if (cachedWindowsUserIdentity) return cachedWindowsUserIdentity;
-  const out = execFileSync('whoami.exe', ['/user', '/fo', 'csv'], {
+  // resolve via System32 absolute path, never PATH: in hook/shim execution contexts
+  // (e.g. Claude Code UserPromptSubmit) git-bash shadows GNU coreutils earlier in
+  // PATH, and GNU whoami.exe does not understand the Windows /user /fo flags —
+  // probe-verified failure in the memory inject-shim hook path
+  const whoamiExe = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'whoami.exe');
+  const out = execFileSync(whoamiExe, ['/user', '/fo', 'csv'], {
     encoding: 'utf8',
     timeout: 5_000,
     windowsHide: true,
