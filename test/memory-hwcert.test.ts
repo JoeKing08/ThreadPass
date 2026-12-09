@@ -127,9 +127,16 @@ test('hardware upgrade: proof replayed onto a different memory fails the binding
     issued_at: begin.issued_at,
   });
   bank.completeHardwareUpgrade(w1.memory_id, proof);
-  // attacker copies the proof payload onto w2 via raw update path — binding must fail at scan
-  bank.update(w2.memory_id, { content: 'second memory', hardware_proof: proof });
-  assert.notEqual(bank.read(w2.memory_id)?.trust_tier, 'human_authority');
+  // round-5: the raw-update replay path this test originally exercised is now CLOSED at
+  // write time — copying a proof payload onto another memory via update throws, so no
+  // replayed evidence can even enter the immutable record (stronger than scan-time
+  // binding failure, which remains the second wall for synced/replicated history)
+  assert.throws(
+    () => bank.update(w2.memory_id, { content: 'second memory', hardware_proof: proof }),
+    /completeHardwareUpgrade/,
+    'replayed proof rejected at write time — replay cannot enter history at all',
+  );
+  assert.equal(bank.read(w2.memory_id)?.revision, 1, 'rejected replay mints no revision');
   assert.equal(bank.read(w1.memory_id)?.trust_tier, 'human_authority', 'original binding unaffected');
 });
 
@@ -211,4 +218,29 @@ test('hardware upgrade without enrollment: proof references unknown credential �
   // r6: unenrolled credential is refused at write time — fail-closed before any commit
   assert.throws(() => bank.completeHardwareUpgrade(w.memory_id, proof), /unenrolled credential/);
   assert.equal(bank.read(w.memory_id)?.revision, 1);
+});
+
+test('round-5: raw update carrying hardware_proof rejected — ceremony path is the only channel (replay/junk evidence wall)', () => {
+  // a proof-shaped object riding the raw update path must be refused even before any
+  // cryptographic check: the write path is the only freshness wall scan cannot provide
+  const home = homeOf('hwgate');
+  const { bank } = openBank(home);
+  const w = bank.write({ content: 'important fact', importance: 900, category: 'fact' });
+  const junkProof = {
+    schema_version: 1 as const,
+    credential_id: 'nonexistent',
+    client_data_json_b64: 'junk',
+    authenticator_data_b64: 'junk',
+    signature_b64: 'junk',
+    nonce: 'junk',
+    issued_at: new Date().toISOString(),
+  };
+  assert.throws(
+    () => bank.update(w.memory_id, { content: 'important fact', hardware_proof: junkProof }),
+    /completeHardwareUpgrade/,
+    'raw update with hardware_proof refused — ceremony path only',
+  );
+  // plain update without proof still works — the gate is surgical
+  const u = bank.update(w.memory_id, { content: 'important fact v2' });
+  assert.equal(u.revision, 2, 'unencumbered update unaffected');
 });

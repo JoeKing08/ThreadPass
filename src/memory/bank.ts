@@ -392,6 +392,7 @@ export class MemoryBank {
   update(
     memoryId: string,
     spec: Partial<MemoryWriteSpec> & { content: string },
+    internal?: { ceremonyCompletion?: boolean },
   ): { memory_id: string; revision: number; txn_id: string } {
     const current = this.read(memoryId);
     if (!current) {
@@ -426,6 +427,23 @@ export class MemoryBank {
     if (spec.hardware_proof) {
       if (spec.delegation) {
         throw new Error('hardware proof on a delegated write is a mixed-evidence shape — rejected');
+      }
+      // round-5 containment: hardware proofs may enter the immutable record ONLY through
+      // completeHardwareUpgrade, which verifies the assertion cryptographically, binds it
+      // to the exact plaintext, and consumes the single-use nonce BEFORE writing. The raw
+      // update path previously carried ANY proof through unverified — junk evidence could
+      // enter history, and worse, a legitimately minted proof could be replayed onto a
+      // later identical-content resurrection revision without any fresh physical actuation
+      // (the nonce consumption wall only ever guarded the ceremony path). Scan is stateless
+      // and cannot enforce freshness — so the write path is the only wall, and it must be
+      // total. Replay-on-identical-content at scan time remains a documented physics limit
+      // for SYNCED history replication (which is ledger copy, not a new write — unaffected).
+      if (!internal?.ceremonyCompletion) {
+        throw new Error(
+          'hardware_proof writes must go through completeHardwareUpgrade — the ceremony path is the only ' +
+          'channel that verifies the assertion and consumes the nonce. Carrying proofs through raw update ' +
+          'would let stale or junk evidence enter the immutable record without any physical actuation',
+        );
       }
       payload.hardware_proof = spec.hardware_proof;
     }
@@ -726,10 +744,14 @@ export class MemoryBank {
       throw new Error(`hardware proof invalid — refusing to commit junk revision: ${verdict.failure ?? 'verification failed'}`);
     }
     // verbatim rewrite WITHOUT delegation — the owner device signs, exactly like the typed-YES path
-    return this.update(memoryId, {
-      content: entry.content,
-      hardware_proof: proof,
-    });
+    return this.update(
+      memoryId,
+      {
+        content: entry.content,
+        hardware_proof: proof,
+      },
+      { ceremonyCompletion: true },
+    );
   }
 
   /**
