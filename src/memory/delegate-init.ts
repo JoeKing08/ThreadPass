@@ -26,21 +26,20 @@ export interface DelegateInitResult {
   cert_path: string;
 }
 
-const HIGH_CEILING_TIERS: MemoryTrustTier[] = ['owner_self', 'human_authority'];
-
 export function initDelegate(homeDir: string, options: {
   days?: number;
   ceiling?: MemoryTrustTier;
-  confirmHighCeiling?: boolean;
   nowIso?: string;
 } = {}): DelegateInitResult {
-  const ceiling = options.ceiling ?? 'owner_delegated';
-  // second confirmation machine-ified (xiaob Q1 ruling): ceilings above owner_delegated
-  // erode the flagship property — distilled inference must never ride the critical floor
-  if ((HIGH_CEILING_TIERS as string[]).includes(ceiling) && !options.confirmHighCeiling) {
+  // r4-containment consequence: ceiling is fixed, not an option. Scan-time derivation
+  // hard-caps anything above owner_delegated regardless of what the cert claims, so a
+  // configurable ceiling could only ever be a lie about what the cert will do. Full-authority
+  // delegation does not exist: needing owner_self means rewrite-as-owner via YES/NO.
+  const ceiling: MemoryTrustTier = 'owner_delegated';
+  if (options.ceiling && options.ceiling !== 'owner_delegated') {
     throw new Error(
-      `ceiling '${ceiling}' defeats the delegation purpose (distilled content must cap below owner_self); ` +
-      'pass --confirm-high-ceiling only if you deliberately accept inference riding the critical floor',
+      `ceiling '${options.ceiling}' is not certifiable — derivation hard-caps everything above owner_delegated; ` +
+      'issuing such a cert would mint a lie. Use rewrite-as-owner (YES/NO ceremony) instead',
     );
   }
   const owner = loadOrCreateDeviceIdentity(homeDir);
@@ -134,9 +133,8 @@ if (invokedDirectly) {
   const days = daysIdx >= 0 ? Number(process.argv[daysIdx + 1]) : 90;
   const ceilIdx = process.argv.indexOf('--ceiling');
   const ceiling = ceilIdx >= 0 ? process.argv[ceilIdx + 1] as MemoryTrustTier : undefined;
-  const confirmHigh = process.argv.includes('--confirm-high-ceiling');
   try {
-    const r = initDelegate(home, { days, ...(ceiling ? { ceiling } : {}), confirmHighCeiling: confirmHigh });
+    const r = initDelegate(home, { days, ...(ceiling ? { ceiling } : {}) });
     process.stdout.write(`delegate ${r.delegate_device_id} initialized, cert ${r.cert_id}, expires ${r.expires_at ?? 'never'}\n`);
   } catch (err) {
     process.stderr.write(`delegate-init failed: ${err instanceof Error ? err.message : String(err)}\n`);
