@@ -106,3 +106,29 @@ test('trust gate: unverified/revoked/missing-tier coordination entries are exclu
   const section = formatCoordinationSection(selectCoordinationEntries(entries));
   assert.ok(!section.includes('drop-revoked'), 'revoked content never injected through deterministic channel either');
 });
+
+test('valid-time symmetry with associative recall: valid_from excluded pre-window, offset-timezone valid_to compared numerically (xiaob r11)', () => {
+  const mk = (id: string, extra: object) => ({
+    memory_id: id,
+    category: 'claim',
+    content: id,
+    recorded_at: '2026-01-01T00:00:00Z',
+    trust_tier: 'owner_self',
+    ...extra,
+  });
+  const now = '2026-12-09T20:00:00.000Z';
+  const entries = [
+    // not yet valid — must not ride the guaranteed channel before its window opens
+    mk('drop-future', { valid_from: '2026-12-10T00:00:00Z' }),
+    // already valid — valid_from in the past
+    mk('keep-started', { valid_from: '2026-12-01T00:00:00Z' }),
+    // expired in real time despite lexicographically-later date string:
+    // '2026-12-10T00:00:00+08:00' == 2026-12-09T16:00:00Z, which is BEFORE now.
+    // String comparison would keep it (wrong); numeric comparison drops it.
+    mk('drop-offset-expired', { valid_to: '2026-12-10T00:00:00+08:00' }),
+    // genuinely live with offset timezone: 2026-12-11T00:00:00+08:00 == 2026-12-10T16:00Z > now
+    mk('keep-offset-live', { valid_to: '2026-12-11T00:00:00+08:00' }),
+  ];
+  const selected = selectCoordinationEntries(entries, now).map((e) => e.memory_id).sort();
+  assert.deepEqual(selected, ['keep-offset-live', 'keep-started']);
+});

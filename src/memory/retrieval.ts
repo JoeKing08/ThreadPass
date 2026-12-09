@@ -281,6 +281,7 @@ export interface CoordinationEntryLike {
   category: string;
   content?: string;
   recorded_at: string;
+  valid_from?: string | null;
   valid_to?: string | null;
   conflicted?: boolean;
   trust_tier?: string;
@@ -299,11 +300,28 @@ export function selectCoordinationEntries(
   entries: readonly CoordinationEntryLike[],
   nowIso?: string,
 ): CoordinationEntryLike[] {
-  const now = nowIso ?? new Date().toISOString();
+  const nowMs = Date.parse(nowIso ?? new Date().toISOString());
+  // valid-time discipline must be symmetric with associative recall (rankForInput):
+  // parse timestamps numerically — string comparison is wrong across timezone offsets
+  // ('2026-12-10T00:00:00+08:00' sorts AFTER a later UTC instant lexicographically,
+  // so an expired entry would keep injecting). And valid_from must bite here too:
+  // a not-yet-valid claim riding the GUARANTEED channel is strictly worse than an
+  // associative miss, because deterministic injection is unconditional.
+  const inWindow = (e: CoordinationEntryLike): boolean => {
+    if (e.valid_to) {
+      const end = Date.parse(e.valid_to);
+      if (!Number.isNaN(end) && nowMs > end) return false;
+    }
+    if (e.valid_from) {
+      const start = Date.parse(e.valid_from);
+      if (!Number.isNaN(start) && nowMs < start) return false;
+    }
+    return true;
+  };
   const active = entries.filter(
     (e) =>
       (COORDINATION_CATEGORIES as readonly string[]).includes(e.category) &&
-      (e.valid_to === null || e.valid_to === undefined || e.valid_to >= now) &&
+      inWindow(e) &&
       // trust gate (merged xiaob-r2 allow-list + xiaoc-r3 invariant-7 note): the
       // deterministic channel has no attenuation gradient — associative recall caps
       // unknown trust at 300, but guaranteed-injection has no partial credit. Allow-list
