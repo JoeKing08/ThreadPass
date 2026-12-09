@@ -1,11 +1,15 @@
-# 检索层诚实边界（v1）
+# 检索层边界（v1.1 现行）
 
 ## 已验证成立（回归测试锁定）
 - 词面重叠联想：「我能吃**花生**酱吗」→ 命中「**花生**过敏史」（CJK bigram 重叠）
+- 弱域联想（路线2）：「宫保鸡丁能吃吗」零 bigram 重叠 → 经单字域桥+关键重要性地板命中过敏记忆（importance≥850 才享地板，琐碎记忆永不搭乘）
+- 语义联想（路线1）：pluggable semantic scorer 以 max(lexical, semantic) 融合，abstain 回退纯词面；生产形态为 env 配置的 OpenAI 兼容 embedding endpoint（THP_MEMORY_EMBED_URL/KEY/MODEL）
+- 检索路径诚实（§5 裁决）：注入块头部 `[memory recall path: ...]` provenance——semantic/lexical_fallback/lexical_only+degraded 原因，弱模型永远知道回忆质量状态
 - 时间/重要性排序：久远高重要度不被近期琐碎淹没
-- 重启形状：记忆全在持久层，fresh store 实例召回无损
+- 重启+跨设备形状：记忆全在持久层，fresh bank 实例召回无损；X25519 key-wrap 跨设备闭环
+- 遗忘后完美 token 匹配零召回（含 projection 级联）
 
-## v1 达不到的（诚实记账）
-**跨世界知识的多跳联想**：「宫保鸡丁能吃吗」→ 花生过敏。这要求知道「宫保鸡丁含花生」——这是世界知识不是记忆内容，词面重叠（甚至 embedding 相似度也很弱）都抓不到。正确的分工论：模型自己知道菜有花生（世界知识在模型里），记忆系统只需要让过敏事实在**食物类语境**出现时已在场。两条路线：
-1. embedding/语义检索打分器（`rankForInput`/`scoreEntry` 已是纯函数可替换——注入自定义 scorer 即可，零依赖默认实现不动）
-2. 高重要度记忆的类别级宽放：importance≥阈值的健康/安全类记忆在任何饮食语境低频常驻——用少量 false positive 预算买致命细节的召回率。这是产品决策不是纯技术问题，留给用户拍板。
+## 剩余诚实边界
+- embedding 条目向量 v1 逐次拉取（每注入调用一次 HTTP 批量嵌入），缓存为 v1.2 项
+- 类别级宽放的误报预算无自适应调节——critical 记忆密度高时注入噪声线性增长，预算控制（全局 top-K 占比上限）待立项
+- 单字桥依赖写入时 trigger tags 质量（MCP 工具描述已引导）；无 embedding 时「宫保鸡丁」级命中仍需要领域标签在场
