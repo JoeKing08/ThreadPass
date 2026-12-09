@@ -1449,7 +1449,12 @@ export class MemoryBank {
           });
           continue;
         }
-        if (view === 'projected' && (coverage.get(memoryId) ?? 0) >= p.revision) continue;
+        // round-8: coverage must NEVER hide a conflicted chain. The projection summarized
+        // ONE pre-fork branch — hiding the original exactly when it diverged destroys the
+        // blackboard's conflict visibility at the moment it matters most. Compression
+        // planning already excludes conflicted chains for the same reason; the projected
+        // view was inconsistent with its own doctrine.
+        if (view === 'projected' && !conflicted && (coverage.get(memoryId) ?? 0) >= p.revision) continue;
         const entry = this.decryptEntry(p, node.recorded_at);
         if (!entry) continue;
         entry.superseded = superseded && !isConflictBranch;

@@ -1317,3 +1317,21 @@ test('round-7: delegated projection caps at owner_delegated — compression cann
   const projected2 = bank.scan({ view: 'projected' }).find((e) => e.memory_id === proj2.projection_id);
   assert.equal((projected2 as { trust_tier?: string }).trust_tier, 'owner_self', 'owner projection keeps owner_self');
 });
+
+test('round-8: coverage never hides a conflicted chain in the projected view — blackboard conflict visibility', () => {
+  const home = homeOf('projconflict');
+  const { bank, engine } = openBank(home);
+  const w = bank.write({ content: 'original fact', importance: 500, category: 'fact' });
+  bank.update(w.memory_id, { content: 'revised v2' });
+  bank.project({ memory_ids: [w.memory_id], summary_content: 'summary covers up to rev2' });
+  // before the fork: coverage legitimately hides the original
+  assert.ok(!bank.scan({ view: 'projected' }).some((e) => e.memory_id === w.memory_id), 'covered original hidden pre-fork');
+  // fork at the exact covered revision — the projection summarized ONE pre-fork branch
+  commitDivergentSibling(home, engine, w.memory_id, 2, 'CONCURRENT device-B revision 2');
+  const projected = bank.scan({ view: 'projected' });
+  assert.ok(
+    projected.some((e) => e.memory_id === w.memory_id),
+    'conflicted original must resurface in projected view — hiding it destroys conflict visibility exactly when it matters',
+  );
+  // resolution re-hides only after the chain singularizes AND is re-covered — at minimum the conflict is visible now
+});
