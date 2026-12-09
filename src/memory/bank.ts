@@ -1172,7 +1172,14 @@ export class MemoryBank {
    */
   resolveConflict(
     memoryId: string,
-    resolution: { merge_content: string; importance?: number },
+    resolution: {
+      merge_content: string;
+      importance?: number;
+      delegation?: {
+        identity: import('../profile/local-offline/crypto-keys.js').LocalDeviceIdentity;
+        cert: import('./trust.js').DelegationCertificate;
+      };
+    },
   ): { memory_id: string; revision: number; txn_id: string } {
     // Reconciliation content is ALWAYS caller-injected (xiaob ruling, consistent with the
     // compression pipeline's never-invent-content discipline): a convenience winner_revision
@@ -1210,8 +1217,21 @@ export class MemoryBank {
       valid_from: base.valid_from,
       valid_to: base.valid_to,
       resolves_conflict: true,
+      // delegation must plumb here too (r13 self-catch): a model-driven resolution signed
+      // as owner would be a trust-escalation bypass of the entire delegation machinery.
     } as MemWritePayload;
-    const res = this.commitMemRecords([payload]);
+    if (resolution.delegation) {
+      if (resolution.delegation.cert.delegate_device_id !== resolution.delegation.identity.device_id) {
+        throw new Error(
+          'delegation cert/identity mismatch — the cert must bind the exact delegate device signing this write; mixed evidence is corruption, not configuration',
+        );
+      }
+      payload.delegation_cert = resolution.delegation.cert;
+    }
+    const res = this.commitMemRecords(
+      [payload],
+      resolution.delegation ? { signer_override: resolution.delegation.identity } : undefined,
+    );
     return { memory_id: memoryId, revision, txn_id: res.txn_id };
   }
 
