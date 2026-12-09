@@ -2231,3 +2231,72 @@ test('escrow quota admission enforcement: over-quota dispatch is refused at comm
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('watermark poisoning: foreign or appended certificate lines cannot jump the resume waterline (xiaoc 5r-r5 probe)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-wmp-'));
+  try {
+    const epochType = {
+      domain: 'event' as const,
+      type: 'wavevm:epoch_note',
+      namespace: 'wavevm',
+      contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: {
+        attestation: 'epoch_batch' as const,
+        conflict_evidence: 'preserve_receipt' as const,
+        durability: 'certified_durable' as const,
+      },
+    };
+    const svc = new ThreadPassService({ homeDir: home, registry: threadpassRegistry().register(epochType) });
+    const now = new Date().toISOString();
+    const wsMan = { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] };
+    svc.engine.executeTransaction('proj_hp', {
+      space_id: 'thr_hp', is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main', expected_parent_head: null,
+        anchor: { anchor_id: 'anc_1', space_id: 'thr_hp', lineage_id: 'strm_main', parents: [], workspace_manifest: wsMan, head_event_ids: [], created_at: now },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_hp_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now, payload: { type: 'wavevm:epoch_note', note: 'hot write' },
+        }],
+        controls: [],
+      }],
+    });
+    svc.openHotPathSession({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note' });
+    svc.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 0, stateRootSha256: 'aa'.repeat(32), recordIds: ['evt_hp_1'] });
+    svc.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 1, stateRootSha256: 'bb'.repeat(32), recordIds: ['evt_hp_1'] });
+    svc.commitHotPathCheckpoint({ projectId: 'proj_hp', threadId: 'thr_hp', streamId: 'strm_main', resourceScope: 'wavevm:epoch_note' });
+
+    // poison attempt: append a hand-crafted foreign certificate line to the committed shard —
+    // foreign trust domain, fabricated blob ref, end_tick jumped to 999999
+    const layout = svc.engine.getLayout('proj_hp', 'thr_hp');
+    const committedDir = path.join(layout.rootDir, 'history', 'committed', 'strm_main');
+    const shard = fs.readdirSync(committedDir).find((f) => f.endsWith('.jsonl'))!;
+    const shardPath = path.join(committedDir, shard);
+    const forged = JSON.stringify({
+      schema_version: SCHEMA_VERSION, kind: 'control', control_id: 'ctrl_forged', lineage_id: 'strm_main',
+      commit_txn_id: 'txn_never_existed', created_at: now,
+      payload: {
+        type: 'core:epoch_batch_certificate',
+        certificate: {
+          certificate_kind: 'epoch_batch_certificate', trust_domain_id: 'td_FOREIGN', resource_scope: 'wavevm:epoch_note',
+          proof_algorithm: 'core.batchproof.sha256-binary-merkle.1', proof_blob_ref: 'ff'.repeat(32),
+          start_tick: 0, end_tick: 999999, covered_record_ids: ['evt_hp_1'],
+        },
+      },
+    });
+    fs.appendFileSync(shardPath, forged + '\n');
+
+    // the waterline must NOT jump: binding chain rejects the forgery on every layer
+    const svc2 = new ThreadPassService({ homeDir: home, registry: threadpassRegistry().register(epochType) });
+    const reopened = svc2.openHotPathSession({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note' });
+    assert.equal(reopened.resumed_from_tick, 1, `watermark must stay at the legitimate checkpoint, got ${reopened.resumed_from_tick}`);
+    assert.equal(reopened.certificate_count, 1, 'forged certificate must not count');
+    // honest regeneration above the real waterline stays legal
+    svc2.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 2, stateRootSha256: 'cc'.repeat(32), recordIds: ['evt_hp_1'] });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

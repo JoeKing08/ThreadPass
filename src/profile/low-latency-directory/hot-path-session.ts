@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 
-import { HotPathSequencer, type MicroTransition } from '../../core/batch-attestation.js';
+import { HotPathSequencer, verifyProofBlobDeep, type MicroTransition } from '../../core/batch-attestation.js';
 
 /**
  * Hot-path session recovery — the production wiring of the epoch_batch machinery's
@@ -18,26 +19,97 @@ import { HotPathSequencer, type MicroTransition } from '../../core/batch-attesta
 export function recoverCommittedCheckpointTick(
   committedRoot: string,
   resourceScope: string,
+  trustDomainId: string,
 ): { end_tick: number; certificate_count: number } {
   let endTick = -1;
   let count = 0;
   if (!fs.existsSync(committedRoot)) return { end_tick: endTick, certificate_count: count };
+  // xiaoc 5r-r5 probe (watermark poisoning): this scan feeds the resume waterline, so a
+  // certificate line here is not mere grading input — it decides which future transitions
+  // are legal. A hand-crafted or foreign-domain shard line (sync import is a byte copy,
+  // and appended forgery rides legitimate shard files) could jump the waterline arbitrarily
+  // and permanently reject honest transitions as sequencing faults. The credit bar is the
+  // same chain the coverage scan uses (txn-engine filterCreditableCoverageIds — twin logic
+  // mirrored here because cross-profile imports are worse than duplication):
+  //   1. the line's commit_txn_id must reference a cert-finalized transaction;
+  //   2. the shard file bytes must hash-match that very transaction's manifest;
+  //   3. the proof blob must exist, hash-pin, and deep-verify;
+  //   4. blob identity (trust domain / scope / tick range) must exactly equal the
+  //      certificate's claims — and the trust domain must be THIS sequencer's domain,
+  //      since cross-domain ordering never exists by design.
+  const spaceRootDir = path.dirname(path.dirname(committedRoot));
+  const txnsCommittedDir = path.join(spaceRootDir, 'transactions', 'committed');
+  const finalizedTxnIds = new Set<string>();
+  try {
+    for (const f of fs.readdirSync(txnsCommittedDir)) {
+      if (f.endsWith('.finalized.json')) finalizedTxnIds.add(f.slice(0, -'.finalized.json'.length));
+    }
+  } catch { return { end_tick: endTick, certificate_count: count }; }
+  const shardAuthenticCache = new Map<string, boolean>();
+  const shardAuthentic = (txnId: string, shardFilePath: string, shardRelFromRoot: string): boolean => {
+    const cacheKey = `${txnId} ${shardRelFromRoot}`;
+    const cached = shardAuthenticCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    let ok = false;
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(txnsCommittedDir, `${txnId}.manifest.json`), 'utf8')) as {
+        shards?: Array<{ relative_path?: string; sha256?: string }>;
+      };
+      const shardBytes = fs.readFileSync(shardFilePath);
+      const actualSha = createHash('sha256').update(shardBytes).digest('hex');
+      ok = (manifest.shards ?? []).some((sh) => sh.relative_path === shardRelFromRoot && sh.sha256 === actualSha);
+    } catch { ok = false; }
+    shardAuthenticCache.set(cacheKey, ok);
+    return ok;
+  };
   for (const lineageDir of fs.readdirSync(committedRoot)) {
     const dir = path.join(committedRoot, lineageDir);
     try {
       if (!fs.statSync(dir).isDirectory()) continue;
     } catch { continue; }
     for (const shard of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl'))) {
-      for (const line of fs.readFileSync(path.join(dir, shard), 'utf8').split(/\r?\n/)) {
+      const shardFilePath = path.join(dir, shard);
+      for (const line of fs.readFileSync(shardFilePath, 'utf8').split(/\r?\n/)) {
         if (!line.trim() || !line.includes('core:epoch_batch_certificate')) continue;
         try {
           const rec = JSON.parse(line) as {
             kind?: string;
-            payload?: { type?: string; certificate?: { resource_scope?: string; end_tick?: number } };
+            commit_txn_id?: string;
+            payload?: {
+              type?: string;
+              certificate?: {
+                resource_scope?: string; end_tick?: number; start_tick?: number;
+                trust_domain_id?: string; proof_blob_ref?: unknown;
+              };
+            };
           };
           if (rec.kind !== 'control' || rec.payload?.type !== 'core:epoch_batch_certificate') continue;
           const cert = rec.payload.certificate;
-          if (cert?.resource_scope !== resourceScope || typeof cert.end_tick !== 'number') continue;
+          if (!cert || cert.resource_scope !== resourceScope || typeof cert.end_tick !== 'number') continue;
+          if (cert.trust_domain_id !== trustDomainId) continue;
+          const lineTxnId = rec.commit_txn_id;
+          if (!lineTxnId || lineTxnId === 'pending' || !finalizedTxnIds.has(lineTxnId)) continue;
+          const shardRel = path.posix.join('history', 'committed', lineageDir, shard);
+          if (!shardAuthentic(lineTxnId, shardFilePath, shardRel)) continue;
+          const ref = typeof cert.proof_blob_ref === 'string' ? cert.proof_blob_ref : '';
+          if (!/^[0-9a-f]{64}$/.test(ref)) continue;
+          const blobPath = path.join(spaceRootDir, 'blobs', 'objects', ref.slice(0, 2), ref);
+          let blobBytes: Buffer;
+          try {
+            blobBytes = fs.readFileSync(blobPath);
+          } catch { continue; }
+          if (createHash('sha256').update(blobBytes).digest('hex') !== ref) continue;
+          if (!verifyProofBlobDeep(new Uint8Array(blobBytes)).ok) continue;
+          let blobIdentity: { trust_domain_id?: string; resource_scope?: string; start_tick?: number; end_tick?: number };
+          try {
+            blobIdentity = JSON.parse(blobBytes.toString('utf8')) as typeof blobIdentity;
+          } catch { continue; }
+          if (
+            blobIdentity.trust_domain_id !== cert.trust_domain_id ||
+            blobIdentity.resource_scope !== cert.resource_scope ||
+            blobIdentity.start_tick !== cert.start_tick ||
+            blobIdentity.end_tick !== cert.end_tick
+          ) continue;
           count += 1;
           if (cert.end_tick > endTick) endTick = cert.end_tick;
         } catch { /* malformed lines are fsck's domain */ }
@@ -59,7 +131,7 @@ export function openResumedSequencer(params: {
   trustDomainId: string;
   resourceScope: string;
 }): { sequencer: HotPathSequencer; resumed_from_tick: number; certificate_count: number } {
-  const recovered = recoverCommittedCheckpointTick(params.committedRoot, params.resourceScope);
+  const recovered = recoverCommittedCheckpointTick(params.committedRoot, params.resourceScope, params.trustDomainId);
   const sequencer = new HotPathSequencer(params.trustDomainId, params.resourceScope);
   if (recovered.end_tick >= 0) {
     sequencer.resumeFromCommittedCheckpoint(recovered.end_tick);
