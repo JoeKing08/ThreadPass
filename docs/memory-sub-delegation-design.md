@@ -125,6 +125,16 @@ owner 设备上=设备已失，出模型。
 否则一次过期让全部历史提炼物 retroactively 降档=历史重写。证书有效期信息在 cert
 内自带，commit 时间在 commit proof 内——推导输入已在手，零新机器。
 
+**A3b 诚实边界（round-3 裁决补记）：时点比较对抗性 delegate 下不可执行。** commit
+时间是**签名者自写**的——过期或被吊销后的对抗性 delegate 可以把 committedAt 回填进
+有效期窗，scan 侧无从证伪（offline 账本无可信时间源，这是物理不是实现疏漏）。因此
+expires_at/吊销的时点执行只能保护**诚实但逾期的 delegate**（写时拒绝=把静默降档变成
+响亮续期提醒，bank.write 已实施），不能构成对抗性 delegate 的屏障。真正的时间锚只有
+两条：(1) owner 主动吊销 key 后，scan 侧**新抵达**的写入不再可能混入已 scan 历史
+（但迟到的诚实同步与回填攻击不可区分——offline-first 固有）；(2) 人类操作员的
+续期/吊销纪律。A4 吊销语义继承同一边界：时点事实保护诚实历史不被 retroactive 降档，
+不承诺挡住会回填时间的攻击者。
+
 **A4 吊销语义（revocation_check: 'trusted-keys-presence'）**。v1 简化：吊销=
 owner 从 trusted keys 移除/吊销该 delegate 的注册条目（delegate 作为一个特殊
 trusted key 条目登记）。时点语义同 A3：写入时刻 delegate 条目 active 则有效。

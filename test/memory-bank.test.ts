@@ -1181,3 +1181,63 @@ test('r1-F1: hostile-charset memory_id — write-time schema rejection + scan-ti
   assert.equal(quarantined[0].content, undefined, 'quarantined entries never carry content');
   assert.equal(bank.read('../evil'), null, 'hostile id unreadable — never reaches key tree');
 });
+
+test('round-3: write-time delegation clock enforcement — expired cert write refused loud, valid cert writes (xiaob)', () => {
+  const home = homeOf('clockgate');
+  const { bank, engine } = openBank(home);
+  const delegatePair = crypto.generateKeyPairSync('ed25519');
+  const delegatePub = delegatePair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const delegatePriv = delegatePair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+  const delegateIdentity = {
+    device_id: 'dev_clock_test',
+    public_key_spki_b64: delegatePub,
+    private_key_pkcs8_b64: delegatePriv,
+    created_at: new Date().toISOString(),
+  };
+  pinTrustedDeviceKey(home, {
+    device_id: delegateIdentity.device_id,
+    namespace_id: 'memory',
+    public_key_spki_b64: delegatePub,
+    status: 'active',
+  });
+  const owner = engine.identity;
+  const mkCert = (expiresAt: string | null, issuedAt: string) => {
+    const unsignedCert = {
+      schema_version: 1 as const,
+      cert_id: 'delg_clock_' + Math.random().toString(36).slice(2, 8),
+      delegate_device_id: delegateIdentity.device_id,
+      delegate_public_key_spki_b64: delegatePub,
+      owner_device_id: owner.device_id,
+      owner_public_key_spki_b64: owner.public_key_spki_b64,
+      scope: { namespaces: ['memory'], operation_kinds: ['mem:write', 'mem:update'], tier_ceiling: 'owner_delegated' as const },
+      issued_at: issuedAt,
+      expires_at: expiresAt,
+      revocation_check: 'trusted-keys-presence' as const,
+    };
+    const ownerPriv = crypto.createPrivateKey({ key: Buffer.from(owner.private_key_pkcs8_b64, 'base64'), format: 'der', type: 'pkcs8' });
+    return { ...unsignedCert, signature_b64: crypto.sign(null, Buffer.from(canonicalJson(unsignedCert), 'utf8'), ownerPriv).toString('base64') };
+  };
+  // expired cert — write must fail LOUD (silent cap-300 degradation is the bug being killed)
+  const expired = mkCert('2020-06-01T00:00:00Z', '2020-01-01T00:00:00Z');
+  assert.throws(
+    () => bank.write({ content: 'x', importance: 100, category: 'fact', delegation: { identity: delegateIdentity, cert: expired } }),
+    /expired/,
+    'expired cert write refused at write time',
+  );
+  // far-future issued_at — clock skew or corruption, refused
+  const futureIssued = mkCert(null, '2999-01-01T00:00:00Z');
+  assert.throws(
+    () => bank.write({ content: 'x', importance: 100, category: 'fact', delegation: { identity: delegateIdentity, cert: futureIssued } }),
+    /future/,
+    'future-issued cert write refused',
+  );
+  // valid window — writes normally (null expiry and far-future expiry both fine)
+  const valid = mkCert('2999-01-01T00:00:00Z', '2020-01-01T00:00:00Z');
+  bank.endorseDelegation(valid);
+  const w = bank.write({ content: 'valid delegation write', importance: 100, category: 'fact', delegation: { identity: delegateIdentity, cert: valid } });
+  assert.ok(w.memory_id, 'valid cert writes normally');
+  const neverExpires = mkCert(null, '2020-01-01T00:00:00Z');
+  bank.endorseDelegation(neverExpires);
+  const w2 = bank.write({ content: 'null-expiry write', importance: 100, category: 'fact', delegation: { identity: delegateIdentity, cert: neverExpires } });
+  assert.ok(w2.memory_id, 'null-expiry cert writes normally');
+});

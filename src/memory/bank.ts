@@ -146,6 +146,40 @@ interface RawMemRecord {
   commit_txn_id: string;
 }
 
+/**
+ * Write-time delegation clock enforcement (xiaob round-3, physics-honest scope):
+ * scan-time expiry checking compares the cert window against the SIGNER-CLAIMED commit
+ * timestamp — an adversarial delegate can backdate commits into the validity window
+ * forever, so scan-time expiry is unenforceable against the very adversary it exists
+ * for (documented in memory-sub-delegation-design.md A3 honest boundary). What IS
+ * enforceable is the write path on the delegate's own engine: an honest-but-expired
+ * delegate (the everyday case — 90-day cert lapses, distiller keeps running) currently
+ * writes memories that all scan as unverified_import cap-300, a SILENT quality collapse
+ * with zero operator signal. Refusing the write turns silent degradation into a loud
+ * renewal reminder. This is defense for the honest-delegate path, not a barrier to an
+ * adversarial one — an adversarial delegate patches the check out, which is exactly
+ * why scan-time derivation can never rely on it.
+ */
+function assertDelegationClockValid(cert: { issued_at: string; expires_at: string | null }): void {
+  const now = Date.now();
+  const expires = cert.expires_at === null ? null : Date.parse(cert.expires_at);
+  if (expires !== null && !Number.isNaN(expires) && now > expires) {
+    throw new Error(
+      `delegation certificate expired at ${cert.expires_at} — refusing to write. ` +
+        'Renewal path: re-run memory-delegate-init (it retires the predecessor pin and issues a fresh cert). ' +
+        'Writing through an expired cert would produce memories scanning as unverified_import regardless — silent quality collapse, never a shortcut',
+    );
+  }
+  const issued = Date.parse(cert.issued_at);
+  if (!Number.isNaN(issued) && now < issued - 5 * 60 * 1000) {
+    // 5-minute clock-skew tolerance — a cert from the future is either a misconfigured
+    // clock or evidence corruption; both deserve a loud stop, not silent cap-300 output
+    throw new Error(
+      `delegation certificate issued_at ${cert.issued_at} is in the future — clock skew or evidence corruption, refusing to write`,
+    );
+  }
+}
+
 export class MemoryBank {
   private readonly keys: MemoryKeyStore;
   private readonly namespaceId: string;
@@ -321,6 +355,7 @@ export class MemoryBank {
           'delegation cert/identity mismatch — the cert must bind the exact delegate device signing this write; mixed evidence is corruption, not configuration',
         );
       }
+      assertDelegationClockValid(spec.delegation.cert);
       payload.delegation_cert = spec.delegation.cert;
     }
     let res: { txn_id: string };
@@ -369,6 +404,7 @@ export class MemoryBank {
           'delegation cert/identity mismatch — the cert must bind the exact delegate device signing this write; mixed evidence is corruption, not configuration',
         );
       }
+      assertDelegationClockValid(spec.delegation.cert);
       payload.delegation_cert = spec.delegation.cert;
     }
     if (spec.hardware_proof) {
