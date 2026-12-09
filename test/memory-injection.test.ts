@@ -102,3 +102,24 @@ test('tokenizer: CJK bigrams bridge 花生酱 to 花生过敏 without latin toke
   const memory = tokenize('用户对花生过敏');
   assert.equal([...query].some((t) => memory.has(t) && t.includes('花生')), true);
 });
+
+test('critical-importance floor: 宫保鸡丁-class weak-domain query surfaces safety memory (ratified noise budget)', () => {
+  const home = tempHome('floor');
+  try {
+    const bank = openMemoryBank(home);
+    bank.write({ content: '用户对花生过敏，严重可致休克', category: 'health', importance: 950, tags: ['allergy', '饮食', '食物', '吃'] });
+    bank.write({ content: '周二例会改到下午三点', category: 'event', importance: 300 });
+    // zero bigram overlap with 花生过敏 — the multi-hop shape that defeated v1
+    const ranked = rankForInput(bank.scan(), '宫保鸡丁能吃吗');
+    const allergy = ranked.find((r) => r.entry.content?.includes('花生过敏'));
+    assert.ok(allergy, 'critical memory must surface on weak domain signal');
+    assert.equal(allergy.score >= 0.05, true);
+    // noise discipline: the trivial event memory does NOT ride the floor
+    assert.equal(ranked.some((r) => r.entry.content?.includes('例会')), false);
+    // and a non-domain query stays silent even for the critical memory
+    const silent = rankForInput(bank.scan(), ' zzqq xyzzy');
+    assert.equal(silent.length, 0);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

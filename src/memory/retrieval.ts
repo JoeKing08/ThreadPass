@@ -19,14 +19,23 @@
 import type { MemoryEntry } from './bank.js';
 
 /** latin words lowercased + CJK character bigrams (unigram-padded for short runs) */
+const CJK_STOPWORDS = new Set('的了是我你他她它们在有和就不都也与人这东西吗呢吧啊嘛么那这'.split(''));
+
+/**
+ * latin words + CJK bigrams + CJK unigrams (stopword-filtered).
+ * Unigrams are the domain-overlap bridge: 宫保鸡丁能吃吗 shares zero bigrams with
+ * 花生过敏, but the unigram 吃 (or a trigger-tag unigram) can carry safety-critical
+ * domain overlap. They weight far below bigrams in scoring — noise insurance.
+ */
 export function tokenize(text: string): Set<string> {
   const tokens = new Set<string>();
   const latin = text.toLowerCase().match(/[a-z0-9_]+/g) ?? [];
   for (const word of latin) tokens.add(word);
   const cjkRuns = text.match(/[一-鿿぀-ヿ가-힯]+/g) ?? [];
   for (const run of cjkRuns) {
-    if (run.length === 1) tokens.add(run);
     for (let i = 0; i < run.length - 1; i++) tokens.add(run.slice(i, i + 2));
+    if (run.length === 1) tokens.add(run);
+    for (const ch of run) if (!CJK_STOPWORDS.has(ch)) tokens.add(`u:${ch}`);
   }
   return tokens;
 }
@@ -37,6 +46,11 @@ export interface ScoredMemory {
   /** which query tokens matched — injected context should be auditable */
   readonly matched_tokens: readonly string[];
 }
+
+/** importance (0..1000 scale) at or above which the floor applies — health/safety grade */
+export const CRITICAL_IMPORTANCE_FLOOR = 850;
+/** floored score equals the default minScore so critical memories just clear the bar */
+export const CRITICAL_SCORE_FLOOR = 0.05;
 
 export interface InjectOptions {
   readonly topK?: number; // default 5
@@ -67,12 +81,23 @@ export function scoreEntry(entry: MemoryEntry, queryTokens: Set<string>, nowMs: 
   }
   if (matched.length === 0) return { entry, score: 0, matched_tokens: [] };
   const coverage = matched.length / Math.max(1, queryTokens.size);
-  const multiTokenBonus = matched.filter((t) => t.length > 1).length / matched.length;
-  const overlap = coverage * (0.5 + 0.5 * multiTokenBonus);
+  const multiTokenBonus = matched.filter((t) => t.length > 1 && !t.startsWith('u:')).length / matched.length;
+  const unigramShare = matched.filter((t) => t.startsWith('u:')).length / matched.length;
+  // bigram/word hits carry full weight; bare unigram overlap caps at half weight —
+  // enough to surface a critical memory in-domain, never enough to outrank a real hit
+  const overlap = coverage * (0.5 + 0.5 * multiTokenBonus) * (1 - 0.5 * unigramShare);
   const ageMs = Math.max(0, nowMs - recordedMs(entry));
   const recencyPrior = 1 / (1 + ageMs / (30 * 24 * 3600 * 1000)); // half-life ~30d, bounded 0..1
   const importance = Math.min(1000, Math.max(0, entry.importance)) / 1000;
-  const score = overlap * importance * (0.8 + 0.2 * recencyPrior);
+  let score = overlap * importance * (0.8 + 0.2 * recencyPrior);
+  // critical-importance floor (charter §11.4 route 2): safety-grade memories ride any
+  // in-domain signal, even a single unigram. The cost is a bounded noise budget —
+  // critical memories occasionally surface on weak evidence; the payoff is that a
+  // lethal-detail memory is present when the domain comes up at all. This is the
+  // user-ratified trade: false-positive budget buying lethal-detail recall.
+  if (entry.importance >= CRITICAL_IMPORTANCE_FLOOR && score < CRITICAL_SCORE_FLOOR) {
+    score = CRITICAL_SCORE_FLOOR;
+  }
   return { entry, score, matched_tokens: matched.sort() };
 }
 

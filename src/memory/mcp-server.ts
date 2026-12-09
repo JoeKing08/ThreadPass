@@ -54,7 +54,7 @@ const TOOLS = [
         content: { type: 'string', description: 'Full detailed content — never lossy-compressed' },
         category: { type: 'string', description: 'Free-form category, e.g. health/preference/project/relationship' },
         importance: { type: 'number', description: '0..1000 — how critical when relevant (allergy≈950, lunch preference≈300)' },
-        tags: { type: 'array', items: { type: 'string' } },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Tags including trigger contexts — for safety-critical memories, include the domains where they must surface (e.g. 饮食/食物/吃 for allergies) so weak-domain queries still recall them' },
         valid_from: { type: 'string', description: 'ISO-8601 start of when the fact is true in the world; omit for open-ended' },
         valid_to: { type: 'string', description: 'ISO-8601 end of validity; omit for open-ended' },
       },
