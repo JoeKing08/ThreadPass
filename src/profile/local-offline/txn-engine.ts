@@ -1484,6 +1484,9 @@ export class LocalOfflineEngine {
         device_id: this.identity.device_id,
         namespace_id: namespaceId,
         public_key_spki_b64: this.identity.public_key_spki_b64,
+        ...(this.identity.encryption_public_key_spki_b64
+          ? { encryption_public_key_spki_b64: this.identity.encryption_public_key_spki_b64 }
+          : {}),
         status: 'active',
         note: 'local genesis device',
       });

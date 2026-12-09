@@ -7,6 +7,7 @@ import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { MemoryBank } from '../src/memory/bank.js';
 import { memoryRegistry } from '../src/memory/schema.js';
 import { MemoryKeyStore } from '../src/memory/keys.js';
+import { pinTrustedDeviceKey, loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-membank-${label}-`));
@@ -311,6 +312,55 @@ test('forgotten keys cannot leak through export — shred precedes any wrap by c
     recipientEncryptionPubB64: other.engine.identity.encryption_public_key_spki_b64 as string,
   });
   assert.deepEqual(wraps.map((x) => x.memory_id), [keep.memory_id], 'only live keys are exportable');
+});
+
+test('pin encryption-key backfill: missing fills, matching idempotent, differing rejected', () => {
+  const home = homeOf('pin-backfill');
+  // legacy-style pin without encryption material
+  pinTrustedDeviceKey(home, {
+    device_id: 'dev_peer1',
+    namespace_id: 'memory',
+    public_key_spki_b64: 'c2lnbmluZy1rZXk=',
+    status: 'active',
+  });
+  assert.equal(
+    loadTrustedDeviceKeys(home).keys[0].encryption_public_key_spki_b64,
+    undefined,
+    'legacy pin lacks encryption key',
+  );
+  // additive backfill through re-pin
+  pinTrustedDeviceKey(home, {
+    device_id: 'dev_peer1',
+    namespace_id: 'memory',
+    public_key_spki_b64: 'c2lnbmluZy1rZXk=',
+    encryption_public_key_spki_b64: 'ZW5jcnlwdGlvbi1rZXk=',
+    status: 'active',
+  });
+  assert.equal(
+    loadTrustedDeviceKeys(home).keys[0].encryption_public_key_spki_b64,
+    'ZW5jcnlwdGlvbi1rZXk=',
+    'backfill persisted — not silently dropped by the unchanged early-return',
+  );
+  // matching re-pin is idempotent
+  pinTrustedDeviceKey(home, {
+    device_id: 'dev_peer1',
+    namespace_id: 'memory',
+    public_key_spki_b64: 'c2lnbmluZy1rZXk=',
+    encryption_public_key_spki_b64: 'ZW5jcnlwdGlvbi1rZXk=',
+    status: 'active',
+  });
+  // differing material rejected — never a silent rotation
+  assert.throws(
+    () =>
+      pinTrustedDeviceKey(home, {
+        device_id: 'dev_peer1',
+        namespace_id: 'memory',
+        public_key_spki_b64: 'c2lnbmluZy1rZXk=',
+        encryption_public_key_spki_b64: 'ZGlmZmVyZW50LWtleQ==',
+        status: 'active',
+      }),
+    /different encryption key material/,
+  );
 });
 
 test('multi-bank slicing: separate spaces are isolated', () => {

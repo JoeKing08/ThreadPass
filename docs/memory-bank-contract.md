@@ -143,6 +143,13 @@ cross-protocol key reuse is an attack surface, not a shortcut.
 - Recipient encryption public keys must reach the exporter through a trusted channel — the
   pinning flow carries them; a wrap produced for a wrong/adversarial key is confidentiality lost
   at pin time, which is why pinning remains a trust-editing operation.
+- **Pin-flow note (operator-facing)**: `TrustedDeviceKey` carries an optional
+  `encryption_public_key_spki_b64`. Genesis self-pins include it automatically. Pins created
+  before v1.1 — or trust-transition pins whose transition payload did not carry encryption
+  material — lack the field; key export to such a device fails closed with a clear error.
+  Remediation: re-pin the same device identity supplying the encryption public key (additive
+  backfill — a re-pin may fill a missing encryption key but must never silently rotate existing
+  material; differing material is rejected, matching the signing-key rule).
 - Key shredding is overwrite+unlink — on copy-on-write/SSD media physical erasure is
   best-effort (standard crypto-shredding caveat; the threat model it defeats is any
   *logical* read path, including backups taken after the shred).

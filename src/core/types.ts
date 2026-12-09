@@ -522,6 +522,12 @@ export interface TrustedDeviceKey {
   namespace_id: string;
   space_id?: string;
   public_key_spki_b64: string;
+  /**
+   * Optional X25519 encryption public key for memory-key wrapping (memory bank v1.1).
+   * Pins created before v1.1 lack it; memory key export to such a device fails closed
+   * until the pin is refreshed with the encryption key material.
+   */
+  encryption_public_key_spki_b64?: string;
   status: DeviceKeyStatus;
   pinned_at: string;
   pinned_txn_ids: string[];

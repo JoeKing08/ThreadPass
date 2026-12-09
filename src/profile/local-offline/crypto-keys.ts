@@ -430,6 +430,22 @@ export function pinTrustedDeviceKey(
         `Trusted device key ${entry.device_id} status must transition through updateTrustedDeviceKeyStatus, not pin`,
       );
     }
+    // additive encryption-key backfill: a re-pin may supply the X25519 encryption key
+    // the original pin lacked, but must never silently rotate existing material
+    if (
+      existing.encryption_public_key_spki_b64 &&
+      entry.encryption_public_key_spki_b64 &&
+      existing.encryption_public_key_spki_b64 !== entry.encryption_public_key_spki_b64
+    ) {
+      throw new Error(
+        `Trusted device key ${entry.device_id} is already pinned with different encryption key material; rotate by pinning a new device identity`,
+      );
+    }
+    let backfilled = false;
+    if (!existing.encryption_public_key_spki_b64 && entry.encryption_public_key_spki_b64) {
+      existing.encryption_public_key_spki_b64 = entry.encryption_public_key_spki_b64;
+      backfilled = true;
+    }
     const incomingNote = entry.note ?? existing.note;
     const newTxns = entry.pinned_txn_ids ?? [];
     const mergedTxns =
@@ -437,6 +453,7 @@ export function pinTrustedDeviceKey(
         ? [...new Set([...existing.pinned_txn_ids, ...newTxns])]
         : existing.pinned_txn_ids;
     const unchanged =
+      !backfilled &&
       existing.note === incomingNote &&
       mergedTxns.length === existing.pinned_txn_ids.length;
     if (unchanged) {
