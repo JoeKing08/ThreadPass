@@ -10,6 +10,7 @@ import { MemoryBank, scanAcrossBanks } from '../src/memory/bank.js';
 import { memoryRegistry } from '../src/memory/schema.js';
 import { MemoryKeyStore } from '../src/memory/keys.js';
 import { pinTrustedDeviceKey, loadTrustedDeviceKeys, saveTrustedDeviceKeys, updateTrustedDeviceKeyStatus } from '../src/profile/local-offline/crypto-keys.js';
+import { initDelegate } from '../src/memory/delegate-init.js';
 import { encryptMemoryContent } from '../src/memory/keys.js';
 import { issueConfirmationProof } from '../test/fixtures/harness/threadpass/shell/trust.js';
 import { canonicalJson, sha256Hex } from '../src/core/canonical.js';
@@ -1334,4 +1335,37 @@ test('round-8: coverage never hides a conflicted chain in the projected view —
     'conflicted original must resurface in projected view — hiding it destroys conflict visibility exactly when it matters',
   );
   // resolution re-hides only after the chain singularizes AND is re-covered — at minimum the conflict is visible now
+});
+
+test('round-14 CRITICAL: foreign-device forget never tombstones — trust-gated erasure at scan time', () => {
+  const home = homeOf('forgetgate');
+  const { bank } = openBank(home);
+  const w = bank.write({ content: 'critical fact', importance: 950, category: 'health' });
+  // hostile foreign device (never pinned) forges a forget — pre-fix this tombstoned
+  // the memory everywhere the ledger synced: mass unavailability masquerading as erasure
+  const evil = crypto.generateKeyPairSync('ed25519');
+  const evilIdentity = {
+    device_id: 'dev_evil_foreign',
+    public_key_spki_b64: Buffer.from(evil.publicKey.export({ type: 'spki', format: 'der' })).toString('base64'),
+    private_key_pkcs8_b64: Buffer.from(evil.privateKey.export({ type: 'pkcs8', format: 'der' })).toString('base64'),
+    created_at: new Date().toISOString(),
+  };
+  (bank as unknown as { commitMemRecords(p: unknown[], o?: unknown): void }).commitMemRecords(
+    [{ type: 'mem:forget', memory_id: w.memory_id, forget_up_to_revision: 1, reason: 'hostile erasure attempt', key_shredded: true }],
+    { signer_override: evilIdentity },
+  );
+  const entry = bank.scan({}).find((e) => e.memory_id === w.memory_id);
+  assert.ok(entry && !entry.forgotten, 'hostile forget must never take effect');
+  assert.equal(bank.read(w.memory_id)?.content, 'critical fact');
+  // owner forget still applies — the gate is provenance-sensitive, not a forgetting freeze
+  bank.forget(w.memory_id, 'legitimate erasure');
+  assert.equal(bank.read(w.memory_id), null);
+});
+
+test('round-14: delegate pins carry no empty-string encryption key — absent means absent', () => {
+  const home = homeOf('pinshape');
+  const result = initDelegate(home);
+  const keys = loadTrustedDeviceKeys(home).keys.filter((k) => k.device_id === result.delegate_device_id);
+  assert.equal(keys.length, 1);
+  assert.equal(keys[0].encryption_public_key_spki_b64, undefined, 'signing-only identity must not pin empty-string key material');
 });

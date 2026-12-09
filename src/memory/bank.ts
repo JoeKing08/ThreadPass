@@ -897,6 +897,7 @@ export class MemoryBank {
     const recordedAt = new Map<string, string>();
     const commitTxns = new Map<string, string>();
     const forgotten = new Map<string, MemForgetPayload>();
+    const rawForgets: Array<{ payload: MemForgetPayload; commit_txn_id: string; recorded_at: string }> = [];
     const projections: Array<{ payload: MemProjectionPayload; recorded_at: string; commit_txn_id: string }> = [];
     const endorsements: Array<{ payload: MemEndorsePayload; commit_txn_id: string; recorded_at: string }> = [];
     const quarantined: MemoryEntry[] = [];
@@ -934,7 +935,7 @@ export class MemoryBank {
           recorded_at: rec.created_at,
         });
       } else if (p.type === MEM_FORGET) {
-        forgotten.set(p.memory_id, p);
+        rawForgets.push({ payload: p, commit_txn_id: rec.commit_txn_id, recorded_at: rec.created_at });
       } else if (p.type === MEM_PROJECTION) {
         if (!/^[A-Za-z0-9_-]+$/.test(p.projection_id)) {
           quarantined.push({
@@ -973,6 +974,33 @@ export class MemoryBank {
       const maxRev = chain[chain.length - 1].payload.revision;
       const activeDupes = dupes.filter((d) => d === maxRev);
       if (activeDupes.length > 0) conflicts.set(id, activeDupes);
+    }
+    // trust-gated tombstones (round-14 CRITICAL): mem:forget previously applied
+    // UNCONDITIONALLY — any forget record in history, from any device at any trust level,
+    // tombstoned its target everywhere the ledger syncs. Forgetting is the most
+    // destructive operation in the bank and it had zero provenance gating at scan time:
+    // a hostile pinned device (or unverified import) could mass-tombstone critical
+    // memories across the federation while keys stay alive locally — silent mass
+    // unavailability masquerading as erasure. The tombstone now applies only when the
+    // forget commit itself derives device_verified-or-better: your own devices may
+    // legitimately erase; unverified/revoked evidence may not.
+    {
+      const trustedKeys = loadTrustedDeviceKeys(this.engine.homeDir).keys;
+      const proofCache = new Map<string, ReturnType<typeof loadCommitIntentProof>>();
+      const endorseFacts = this.endorsementFacts(endorsements, proofCache);
+      const ACCEPT = new Set(['device_verified', 'owner_delegated', 'owner_self', 'human_authority']);
+      for (const f of rawForgets) {
+        const ev = this.deriveTrust(f.commit_txn_id, undefined, null, proofCache, trustedKeys, {
+          operationKind: MEM_FORGET,
+          memoryId: f.payload.memory_id,
+          committedAt: f.recorded_at,
+          endorsements: endorseFacts,
+        });
+        if (ACCEPT.has(ev.tier)) {
+          forgotten.set(f.payload.memory_id, f.payload);
+        }
+        // rejected forgets stay in history as evidence — they simply never take effect
+      }
     }
     return { revisions, recordedAt, commitTxns, forgotten, projections, endorsements, quarantined, conflicts };
   }

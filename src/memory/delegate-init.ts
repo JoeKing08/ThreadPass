@@ -91,14 +91,17 @@ export function initDelegate(homeDir: string, options: {
 
   // pin the delegate in trusted keys — commit proofs signed by it must verify at fsck,
   // and revocation becomes the standard forward-only status transition (A4 semantics)
+  // no encryption keypair pinned (round-14): the delegate signs but never RECEIVES wrapped
+  // keys — pinning an empty-string encryption_public_key_spki_b64 was a semantic lie that
+  // defeated the field's optionality (presence-as-empty) and the 'as never' cast masked it.
+  // Absent means absent; the field is optional precisely for signing-only identities.
   pinTrustedDeviceKey(homeDir, {
     device_id: delegateIdentity.device_id,
     public_key_spki_b64: delegateIdentity.public_key_spki_b64,
     namespace_id: 'memory',
     space_id: 'bank',
     status: 'active',
-    encryption_public_key_spki_b64: '',
-  } as never);
+  });
 
   const dir = path.join(homeDir, 'delegate');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
