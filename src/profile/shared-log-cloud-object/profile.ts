@@ -100,7 +100,11 @@ const { manifest_hash: manifestHash, ...unsigned } = bundle.manifest;
   }
 }
 
-export class SharedLogCloudObjectProfile implements StoragePort, SyncTransportPort {
+// L4 ledger: StoragePort's head queries are single-space-shaped (bound per-space by closure
+// in the local-offline engine); this profile is multi-space and its head queries carry
+// explicit namespace/space dimensions — dimensionally incompatible with the port, so the
+// conformance clause omits them honestly rather than pretending the shapes match.
+export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineageHead' | 'getJournalHead'>, SyncTransportPort {
   private activated = new Map<string, CloudTransactionBundle>();
   private lineageHeads = new Map<string, string>();
   private journalHeads = new Map<string, string>();
@@ -480,31 +484,37 @@ export class SharedLogCloudObjectProfile implements StoragePort, SyncTransportPo
     return false;
   }
 
-  getLineageHead(lineageId: string): string | null {
-    for (const [key, head] of this.lineageHeads) if (key.endsWith(`/${lineageId}`)) return head;
+  getLineageHead(namespaceId: string, spaceId: string, lineageId: string): string | null {
+    // L4 ledger: the query now carries its namespace/space dimensions — the pre-fix shape
+    // scanned across ALL spaces and returned whatever matched the lineage suffix, so
+    // identically-named lineages in different spaces (strm_main exists in every thread)
+    // answered with an order-dependent foreign head. Exact scoping also collapses the
+    // reconstruction to a single exact-key read instead of a full-store scan.
+    const direct = this.lineageHeads.get(`${namespaceId}/${spaceId}/${lineageId}`);
+    if (direct) return direct;
     // xiaoc 10r2-r5 probe: memory-only head queries lied post-restart — the head objects are
     // replicated truth in the cloud store, memory is a fast path only. Reconstruct on miss.
     try {
-      for (const obj of this.backend.list('spaces/')) {
-        if (!obj.key.endsWith(`/heads/${lineageId}`)) continue;
-        try {
-          const parsed = JSON.parse(new TextDecoder().decode(obj.bytes)) as { head_anchor_id?: string };
-          if (parsed.head_anchor_id) return parsed.head_anchor_id;
-        } catch { /* not a head object */ }
-      }
+      const obj = this.backend.get(`spaces/${namespaceId}/${spaceId}/heads/${lineageId}`);
+      if (!obj) return null;
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(obj.bytes)) as { head_anchor_id?: string };
+        return parsed.head_anchor_id ?? null;
+      } catch { return null; }
     } catch { /* backend unavailable: conservative null, never a lie about availability itself */ }
     return null;
   }
-  getJournalHead(spaceId: string): string | null {
-    for (const [key, head] of this.journalHeads) if (key.endsWith(`/${spaceId}`)) return head;
+  getJournalHead(namespaceId: string, spaceId: string): string | null {
+    // L4 ledger: exact-scoped like getLineageHead — see the rationale there.
+    const direct = this.journalHeads.get(`${namespaceId}/${spaceId}`);
+    if (direct) return direct;
     try {
-      for (const obj of this.backend.list(`spaces/`)) {
-        if (!obj.key.endsWith('/heads/__journal__') || !obj.key.includes(`/${spaceId}/`)) continue;
-        try {
-          const parsed = JSON.parse(new TextDecoder().decode(obj.bytes)) as { journal_head_id?: string };
-          if (parsed.journal_head_id) return parsed.journal_head_id;
-        } catch { /* not a journal head object */ }
-      }
+      const obj = this.backend.get(journalHeadKey(namespaceId, spaceId));
+      if (!obj) return null;
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(obj.bytes)) as { journal_head_id?: string };
+        return parsed.journal_head_id ?? null;
+      } catch { return null; }
     } catch { /* backend unavailable: conservative null */ }
     return null;
   }
@@ -537,6 +547,8 @@ export class SharedLogCloudObjectProfile implements StoragePort, SyncTransportPo
     } catch { /* backend unavailable: conservative null */ }
     return null;
   }
+  // L5 ledger: cache-only query surface — memory-of-activated-bundles only, no replicated
+  // reconstruction. Consumers are currently test-only; see docs/profile-operations-notes.md.
   readShardLines(relativePath: string): LineageShardLine[] {
     for (const bundle of this.activated.values()) {
       const bytes = bundle.objects[relativePath];

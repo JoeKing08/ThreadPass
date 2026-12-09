@@ -41,12 +41,12 @@ test('head and anchor queries reconstruct from replicated truth post-restart (xi
     p1.setActivationTrustedKeys(gb.trustedKeys);
     p1.submitTransaction(gb);
     p1.activate('proj_online', 'thr_online', init.txn_id);
-    const head = p1.getLineageHead('strm_main');
+    const head = p1.getLineageHead('proj_online', 'thr_online', 'strm_main');
     assert.ok(head);
     const p2 = new OnlineConsensusProfile(backend);
     p2.setActivationTrustedKeys(gb.trustedKeys);
-    assert.equal(p2.getLineageHead('strm_main'), head);
-    assert.equal(p2.getJournalHead('thr_online'), p1.getJournalHead('thr_online'));
+    assert.equal(p2.getLineageHead('proj_online', 'thr_online', 'strm_main'), head);
+    assert.equal(p2.getJournalHead('proj_online', 'thr_online'), p1.getJournalHead('proj_online', 'thr_online'));
     assert.equal(p2.getAnchor(head)?.anchor_id, head);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
@@ -225,8 +225,8 @@ test('Online-Consensus Profile certifies before commit intent, publishes closure
     }), true);
     assert.deepEqual(profile.activate('proj_online', 'thr_online', txnId), { state: 'active_committed', stale_read: false });
     assert.equal(profile.isActivated(txnId), true);
-    assert.notEqual(profile.getLineageHead('strm_main'), null);
-    assert.notEqual(profile.getJournalHead('thr_online'), null);
+    assert.notEqual(profile.getLineageHead('proj_online', 'thr_online', 'strm_main'), null);
+    assert.notEqual(profile.getJournalHead('proj_online', 'thr_online'), null);
     const snapshot = profile.readSnapshot('proj_online', 'thr_online');
     assert.equal(snapshot.stale_read, false);
     assert.equal(snapshot.value.activated_txn_count, 1);
@@ -341,7 +341,7 @@ test('reconfiguration preserves committed replicated state — no amnesia, no hi
     profile.setActivationTrustedKeys(gb.trustedKeys);
     profile.submitTransaction(gb);
     profile.activate('proj_online', 'thr_online', init.txn_id);
-    const headBefore = profile.getLineageHead('strm_main');
+    const headBefore = profile.getLineageHead('proj_online', 'thr_online', 'strm_main');
     // certified reconfiguration — new members must catch up with the union of prior replicas
     const candidate = backend.makeReconfiguration(3);
     backend.applyReconfiguration(candidate, backend.requestCertificate(candidate.subject));
@@ -349,7 +349,7 @@ test('reconfiguration preserves committed replicated state — no amnesia, no hi
     const fresh = new OnlineConsensusProfile(backend);
     fresh.setActivationTrustedKeys(gb.trustedKeys);
     assert.equal(fresh.isActivated(init.txn_id), true);
-    assert.equal(fresh.getLineageHead('strm_main'), headBefore);
+    assert.equal(fresh.getLineageHead('proj_online', 'thr_online', 'strm_main'), headBefore);
     // resubmitting the original genesis is an idempotent retry, not a fork: no duplicate entries
     const logBefore = backend.readLog('spaces/proj_online/thr_online/consensus-log').value.length;
     const retry = fresh.submitTransaction(gb);

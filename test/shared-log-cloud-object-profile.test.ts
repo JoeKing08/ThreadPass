@@ -88,14 +88,14 @@ test('head and anchor queries reconstruct from replicated truth post-restart, no
     p1.setActivationTrustedKeys(bundle.trustedKeys);
     p1.submitTransaction(bundle);
     p1.activate('proj_cloud', 'thr_cloud', txnId);
-    const head = p1.getLineageHead(mainStreamId);
-    const journalHead = p1.getJournalHead('thr_cloud');
+    const head = p1.getLineageHead('proj_cloud', 'thr_cloud', mainStreamId);
+    const journalHead = p1.getJournalHead('proj_cloud', 'thr_cloud');
     assert.ok(head);
     // restart shape: fresh profile over the same replicated backend, empty memory maps
     const p2 = new SharedLogCloudObjectProfile(backend);
     p2.setActivationTrustedKeys(bundle.trustedKeys);
-    assert.equal(p2.getLineageHead(mainStreamId), head);
-    assert.equal(p2.getJournalHead('thr_cloud'), journalHead);
+    assert.equal(p2.getLineageHead('proj_cloud', 'thr_cloud', mainStreamId), head);
+    assert.equal(p2.getJournalHead('proj_cloud', 'thr_cloud'), journalHead);
     assert.equal(p2.getAnchor(head)?.anchor_id, head);
   } finally {
     cleanup();
@@ -155,7 +155,7 @@ test('Shared-Log Cloud-Object Profile maps five transaction steps, activates clo
     for (const obj of backend.list()) backend.markReplicated(obj.key);
     const second = profile.activate('proj_cloud', 'thr_cloud', txnId);
     assert.equal(second.state, 'durable_replicated');
-    assert.equal(profile.getLineageHead(mainStreamId), bundle.manifest.shards.length > 0 ? profile.getLineageHead(mainStreamId) : null);
+    assert.equal(profile.getLineageHead('proj_cloud', 'thr_cloud', mainStreamId), bundle.manifest.shards.length > 0 ? profile.getLineageHead('proj_cloud', 'thr_cloud', mainStreamId) : null);
     assert.ok(profile.readShardLines(bundle.manifest.shards[0]!.relative_path).length > 0);
     const journalProjection = projectJournalState('thr_cloud', profile.listJournalEvents('thr_cloud'));
     assert.equal(journalProjection.has_blocking_conflict, false);
@@ -185,9 +185,9 @@ test('sequential transactions enforce journal/head fencing and preserve causal p
     profile.submitTransaction(second);
     const activation = profile.activate('proj_cloud', 'thr_cloud', observed.txn_id);
     assert.equal(activation.state, 'local_observed');
-    assert.notEqual(profile.getLineageHead(first.mainStreamId), first.txnId);
-    assert.notEqual(profile.getLineageHead(first.mainStreamId), null);
-    assert.notEqual(profile.getJournalHead('thr_cloud'), null);
+    assert.notEqual(profile.getLineageHead('proj_cloud', 'thr_cloud', first.mainStreamId), first.txnId);
+    assert.notEqual(profile.getLineageHead('proj_cloud', 'thr_cloud', first.mainStreamId), null);
+    assert.notEqual(profile.getJournalHead('proj_cloud', 'thr_cloud'), null);
     assert.equal(backend.list('spaces/proj_cloud/thr_cloud/objects/').every((obj) => backend.replicationState(obj.key) === 'local_observed'), true);
     first.cleanup();
   } finally {

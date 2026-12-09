@@ -24,7 +24,9 @@ function journalHeadKey(namespaceId: string, spaceId: string): string { return `
 function logId(namespaceId: string, spaceId: string): string { return `spaces/${namespaceId}/${spaceId}/consensus-log`; }
 
 /** Online-Consensus Profile. Safety is threshold-signed quorum certificates; leader lease only optimizes proposal. */
-export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead' | 'getJournalHead' | 'getAnchor'> {
+// L4 ledger: multi-space profile — head queries carry explicit dimensions, only getAnchor
+// (content-addressed, space-agnostic) conforms to the single-space port shape.
+export class OnlineConsensusProfile implements Pick<StoragePort, 'getAnchor'> {
   private activated = new Map<string, ConsensusTransactionBundle>();
   private certificates = new Map<string, QuorumCertificate>();
   private lineageHeads = new Map<string, string>();
@@ -276,31 +278,33 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
     }
     return false;
   }
-  getLineageHead(lineageId: string): string | null {
-    for (const [k, v] of this.lineageHeads) if (k.endsWith(`/${lineageId}`)) return v;
-    // xiaoc 10r2-r5 probe: same memory-lie class as the shared-log profile — reconstruct
-    // from the replicated head objects on miss, conservative null when the quorum is down.
+  getLineageHead(namespaceId: string, spaceId: string, lineageId: string): string | null {
+    // L4 ledger: exact-scoped query — pre-fix cross-space suffix matching returned
+    // order-dependent foreign heads for identically-named lineages (see shared-log twin).
+    const direct = this.lineageHeads.get(`${namespaceId}/${spaceId}/${lineageId}`);
+    if (direct) return direct;
+    // xiaoc 10r2-r5 probe: memory-lie class — reconstruct from replicated head objects on miss.
     try {
-      for (const row of this.backend.listObjects('spaces/').value) {
-        if (!row.key.endsWith(`/heads/${lineageId}`)) continue;
-        try {
-          const parsed = JSON.parse(new TextDecoder().decode(row.bytes)) as { head_anchor_id?: string };
-          if (parsed.head_anchor_id) return parsed.head_anchor_id;
-        } catch { /* not a head object */ }
-      }
+      const read = this.backend.readObject(headKey(namespaceId, spaceId, lineageId));
+      if (!read.value) return null;
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(read.value)) as { head_anchor_id?: string };
+        return parsed.head_anchor_id ?? null;
+      } catch { return null; }
     } catch { /* quorum unavailable: conservative null */ }
     return null;
   }
-  getJournalHead(spaceId: string): string | null {
-    for (const [k, v] of this.journalHeads) if (k.endsWith(`/${spaceId}`)) return v;
+  getJournalHead(namespaceId: string, spaceId: string): string | null {
+    // L4 ledger: exact-scoped like getLineageHead — see the rationale there.
+    const direct = this.journalHeads.get(`${namespaceId}/${spaceId}`);
+    if (direct) return direct;
     try {
-      for (const row of this.backend.listObjects('spaces/').value) {
-        if (!row.key.endsWith('/heads/__journal__') || !row.key.includes(`/${spaceId}/`)) continue;
-        try {
-          const parsed = JSON.parse(new TextDecoder().decode(row.bytes)) as { journal_head_id?: string };
-          if (parsed.journal_head_id) return parsed.journal_head_id;
-        } catch { /* not a journal head object */ }
-      }
+      const read = this.backend.readObject(journalHeadKey(namespaceId, spaceId));
+      if (!read.value) return null;
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(read.value)) as { journal_head_id?: string };
+        return parsed.journal_head_id ?? null;
+      } catch { return null; }
     } catch { /* quorum unavailable: conservative null */ }
     return null;
   }
