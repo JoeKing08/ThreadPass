@@ -49,6 +49,30 @@ npm run build
 
 **实证状态（2026-12-09）**：该链路已在真实 Claude Code（v2.1.x）上端到端验证——mock 模型端点抓包确认：过敏记忆全文+fencing+provenance+trust tier 出现在发往模型的 payload 中，无关输入零泄漏。两个接线注意点（都是真 e2e 抓出来的）：(1) command 里**不要嵌套引号**——需要包裹逻辑时用独立脚本文件，嵌套引号会导致钩子静默不触发；(2) print 模式（`claude -p`）钩子正常触发，`--bare` 才会跳过。
 
+### 3.5 会话末提炼（可选，第三写入路径）
+
+在 `hooks` 里再加 Stop 钩子，每次会话结束自动提炼持久价值事实落库：
+
+```json
+"Stop": [{
+  "matcher": "",
+  "hooks": [{
+    "type": "command",
+    "command": "node <repo>/dist/src/memory/distill-shim.js --home ~/.thp-memory"
+  }]
+}]
+```
+
+**成本门**：必须配置提炼端点（OpenAI 兼容 chat completions）才会启用——未配置时钩子诚实静默零副作用：
+
+```bash
+export THP_MEMORY_DISTILL_URL=https://api.openai.com/v1/chat/completions   # 或任何兼容端点
+export THP_MEMORY_DISTILL_KEY=sk-...
+export THP_MEMORY_DISTILL_MODEL=gpt-4o-mini   # 默认，可换
+```
+
+语义约束（纲领 §11.6）：提炼产物是**模型推断非用户陈述**——自动带 `distilled` 标签可机审；提炼前先查重（同一事实不会被记两遍）；只提炼持久价值事实（偏好/决定/修复/方向），不记寒暄瞬态。实证状态：真 Claude Code 全链验证（2026-12-09）——写入落地/成本门/去重三性质逐项锁定。
+
 ### 4. 语义增强（可选）
 
 默认检索是零依赖词面+单字域桥+关键重要性地板。有 embedding endpoint 时启用语义融合（max(lexical, semantic)）：
