@@ -1,0 +1,60 @@
+/**
+ * inject-shim — the host-side half of passive injection.
+ *
+ * memory_inject as an MCP tool still requires the model to call it (active recall in
+ * disguise). True passive injection needs the *host* to retrieve before the model ever
+ * sees the message. This shim is the glue: it reads a user prompt and prints the memory
+ * context block to stdout — shaped for host hook mechanisms like Claude Code's
+ * UserPromptSubmit hook, whose stdout is injected into the context automatically.
+ *
+ * Usage:
+ *   node dist/src/memory/inject-shim.js --home <dir> "user prompt text"
+ *   echo "prompt" | node dist/src/memory/inject-shim.js --home <dir>
+ *
+ * Claude Code settings.json wiring example:
+ *   "hooks": { "UserPromptSubmit": [{ "hooks": [{ "type": "command",
+ *     "command": "node /path/to/dist/src/memory/inject-shim.js --home ~/.thp-memory" }] }] }
+ * (the shim reads the hook's JSON payload from stdin when no argv prompt is given)
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { FileMemoryStore } from './store.js';
+import { formatInjectionBlock, rankForInput } from './retrieval.js';
+
+function extractPrompt(raw: string): string {
+  // Claude Code UserPromptSubmit passes a JSON payload on stdin; accept plain text too
+  try {
+    const parsed = JSON.parse(raw) as { prompt?: string; user_prompt?: string };
+    return parsed.prompt ?? parsed.user_prompt ?? raw;
+  } catch {
+    return raw;
+  }
+}
+
+export function injectForPrompt(homeDir: string, prompt: string): string {
+  if (!prompt.trim() || !fs.existsSync(homeDir)) return '';
+  const store = new FileMemoryStore(homeDir);
+  return formatInjectionBlock(rankForInput(store.scanLive(), prompt));
+}
+
+const invokedDirectly = process.argv[1]?.replace(/\\/g, '/').includes('memory/inject-shim');
+if (invokedDirectly) {
+  const homeIdx = process.argv.indexOf('--home');
+  const home = homeIdx >= 0 ? process.argv[homeIdx + 1] : path.join(os.homedir(), '.thp-memory');
+  const rest = process.argv.slice(2).filter((_, i) => i + 2 !== homeIdx && i + 2 !== homeIdx + 1);
+  const direct = rest.join(' ');
+  const finish = (raw: string) => {
+    const block = injectForPrompt(home, extractPrompt(raw));
+    if (block) process.stdout.write(`${block}\n`);
+  };
+  if (direct.trim()) {
+    finish(direct);
+  } else {
+    let raw = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => (raw += chunk));
+    process.stdin.on('end', () => finish(raw));
+  }
+}
