@@ -107,9 +107,9 @@ test('hardware upgrade: challenge binds content — proof minted for other conte
     nonce: begin.nonce,
     issued_at: begin.issued_at,
   });
-  bank.completeHardwareUpgrade(w.memory_id, proof);
-  const upgraded = bank.read(w.memory_id);
-  assert.notEqual(upgraded?.trust_tier, 'human_authority', 'content mismatch must not reach human_authority');
+  // r6: invalid proofs are refused at WRITE time — no junk revision enters the immutable record
+  assert.throws(() => bank.completeHardwareUpgrade(w.memory_id, proof), /refusing to commit/);
+  assert.equal(bank.read(w.memory_id)?.revision, 1, 'refused proof must not mint any revision');
 });
 
 test('hardware upgrade: proof replayed onto a different memory fails the binding', () => {
@@ -147,8 +147,9 @@ test('hardware upgrade: UP flag clear degrades — no physical actuation evidenc
     issued_at: begin.issued_at,
     upFlag: false,
   });
-  bank.completeHardwareUpgrade(w.memory_id, proof);
-  assert.notEqual(bank.read(w.memory_id)?.trust_tier, 'human_authority');
+  // r6: refused at write time — physical-actuation evidence absent means no commit at all
+  assert.throws(() => bank.completeHardwareUpgrade(w.memory_id, proof), /refusing to commit/);
+  assert.equal(bank.read(w.memory_id)?.revision, 1);
 });
 
 test('hardware upgrade: wrong signing key fails verification', () => {
@@ -166,8 +167,8 @@ test('hardware upgrade: wrong signing key fails verification', () => {
     issued_at: begin.issued_at,
     wrongKey: attackerPair.privateKey,
   });
-  bank.completeHardwareUpgrade(w.memory_id, proof);
-  assert.notEqual(bank.read(w.memory_id)?.trust_tier, 'human_authority');
+  assert.throws(() => bank.completeHardwareUpgrade(w.memory_id, proof), /refusing to commit/);
+  assert.equal(bank.read(w.memory_id)?.revision, 1);
 });
 
 test('serial enforcement: second begin while pending throws; nonce mismatch at completion throws', () => {
@@ -207,8 +208,7 @@ test('hardware upgrade without enrollment: proof references unknown credential �
     nonce: begin.nonce,
     issued_at: begin.issued_at,
   });
-  bank.completeHardwareUpgrade(w.memory_id, proof);
-  const upgraded = bank.read(w.memory_id);
-  assert.notEqual(upgraded?.trust_tier, 'human_authority');
-  assert.equal(upgraded?.trust_tier, 'owner_self', 'unsigned-by-owner rewrite still owner_self — downward-only degradation');
+  // r6: unenrolled credential is refused at write time — fail-closed before any commit
+  assert.throws(() => bank.completeHardwareUpgrade(w.memory_id, proof), /unenrolled credential/);
+  assert.equal(bank.read(w.memory_id)?.revision, 1);
 });

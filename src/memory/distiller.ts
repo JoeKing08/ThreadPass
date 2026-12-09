@@ -69,9 +69,11 @@ async function callExtractionEndpoint(transcript: string): Promise<{ status: Dis
   const model = process.env.THP_MEMORY_DISTILL_MODEL ?? 'gpt-4o-mini';
   const key = process.env.THP_MEMORY_DISTILL_KEY;
   try {
-    // hook discipline: the endpoint owes us nothing — an unresponsive endpoint must
-    // never hang the host session-end hook. 30s is generous for a tail-distillation
-    // completion; beyond it we honestly skip (the next session's hook retries).
+    // host-hook discipline (merged xiaob-r5/xiaoc-r4 — independent same-find verification):
+    // this fetch previously had NO timeout — a hung endpoint stalled the Stop hook process
+    // forever, and a lingering hook IS host breakage. Bounded wait, honest endpoint_error
+    // on timeout, configurable for slow local models.
+    const timeoutMs = Number(process.env.THP_MEMORY_DISTILL_TIMEOUT_MS ?? 30000);
     const res = await fetch(url, {
       signal: AbortSignal.timeout(30_000),
       method: 'POST',
@@ -84,6 +86,7 @@ async function callExtractionEndpoint(transcript: string): Promise<{ status: Dis
         messages: [{ role: 'user', content: extractionPrompt(transcript) }],
         temperature: 0,
       }),
+      signal: AbortSignal.timeout(Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000),
     });
     if (!res.ok) return { status: 'endpoint_error', candidates: [] };
     const body = await res.json() as { choices?: Array<{ message?: { content?: string } }> };
@@ -210,7 +213,25 @@ export function transcriptFromHookPayload(rawStdin: string, tailLines = 80): str
     const payload = JSON.parse(rawStdin) as { transcript_path?: string };
     if (!payload.transcript_path) return null;
     if (!fs.existsSync(payload.transcript_path)) return null;
-    const lines = fs.readFileSync(payload.transcript_path, 'utf8').split(/\r?\n/).filter((l) => l.trim());
+    // huge-transcript guard (r4 self-scan): transcripts are append-only logs that can grow
+    // unbounded over a long session — reading the whole file to slice the tail is a memory
+    // blowout in a hook process. Only the last chunk is ever relevant; read bounded bytes.
+    const TAIL_READ_BYTES = 2 * 1024 * 1024;
+    const stat = fs.statSync(payload.transcript_path);
+    let raw: string;
+    if (stat.size > TAIL_READ_BYTES) {
+      const fd = fs.openSync(payload.transcript_path, 'r');
+      try {
+        const buf = Buffer.alloc(TAIL_READ_BYTES);
+        fs.readSync(fd, buf, 0, TAIL_READ_BYTES, stat.size - TAIL_READ_BYTES);
+        raw = buf.toString('utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+    } else {
+      raw = fs.readFileSync(payload.transcript_path, 'utf8');
+    }
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim());
     const tail = lines.slice(-tailLines);
     const parts: string[] = [];
     for (const line of tail) {

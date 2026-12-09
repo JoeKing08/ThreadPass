@@ -38,7 +38,7 @@ import {
   type MemoryTrustEvidence,
   type MemoryTrustTier,
 } from './trust.js';
-import { loadHardwareCredentials as hwcertLoadCredentials, consumeCeremony as hwcertConsumeCeremony, issueCeremony as hwcertIssueCeremony } from './hwcert.js';
+import { loadHardwareCredentials as hwcertLoadCredentials, consumeCeremony as hwcertConsumeCeremony, issueCeremony as hwcertIssueCeremony, verifyAssertion as hwcertVerifyAssertion } from './hwcert.js';
 import { loadTrustedDeviceKeys } from '../profile/local-offline/crypto-keys.js';
 
 export class MemoryConflictError extends Error {
@@ -655,6 +655,23 @@ export class MemoryBank {
     const entry = this.read(memoryId);
     if (!entry || entry.content == null) {
       throw new Error(`memory ${memoryId} unreadable at completion time`);
+    }
+    // write-time verification (r6 self-scan): completion previously committed the rewrite
+    // WITHOUT verifying the proof cryptographically — a garbage proof minted a junk revision
+    // (scan-time downgrade visibility polluted, revision spam). The ceremony is fail-closed
+    // honest: invalid assertions never enter the immutable record at all.
+    const cred = this.hwCredentials().find((c) => c.credential_id === proof.credential_id);
+    if (!cred) {
+      throw new Error(`hardware proof references unenrolled credential ${proof.credential_id} — refusing to commit`);
+    }
+    const verdict = hwcertVerifyAssertion({
+      proof,
+      credential: cred,
+      memory_id: memoryId,
+      plaintext_sha256: sha256Hex(entry.content),
+    });
+    if (!verdict.ok) {
+      throw new Error(`hardware proof invalid — refusing to commit junk revision: ${verdict.failure ?? 'verification failed'}`);
     }
     // verbatim rewrite WITHOUT delegation — the owner device signs, exactly like the typed-YES path
     return this.update(memoryId, {

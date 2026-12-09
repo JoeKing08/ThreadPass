@@ -227,6 +227,10 @@ async function embedTexts(texts: string[]): Promise<number[][] | null> {
         ...(process.env.THP_MEMORY_EMBED_KEY ? { authorization: `Bearer ${process.env.THP_MEMORY_EMBED_KEY}` } : {}),
       },
       body: JSON.stringify({ model: process.env.THP_MEMORY_EMBED_MODEL ?? 'text-embedding-3-small', input: texts }),
+      // prompt-path discipline (r5 self-scan): inject-shim runs inside UserPromptSubmit — a hung
+      // embedding endpoint previously stalled EVERY user prompt indefinitely. Bounded wait,
+      // honest lexical fallback on timeout — degraded recall never blocks the conversation.
+      signal: AbortSignal.timeout(Number(process.env.THP_MEMORY_EMBED_TIMEOUT_MS ?? 8000) || 8000),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as { data?: Array<{ embedding: number[] }> };
