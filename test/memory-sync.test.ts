@@ -56,3 +56,48 @@ test('cross-device memory sync: passive injection on device B for a memory writt
     fs.rmSync(homeB, { recursive: true, force: true });
   }
 });
+
+test('delta sync: second round skips already-synced artifacts, correctness via idempotent import', () => {
+  const homeA = home('da');
+  const homeB = home('db');
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: memoryRegistry() });
+    const engineB = new LocalOfflineEngine({ homeDir: homeB, registry: memoryRegistry() });
+    const bankA = new MemoryBank(engineA);
+    bankA.write({ content: '记忆一：花生过敏', category: 'health', importance: 950 });
+    const pkg1 = path.join(homeA, 'pkg1');
+    const rep1 = exportSyncPackage(engineA, 'memory', 'bank', pkg1);
+    fs.copyFileSync(path.join(homeA, 'trusted-device-keys.json'), path.join(homeB, 'trusted-device-keys.json'));
+    importSyncPackage(engineB, 'memory', 'bank', pkg1);
+    const round1Paths = rep1.included_txn_ids.length > 0
+      ? JSON.parse(fs.readFileSync(path.join(pkg1, 'sync-package.manifest.json'), 'utf8')).artifact_entries.map((e: { path: string }) => e.path) as string[]
+      : [];
+
+    // round 2: new write on A, delta export skipping everything round 1 carried
+    bankA.write({ content: '记忆二：喜欢深烘焙咖啡', category: 'preference', importance: 300 });
+    const pkg2 = path.join(homeA, 'pkg2');
+    exportSyncPackage(engineA, 'memory', 'bank', pkg2, { skipArtifactPaths: round1Paths });
+    const manifest2 = JSON.parse(fs.readFileSync(path.join(pkg2, 'sync-package.manifest.json'), 'utf8')) as {
+      artifact_entries: Array<{ path: string }>;
+      excluded: Array<{ ref: string; reason: string }>;
+    };
+    const deltaSkipped = manifest2.excluded.filter((e) => e.reason === 'delta_already_synced');
+    assert.equal(deltaSkipped.length > 0, true, 'delta mode must skip round-1 artifacts');
+    const carried = new Set(manifest2.artifact_entries.map((e) => e.path));
+    for (const skipped of deltaSkipped) assert.equal(carried.has(skipped.ref), false, 'skipped artifact must not be re-carried');
+
+    // correctness: import still converges — target already holds round-1 pieces
+    const imp2 = importSyncPackage(engineB, 'memory', 'bank', pkg2);
+    assert.equal(imp2.status, 'imported_verified', `delta import must verify: ${imp2.errors.join(';')}`);
+    const bankB = new MemoryBank(engineB);
+    const wraps = bankA.exportWrappedKeys({
+      targetDeviceId: engineB.identity.device_id,
+      recipientEncryptionPubB64: engineB.identity.encryption_public_key_spki_b64!,
+    });
+    bankB.importWrappedKeys(wraps);
+    assert.equal(bankB.scan().length, 2, 'both memories present after delta round');
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});

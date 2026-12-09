@@ -268,6 +268,17 @@ export function exportSyncPackage(
   namespaceId: string,
   spaceId: string,
   outDir: string,
+  options: {
+    /**
+     * Delta-sync mode: artifact paths the target is already known to hold (typically
+     * from a previous export's manifest) are skipped instead of re-copied. Correctness
+     * never depends on the caller's accuracy here — import is idempotent either way;
+     * skipping is pure bandwidth/IO savings. Skipped artifacts are reported in the
+     * manifest exclusions with reason delta_already_synced so the target can audit
+     * the delta contract rather than silently trusting it.
+     */
+    skipArtifactPaths?: readonly string[];
+  } = {},
 ): SyncExportReport {
   const layout = engine.getLayout(namespaceId, spaceId);
   const whitelist = engine.collectSyncableWhitelist(namespaceId, spaceId);
@@ -286,12 +297,21 @@ export function exportSyncPackage(
     ...whitelist.excludedInvalidTxns.map((ref) => ({ ref, reason: 'invalid_or_broken_closure_transaction' })),
   ];
   try {
+    const skipPaths = new Set(options.skipArtifactPaths ?? []);
     for (const rel of whitelist.files) {
       if (!safeRelPath(rel) || rel.startsWith('trust-evidence/')) throw new Error(`unsafe sync artifact path ${rel}`);
       const kind = kindForPath(rel);
       if (!kind) throw new Error(`non-canonical sync artifact path ${rel}`);
       const src = path.join(layout.rootDir, ...rel.split('/'));
       if (!fs.existsSync(src) || !fs.statSync(src).isFile()) throw new Error(`missing export artifact ${rel}`);
+      // journal shards are append-only and shared across txns — a delta skip of a shard
+      // would drop the new entries appended since the last sync, so shards are never
+      // skippable; only immutable per-artifact files (manifests, certs, blobs) are
+      const isShard = kind === 'history_shard' || kind === 'journal_shard';
+      if (skipPaths.has(rel) && !isShard) {
+        excluded.push({ ref: rel, reason: 'delta_already_synced' });
+        continue;
+      }
       const bytes = fs.readFileSync(src);
       copyFileAtomicBytes(src, path.join(stagingDir, ...rel.split('/')));
       entries.push({ path: rel, sha256: sha256Hex(bytes), byte_length: bytes.length, kind, ...(txnForPath(rel) ? { txn_id: txnForPath(rel) } : {}) });
