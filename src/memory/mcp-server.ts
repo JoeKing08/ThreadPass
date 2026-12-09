@@ -97,6 +97,31 @@ const TOOLS = [
     },
   },
   {
+    name: 'memory_plan_compression',
+    description: 'Plan automatic compression: returns groups of aging, low-importance memories (decrypted) for YOU to summarize. Compression is always a reversible projection — originals are never mutated. After summarizing a group, commit it with memory_project.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        older_than_days: { type: 'number', description: 'record-time aging threshold, default 30' },
+        importance_ceiling: { type: 'number', description: 'only compress memories at or below this importance (0..1000), default 400 — critical memories are never compressed' },
+        min_batch: { type: 'number', description: 'minimum group size, default 2 — isolated fragments stay verbatim' },
+      },
+    },
+  },
+  {
+    name: 'memory_project',
+    description: 'Commit a compression projection: your summary covers the listed memories in the projected view while full view losslessly keeps every original. Never invent content — summarize faithfully.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        memory_ids: { type: 'array', items: { type: 'string' } },
+        summary_content: { type: 'string' },
+        importance: { type: 'number' },
+      },
+      required: ['memory_ids', 'summary_content'],
+    },
+  },
+  {
     name: 'memory_inject',
     description: 'Passive injection: given a user message, returns the memory context block that should precede it. Call this on every user input — relevance judgement happens here, not in the model.',
     inputSchema: {
@@ -291,6 +316,32 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string) {
           const provenance = `[memory recall path: ${retrieval_path}${degraded_reason ? ` — degraded: ${degraded_reason}` : ''}]`;
           return textResult(`${provenance}
 ${block}`);
+        }
+        case 'memory_plan_compression': {
+          const groups = bank.planCompression({
+            ...(typeof args.older_than_days === 'number' ? { older_than_days: args.older_than_days } : {}),
+            ...(typeof args.importance_ceiling === 'number' ? { importance_ceiling: args.importance_ceiling } : {}),
+            ...(typeof args.min_batch === 'number' ? { min_batch: args.min_batch } : {}),
+          });
+          if (groups.length === 0) return textResult('no compressible groups');
+          const payload = groups.map((g) => ({
+            category: g.category,
+            memory_ids: g.memory_ids,
+            entries: g.memory_ids
+              .map((id) => bank.read(id))
+              .filter((e): e is NonNullable<typeof e> => e !== null)
+              .map((e) => ({ memory_id: e.memory_id, content: e.content, importance: e.importance, recorded_at: e.recorded_at })),
+          }));
+          return textResult(JSON.stringify(payload, null, 2));
+        }
+        case 'memory_project': {
+          const result = bank.project({
+            memory_ids: (args.memory_ids as string[]) ?? [],
+            summary_content: String(args.summary_content ?? ''),
+            importance: typeof args.importance === 'number' ? args.importance : undefined,
+            tags: ['mcp-compression'],
+          });
+          return textResult(`projection ${result.projection_id} committed (txn ${result.txn_id})`);
         }
         default:
           return { ...textResult(`unknown tool: ${name}`), isError: true };

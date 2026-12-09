@@ -169,3 +169,37 @@ test('v1.2 embedding cache: model-stamped, content-hash keyed, corruption-safe',
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('two-phase compression through MCP: plan hands entries to the client, project commits the summary reversibly', async () => {
+  const home = tempHome('compress');
+  try {
+    const bank = openMemoryBank(home);
+    // aged, low-importance batch in one category — compressible shape
+    for (const note of ['周一午饭吃了牛肉面', '周二午饭吃了米线', '周三午饭吃了炒饭']) {
+      bank.write({ content: note, category: 'food-log', importance: 200 });
+    }
+    bank.write({ content: '花生过敏，随身携带肾上腺素笔', category: 'health', importance: 950 });
+    const handler = createMemoryMcpHandler(bank, home);
+    const plan = await handler('memory_plan_compression', { older_than_days: 0, importance_ceiling: 400 });
+    const groups = JSON.parse(plan.content[0].text) as Array<{ category: string; memory_ids: string[]; entries: Array<{ content: string }> }>;
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0].category, 'food-log');
+    assert.equal(groups[0].entries.length, 3);
+    // critical memory never enters a compression plan
+    assert.equal(plan.content[0].text.includes('肾上腺素'), false);
+    // client model summarizes → commits projection
+    const proj = await handler('memory_project', {
+      memory_ids: groups[0].memory_ids,
+      summary_content: '本周午饭记录：牛肉面、米线、炒饭各一次',
+    });
+    assert.match(proj.content[0].text, /^projection /);
+    // reversibility: full view still expands every original
+    const full = bank.scan({ view: 'full' });
+    assert.equal(full.filter((e) => e.category === 'food-log').length, 3, 'originals lossless under projection');
+    const projected = bank.scan({ view: 'projected' });
+    assert.equal(projected.filter((e) => e.category === 'food-log' && e.kind === 'memory').length, 0, 'projected view hides covered originals');
+    assert.equal(projected.some((e) => e.kind === 'projection'), true);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
