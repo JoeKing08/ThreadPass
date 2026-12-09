@@ -14,6 +14,7 @@ import { issueConfirmationProof } from '../src/apps/threadpass/shell/trust.js';
 import { sha256Hex } from '../src/core/canonical.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 
@@ -674,9 +675,7 @@ test('cross-process concurrent writers: CAS retry serializes independent facts, 
     "console.log('okcount', out.filter(Boolean).length);",
   ].join('\n');
 
-  // fileURLToPath, never .pathname: on Windows the latter yields a leading-slash
-  // pseudo-path (/C:/...) whose dirname is garbage — probe-verified xproc failure
-  const dist = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..', 'src');
+  const dist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
   const scriptPath = path.join(home, 'xproc-writer.mjs');
   // ESM on Windows requires file:// URLs for absolute module paths — a bare
   // C:\ path fails with ERR_UNSUPPORTED_ESM_URL_SCHEME in the spawned worker
@@ -684,9 +683,9 @@ test('cross-process concurrent writers: CAS retry serializes independent facts, 
   fs.writeFileSync(
     scriptPath,
     writerScript
-      .replaceAll('threadpass/txn-engine.js', asFileUrl(path.join(dist, 'profile/local-offline/txn-engine.js')))
-      .replaceAll('threadpass/memory/bank.js', asFileUrl(path.join(dist, 'memory/bank.js')))
-      .replaceAll('threadpass/memory/schema.js', asFileUrl(path.join(dist, 'memory/schema.js'))),
+      .replaceAll('threadpass/txn-engine.js', pathToFileURL(path.join(dist, 'profile/local-offline/txn-engine.js')).href)
+      .replaceAll('threadpass/memory/bank.js', pathToFileURL(path.join(dist, 'memory/bank.js')).href)
+      .replaceAll('threadpass/memory/schema.js', pathToFileURL(path.join(dist, 'memory/schema.js')).href),
   );
 
   const N = 10;
@@ -704,6 +703,77 @@ test('cross-process concurrent writers: CAS retry serializes independent facts, 
       assert.ok(contents.has(`worker-${w}-fact-${i}`), `worker-${w}-fact-${i} must survive both processes committing concurrently`);
     }
   }
+});
+
+test('cross-process forget x write race: loser fails loud, no silent loss, no resurrection', async () => {
+  const home = homeOf('xprobe-fw');
+  const seed = openBank(home);
+  const ids: string[] = [];
+  for (let i = 0; i < 8; i++) {
+    ids.push(seed.bank.write({ content: `shared-fact-${i}`, importance: 300, category: 'xprobe' }).memory_id);
+  }
+
+  const distSrc = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
+  const mk = (name: string, body: string) => {
+    const p = path.join(home, name);
+    fs.writeFileSync(
+      p,
+      body
+        .replaceAll('LIBTXN', pathToFileURL(path.join(distSrc, 'profile/local-offline/txn-engine.js')).href)
+        .replaceAll('LIBBANK', pathToFileURL(path.join(distSrc, 'memory/bank.js')).href)
+        .replaceAll('LIBSCHEMA', pathToFileURL(path.join(distSrc, 'memory/schema.js')).href),
+    );
+    return p;
+  };
+  const prelude = [
+    "import { LocalOfflineEngine } from 'LIBTXN';",
+    "import { MemoryBank } from 'LIBBANK';",
+    "import { memoryRegistry } from 'LIBSCHEMA';",
+    "const engine = new LocalOfflineEngine({ homeDir: process.argv[2], registry: memoryRegistry() });",
+    "const bank = new MemoryBank(engine);",
+    "const ids = JSON.parse(process.argv[3]);",
+    "const errs = [];",
+  ].join('\n');
+  const forgetter = mk('fw-forget.mjs', prelude + [
+    "for (const id of ids.slice(0, 4)) { try { bank.forget(id, 'race'); } catch (e) { errs.push('forget:' + String(e && e.message || e).slice(0, 100)); } }",
+    "console.log(JSON.stringify({ errs }));",
+  ].join('\n'));
+  const writer = mk('fw-write.mjs', prelude + [
+    "for (let i = 0; i < 8; i++) { try { bank.write({ content: 'racing-write-' + i, importance: 300, category: 'xprobe' }); } catch (e) { errs.push('write:' + String(e && e.message || e).slice(0, 100)); } }",
+    "for (const id of ids) { try { bank.update(id, { content: 'racing-update' }); } catch (e) { errs.push('update:' + id.slice(0, 12) + ':' + String(e && e.message || e).slice(0, 60)); } }",
+    "console.log(JSON.stringify({ errs }));",
+  ].join('\n'));
+
+  const args = (script: string) => [script, home, JSON.stringify(ids)];
+  const [fRes, wRes] = await Promise.all([
+    execFileAsync(process.execPath, args(forgetter), { timeout: 120000 }),
+    execFileAsync(process.execPath, args(writer), { timeout: 120000 }),
+  ]);
+  const fErrs = JSON.parse(fRes.stdout.trim()).errs as string[];
+  const wErrs = JSON.parse(wRes.stdout.trim()).errs as string[];
+  assert.equal(fErrs.length, 0, `forgets must all land (retries absorb races): ${fErrs[0] ?? ''}`);
+  const writeErrs = wErrs.filter((e) => e.startsWith('write:'));
+  assert.equal(writeErrs.length, 0, `independent writes must all land: ${writeErrs[0] ?? ''}`);
+
+  const verify = openBank(home);
+  const entries = verify.bank.scan({});
+  for (const id of ids.slice(0, 4)) {
+    assert.ok(
+      !entries.some((e) => e.memory_id === id && !e.forgotten),
+      `forgotten ${id} must not be live after the race`,
+    );
+  }
+  for (let i = 0; i < 8; i++) {
+    assert.ok(entries.some((e) => e.content === `racing-write-${i}`), `racing-write-${i} must survive`);
+  }
+  const forgottenIdsUpdated = entries.filter(
+    (e) => ids.slice(0, 4).includes(e.memory_id) && e.content === 'racing-update' && !e.forgotten,
+  );
+  assert.equal(
+    forgottenIdsUpdated.length,
+    0,
+    'an update must never resurrect or post-date a forget tombstone silently',
+  );
 });
 
 test('scanAcrossBanks federation: merged view ordered, space_id annotated, isolation preserved', () => {
