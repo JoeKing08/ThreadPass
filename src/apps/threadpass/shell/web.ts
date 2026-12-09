@@ -4202,25 +4202,30 @@ export async function startThreadPassWeb(
           return;
         }
         if (reqUrl.pathname === '/api/hotpath/record') {
-          rejectUnknownShapeKeys('/api/hotpath/record', new Set(['projectId', 'threadId', 'resourceScope', 'tick', 'stateRootSha256']));
+          rejectUnknownShapeKeys('/api/hotpath/record', new Set(['projectId', 'threadId', 'resourceScope', 'tick', 'stateRootSha256', 'recordIds']));
+          const recordIds = body.recordIds === undefined ? [] : body.recordIds;
+          if (!Array.isArray(recordIds) || recordIds.some((id) => typeof id !== 'string')) {
+            sendJson(res, 400, { error: 'recordIds must be an array of strings' });
+            return;
+          }
           svc.recordHotPathTransition({
             projectId: reqBodyStr(body, 'projectId'),
             threadId: reqBodyStr(body, 'threadId'),
             resourceScope: reqBodyStr(body, 'resourceScope'),
             tick: Number(body.tick),
             stateRootSha256: reqBodyStr(body, 'stateRootSha256'),
+            recordIds,
           });
           sendJson(res, 200, { ok: true });
           return;
         }
         if (reqUrl.pathname === '/api/hotpath/checkpoint') {
-          rejectUnknownShapeKeys('/api/hotpath/checkpoint', new Set(['projectId', 'threadId', 'streamId', 'resourceScope', 'coveredRecordIds']));
+          rejectUnknownShapeKeys('/api/hotpath/checkpoint', new Set(['projectId', 'threadId', 'streamId', 'resourceScope']));
           sendJson(res, 200, svc.commitHotPathCheckpoint({
             projectId: reqBodyStr(body, 'projectId'),
             threadId: reqBodyStr(body, 'threadId'),
             streamId: reqBodyStr(body, 'streamId'),
             resourceScope: reqBodyStr(body, 'resourceScope'),
-            coveredRecordIds: Array.isArray(body.coveredRecordIds) ? body.coveredRecordIds.map((x) => String(x)) : [],
           }));
           return;
         }

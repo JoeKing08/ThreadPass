@@ -1693,12 +1693,12 @@ test('hot-path production wiring: record, checkpoint-commit, grading lift, and c
     // open session, record micro-transitions, checkpoint-commit covering the record
     const opened = svc.openHotPathSession({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note' });
     assert.equal(opened.resumed_from_tick, -1);
-    svc.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 0, stateRootSha256: 'aa'.repeat(32) });
+    svc.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 0, stateRootSha256: 'aa'.repeat(32), recordIds: ['evt_hp_1'] });
     svc.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 1, stateRootSha256: 'bb'.repeat(32) });
     svc.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 2, stateRootSha256: 'cc'.repeat(32) });
     const committed = svc.commitHotPathCheckpoint({
       projectId: 'proj_hp', threadId: 'thr_hp', streamId: 'strm_main',
-      resourceScope: 'wavevm:epoch_note', coveredRecordIds: ['evt_hp_1'],
+      resourceScope: 'wavevm:epoch_note',
     });
     assert.equal(committed.start_tick, 0);
     assert.equal(committed.end_tick, 2);
@@ -1713,10 +1713,10 @@ test('hot-path production wiring: record, checkpoint-commit, grading lift, and c
     assert.equal(after.proof_blob_findings[0].ok, true);
 
     // continue recording, second checkpoint
-    svc.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 3, stateRootSha256: 'dd'.repeat(32) });
+    svc.recordHotPathTransition({ projectId: 'proj_hp', threadId: 'thr_hp', resourceScope: 'wavevm:epoch_note', tick: 3, stateRootSha256: 'dd'.repeat(32), recordIds: ['evt_hp_1'] });
     const second = svc.commitHotPathCheckpoint({
       projectId: 'proj_hp', threadId: 'thr_hp', streamId: 'strm_main',
-      resourceScope: 'wavevm:epoch_note', coveredRecordIds: ['evt_hp_1'],
+      resourceScope: 'wavevm:epoch_note',
     });
     assert.equal(second.end_tick, 3);
 

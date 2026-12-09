@@ -8,7 +8,9 @@ import {
   releaseBarrierCheck,
   verifyBatchProofBlob,
   verifyInclusionProof,
+  verifyProofBlobDeep,
 } from '../src/core/batch-attestation.js';
+import { canonicalJson } from '../src/core/canonical.js';
 import * as profileReexport from '../src/profile/low-latency-directory/hot-path.js';
 import { assessEvidence, assessRecordEvidence } from '../src/core/evidence.js';
 import type { DegradationTiers } from '../src/core/types.js';
@@ -147,4 +149,34 @@ test('inclusion proof: single transition membership verifies against root alone;
   assert.equal(verifyInclusionProof(proof3, { tick: 3, state_root_sha256: hashes[3] }, 'f'.repeat(64)).ok, false);
   // tick mismatch between proof and transition fails
   assert.equal(verifyInclusionProof(proof3, { tick: 4, state_root_sha256: hashes[3] }, artifact.state_root_sha256).ok, false);
+});
+
+test('coverage binding: record ids ride the merkle leaves and inflated coverage claims fail deep verification (xiaob 5r-r4)', () => {
+  const seq = new HotPathSequencer('dom', 'scope_cov');
+  seq.record(0, 'aa'.repeat(32), ['evt_a', 'evt_b']);
+  seq.record(1, 'bb'.repeat(32), ['evt_c']);
+  const sealed = seq.sealPending()!;
+  const artifact = buildCheckpointArtifact({
+    trust_domain_id: 'dom', resource_scope: 'scope_cov',
+    start_tick: sealed.start_tick, end_tick: sealed.end_tick, transitions: sealed.transitions,
+  });
+  const blob = JSON.parse(new TextDecoder().decode(artifact.proof_blob_bytes));
+  // derived coverage is exactly the union, sorted
+  assert.deepEqual(blob.covered_record_ids, ['evt_a', 'evt_b', 'evt_c']);
+  // faithful blob deep-verifies
+  assert.equal(verifyProofBlobDeep(artifact.proof_blob_bytes).ok, true);
+  // inflation: claiming a record the transitions never bound fails closed
+  const inflated = { ...blob, covered_record_ids: [...blob.covered_record_ids, 'evt_forged'].sort() };
+  const inflatedBytes = new TextEncoder().encode(canonicalJson(inflated));
+  assert.equal(verifyProofBlobDeep(inflatedBytes).ok, false);
+  // substitution: plaintext transitions that do not recompute to the leaves fail closed
+  const substituted = JSON.parse(JSON.stringify(blob));
+  substituted.transitions[0].record_ids = ['evt_evil'];
+  const subBytes = new TextEncoder().encode(canonicalJson(substituted));
+  assert.equal(verifyProofBlobDeep(subBytes).ok, false);
+  // legacy shape without plaintext/coverage binding fails closed (no silent grandfathering)
+  const legacy = { ...blob };
+  delete legacy.transitions;
+  delete legacy.covered_record_ids;
+  assert.equal(verifyProofBlobDeep(new TextEncoder().encode(canonicalJson(legacy))).ok, false);
 });

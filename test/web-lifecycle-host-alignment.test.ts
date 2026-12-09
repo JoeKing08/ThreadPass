@@ -168,20 +168,26 @@ test('Web parity: hotpath open/record/checkpoint endpoints drive the production 
     assert.equal(opened.status, 200, JSON.stringify(opened.json));
     assert.equal(opened.json.resumed_from_tick, -1);
 
-    const rec = await post('/api/hotpath/record', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', resourceScope: 'wavevm:test_scope', tick: 0, stateRootSha256: 'ab'.repeat(32) });
-    assert.equal(rec.status, 200, JSON.stringify(rec.json));
-
-    // empty coverage is vacuous weight — rejected honestly
-    const empty = await post('/api/hotpath/checkpoint', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', streamId: 'strm_main', resourceScope: 'wavevm:test_scope', coveredRecordIds: [] });
+    // xiaob 5r-r4: coverage is derived from the sealed transitions' record ids, never
+    // caller-supplied — a checkpoint whose range binds no records is vacuous and rejected
+    const recNoIds = await post('/api/hotpath/record', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', resourceScope: 'wavevm:test_scope', tick: 0, stateRootSha256: 'ab'.repeat(32) });
+    assert.equal(recNoIds.status, 200, JSON.stringify(recNoIds.json));
+    const empty = await post('/api/hotpath/checkpoint', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', streamId: 'strm_main', resourceScope: 'wavevm:test_scope' });
     assert.equal(empty.status, 400);
 
-    const cp = await post('/api/hotpath/checkpoint', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', streamId: 'strm_main', resourceScope: 'wavevm:test_scope', coveredRecordIds: ['evt_some_record'] });
+    // caller-supplied coveredRecordIds is no longer even accepted input — inflation surface closed
+    const forged = await post('/api/hotpath/checkpoint', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', streamId: 'strm_main', resourceScope: 'wavevm:test_scope', coveredRecordIds: ['evt_fake'] });
+    assert.equal(forged.status, 400);
+
+    const rec = await post('/api/hotpath/record', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', resourceScope: 'wavevm:test_scope', tick: 1, stateRootSha256: 'cd'.repeat(32), recordIds: ['evt_some_record'] });
+    assert.equal(rec.status, 200, JSON.stringify(rec.json));
+    const cp = await post('/api/hotpath/checkpoint', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', streamId: 'strm_main', resourceScope: 'wavevm:test_scope' });
     assert.equal(cp.status, 200, JSON.stringify(cp.json));
-    assert.equal(cp.json.end_tick, 0);
+    assert.equal(cp.json.end_tick, 1);
     assert.ok(typeof cp.json.proof_blob_ref === 'string' && (cp.json.proof_blob_ref as string).length === 64);
 
     // recording without an open session fails closed
-    const unopened = await post('/api/hotpath/checkpoint', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', streamId: 'strm_main', resourceScope: 'wavevm:never_opened', coveredRecordIds: ['evt_x'] });
+    const unopened = await post('/api/hotpath/checkpoint', { projectId: 'proj_hpweb', threadId: 'thr_hpweb', streamId: 'strm_main', resourceScope: 'wavevm:never_opened' });
     assert.equal(unopened.status, 400);
   } finally {
     await web.close();

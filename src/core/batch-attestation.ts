@@ -22,6 +22,13 @@ export const BATCH_PROOF_ALGORITHM = 'core.batchproof.sha256-binary-merkle.1';
 export interface MicroTransition {
   tick: number;
   state_root_sha256: string;
+  /**
+   * Engine record ids written at this tick (sorted, unique). They enter the leaf hash,
+   * so the merkle root cryptographically binds exactly which records this batch covers —
+   * certificate coverage is then derivable from the proof itself rather than issuer-asserted
+   * (xiaob 5r-r4 probe: caller-supplied coverage lists were unverifiable inflation surface).
+   */
+  record_ids?: readonly string[];
 }
 
 export interface BatchProofBlob {
@@ -33,6 +40,15 @@ export interface BatchProofBlob {
   transition_sha256s: string[];
   merkle_nodes: string[];
   state_root_sha256: string;
+  /**
+   * Plaintext transitions (including record_ids) — required for audit: leaf hashes alone
+   * cannot disclose which records the batch binds, so consumers could never cross-check
+   * certificate coverage against proof content. Each leaf in transition_sha256s must
+   * recompute as the canonical hash of the transition at the same index.
+   */
+  transitions: MicroTransition[];
+  /** Sorted union of all transition record_ids — the exact coverage this proof binds. */
+  covered_record_ids: string[];
 }
 
 function assertSha256(value: unknown, name: string): asserts value is string {
@@ -145,7 +161,7 @@ function foldInclusionPath(
  */
 export function verifyInclusionProof(
   proof: InclusionProof,
-  transition: { tick: number; state_root_sha256: string },
+  transition: { tick: number; state_root_sha256: string; record_ids?: readonly string[] },
   expectedRootSha256: string,
 ): InclusionProofVerification {
   if (proof.algorithm !== BATCH_PROOF_ALGORITHM) {
@@ -154,7 +170,7 @@ export function verifyInclusionProof(
   if (proof.tick !== transition.tick) {
     return { ok: false, reason: `proof tick ${proof.tick} does not match transition tick ${transition.tick}` };
   }
-  const leaf = canonicalSha256({ tick: transition.tick, state_root_sha256: transition.state_root_sha256 });
+  const leaf = canonicalSha256({ tick: transition.tick, state_root_sha256: transition.state_root_sha256, record_ids: [...(transition.record_ids ?? [])].sort() });
   if (leaf !== proof.leaf_sha256) {
     return { ok: false, reason: 'proof leaf hash does not match the recomputed transition hash' };
   }
@@ -210,6 +226,29 @@ export function verifyProofBlobDeep(blobBytes: Uint8Array): { ok: boolean; reaso
       return { ok: false, reason: `inclusion proof fold for leaf ${i} does not resolve to the blob root` };
     }
   }
+  // Coverage binding (xiaob 5r-r4): the plaintext transitions must recompute to exactly the
+  // leaf hashes they claim, and covered_record_ids must be exactly the union of transition
+  // record ids — otherwise a certificate's coverage claim is unverifiable issuer assertion
+  // and consumers cannot cross-check it against proof content.
+  if (!Array.isArray(blob.transitions) || blob.transitions.length !== blob.transition_sha256s.length) {
+    return { ok: false, reason: 'proof blob plaintext transitions missing or length-mismatched against leaves' };
+  }
+  for (let i = 0; i < blob.transitions.length; i++) {
+    const t = blob.transitions[i]!;
+    if (!Number.isSafeInteger(t.tick) || typeof t.state_root_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(t.state_root_sha256)
+      || (t.record_ids !== undefined && (!Array.isArray(t.record_ids) || t.record_ids.some((id) => typeof id !== 'string' || !id.trim())))) {
+      return { ok: false, reason: `plaintext transition ${i} malformed` };
+    }
+    const leafHash = canonicalSha256({ tick: t.tick, state_root_sha256: t.state_root_sha256, record_ids: [...(t.record_ids ?? [])].sort() });
+    if (leafHash !== blob.transition_sha256s[i]) {
+      return { ok: false, reason: `plaintext transition ${i} does not recompute to its leaf hash — coverage content is not bound to the proof` };
+    }
+  }
+  const union = [...new Set(blob.transitions.flatMap((t) => t.record_ids ?? []))].sort();
+  if (!Array.isArray(blob.covered_record_ids) || blob.covered_record_ids.length !== union.length
+    || blob.covered_record_ids.some((id, i) => id !== union[i])) {
+    return { ok: false, reason: 'covered_record_ids diverge from the transition-bound union — the coverage claim is inflated or malformed' };
+  }
   return { ok: true };
 }
 
@@ -232,14 +271,17 @@ export class HotPathSequencer {
   }
 
   /** Records one micro-state. Ticks must strictly increase within the domain; anything else is a sequencing fault. */
-  record(tick: number, stateRootSha256: string): void {
+  record(tick: number, stateRootSha256: string, recordIds: readonly string[] = []): void {
     if (!Number.isSafeInteger(tick) || tick < 0) throw new Error('tick must be a non-negative safe integer');
     assertSha256(stateRootSha256, 'state_root_sha256');
     if (tick <= this.lastTick) {
       throw new Error(`hot path sequencing fault in ${this.trust_domain_id}: tick ${tick} does not strictly follow ${this.lastTick}`);
     }
+    if (recordIds.some((id) => typeof id !== 'string' || !id.trim())) {
+      throw new Error('record ids must be non-empty strings');
+    }
     this.lastTick = tick;
-    this.pending.push({ tick, state_root_sha256: stateRootSha256 });
+    this.pending.push({ tick, state_root_sha256: stateRootSha256, record_ids: [...new Set(recordIds)].sort() });
   }
 
   /** Transitions since the last checkpoint, in order. */
@@ -375,10 +417,11 @@ export function buildCheckpointArtifact(params: {
   if (params.transitions[0]!.tick !== params.start_tick || params.transitions[params.transitions.length - 1]!.tick !== params.end_tick) {
     throw new Error('transition endpoints must match the claimed start_tick and end_tick exactly');
   }
-  const transitionHashes = params.transitions.map((t) =>
-    canonicalSha256({ tick: t.tick, state_root_sha256: t.state_root_sha256 }),
-  );
+  const hashTransition = (t: MicroTransition) =>
+    canonicalSha256({ tick: t.tick, state_root_sha256: t.state_root_sha256, record_ids: [...(t.record_ids ?? [])].sort() });
+  const transitionHashes = params.transitions.map(hashTransition);
   const { root, nodes } = merkleRoot(transitionHashes);
+  const covered = [...new Set(params.transitions.flatMap((t) => t.record_ids ?? []))].sort();
   const blob: BatchProofBlob = {
     algorithm: BATCH_PROOF_ALGORITHM,
     trust_domain_id: params.trust_domain_id,
@@ -388,6 +431,8 @@ export function buildCheckpointArtifact(params: {
     transition_sha256s: transitionHashes,
     merkle_nodes: nodes,
     state_root_sha256: root,
+    transitions: params.transitions.map((t) => ({ tick: t.tick, state_root_sha256: t.state_root_sha256, record_ids: [...(t.record_ids ?? [])].sort() })),
+    covered_record_ids: covered,
   };
   const blobBytes = new TextEncoder().encode(canonicalJson(blob));
   return {
@@ -433,6 +478,9 @@ export function verifyBatchProofBlob(blobBytes: Uint8Array, expected: {
   }
   if (!Array.isArray(blob.transition_sha256s) || blob.transition_sha256s.length === 0) {
     return { ok: false, reason: 'proof blob covers zero transitions' };
+  }
+  if (!Array.isArray(blob.transitions) || !Array.isArray(blob.covered_record_ids)) {
+    return { ok: false, reason: 'proof blob missing plaintext transitions or coverage binding' };
   }
   const recomputed = merkleRoot(blob.transition_sha256s).root;
   if (recomputed !== blob.state_root_sha256) return { ok: false, reason: 'merkle root does not recompute' };

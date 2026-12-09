@@ -173,8 +173,19 @@ function collectEpochBatchCoverage(committedRoot: string): { coveredIds: Set<str
           if (createHash('sha256').update(blobBytes).digest('hex') !== ref) continue;
           const deep = verifyProofBlobDeep(new Uint8Array(blobBytes));
           if (!deep.ok) continue;
+          // xiaob 5r-r4: the certificate's coverage claim must not exceed what the proof
+          // itself binds. deep verification already guarantees blob.covered_record_ids is
+          // exactly the union bound into the merkle leaves; a certificate listing ids beyond
+          // that union inflates coverage by pure assertion — no credit for the excess.
+          // (Tightening to strict equality is sound but subgroup reporting is legitimate:
+          // the cert may cover a subset when several certificates share one blob range.)
+          let blobCovered: string[] = [];
+          try {
+            blobCovered = (JSON.parse(blobBytes.toString('utf8')) as { covered_record_ids?: string[] }).covered_record_ids ?? [];
+          } catch { continue; }
+          const bound = new Set(blobCovered);
           certificateCount += 1;
-          for (const id of ids) if (typeof id === 'string') coveredIds.add(id);
+          for (const id of ids) if (typeof id === 'string' && bound.has(id)) coveredIds.add(id);
         } catch { /* malformed lines are fsck's domain */ }
       }
     }

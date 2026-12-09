@@ -2322,12 +2322,13 @@ export class ThreadPassService {
     resourceScope: string;
     tick: number;
     stateRootSha256: string;
+    recordIds?: string[];
   }): void {
     const sequencer = this.hotPathSessions.get(this.hotPathKey(params.projectId, params.threadId, params.resourceScope));
     if (!sequencer) {
       throw new Error(`no open hot-path session for scope ${params.resourceScope} — open one before recording`);
     }
-    sequencer.record(params.tick, params.stateRootSha256);
+    sequencer.record(params.tick, params.stateRootSha256, params.recordIds ?? []);
   }
 
   commitHotPathCheckpoint(params: {
@@ -2335,7 +2336,6 @@ export class ThreadPassService {
     threadId: string;
     streamId: string;
     resourceScope: string;
-    coveredRecordIds: string[];
   }): { txn_id: string; batch_id: string; proof_blob_ref: string; start_tick: number; end_tick: number; transition_count: number } {
     assertSafeIdentifier('project_id', params.projectId);
     assertSafeIdentifier('threadId', params.threadId);
@@ -2345,11 +2345,17 @@ export class ThreadPassService {
     if (!sequencer) {
       throw new Error(`no open hot-path session for scope ${params.resourceScope} — open one before checkpointing`);
     }
-    if (!Array.isArray(params.coveredRecordIds) || params.coveredRecordIds.length === 0 || params.coveredRecordIds.some((id) => typeof id !== 'string' || !id.trim())) {
-      throw new Error('coveredRecordIds must be a non-empty array of record ids — a certificate covering nothing is vacuous weight, not evidence');
-    }
     const seal = sequencer.sealPending();
     if (!seal) throw new Error('nothing to checkpoint: the pending transition range is empty');
+    // Coverage is derived from the sealed transitions, never caller-supplied (xiaob 5r-r4
+    // probe): a caller-controlled covered_record_ids list was pure inflation surface — the
+    // certificate would mint grading upgrades for records the proof does not bind. The
+    // record ids ride inside the merkle leaves, so the proof itself discloses exactly what
+    // it covers and consumers can cross-check.
+    const derivedCoverage = [...new Set(seal.transitions.flatMap((t) => t.record_ids ?? []))].sort();
+    if (derivedCoverage.length === 0) {
+      throw new Error('the sealed range binds no record ids — a certificate covering nothing is vacuous weight, not evidence; record transitions with their record ids first');
+    }
     const domain = trustDomainId(params.projectId, params.threadId);
     const artifact = buildCheckpointArtifact({
       trust_domain_id: domain,
@@ -2405,7 +2411,7 @@ export class ThreadPassService {
           proof_blob_ref: artifact.proof_blob_ref,
           start_tick: seal.start_tick,
           end_tick: seal.end_tick,
-          covered_record_ids: [...params.coveredRecordIds].sort(),
+          covered_record_ids: derivedCoverage,
         },
       },
     };
