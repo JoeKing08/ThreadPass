@@ -88,6 +88,11 @@ export function coreRecordTypes(): RecordTypeDefinition[] {
           : {}),
         ...(type === 'core:epoch_batch_certificate'
           ? {
+              // xiaoc 5r-r2 probe: the certificate's coverage claim is only as good as its
+              // audit trail — a dangling proof_blob_ref means the evidence object does not
+              // exist anywhere, yet the grading scan granted coverage credit regardless.
+              requiredBlobRefs: (payload: { certificate?: { proof_blob_ref?: string } }) =>
+                typeof payload.certificate?.proof_blob_ref === 'string' ? [payload.certificate.proof_blob_ref] : [],
               validate: (payload: { certificate?: Record<string, unknown> }) => {
                 const c = payload.certificate;
                 const hex64 = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);

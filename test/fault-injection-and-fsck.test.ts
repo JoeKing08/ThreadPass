@@ -1429,8 +1429,11 @@ test('read and sync paths enforce record-required snapshot blob closure', () => 
   try {
     const svc = new ThreadPassService({ homeDir: home });
     const init = svc.initThread({ projectId: 'proj_snap_closure', threadId: 'thr_snap_closure' });
-    const missingSha = 'e'.repeat(64);
+    // xiaoc 5r-r2: dangling refs are rejected at write time now — the missing-blob scenario
+    // is post-commit object loss, so commit with the blob staged and then delete the object.
+    const missingSha = sha256Hex('snapshot-bytes-for-closure-test');
     const child = svc.engine.executeTransaction('proj_snap_closure', {
+      blobs: { snapshot: { bytes: 'snapshot-bytes-for-closure-test' } },
       space_id: 'thr_snap_closure',
       affected_lineages: [{
         lineage_id: init.main_stream_id,
@@ -1451,9 +1454,10 @@ test('read and sync paths enforce record-required snapshot blob closure', () => 
         }],
       }],
     });
+    fs.rmSync(path.join(home, 'namespaces', 'proj_snap_closure', 'spaces', 'thr_snap_closure', 'blobs', 'objects', missingSha.slice(0, 2), missingSha), { force: true });
     const activeLines = svc.engine.readCommittedLineageLines('proj_snap_closure', 'thr_snap_closure', init.main_stream_id);
     assert.equal(activeLines.some((line) => line.commit_txn_id === child.txn_id), false);
-    assert.equal(svc.engine.runFsck('proj_snap_closure', 'thr_snap_closure').txn_reports.find((r) => r.txn_id === child.txn_id)?.status, 'broken_dependency_closure');
+    assert.equal(svc.engine.runFsck('proj_snap_closure', 'thr_snap_closure').txn_reports.find((r) => r.txn_id === child.txn_id)?.status, 'incomplete_unverified_txn');
     const whitelist = svc.engine.collectSyncableWhitelist('proj_snap_closure', 'thr_snap_closure');
     assert.ok(!whitelist.files.some((rel) => rel.includes(child.txn_id)));
     assert.ok(whitelist.excludedInvalidTxns.includes(child.txn_id));

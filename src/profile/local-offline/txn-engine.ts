@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -109,9 +110,23 @@ function resolveDeterministicHead(
     const def = registry.find('event', t);
     if (!def || def.tiers?.conflict_evidence !== 'deterministic') return null;
   }
+  // xiaob 5r-r3 probe: imported anchors carry attacker/shape-controlled stamps — import is
+  // a byte copy and content addressing does not stop a constructor who computes the correct
+  // sha. NaN/Infinity wall_ms or counter makes compareHlc non-total (NaN !== NaN), so the
+  // winner becomes iteration-order-dependent — and iteration order follows each replica's
+  // sync arrival order, delivering exactly the divergence the deterministic tier exists to
+  // eliminate. A malformed stamp is therefore treated as NO stamp: honest blanking fallback,
+  // same philosophy as mixed-type lineages. Iteration itself is canonicalized by anchor_id
+  // so resolution is a pure function of content, never of scan order.
+  const wellFormedHlc = (h: LineageAnchor['hlc']): h is NonNullable<LineageAnchor['hlc']> =>
+    !!h &&
+    Number.isFinite(h.wall_ms) &&
+    Number.isFinite(h.counter) &&
+    typeof h.node_id === 'string' && h.node_id.length > 0;
+  const canonicalLeaves = [...leafAnchors].sort((x, y) => x.anchor_id.localeCompare(y.anchor_id));
   let winner: LineageAnchor | undefined;
-  for (const a of leafAnchors) {
-    if (!a.hlc) return null;
+  for (const a of canonicalLeaves) {
+    if (!wellFormedHlc(a.hlc)) return null;
     if (!winner) {
       winner = a;
       continue;
@@ -141,6 +156,23 @@ function collectEpochBatchCoverage(committedRoot: string): { coveredIds: Set<str
           if (rec.kind !== 'control' || rec.payload?.type !== 'core:epoch_batch_certificate') continue;
           const ids = rec.payload.certificate?.covered_record_ids;
           if (!Array.isArray(ids)) continue;
+          // xiaoc 5r-r2: coverage credit requires a verifiable audit trail. The blob is
+          // content-addressed, so its presence at the claimed sha pins the exact bytes the
+          // certificate names; deep verification recomputes the merkle tree so an internally
+          // inconsistent blob cannot launder coverage either. A certificate whose proof blob
+          // is missing or invalid is a claim without evidence — no credit.
+          const cert = rec.payload.certificate as { proof_blob_ref?: unknown };
+          const ref = typeof cert.proof_blob_ref === 'string' ? cert.proof_blob_ref : '';
+          if (!/^[0-9a-f]{64}$/.test(ref)) continue;
+          const spaceRoot = path.dirname(path.dirname(committedRoot));
+          const blobPath = path.join(spaceRoot, 'blobs', 'objects', ref.slice(0, 2), ref);
+          let blobBytes: Buffer;
+          try {
+            blobBytes = fs.readFileSync(blobPath);
+          } catch { continue; }
+          if (createHash('sha256').update(blobBytes).digest('hex') !== ref) continue;
+          const deep = verifyProofBlobDeep(new Uint8Array(blobBytes));
+          if (!deep.ok) continue;
           certificateCount += 1;
           for (const id of ids) if (typeof id === 'string') coveredIds.add(id);
         } catch { /* malformed lines are fsck's domain */ }
@@ -2793,6 +2825,34 @@ export class LocalOfflineEngine {
       }
       ctx = this.reserveTransaction(store, namespaceId, spec);
       this.prepareTransaction(store, ctx);
+      // Write-time required-blob-ref enforcement (xiaoc 5r-r2 probe): the registry lets a
+      // type declare payload references that must resolve to real blob objects, but nothing
+      // enforced it at commit — a core:epoch_batch_certificate with a fabricated dangling
+      // proof_blob_ref committed cleanly and the coverage grading chain then upgraded the
+      // records it named. A claim whose evidence object does not exist is not evidence:
+      // every declared ref must already be a committed object or arrive in this transaction.
+      {
+        const stagedDigests = new Set((ctx.staged_blobs ?? []).map((b) => b.sha256));
+        const objectExists = (sha: string): boolean =>
+          fs.existsSync(path.join(this.getLayout(namespaceId, spec.space_id).blobsObjectsDir, sha.slice(0, 2), sha));
+        const missingRefs: string[] = [];
+        const checkPayloadRefs = (domain: 'journal' | 'event' | 'control', type: string, payload: unknown) => {
+          const def = this.registry.find(domain, type);
+          for (const ref of def?.requiredBlobRefs?.(payload as never) ?? []) {
+            if (!stagedDigests.has(ref) && !objectExists(ref)) missingRefs.push(`${type}→${ref.slice(0, 16)}…`);
+          }
+        };
+        for (const je of spec.journal_events ?? []) checkPayloadRefs('journal', je.event_type, je.data);
+        for (const sInput of spec.affected_lineages) {
+          for (const ev of sInput.events ?? []) checkPayloadRefs('event', (ev.payload as { type?: string }).type ?? '', ev.payload);
+          for (const ctrl of sInput.controls ?? []) checkPayloadRefs('control', (ctrl.payload as { type?: string }).type ?? '', ctrl.payload);
+        }
+        if (missingRefs.length > 0) {
+          throw new TransactionContractError(
+            `Required blob references do not resolve to any committed or staged object: ${missingRefs.join(', ')} — a reference whose evidence object does not exist is a claim without evidence (write-time validation)`,
+          );
+        }
+      }
       if (faultHooks?.afterPrepareBeforeCommitIntent) {
         faultHooks.afterPrepareBeforeCommitIntent(ctx);
       }

@@ -160,6 +160,8 @@ test('wavevm acceptance: migration stays pending until certified commit resolves
 test('wavevm acceptance: hot path checkpoint proof blob is part of recovery closure', () => {
   const proofBlobContent = 'batch-proof-bytes';
   const proofRef = sha256Hex(proofBlobContent);
+  // xiaoc 5r-r2: dangling refs are rejected at write time — the missing-blob case is now
+  // post-commit object loss: commit with the blob, delete the object, then fsck.
   for (const includeBlob of [false, true]) {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), `thp-wavevm-hotpath-${includeBlob}-`));
     try {
@@ -172,16 +174,17 @@ test('wavevm acceptance: hot path checkpoint proof blob is part of recovery clos
         state_root_sha256: 'b'.repeat(64),
         proof_blob_ref: proofRef,
       }]);
-      if (includeBlob) {
-        txSpec.blobs = { proof: { bytes: proofBlobContent, sync_policy: 'approved', media_type: 'application/octet-stream' } };
-      }
+      txSpec.blobs = { proof: { bytes: proofBlobContent, sync_policy: 'approved', media_type: 'application/octet-stream' } };
       engine.executeTransaction('wavevm_pages', txSpec);
+      if (!includeBlob) {
+        fs.rmSync(path.join(home, 'namespaces', 'wavevm_pages', 'spaces', 'space_wavevm', 'blobs', 'objects', proofRef.slice(0, 2), proofRef), { force: true });
+      }
       const fsck = engine.runFsck('wavevm_pages', 'space_wavevm', { requireTrustedSignature: false });
       if (includeBlob) {
         assert.equal(fsck.ok, true, 'checkpoint with proof blob present must close cleanly');
       } else {
         assert.equal(fsck.ok, false, 'missing proof blob must break recovery closure');
-        assert.equal(fsck.txn_reports[0]?.status, 'broken_dependency_closure');
+        assert.equal(fsck.txn_reports[0]?.status, 'incomplete_unverified_txn');
       }
     } finally {
       fs.rmSync(home, { recursive: true, force: true });

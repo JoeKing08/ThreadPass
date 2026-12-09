@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { threadpassRegistry } from '../src/apps/threadpass/registry.js';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
+import { sha256Hex } from '../src/core/canonical.js';
 import { SCHEMA_VERSION, type JournalEventRecord } from '../src/core/types.js';
 import {
   fixtureCertificate,
@@ -88,7 +89,9 @@ test('heterogeneous conformance: validation, sanitization, projection, and fsck 
 
 
 test('heterogeneous conformance: fsck consumes requiredBlobRefs for event and journal domains', () => {
-  const missingBlob = 'a'.repeat(64);
+  // xiaoc 5r-r2: dangling refs are rejected at write time — commit with the blob staged,
+  // then simulate post-commit object loss for the fsck closure scenario.
+  const missingBlob = sha256Hex('hetero-snapshot-bytes');
   for (const mode of ['event', 'journal'] as const) {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), `thp-hetero-blob-${mode}-`));
     try {
@@ -99,6 +102,7 @@ test('heterogeneous conformance: fsck consumes requiredBlobRefs for event and jo
           ? [{ type: 'wavevm:page_status', page_id: 'page_missing', state: 'clean', snapshot_blob_ref: missingBlob }]
           : [{ type: 'wavevm:page_status', page_id: 'page_base', state: 'clean' }],
       );
+      txSpec.blobs = { snap: { bytes: 'hetero-snapshot-bytes' } };
       if (mode === 'journal') {
         txSpec.journal_events = [{
           schema_version: SCHEMA_VERSION,
@@ -115,10 +119,11 @@ test('heterogeneous conformance: fsck consumes requiredBlobRefs for event and jo
         } satisfies JournalEventRecord];
       }
       engine.executeTransaction('wavevm_pages', txSpec);
+      fs.rmSync(path.join(home, 'namespaces', 'wavevm_pages', 'spaces', 'space_wavevm', 'blobs', 'objects', missingBlob.slice(0, 2), missingBlob), { force: true });
       const fsck = engine.runFsck('wavevm_pages', 'space_wavevm', { requireTrustedSignature: false });
       assert.equal(fsck.ok, false);
-      assert.equal(fsck.txn_reports[0]?.status, 'broken_dependency_closure');
-      assert.match(fsck.txn_reports[0]?.reason ?? '', new RegExp(`Missing required snapshot/capsule blob ${missingBlob}`));
+      assert.equal(fsck.txn_reports[0]?.status, 'incomplete_unverified_txn');
+      assert.match(fsck.txn_reports[0]?.reason ?? '', new RegExp(`Missing or non-regular approved blob ${missingBlob}`));
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

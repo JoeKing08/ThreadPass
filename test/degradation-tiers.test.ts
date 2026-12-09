@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1057,6 +1058,31 @@ test('mirror succeeds for attestation:none types through the L9 annotation path 
   }
 });
 
+
+// xiaoc 5r-r2 fixture helper: write-time admission now rejects dangling required blob
+// refs, so fixtures that need a committed certificate must stage a REAL deep-verifiable
+// proof blob in the same transaction; scenarios about missing blobs are constructed as
+// post-commit object loss (the realistic corruption fsck exists to catch).
+const mkValidProofBlob = (scope: string): { bytes: string; sha: string } => {
+  const leaf = createHash('sha256').update(`leaf:${scope}`).digest('hex');
+  const blob = {
+    algorithm: 'core.batchproof.sha256-binary-merkle.1',
+    trust_domain_id: 'td_test',
+    resource_scope: scope,
+    start_tick: 1,
+    end_tick: 1,
+    transition_sha256s: [leaf],
+    merkle_nodes: [] as string[],
+    state_root_sha256: leaf,
+  };
+  const bytes = JSON.stringify(blob);
+  return { bytes, sha: createHash('sha256').update(bytes).digest('hex') };
+};
+const deleteCommittedObject = (home: string, proj: string, thr: string, sha: string): void => {
+  const p = path.join(home, 'namespaces', proj, 'spaces', thr, 'blobs', 'objects', sha.slice(0, 2), sha);
+  fs.rmSync(p, { force: true });
+};
+
 test('epoch_batch record grading is coverage-driven in fsck and dependency resolution (L1)', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-epochcov-'));
   try {
@@ -1079,7 +1105,7 @@ test('epoch_batch record grading is coverage-driven in fsck and dependency resol
       workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
       head_event_ids: [], created_at: now,
     });
-    const commitTxn = (txnAnchor: ReturnType<typeof anchor>, events: any[], controls: any[], expectedParent: string | null = null) => svc.engine.executeTransaction('proj_ep', {
+    const commitTxn = (txnAnchor: ReturnType<typeof anchor>, events: any[], controls: any[], expectedParent: string | null = null, blobs?: Record<string, { bytes: string }>) => svc.engine.executeTransaction('proj_ep', {
       space_id: 'thr_ep',
       is_new_space: txnAnchor.anchor_id === 'anc_ep_1',
       affected_lineages: [{
@@ -1089,6 +1115,7 @@ test('epoch_batch record grading is coverage-driven in fsck and dependency resol
         events,
         controls,
       }],
+      ...(blobs ? { blobs } : {}),
     });
     commitTxn(anchor('anc_ep_1'), [{
       schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_ep_1', lineage_id: 'strm_main', seq: 1,
@@ -1105,7 +1132,8 @@ test('epoch_batch record grading is coverage-driven in fsck and dependency resol
     assert.equal(noteBefore.grade, 'degraded');
     assert.ok(noteBefore.reasons.some((r: string) => r.includes('1/1 scanned records lack certificate coverage')), JSON.stringify(noteBefore.reasons));
 
-    // commit a certificate covering the record
+    // commit a certificate covering the record — with a real staged proof blob
+    const proof = mkValidProofBlob('wavevm:epoch_note');
     commitTxn(anchor('anc_ep_2', ['anc_ep_1']), [], [{
       schema_version: SCHEMA_VERSION, kind: 'control', control_id: 'ctrl_cert_1', lineage_id: 'strm_main',
       commit_txn_id: 'pending', created_at: now,
@@ -1115,14 +1143,14 @@ test('epoch_batch record grading is coverage-driven in fsck and dependency resol
           certificate_kind: 'epoch_batch_certificate',
           trust_domain_id: 'td_test',
           resource_scope: 'wavevm:epoch_note',
-          proof_algorithm: 'core.batchproof.merkle-sha256',
-          proof_blob_ref: 'ab'.repeat(32),
+          proof_algorithm: 'core.batchproof.sha256-binary-merkle.1',
+          proof_blob_ref: proof.sha,
           start_tick: 1,
           end_tick: 1,
           covered_record_ids: ['evt_ep_1'],
         },
       },
-    }], 'anc_ep_1');
+    }], 'anc_ep_1', { proof: { bytes: proof.bytes } });
 
     // after coverage: grade lifts — the intermediate-state reason no longer applies
     const after = svc.runFsck('proj_ep', 'thr_ep', { rebuildSqlite: false });
@@ -1924,6 +1952,49 @@ test('non-deterministic lineage with mixed types keeps honest divergent_heads bl
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });
     fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('epoch certificate with dangling proof blob ref is refused at admission (xiaoc 5r r2)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-escq-'));
+  try {
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: threadpassRegistry() });
+    const now = new Date().toISOString();
+    const mkAnchor = (id: string, parents: string[]) => ({
+      anchor_id: id, space_id: 'thr_escq', lineage_id: 'strm_main', parents,
+      workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+      head_event_ids: [], created_at: now,
+    });
+    engine.executeTransaction('proj_escq', {
+      space_id: 'thr_escq', is_new_space: true,
+      affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: null, anchor: mkAnchor('anc_1', []), events: [] }],
+      journal_events: [],
+    });
+    // probe-verified pre-fix: this committed cleanly and the coverage chain graded on its say-so
+    assert.throws(
+      () => engine.executeTransaction('proj_escq', {
+        space_id: 'thr_escq', is_new_space: false,
+        affected_lineages: [{
+          lineage_id: 'strm_main', expected_parent_head: 'anc_1', anchor: mkAnchor('anc_2', ['anc_1']), events: [],
+          controls: [{
+            schema_version: SCHEMA_VERSION, kind: 'control' as const, control_id: 'ctrl_cert1', lineage_id: 'strm_main',
+            commit_txn_id: 'pending', created_at: now,
+            payload: {
+              type: 'core:epoch_batch_certificate',
+              certificate: {
+                certificate_kind: 'epoch_batch_certificate', trust_domain_id: 'td', resource_scope: 'x',
+                proof_algorithm: 'core.batchproof.sha256-binary-merkle.1', proof_blob_ref: 'a'.repeat(64),
+                start_tick: 1, end_tick: 2, covered_record_ids: ['ev_x'],
+              },
+            },
+          }],
+        }],
+        journal_events: [],
+      }),
+      /Required blob references do not resolve/,
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 

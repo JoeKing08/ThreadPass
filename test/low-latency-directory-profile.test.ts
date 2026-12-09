@@ -249,10 +249,14 @@ test('end-to-end: missing proof blob breaks fsck closure and the release barrier
       end_tick: sealed.end_tick,
       transitions: sealed.transitions,
     });
-    engine.executeTransaction('hot_ns', checkpointTxSpec(artifact, false));
+    // xiaoc 5r-r2: a dangling proof blob ref is rejected at write time now — the missing-blob
+    // scenario is post-commit object loss, so commit with the blob and then delete the object.
+    engine.executeTransaction('hot_ns', checkpointTxSpec(artifact, true));
+    const blobSha = sha256Hex(artifact.proof_blob_bytes);
+    fs.rmSync(path.join(home, 'namespaces', 'hot_ns', 'spaces', 'space_hot', 'blobs', 'objects', blobSha.slice(0, 2), blobSha), { force: true });
     const fsck = engine.runFsck('hot_ns', 'space_hot', { requireTrustedSignature: false });
     assert.equal(fsck.ok, false, 'uncovered proof blob must break the recovery closure');
-    assert.equal(fsck.txn_reports[0]?.status, 'broken_dependency_closure');
+    assert.equal(fsck.txn_reports[0]?.status, 'incomplete_unverified_txn');
     const barrier = releaseBarrierCheck({
       checkpoint_present: true,
       trust_domain_id: 'dom_1',
