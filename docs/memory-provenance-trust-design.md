@@ -45,9 +45,16 @@ a stored string. A stored tier is a claim; a derived tier is evidence.
 ```
 memory_trust_tier(entry, reading_node) =
   human_authority      if the committing txn carried a valid operator ConfirmationProof
-                         (nonce consumed, signature verified — existing machinery)
-  device_verified      if committed by a device whose key is pinned 'active' at the reading
-                         node (including self), without operator confirmation
+                         whose content_sha256 binds EXACTLY this revision's payload hash
+                         (see §5-Q1 — the binding equality is a hard prerequisite, not optional)
+  owner_self           if committed by the READING NODE'S OWN device identity (active key),
+                         without operator confirmation — see §5-F1: in the single-owner threat
+                         model the owner's device IS the human-authority proxy (a compromised
+                         owner device means the TCB is gone and no in-system defense exists);
+                         the confirmation ceremony is an UPGRADE for cross-device human proof,
+                         not a tax on baseline operation
+  device_verified      if committed by a DIFFERENT device whose key is pinned 'active' at the
+                         reading node, without operator confirmation
   retired_legacy       if committed by a 'retired' device — historical writes remain valid
                          evidence of their time but carry a downgrade marker (mirrors the
                          trusted-key lifecycle semantics already in fsck)
@@ -71,10 +78,21 @@ proof evidence. All of it already exists. **Zero new crypto machinery.**
    mandatory. Writes without it are honestly `device_verified` at best.
 3. Self-claimed `importance`/`source` STAY in the payload — but demoted to hints. The retrieval
    contract (xiaoB side) becomes: effective importance = min(claimed, tier ceiling). Proposed
-   ceilings: human_authority 1000, device_verified 800, retired_legacy 600, unverified_import
-   300 (below the compression floor — low-trust content compresses first, never rides the
-   floor), revoked_untrusted 0/excluded. Ceilings are retrieval policy; the storage layer only
-   supplies verifiable tier evidence.
+   ceilings (v2, after xiaob adversarial F1): human_authority 1000, **owner_self 1000**,
+   device_verified 700, retired_legacy 600, unverified_import 300 (below the compression
+   floor — low-trust content compresses first, never rides the floor), revoked_untrusted
+   0/excluded. The v1 draft capped device_verified at 800 and did not distinguish owner-self —
+   xiaob's F1 proved that table would kill the flagship scenario (the peanut-allergy memory
+   written through the ceremony-less MCP path could never reach the floor). The corrected
+   threat decomposition: the adversarial surface is FOREIGN content; the owner's own device
+   in single-owner operation is the human-authority proxy by construction. Ceilings are
+   retrieval policy; the storage layer only supplies verifiable tier evidence.
+4b. **Downgrade visibility** (xiaob F2, adopted): scan annotates `downgraded_from` whenever the
+   chain's historical maximum tier exceeds the tip's tier. The A9 downgrade is semantically
+   correct but silent — a low-trust overwrite of a human-authority memory must not read as a
+   naturally mid-importance memory. The annotation costs nothing (derivation inputs are already
+   in hand) and turns attack-evidence-in-history into attack-evidence-on-surface — the same
+   memory-lie family discipline as F5's conflict surfacing.
 4. Scan cost: one txn-proof lookup per entry — a sqlite/indexed read at v1 scale; cacheable
    per scan since many entries share committing txns in practice.
 
@@ -127,6 +145,18 @@ overwriting a human_authority memory downgrades the chain tip honestly. Retrieva
 downgrade; history preserves the human-authority revision. This is the desired behavior — a
 compromised agent cannot inherit the human's authority by editing their facts.
 
+**Q1 (xiaob clarification, confirmed): ConfirmationProof content binding.** The proof type
+carries `content_sha256` — the ceremony binds content, not just a nonce. Design consequence made
+explicit as a HARD prerequisite: the human_authority derivation requires
+`proof.content_sha256 == canonicalSha256(revision payload)`. Without the equality check a single
+ceremony could be replayed to launder unlimited writes into human_authority — one ceremony's
+trust wholesaled. Nonce-consumption is a write-time property and cannot be re-verified at scan
+time, so content-binding equality is the scan-time defense. Binding target: the PLAINTEXT
+content hash — the operator confirms what they see in the ceremony, and ciphertext is not
+human-reviewable; scan already decrypts survivors, so verifying
+`proof.content_sha256 == sha256(decrypted content)` costs nothing extra and binds the proof to
+the exact human-reviewed bytes. ✔ prerequisite documented, implementation will enforce.
+
 **A10. Projections.** Auto/manual projections derive tier from their own committing txn. A
 projection compressing human_authority sources but committed by an unverified agent is
 unverified_import — correct and important: the compression pipeline can launder trust if
@@ -143,7 +173,7 @@ projections inherited source tiers. They must not.
 
 ## 7. Implementation plan (after adversarial round converges)
 
-1. `scan`/`read` tier derivation + evidence annotation (storage, mine)
+1. `scan`/`read` tier derivation + evidence annotation incl. `downgraded_from` surfacing (storage, mine)
 2. optional confirmation-proof parameter on write (storage, mine)
 3. retrieval-side ceiling policy + trust filtering (xiaoB)
 4. regression probes: floor-riding attempt by unverified device capped; revoked device memory
