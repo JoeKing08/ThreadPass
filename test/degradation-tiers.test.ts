@@ -1945,10 +1945,13 @@ test('escrow quota admission: grantless dispatch is refused (xiaob 5r r1 f1)', (
     engine.executeTransaction('proj_escq', {
       space_id: 'thr_escq', is_new_space: true,
       affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: null, anchor: mkAnchor('anc_1', []), events: [] }],
-      journal_events: [je('je_g1', 'core:grant_issued', {
-        grant_id: 'g1', max_total_spawns: 5, max_depth: 1,
-        grantee_lineage_id: 'strm_w', allowed_actions: ['fork'], workspace_scope: ['*'],
-      })],
+      journal_events: [
+        je('je_cd', 'core:coordinator_designated', { coordinator_lineage_id: 'strm_main' }),
+        je('je_g1', 'core:grant_issued', {
+          grant_id: 'g1', max_total_spawns: 5, max_depth: 1,
+          grantee_lineage_id: 'strm_w', allowed_actions: ['fork'], workspace_scope: ['*'],
+        }, ['je_cd']),
+      ],
     });
     // a dispatch with no grant_id at all is NO-quota, not merely over-quota — refused
     assert.throws(
@@ -1965,7 +1968,17 @@ test('escrow quota admission: grantless dispatch is refused (xiaob 5r r1 f1)', (
       affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: 'anc_1', anchor: mkAnchor('anc_2', ['anc_1']), events: [] }],
       journal_events: [je('je_d2', 'core:dispatch_committed', { dispatch_id: 'd2', grant_id: 'g1' }, ['je_g1'])],
     });
-    // coordinator-actor grantless dispatch is the legal root-authority spawn path
+    // self-attested coordinator identity does not authorize: actor claiming to be the
+    // coordinator while the projection says otherwise is refused (xiaob 5r r2 regression)
+    assert.throws(
+      () => engine.executeTransaction('proj_escq', {
+        space_id: 'thr_escq', is_new_space: false,
+        affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: 'anc_2', anchor: mkAnchor('anc_3', ['anc_2']), events: [] }],
+        journal_events: [{ ...je('je_dX', 'core:dispatch_committed', { dispatch_id: 'dX' }, ['je_d2']), actor_lineage_id: 'strm_impostor', coordinator_lineage_id: 'strm_impostor' }],
+      }),
+      /no grant_id/,
+    );
+    // the real projected coordinator's grantless dispatch is the legal root-authority path
     engine.executeTransaction('proj_escq', {
       space_id: 'thr_escq', is_new_space: false,
       affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: 'anc_2', anchor: mkAnchor('anc_3', ['anc_2']), events: [] }],

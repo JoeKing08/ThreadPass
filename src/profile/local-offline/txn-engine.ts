@@ -2504,10 +2504,15 @@ export class LocalOfflineEngine {
                 // its own spawns are the legal root of every quota chain (service-level fork
                 // path relies on this; nested forks always carry a matched grant). A non-
                 // coordinator spawn without a grant is NO-quota evasion and fails closed.
-                const jeAuth = je as { actor_lineage_id?: string; coordinator_lineage_id?: string };
-                if (jeAuth.actor_lineage_id !== jeAuth.coordinator_lineage_id) {
+                // xiaob 5r-r2 probe: the exemption must not compare two self-attested fields
+                // of the same event — enforcement cannot be authorized by the data it
+                // constrains. The coordinator identity comes from the projected
+                // coordinator_designation chain; the actor must BE that lineage.
+                const jeActor = (je as { actor_lineage_id?: string }).actor_lineage_id;
+                const projectedCoordinators = new Set(projected.coordinator_lineage_ids);
+                if (!jeActor || !projectedCoordinators.has(jeActor)) {
                   throw new TransactionContractError(
-                    `Dispatch ${data.dispatch_id} carries no grant_id: non-coordinator spawning must be quota-bound to a grant — only the coordinator lineage itself is root spawn authority (write-time quota enforcement)`,
+                    `Dispatch ${data.dispatch_id} carries no grant_id: non-coordinator spawning must be quota-bound to a grant — only the projected coordinator lineage is root spawn authority (write-time quota enforcement)`,
                   );
                 }
                 continue;
