@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { newId, sha256Hex } from '../core/canonical.js';
 import { SCHEMA_VERSION, type ControlRecord, type LineageAnchor } from '../core/types.js';
-import type { LocalOfflineEngine } from '../profile/local-offline/txn-engine.js';
+import { CommitConflictError, FencingViolationError, type LocalOfflineEngine } from '../profile/local-offline/txn-engine.js';
 import {
   MEMORY_DEFAULT_SPACE,
   MEMORY_LINEAGE,
@@ -146,51 +146,92 @@ export class MemoryBank {
 
   private commitMemRecords(payloads: MemControlPayload[]): { txn_id: string } {
     if (payloads.length === 0) throw new Error('commitMemRecords requires at least one payload');
-    const store = this.engine.openStore(this.namespaceId, this.spaceId);
-    let headAnchorId: string | null;
-    let isGenesis = false;
-    try {
-      const row = store.getLineage(MEMORY_LINEAGE);
-      headAnchorId = row?.head_anchor_id ?? null;
-      isGenesis = !row;
-    } finally {
-      store.close();
-    }
+    // CAS retry loop: independent memory facts carry no causal dependency on the current
+    // head, so a lost race against a concurrent writer (distiller hook process vs main
+    // agent — the third write path makes this shape production-normal) is retried with a
+    // freshly read head rather than surfaced as failure. Anything that is NOT a head race
+    // (contract violations, corruption) still throws on first sight — the retry is scoped
+    // to CommitConflictError exactly because retrying a deterministic failure is a lie.
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      if (attempt > 0) {
+        // jittered backoff: the competing transaction needs wall-clock time to finish;
+        // immediate retry just re-collides with the same in-flight commit. Atomics.wait is
+        // the only true sleep available in fully-synchronous code.
+        const waitMs = 15 + Math.floor(Math.random() * 35) + attempt * 5;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+      }
+      const store = this.engine.openStore(this.namespaceId, this.spaceId);
+      let headAnchorId: string | null;
+      let isGenesis = false;
+      try {
+        const row = store.getLineage(MEMORY_LINEAGE);
+        headAnchorId = row?.head_anchor_id ?? null;
+        isGenesis = !row;
+      } finally {
+        store.close();
+      }
 
-    const nowIso = this.engine.clock.wallIso();
-    const controls: ControlRecord[] = payloads.map((payload) => ({
-      schema_version: SCHEMA_VERSION,
-      kind: 'control',
-      control_id: newId('ctrl', 8),
-      lineage_id: MEMORY_LINEAGE,
-      commit_txn_id: 'pending',
-      created_at: nowIso,
-      payload: payload as never,
-    }));
-    const anchor: LineageAnchor = {
-      anchor_id: newId('anc', 8),
-      space_id: this.spaceId,
-      lineage_id: MEMORY_LINEAGE,
-      parents: headAnchorId ? [headAnchorId] : [],
-      workspace_manifest: { kind: 'memory_bank', version: 1 },
-      summary: `memory bank ${payloads.map((p) => p.type).join(',')}`,
-      head_event_ids: [],
-      control_only_kind: payloads[0].type,
-      created_at: nowIso,
-    };
-    return this.engine.executeTransaction(this.namespaceId, {
-      space_id: this.spaceId,
-      ...(isGenesis ? { is_new_space: true } : {}),
-      affected_lineages: [
-        {
-          lineage_id: MEMORY_LINEAGE,
-          expected_parent_head: headAnchorId,
-          anchor,
-          events: [],
-          controls,
-        },
-      ],
-    });
+      const nowIso = this.engine.clock.wallIso();
+      const controls: ControlRecord[] = payloads.map((payload) => ({
+        schema_version: SCHEMA_VERSION,
+        kind: 'control',
+        control_id: newId('ctrl', 8),
+        lineage_id: MEMORY_LINEAGE,
+        commit_txn_id: 'pending',
+        created_at: nowIso,
+        payload: payload as never,
+      }));
+      const anchor: LineageAnchor = {
+        anchor_id: newId('anc', 8),
+        space_id: this.spaceId,
+        lineage_id: MEMORY_LINEAGE,
+        parents: headAnchorId ? [headAnchorId] : [],
+        workspace_manifest: { kind: 'memory_bank', version: 1 },
+        summary: `memory bank ${payloads.map((p) => p.type).join(',')}`,
+        head_event_ids: [],
+        control_only_kind: payloads[0].type,
+        created_at: nowIso,
+      };
+      try {
+        return this.engine.executeTransaction(this.namespaceId, {
+          space_id: this.spaceId,
+          ...(isGenesis ? { is_new_space: true } : {}),
+          affected_lineages: [
+            {
+              lineage_id: MEMORY_LINEAGE,
+              expected_parent_head: headAnchorId,
+              anchor,
+              events: [],
+              controls,
+            },
+          ],
+        });
+      } catch (err) {
+        // Retryable races (all scoped narrow — a deterministic failure must never be retried):
+        // - CommitConflictError: head CAS or stream lease held by a concurrent committer
+        // - FencingViolationError carrying 'stale fencing_epoch': our staging snapshot was
+        //   overtaken by a competitor's completed commit. This is NOT a genuine fencing
+        //   violation in the memory domain: mem_main writes are causally independent
+        //   commutative facts, so no recovery-takeover semantics apply to them — the epoch
+        //   bump here only ever means "someone else committed first", and re-staging fresh
+        //   is the correct response. A genuine fencing breach would re-occur identically on
+        //   retry and exhaust the bounded loop into a loud throw.
+        if (
+          err instanceof CommitConflictError ||
+          (err instanceof FencingViolationError && /stale fencing_epoch/.test(err.message)) ||
+          // sqlite busy-timeout expiry under cross-process write contention — transient
+          // by construction (a competitor holds the write lock), independent memory facts
+          // carry no ordering requirement so waiting-and-restaging is always safe
+          (err instanceof Error && /database is locked/.test(err.message))
+        ) {
+          lastErr = err;
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   }
 
   write(spec: MemoryWriteSpec): { memory_id: string; revision: 1; txn_id: string } {

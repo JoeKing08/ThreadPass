@@ -11,6 +11,10 @@ import { pinTrustedDeviceKey, loadTrustedDeviceKeys } from '../src/profile/local
 import { encryptMemoryContent } from '../src/memory/keys.js';
 import { issueConfirmationProof } from '../src/apps/threadpass/shell/trust.js';
 import { sha256Hex } from '../src/core/canonical.js';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-membank-${label}-`));
@@ -646,6 +650,54 @@ test('provenance tiers: owner_self baseline, human_authority ceremony upgrade, d
   const original = edited.find((e) => e.revision === 1);
   assert.equal(original?.trust_tier, 'human_authority');
   assert.equal(original?.downgraded_from, undefined, 'the strong revision itself carries no downgrade marker');
+});
+
+test('cross-process concurrent writers: CAS retry serializes independent facts, zero loss (distiller-path precondition)', async () => {
+  const home = homeOf('xproc');
+  // seed the space first so init itself is not the raced variable
+  const seed = openBank(home);
+  seed.bank.write({ content: 'seed', importance: 1, category: 'probe' });
+
+  const writerScript = [
+    "import { LocalOfflineEngine } from 'threadpass/txn-engine.js';",
+    "import { MemoryBank } from 'threadpass/memory/bank.js';",
+    "import { memoryRegistry } from 'threadpass/memory/schema.js';",
+    "const [home, worker, count] = process.argv.slice(2);",
+    "const engine = new LocalOfflineEngine({ homeDir: home, registry: memoryRegistry() });",
+    "const bank = new MemoryBank(engine);",
+    "const out = [];",
+    "for (let i = 0; i < Number(count); i++) {",
+    "  try { bank.write({ content: `worker-${worker}-fact-${i}`, importance: 400, category: 'xproc' }); out.push(1); }",
+    "  catch (e) { out.push(0); console.error(String(e && e.message || e).slice(0, 120)); }",
+    "}",
+    "console.log('okcount', out.filter(Boolean).length);",
+  ].join('\n');
+
+  const dist = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'src');
+  const scriptPath = path.join(home, 'xproc-writer.mjs');
+  fs.writeFileSync(
+    scriptPath,
+    writerScript
+      .replaceAll('threadpass/txn-engine.js', path.join(dist, 'profile/local-offline/txn-engine.js'))
+      .replaceAll('threadpass/memory/bank.js', path.join(dist, 'memory/bank.js'))
+      .replaceAll('threadpass/memory/schema.js', path.join(dist, 'memory/schema.js')),
+  );
+
+  const N = 10;
+  const runWriter = (w: number) =>
+    execFileAsync(process.execPath, [scriptPath, home, String(w), String(N)], { timeout: 120000 });
+  const results = await Promise.all([runWriter(0), runWriter(1)]);
+  for (const r of results) {
+    const m = /okcount (\d+)/.exec(r.stdout);
+    assert.equal(m?.[1], String(N), `every write in the worker must land — retries absorb the races: ${r.stderr.slice(0, 200)}`);
+  }
+  const verify = openBank(home);
+  const contents = new Set(verify.bank.scan({}).map((e) => e.content));
+  for (let w = 0; w < 2; w++) {
+    for (let i = 0; i < N; i++) {
+      assert.ok(contents.has(`worker-${w}-fact-${i}`), `worker-${w}-fact-${i} must survive both processes committing concurrently`);
+    }
+  }
 });
 
 test('scanAcrossBanks federation: merged view ordered, space_id annotated, isolation preserved', () => {
