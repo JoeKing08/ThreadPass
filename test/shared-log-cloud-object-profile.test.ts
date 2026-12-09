@@ -248,3 +248,36 @@ test('idempotent retry short-circuit: resubmission is exactly-once, tampered ret
     cleanup();
   }
 });
+
+test('activation re-drive of a superseded transaction is an honest idempotent success, never a false conflict (xiaob 10r2-r4 probe)', () => {
+  const home = tempHome('actredrive');
+  const { cleanup, svc, txnId } = realBundle(home);
+  try {
+    const backend = new MemoryCloudBackend();
+    const profile = new SharedLogCloudObjectProfile(backend);
+    const initBundle = bundleForTxn(svc, home, txnId);
+    profile.setActivationTrustedKeys(initBundle.trustedKeys);
+    profile.submitTransaction(initBundle);
+    profile.activate('proj_cloud', 'thr_cloud', txnId);
+    const obs1 = svc.observeLifecycle({ projectId: 'proj_cloud', threadId: 'thr_cloud', streamId: 'strm_main', state: 'active', source: 'probe', evidence: { purpose: 'chain1' } });
+    profile.submitTransaction(bundleForTxn(svc, home, obs1.txn_id));
+    profile.activate('proj_cloud', 'thr_cloud', obs1.txn_id);
+    const obs2 = svc.observeLifecycle({ projectId: 'proj_cloud', threadId: 'thr_cloud', streamId: 'strm_main', state: 'active', source: 'probe', evidence: { purpose: 'chain2' } });
+    profile.submitTransaction(bundleForTxn(svc, home, obs2.txn_id));
+    assert.equal(profile.activate('proj_cloud', 'thr_cloud', obs2.txn_id).state, 'local_observed');
+    // crash-recovery re-drive of the superseded obs1: pre-fix this escaped as a raw CAS
+    // conflict even though obs1's activation is committed history — the chain can only have
+    // advanced through obs1 itself, so the activation record proves the decision held
+    assert.equal(profile.activate('proj_cloud', 'thr_cloud', obs1.txn_id).state, 'local_observed');
+    // exactly one activation record per txn despite the re-drives
+    const acts = backend.readLog('spaces/proj_cloud/thr_cloud/control-log')
+      .map((e) => JSON.parse(new TextDecoder().decode(e.bytes)) as { kind?: string; txn_id?: string })
+      .filter((e) => e.kind === 'activation');
+    assert.equal(acts.length, 3);
+    assert.equal(new Set(acts.map((a) => a.txn_id)).size, 3);
+    // never-submitted stays fail-closed
+    assert.equal(profile.activate('proj_cloud', 'thr_cloud', 'txn_never_existed').state, 'incomplete_closure');
+  } finally {
+    cleanup();
+  }
+});

@@ -249,9 +249,25 @@ export class SharedLogCloudObjectProfile implements StoragePort, SyncTransportPo
     replication: Record<string, 'missing' | 'local_observed' | 'durable_replicated'>;
   } {
     const log = this.backend.readLog(logIdFor(namespaceId, spaceId));
-    const finalize = log.map((e) => JSON.parse(new TextDecoder().decode(e.bytes)) as Record<string, unknown>)
-      .find((e) => e.kind === 'finalize' && e.txn_id === txnId);
+    const parsedLog = log.map((e) => JSON.parse(new TextDecoder().decode(e.bytes)) as Record<string, unknown>);
+    const finalize = parsedLog.find((e) => e.kind === 'finalize' && e.txn_id === txnId);
     if (!finalize) return { state: 'incomplete_closure', replication: {} };
+    // xiaob 10r2-r4: activation is recorded in the log so that re-driving activation of an
+    // already-activated (possibly superseded) transaction is an honest idempotent success
+    // rather than a false CAS conflict — post-fix the chain can only advance through the txn
+    // itself, so a recorded activation proves the commit decision held. Without the record a
+    // crash-recovery re-drive of a superseded txn cannot be distinguished from a genuinely
+    // lagging/conflicting activation, and the raw CAS throw lied about committed reality.
+    const priorActivation = parsedLog.find((e) => e.kind === 'activation' && e.txn_id === txnId);
+    if (priorActivation) {
+      const replicationReplay: Record<string, 'missing' | 'local_observed' | 'durable_replicated'> = {};
+      const probeReplay = this.bundleFromCloud(namespaceId, spaceId, txnId);
+      if (probeReplay) {
+        for (const rel of Object.keys(probeReplay.objects)) replicationReplay[rel] = this.backend.replicationState(keyFor(probeReplay.manifest, rel));
+      }
+      const allRep = Object.values(replicationReplay).length > 0 && Object.values(replicationReplay).every((st) => st === 'durable_replicated');
+      return { state: allRep ? 'durable_replicated' : 'local_observed', replication: replicationReplay };
+    }
     const probe = this.bundleFromCloud(namespaceId, spaceId, txnId);
     if (!probe) return { state: 'incomplete_closure', replication: {} };
     const requiredRels = [
@@ -312,6 +328,17 @@ export class SharedLogCloudObjectProfile implements StoragePort, SyncTransportPo
       }
       if (lastJournal) this.journalHeads.set(`${namespaceId}/${spaceId}`, lastJournal.journal_event_id);
     }
+    // Record the activation decision in the log AFTER all head CAS writes succeed, so a crash
+    // before the record leaves activation re-drivable (head writes are idempotent replays) and
+    // a crash after it is final. The record is what lets later re-drives and observers tell
+    // committed-and-activated apart from committed-but-never-activated.
+    const actLogId = logIdFor(namespaceId, spaceId);
+    this.backend.appendIfSeq(actLogId, this.backend.readLog(actLogId).length + 1, textBytes({
+      kind: 'activation',
+      txn_id: txnId,
+      manifest_hash: probe.manifest.manifest_hash,
+      activated_anchor_ids: [...this.anchorsInBundle(probe)].map(([, a]) => a.anchor_id),
+    }));
     this.activated.set(txnId, probe);
     const allReplicated = Object.values(replication).every((s) => s === 'durable_replicated');
     return { state: allReplicated ? 'durable_replicated' : 'local_observed', replication };
