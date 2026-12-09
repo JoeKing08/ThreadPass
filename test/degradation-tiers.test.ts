@@ -2300,3 +2300,73 @@ test('watermark poisoning: foreign or appended certificate lines cannot jump the
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('cross-device positive path: legitimate epoch coverage uplift propagates through sync export/import (xiaob 10r2 r1 probe)', () => {
+  // every coverage-chain hardening was adversarially constructed — this is the positive
+  // control proving the legitimate path genuinely works end to end: write epoch record on
+  // device A, checkpoint-cover it, export sync package, import on device B, and the grading
+  // uplift must propagate with the proof blob deep-verified through B's own live path
+  const epochType = {
+    domain: 'event' as const,
+    type: 'wavevm:epoch_note',
+    namespace: 'wavevm',
+    contract_version: 'wavevm.test.1',
+    policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+    tiers: {
+      attestation: 'epoch_batch' as const,
+      conflict_evidence: 'preserve_receipt' as const,
+      durability: 'certified_durable' as const,
+    },
+  };
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-xa-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-xb-'));
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-xfer-'));
+  try {
+    const svcA = new ThreadPassService({ homeDir: homeA, registry: threadpassRegistry().register(epochType) });
+    const now = new Date().toISOString();
+    const wsMan = { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] };
+    svcA.engine.executeTransaction('proj_x', {
+      space_id: 'thr_x', is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main', expected_parent_head: null,
+        anchor: { anchor_id: 'anc_1', space_id: 'thr_x', lineage_id: 'strm_main', parents: [], workspace_manifest: wsMan, head_event_ids: [], created_at: now },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_x1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now, payload: { type: 'wavevm:epoch_note', note: 'cross-device' },
+        }],
+        controls: [],
+      }],
+    });
+    svcA.openHotPathSession({ projectId: 'proj_x', threadId: 'thr_x', resourceScope: 'wavevm:epoch_note' });
+    svcA.recordHotPathTransition({ projectId: 'proj_x', threadId: 'thr_x', resourceScope: 'wavevm:epoch_note', tick: 0, stateRootSha256: 'aa'.repeat(32), recordIds: ['evt_x1'] });
+    const committed = svcA.commitHotPathCheckpoint({ projectId: 'proj_x', threadId: 'thr_x', streamId: 'strm_main', resourceScope: 'wavevm:epoch_note' });
+
+    const pkg = exportSyncPackage(svcA.engine, 'proj_x', 'thr_x', path.join(transfer, 'pkg'));
+    // the proof blob must physically travel with the package — coverage dies without it
+    assert.ok(fs.existsSync(path.join(pkg.package_dir, 'blobs', 'objects', committed.proof_blob_ref.slice(0, 2), committed.proof_blob_ref)), 'proof blob must be inside the sync package');
+
+    pinTrustedDeviceKey(homeB, {
+      device_id: svcA.engine.identity.device_id,
+      namespace_id: 'proj_x',
+      public_key_spki_b64: svcA.engine.identity.public_key_spki_b64,
+      status: 'active',
+    });
+    const svcB = new ThreadPassService({ homeDir: homeB, registry: threadpassRegistry().register(epochType) });
+    const report = svcB.importSyncPackage('proj_x', 'thr_x', pkg.package_dir);
+    assert.equal(report.status, 'imported_verified');
+    const fsckB = svcB.runFsck('proj_x', 'thr_x', { rebuildSqlite: false });
+    assert.equal(fsckB.ok, true, JSON.stringify({ notes: fsckB.evidence_notes, findings: fsckB.proof_blob_findings }));
+    // the grading uplift propagates: no intermediate-state annotation on B
+    assert.equal(fsckB.evidence_notes.some((n) => n.type === 'wavevm:epoch_note'), false,
+      'covered record must not carry the non-final annotation on the importing device');
+    // B deep-verified the proof blob through its own live path — credit is earned, not inherited
+    assert.equal(fsckB.proof_blob_findings.length, 1);
+    assert.equal(fsckB.proof_blob_findings[0].ok, true);
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
+  }
+});
