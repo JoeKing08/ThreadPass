@@ -13,6 +13,7 @@ import type { CommitIntentProof, ConfirmationProof, TrustedDeviceKey } from '../
 export type MemoryTrustTier =
   | 'human_authority'
   | 'owner_self'
+  | 'owner_delegated'
   | 'device_verified'
   | 'retired_legacy'
   | 'unverified_import'
@@ -24,9 +25,55 @@ export const TIER_STRENGTH: readonly MemoryTrustTier[] = [
   'unverified_import',
   'retired_legacy',
   'device_verified',
+  'owner_delegated',
   'owner_self',
   'human_authority',
 ];
+
+/**
+ * Delegation certificate (docs/memory-sub-delegation-design.md §4.1). Carried inside the
+ * signed mem payload — xiaob's pivot: cert in the payload evidence region has identical
+ * tamper resistance (stripping/replacing it breaks the commit signature coverage) and
+ * keeps core types literally untouched.
+ */
+export interface DelegationCertificate {
+  schema_version: 1;
+  cert_id: string;
+  delegate_device_id: string;
+  delegate_public_key_spki_b64: string;
+  owner_device_id: string;
+  owner_public_key_spki_b64: string;
+  scope: {
+    namespaces: string[];
+    operation_kinds: string[];
+    tier_ceiling: MemoryTrustTier;
+  };
+  issued_at: string;
+  expires_at: string | null;
+  revocation_check: 'trusted-keys-presence';
+  signature_b64: string;
+}
+
+/** Verify the owner signature over the canonical unsigned certificate. */
+export function verifyDelegationCertificate(cert: DelegationCertificate): boolean {
+  if (!cert.signature_b64 || !cert.owner_public_key_spki_b64) return false;
+  const { signature_b64: _sig, ...unsigned } = cert;
+  try {
+    const pubKey = crypto.createPublicKey({
+      key: Buffer.from(cert.owner_public_key_spki_b64, 'base64'),
+      format: 'der',
+      type: 'spki',
+    });
+    return crypto.verify(
+      null,
+      Buffer.from(canonicalJson(unsigned), 'utf8'),
+      pubKey,
+      Buffer.from(cert.signature_b64, 'base64'),
+    );
+  } catch {
+    return false;
+  }
+}
 
 export interface MemoryTrustEvidence {
   tier: MemoryTrustTier;
@@ -80,6 +127,9 @@ export function deriveMemoryTrustTier(inputs: {
   namespaceId: string;
   spaceId: string;
   ownDeviceId: string;
+  delegationCert?: DelegationCertificate;
+  operationKind?: string;
+  committedAt?: string;
 }): MemoryTrustEvidence {
   const { proof, trustedKeys, namespaceId, spaceId, ownDeviceId } = inputs;
   if (!proof || !proof.signer_device_id) {
@@ -109,6 +159,61 @@ export function deriveMemoryTrustTier(inputs: {
   if (ledgerEntry && keyStatus === 'revoked') {
     return {
       tier: 'revoked_untrusted',
+      signer_device_id: signerId,
+      key_status: keyStatus,
+      proof_present: true,
+      confirmation_proof_present: inputs.confirmationProof !== undefined,
+    };
+  }
+
+  // delegation dominates when a cert rides the payload (docs/memory-sub-delegation-design §4.4):
+  // every field of the chain must verify or the shape is evidence-corrupted. Ceremony proofs on
+  // delegated writes are ignored by design (A9 — operator upgrade path is rewrite-as-owner,
+  // which is semantically more honest: the human takes OVER the memory rather than confirming
+  // the distiller's inference).
+  const dc = inputs.delegationCert;
+  if (dc) {
+    const ownerEntry = trustedKeys.find(
+      (k) =>
+        k.device_id === dc.owner_device_id &&
+        k.status === 'active' &&
+        k.public_key_spki_b64 === dc.owner_public_key_spki_b64 &&
+        k.namespace_id === namespaceId &&
+        (k.space_id === undefined || k.space_id === spaceId),
+    ) ?? trustedKeys.find(
+      // owner keys pinned without a space binding still count — pin granularity varies
+      (k) =>
+        k.device_id === dc.owner_device_id &&
+        k.status === 'active' &&
+        k.public_key_spki_b64 === dc.owner_public_key_spki_b64,
+    );
+    const committedAt = inputs.committedAt ?? '';
+    const timeValid =
+      committedAt !== '' &&
+      committedAt >= dc.issued_at &&
+      (dc.expires_at === null || committedAt <= dc.expires_at);
+    const chainValid =
+      verifyDelegationCertificate(dc) &&
+      dc.delegate_device_id === signerId &&
+      dc.delegate_public_key_spki_b64 === proof.public_key_spki_b64 &&
+      ownerEntry !== undefined &&
+      dc.scope.namespaces.includes(namespaceId) &&
+      (inputs.operationKind === undefined || dc.scope.operation_kinds.includes(inputs.operationKind)) &&
+      timeValid &&
+      ledgerEntry !== undefined &&
+      keyMaterialMatches &&
+      keyStatus === 'active';
+    if (chainValid) {
+      return {
+        tier: dc.scope.tier_ceiling,
+        signer_device_id: signerId,
+        key_status: keyStatus,
+        proof_present: true,
+        confirmation_proof_present: inputs.confirmationProof !== undefined,
+      };
+    }
+    return {
+      tier: 'unverified_import',
       signer_device_id: signerId,
       key_status: keyStatus,
       proof_present: true,

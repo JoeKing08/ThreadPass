@@ -1,4 +1,5 @@
 import test from 'node:test';
+import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,7 +12,7 @@ import { MemoryKeyStore } from '../src/memory/keys.js';
 import { pinTrustedDeviceKey, loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
 import { encryptMemoryContent } from '../src/memory/keys.js';
 import { issueConfirmationProof } from '../src/apps/threadpass/shell/trust.js';
-import { sha256Hex } from '../src/core/canonical.js';
+import { canonicalJson, sha256Hex } from '../src/core/canonical.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -773,6 +774,105 @@ test('cross-process forget x write race: loser fails loud, no silent loss, no re
     forgottenIdsUpdated.length,
     0,
     'an update must never resurrect or post-date a forget tombstone silently',
+  );
+});
+
+test('sub-delegation: distilled writes cap at owner_delegated, forged cert fails closed, overwrite downgrade visible', () => {
+  const home = homeOf('subdel');
+  const { bank, engine } = openBank(home);
+
+  // build a delegate sub-identity + owner-signed certificate
+  const delegatePair = crypto.generateKeyPairSync('ed25519');
+  const delegatePub = delegatePair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const delegatePriv = delegatePair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+  const delegateIdentity = {
+    device_id: 'dev_distiller_test',
+    public_key_spki_b64: delegatePub,
+    private_key_pkcs8_b64: delegatePriv,
+    created_at: new Date().toISOString(),
+  };
+  // delegate registers in trusted keys (revocation machine = existing lifecycle, design A4)
+  pinTrustedDeviceKey(home, {
+    device_id: delegateIdentity.device_id,
+    namespace_id: 'memory',
+    public_key_spki_b64: delegatePub,
+    status: 'active',
+  });
+  const owner = engine.identity;
+  const unsignedCert = {
+    schema_version: 1 as const,
+    cert_id: 'delg_test1',
+    delegate_device_id: delegateIdentity.device_id,
+    delegate_public_key_spki_b64: delegatePub,
+    owner_device_id: owner.device_id,
+    owner_public_key_spki_b64: owner.public_key_spki_b64,
+    scope: {
+      namespaces: ['memory'],
+      operation_kinds: ['mem:write', 'mem:update'],
+      tier_ceiling: 'owner_delegated' as const,
+    },
+    issued_at: '2020-01-01T00:00:00Z',
+    expires_at: null,
+    revocation_check: 'trusted-keys-presence' as const,
+  };
+  const ownerPriv = crypto.createPrivateKey({
+    key: Buffer.from(owner.private_key_pkcs8_b64, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const certSig = crypto.sign(null, Buffer.from(canonicalJson(unsignedCert), 'utf8'), ownerPriv).toString('base64');
+  const cert = { ...unsignedCert, signature_b64: certSig };
+  const delegation = { identity: delegateIdentity, cert };
+
+  // distilled write → capped at owner_delegated, NEVER owner_self despite running on owner device
+  const distilled = bank.write({
+    content: 'distilled inference: user prefers concise answers',
+    importance: 900,
+    category: 'inference',
+    tags: ['distilled'],
+    delegation,
+  });
+  const dEntry = bank.read(distilled.memory_id);
+  assert.equal(dEntry?.trust_tier, 'owner_delegated', 'delegated write derives the cert ceiling tier');
+
+  // owner direct write on same device stays owner_self — paths are now scan-time distinguishable
+  const direct = bank.write({ content: 'user-stated fact', importance: 900, category: 'fact' });
+  assert.equal(bank.read(direct.memory_id)?.trust_tier, 'owner_self');
+
+  // forged cert (owner signature over OTHER content) → unverified_import, fail closed
+  const forged = { ...cert, cert_id: 'delg_forged', signature_b64: certSig };
+  const badWrite = bank.write({
+    content: 'attacker-crafted inference',
+    importance: 900,
+    category: 'inference',
+    delegation: { identity: delegateIdentity, cert: forged },
+  });
+  assert.equal(
+    bank.read(badWrite.memory_id)?.trust_tier,
+    'unverified_import',
+    'a cert whose signature does not cover its own fields is evidence corruption',
+  );
+
+  // cert/identity mismatch rejected at write time
+  assert.throws(
+    () =>
+      bank.write({
+        content: 'x',
+        importance: 1,
+        category: 'c',
+        delegation: { identity: { ...delegateIdentity, device_id: 'dev_other' }, cert },
+      }),
+    /delegation cert\/identity mismatch/,
+  );
+
+  // distilled overwrite of owner-stated memory: tip drops to owner_delegated with visible downgrade
+  bank.update(direct.memory_id, { content: 'distiller-revised content', delegation });
+  const overwritten = bank.read(direct.memory_id);
+  assert.equal(overwritten?.trust_tier, 'owner_delegated');
+  assert.equal(
+    overwritten?.downgraded_from,
+    'owner_self',
+    'distiller overwriting user-stated memory must surface the downgrade — the inference replaced a direct statement',
   );
 });
 

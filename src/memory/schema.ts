@@ -49,6 +49,7 @@ export interface MemWritePayload {
    * they see. Scan-time tier derivation verifies binding equality + signature.
    */
   confirmation_proof?: import('../core/types.js').ConfirmationProof;
+  delegation_cert?: import('./trust.js').DelegationCertificate;
 }
 
 export interface MemUpdatePayload extends MemWritePayload {
@@ -130,7 +131,11 @@ function validateWriteShape(type: 'mem:write' | 'mem:update') {
       (payload.confirmation_proof === undefined ||
         (typeof payload.confirmation_proof === 'object' && payload.confirmation_proof !== null &&
           typeof (payload.confirmation_proof as { content_sha256?: unknown }).content_sha256 === 'string')) &&
-      (payload.source === undefined || boundedString(payload.source, 256));
+      (payload.source === undefined || boundedString(payload.source, 256)) &&
+      (payload.delegation_cert === undefined ||
+        (typeof payload.delegation_cert === 'object' && payload.delegation_cert !== null &&
+          boundedString((payload.delegation_cert as { delegate_device_id?: unknown }).delegate_device_id, 128) &&
+          typeof (payload.delegation_cert as { signature_b64?: unknown }).signature_b64 === 'string'));
     if (!ok) throw new Error(`${type} requires a structurally valid memory payload`);
   };
 }

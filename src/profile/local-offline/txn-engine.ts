@@ -831,6 +831,7 @@ function filterAnchorClosureVerifiedTxns<
 }
 
 export interface PreparedTxnContext {
+  signer_override?: LocalDeviceIdentity;
   txn_id: string;
   space_id: string;
   owner_token: string;
@@ -2185,16 +2186,17 @@ export class LocalOfflineEngine {
   commitIntentTransaction(store: StateStore, ctx: PreparedTxnContext): CommitIntentProof {
     const nowIso = this.clock.wallIso();
     const trustedKeys = loadTrustedDeviceKeys(this.homeDir).keys;
+    const signingIdentity = ctx.signer_override ?? this.identity;
     const selfTrust = trustedKeys.find((k) =>
-      k.device_id === this.identity.device_id &&
+      k.device_id === signingIdentity.device_id &&
       k.namespace_id === ctx.manifest.namespace_id &&
       k.space_id === ctx.space_id,
     ) ?? trustedKeys.find((k) =>
-      k.device_id === this.identity.device_id &&
+      k.device_id === signingIdentity.device_id &&
       k.namespace_id === ctx.manifest.namespace_id &&
       k.space_id === undefined,
     );
-    const proof = signCommitIntentProof(this.identity, {
+    const proof = signCommitIntentProof(signingIdentity, {
       txn_id: ctx.txn_id,
       namespace_id: ctx.manifest.namespace_id,
       space_id: ctx.space_id,
@@ -2516,12 +2518,17 @@ export class LocalOfflineEngine {
     namespaceId: string,
     spec: TransactionSpec,
     faultHooks?: TxnFaultHooks,
+    opts?: { signer_override?: LocalDeviceIdentity },
   ): {
     txn_id: string;
     manifest: TransactionManifest;
     certificate: TransactionFinalizationCertificate;
   } {
     assertSpecOperationPolicies(this.registry, spec);
+    // signer_override: delegated sub-identity signing (docs/memory-sub-delegation-design.md).
+    // Profile-layer only — core types untouched; the proof shape is already device-agnostic,
+    // a delegate is simply "another device" as far as the commit machine is concerned.
+    const signerIdentity = opts?.signer_override ?? this.identity;
     const store = this.openStore(namespaceId, spec.space_id);
     let ctx: PreparedTxnContext | undefined;
     try {
@@ -2907,6 +2914,7 @@ export class LocalOfflineEngine {
         }
       }
       ctx = this.reserveTransaction(store, namespaceId, spec);
+      ctx.signer_override = signerIdentity;
       this.prepareTransaction(store, ctx);
       // Write-time required-blob-ref enforcement (xiaoc 5r-r2 probe): the registry lets a
       // type declare payload references that must resolve to real blob objects, but nothing

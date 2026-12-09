@@ -86,6 +86,15 @@ export interface MemoryWriteSpec {
    * reviewed. Mismatched proofs are rejected at write time (fail-closed honest ceremony).
    */
   confirmation_proof?: import('../core/types.js').ConfirmationProof;
+  /**
+   * Delegated sub-identity write (docs/memory-sub-delegation-design.md): the commit is signed
+   * by the delegate key and the cert rides the payload. scan-time tier caps at the cert ceiling
+   * (owner_delegated) — distilled content can never ride the critical floor.
+   */
+  delegation?: {
+    identity: import('../profile/local-offline/crypto-keys.js').LocalDeviceIdentity;
+    cert: import('./trust.js').DelegationCertificate;
+  };
 }
 
 export interface MemoryScanFilter {
@@ -144,7 +153,10 @@ export class MemoryBank {
 
   // ─── write path ────────────────────────────────────────────────────────────
 
-  private commitMemRecords(payloads: MemControlPayload[]): { txn_id: string } {
+  private commitMemRecords(
+    payloads: MemControlPayload[],
+    opts?: { signer_override?: import('../profile/local-offline/crypto-keys.js').LocalDeviceIdentity },
+  ): { txn_id: string } {
     if (payloads.length === 0) throw new Error('commitMemRecords requires at least one payload');
     // CAS retry loop: independent memory facts carry no causal dependency on the current
     // head, so a lost race against a concurrent writer (distiller hook process vs main
@@ -194,19 +206,24 @@ export class MemoryBank {
           control_only_kind: payloads[0].type,
           created_at: nowIso,
         };
-        return this.engine.executeTransaction(this.namespaceId, {
-          space_id: this.spaceId,
-          ...(isGenesis ? { is_new_space: true } : {}),
-          affected_lineages: [
-            {
-              lineage_id: MEMORY_LINEAGE,
-              expected_parent_head: headAnchorId,
-              anchor,
-              events: [],
-              controls,
-            },
-          ],
-        });
+        return this.engine.executeTransaction(
+          this.namespaceId,
+          {
+            space_id: this.spaceId,
+            ...(isGenesis ? { is_new_space: true } : {}),
+            affected_lineages: [
+              {
+                lineage_id: MEMORY_LINEAGE,
+                expected_parent_head: headAnchorId,
+                anchor,
+                events: [],
+                controls,
+              },
+            ],
+          },
+          undefined,
+          opts?.signer_override ? { signer_override: opts.signer_override } : undefined,
+        );
       } catch (err) {
         // Post-hoc commit absorption (xiaob Q1): before ANY retry, check whether this exact
         // logical write already landed in committed history. Retries are sequential within
@@ -289,9 +306,20 @@ export class MemoryBank {
       ...(spec.source ? { source: spec.source } : {}),
       ...(spec.confirmation_proof ? { confirmation_proof: spec.confirmation_proof } : {}),
     };
+    if (spec.delegation) {
+      if (spec.delegation.cert.delegate_device_id !== spec.delegation.identity.device_id) {
+        throw new Error(
+          'delegation cert/identity mismatch — the cert must bind the exact delegate device signing this write; mixed evidence is corruption, not configuration',
+        );
+      }
+      payload.delegation_cert = spec.delegation.cert;
+    }
     let res: { txn_id: string };
     try {
-      res = this.commitMemRecords([payload]);
+      res = this.commitMemRecords(
+        [payload],
+        spec.delegation ? { signer_override: spec.delegation.identity } : undefined,
+      );
     } catch (err) {
       // orphan-key hygiene: the commit failed, so this memory will never exist — the key
       // must not outlive it (key-tree litter rides exportWrappedKeys into sync packages)
@@ -326,7 +354,18 @@ export class MemoryBank {
       valid_to: spec.valid_to !== undefined ? spec.valid_to : current.valid_to,
       ...(spec.source ?? current.source ? { source: (spec.source ?? current.source) as string } : {}),
     } as MemWritePayload;
-    const res = this.commitMemRecords([payload]);
+    if (spec.delegation) {
+      if (spec.delegation.cert.delegate_device_id !== spec.delegation.identity.device_id) {
+        throw new Error(
+          'delegation cert/identity mismatch — the cert must bind the exact delegate device signing this write; mixed evidence is corruption, not configuration',
+        );
+      }
+      payload.delegation_cert = spec.delegation.cert;
+    }
+    const res = this.commitMemRecords(
+      [payload],
+      spec.delegation ? { signer_override: spec.delegation.identity } : undefined,
+    );
     return { memory_id: memoryId, revision, txn_id: res.txn_id };
   }
 
@@ -538,6 +577,7 @@ export class MemoryBank {
     decryptedContent: string | null,
     cache: Map<string, ReturnType<typeof loadCommitIntentProof>>,
     trustedKeys: readonly import('../core/types.js').TrustedDeviceKey[],
+    extra?: { delegationCert?: import('./trust.js').DelegationCertificate; operationKind?: string; committedAt?: string },
   ): MemoryTrustEvidence {
     const layout = this.engine.getLayout(this.namespaceId, this.spaceId);
     let proof: ReturnType<typeof loadCommitIntentProof> = null;
@@ -555,6 +595,9 @@ export class MemoryBank {
       namespaceId: this.namespaceId,
       spaceId: this.spaceId,
       ownDeviceId: this.engine.identity.device_id,
+      ...(extra?.delegationCert ? { delegationCert: extra.delegationCert } : {}),
+      ...(extra?.operationKind ? { operationKind: extra.operationKind } : {}),
+      ...(extra?.committedAt ? { committedAt: extra.committedAt } : {}),
     });
   }
 
@@ -663,7 +706,11 @@ export class MemoryBank {
       }
       tierOf.set(
         node.control_id,
-        this.deriveTrust(node.commit_txn_id, node.payload.confirmation_proof, nodeContent, proofCache, trustedKeys).tier,
+        this.deriveTrust(node.commit_txn_id, node.payload.confirmation_proof, nodeContent, proofCache, trustedKeys, {
+          ...(node.payload.delegation_cert ? { delegationCert: node.payload.delegation_cert } : {}),
+          operationKind: node.payload.type,
+          committedAt: node.recorded_at,
+        }).tier,
       );
     }
     const evidence = this.deriveTrust(
@@ -672,6 +719,11 @@ export class MemoryBank {
       entry.content ?? null,
       proofCache,
       trustedKeys,
+      {
+        ...(latest.payload.delegation_cert ? { delegationCert: latest.payload.delegation_cert } : {}),
+        operationKind: latest.payload.type,
+        committedAt: latest.recorded_at,
+      },
     );
     entry.trust_tier = evidence.tier;
     const strongest = chain.reduce<MemoryTrustTier | undefined>(
@@ -976,6 +1028,11 @@ export class MemoryBank {
           decryptNode(node),
           proofCache,
           trustedKeys,
+          {
+            ...(node.payload.delegation_cert ? { delegationCert: node.payload.delegation_cert } : {}),
+            operationKind: node.payload.type,
+            committedAt: node.recorded_at,
+          },
         );
         tierOf.set(node.control_id, ev.tier);
       }
@@ -1017,6 +1074,11 @@ export class MemoryBank {
           entry.content ?? null,
           proofCache,
           trustedKeys,
+          {
+            ...(p.delegation_cert ? { delegationCert: p.delegation_cert } : {}),
+            operationKind: p.type,
+            committedAt: node.recorded_at,
+          },
         );
         entry.trust_tier = evidence.tier;
         const ownStrength = strengthOf(evidence.tier);
