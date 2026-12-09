@@ -109,8 +109,71 @@ function textResult(text: string): { content: Array<{ type: 'text'; text: string
   return { content: [{ type: 'text', text }] };
 }
 
+/**
+ * Optional embedding wiring (charter §11.4 route 1 in production shape): when
+ * THP_MEMORY_EMBED_URL is set, inject/recall blend lexical retrieval with a semantic
+ * scorer backed by an OpenAI-compatible embeddings endpoint. Zero-dependency invariant
+ * kept — this uses node fetch and activates only when explicitly configured.
+ * Env: THP_MEMORY_EMBED_URL, THP_MEMORY_EMBED_KEY, THP_MEMORY_EMBED_MODEL (default text-embedding-3-small).
+ * The embedding of the input is fetched once per call; entry embeddings are fetched
+ * per scan candidate in v1 (cache is a v1.1 item — honesty over speed).
+ */
+function cosine(a: readonly number[], b: readonly number[]): number {
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    na += a[i] * a[i];
+    nb += b[i] * b[i];
+  }
+  return na > 0 && nb > 0 ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
+}
+
+async function embedTexts(texts: string[]): Promise<number[][] | null> {
+  const url = process.env.THP_MEMORY_EMBED_URL;
+  if (!url) return null;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(process.env.THP_MEMORY_EMBED_KEY ? { authorization: `Bearer ${process.env.THP_MEMORY_EMBED_KEY}` } : {}),
+      },
+      body: JSON.stringify({ model: process.env.THP_MEMORY_EMBED_MODEL ?? 'text-embedding-3-small', input: texts }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { data?: Array<{ embedding: number[] }> };
+    return data.data?.map((d) => d.embedding) ?? null;
+  } catch {
+    return null; // embedding backend failure must never break retrieval — lexical still stands
+  }
+}
+
+async function rankWithOptionalSemantic(bank: MemoryBank, input: string, topK: number) {
+  const entries = bank.scan();
+  if (!process.env.THP_MEMORY_EMBED_URL || entries.length === 0) {
+    return rankForInput(entries, input, { topK });
+  }
+  const texts = [input, ...entries.map((e) => `${e.content ?? ''} ${e.tags.join(' ')} ${e.category}`)];
+  const vectors = await embedTexts(texts);
+  if (!vectors || vectors.length !== texts.length) return rankForInput(entries, input, { topK });
+  const [queryVec, ...entryVecs] = vectors;
+  // key by the exact entryText the scorer will be invoked with — invocation-order
+  // coupling would silently corrupt scores if the caller interleaves anything
+  const byText = new Map<string, number>();
+  entries.forEach((entry, i) => {
+    const text = `${entry.content ?? ''} ${entry.tags.join(' ')} ${entry.category}`;
+    byText.set(text, Math.max(0, cosine(queryVec, entryVecs[i]))); // cosine clamped into 0..1
+  });
+  return rankForInput(entries, input, {
+    topK,
+    semanticScorer: (entryText) => byText.get(entryText) ?? null,
+  });
+}
+
 export function createMemoryMcpHandler(bank: MemoryBank) {
-  return function handleToolCall(name: string, args: Record<string, unknown>): { content: Array<{ type: 'text'; text: string }>; isError?: boolean } {
+  return async function handleToolCall(name: string, args: Record<string, unknown>): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
     try {
       switch (name) {
         case 'memory_write': {
@@ -141,14 +204,14 @@ export function createMemoryMcpHandler(bank: MemoryBank) {
           return textResult(`forgotten — key shredded, content unrecoverable (txn ${result.txn_id})`);
         }
         case 'memory_recall': {
-          const ranked = rankForInput(bank.scan(), String(args.query ?? ''), { topK: typeof args.top_k === 'number' ? args.top_k : 5 });
+          const ranked = await rankWithOptionalSemantic(bank, String(args.query ?? ''), typeof args.top_k === 'number' ? args.top_k : 5);
           if (ranked.length === 0) return textResult('no relevant memories');
           return textResult(
             ranked.map((r) => `${r.entry.memory_id} [${r.entry.category}, score ${r.score.toFixed(3)}] ${r.entry.content}`).join('\n'),
           );
         }
         case 'memory_inject': {
-          const ranked = rankForInput(bank.scan(), String(args.input ?? ''), { topK: typeof args.top_k === 'number' ? args.top_k : 5 });
+          const ranked = await rankWithOptionalSemantic(bank, String(args.input ?? ''), typeof args.top_k === 'number' ? args.top_k : 5);
           const block = formatInjectionBlock(ranked);
           return textResult(block.length > 0 ? block : '');
         }
@@ -166,7 +229,7 @@ export function serveMemoryMcp(homeDir: string): void {
   const rl = readline.createInterface({ input: process.stdin, terminal: false });
   const send = (msg: unknown) => process.stdout.write(`${JSON.stringify(msg)}\n`);
 
-  rl.on('line', (line) => {
+  rl.on('line', async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     let req: JsonRpcRequest;
@@ -195,7 +258,7 @@ export function serveMemoryMcp(homeDir: string): void {
     }
     if (req.method === 'tools/call') {
       const params = (req.params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
-      const result = handleToolCall(String(params.name ?? ''), params.arguments ?? {});
+      const result = await handleToolCall(String(params.name ?? ''), params.arguments ?? {});
       send({ jsonrpc: '2.0', id, result });
       return;
     }

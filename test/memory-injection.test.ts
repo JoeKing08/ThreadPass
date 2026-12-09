@@ -65,18 +65,18 @@ test('forgotten memory never surfaces in injection even when tokens match perfec
   }
 });
 
-test('MCP handler over real bank: write/inject/recall round-trip', () => {
+test('MCP handler over real bank: write/inject/recall round-trip', async () => {
   const home = tempHome('mcp');
   try {
     const handler = createMemoryMcpHandler(openMemoryBank(home));
-    const write = handler('memory_write', { content: '用户对花生过敏', category: 'health', importance: 950 });
+    const write = await handler('memory_write', { content: '用户对花生过敏', category: 'health', importance: 950 });
     assert.match(write.content[0].text, /^stored /);
-    const inject = handler('memory_inject', { input: '这个菜里有花生酱，我能吃吗' });
+    const inject = await handler('memory_inject', { input: '这个菜里有花生酱，我能吃吗' });
     assert.match(inject.content[0].text, /花生过敏/);
-    const recall = handler('memory_recall', { query: '过敏' });
+    const recall = await handler('memory_recall', { query: '过敏' });
     assert.match(recall.content[0].text, /花生过敏/);
-    assert.equal(handler('memory_inject', { input: 'zzzz qqqq' }).content[0].text, '');
-    const err = handler('memory_update', { memory_id: 'nonexistent', content: 'x' });
+    assert.equal((await handler('memory_inject', { input: 'zzzz qqqq' })).content[0].text, '');
+    const err = await handler('memory_update', { memory_id: 'nonexistent', content: 'x' });
     assert.equal(err.isError, true, 'update of missing memory must fail loudly');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
