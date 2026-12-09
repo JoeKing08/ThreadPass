@@ -9,6 +9,8 @@ import { memoryRegistry } from '../src/memory/schema.js';
 import { MemoryKeyStore } from '../src/memory/keys.js';
 import { pinTrustedDeviceKey, loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
 import { encryptMemoryContent } from '../src/memory/keys.js';
+import { issueConfirmationProof } from '../src/apps/threadpass/shell/trust.js';
+import { sha256Hex } from '../src/core/canonical.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-membank-${label}-`));
@@ -590,6 +592,60 @@ test('adversarial F5: divergent cross-device revisions surface as conflict — n
   assert.ok(entries.every((e) => e.conflicted === true));
   const contents = entries.map((e) => e.content).sort();
   assert.deepEqual(contents, ['device A revision', 'device B CONCURRENT revision'].sort());
+});
+
+test('provenance tiers: owner_self baseline, human_authority ceremony upgrade, downgrade visibility (§11.5 inv.7)', () => {
+  const home = homeOf('tiers');
+  const { bank, engine } = openBank(home);
+
+  // baseline: owner-device write without ceremony → owner_self
+  const plain = bank.write({ content: 'normal fact', importance: 500, category: 'fact' });
+  const plainEntry = bank.read(plain.memory_id);
+  assert.equal(plainEntry?.trust_tier, 'owner_self', 'own-device write is owner_self (human-authority proxy)');
+
+  // ceremony: operator proof bound to the exact plaintext upgrades to human_authority
+  const secret = bank.write({
+    content: 'operator-confirmed critical fact',
+    importance: 900,
+    category: 'health',
+    confirmation_proof: issueConfirmationProof(
+      'operator-confirmed critical fact',
+      'authorize_instruction',
+      'local_cli',
+      { identity: engine.identity },
+    ),
+  });
+  const secretEntry = bank.read(secret.memory_id);
+  assert.equal(secretEntry?.trust_tier, 'human_authority', 'valid ceremony upgrades tier');
+
+  // write-time binding enforcement: proof over OTHER content rejected fail-closed
+  assert.throws(
+    () =>
+      bank.write({
+        content: 'different content',
+        importance: 100,
+        category: 'fact',
+        confirmation_proof: issueConfirmationProof(
+          'operator-confirmed critical fact',
+          'authorize_instruction',
+          'local_cli',
+          { identity: engine.identity },
+        ),
+      }),
+    /content binding mismatch/,
+  );
+
+  // downgrade visibility: owner overwrite of human-memory drops tip tier, annotation surfaces it.
+  // (simulating the shape: revision 2 carries no ceremony — its tier is owner_self while the
+  // chain historically reached human_authority)
+  bank.update(secret.memory_id, { content: 'edited without ceremony' });
+  const edited = bank.scan({ include_history: true }).filter((e) => e.memory_id === secret.memory_id);
+  const tip = edited.find((e) => e.revision === 2);
+  assert.equal(tip?.trust_tier, 'owner_self');
+  assert.equal(tip?.downgraded_from, 'human_authority', 'attack/downgrade evidence surfaces, not just exists in history');
+  const original = edited.find((e) => e.revision === 1);
+  assert.equal(original?.trust_tier, 'human_authority');
+  assert.equal(original?.downgraded_from, undefined, 'the strong revision itself carries no downgrade marker');
 });
 
 test('scanAcrossBanks federation: merged view ordered, space_id annotated, isolation preserved', () => {

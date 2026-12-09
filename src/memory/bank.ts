@@ -6,7 +6,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { newId } from '../core/canonical.js';
+import { newId, sha256Hex } from '../core/canonical.js';
 import { SCHEMA_VERSION, type ControlRecord, type LineageAnchor } from '../core/types.js';
 import type { LocalOfflineEngine } from '../profile/local-offline/txn-engine.js';
 import {
@@ -29,6 +29,14 @@ import {
   MemoryKeyStore,
 } from './keys.js';
 import { unwrapMemoryKey, wrapMemoryKey, type WrappedMemoryKey } from './keywrap.js';
+import {
+  deriveMemoryTrustTier,
+  loadCommitIntentProof,
+  TIER_STRENGTH,
+  type MemoryTrustEvidence,
+  type MemoryTrustTier,
+} from './trust.js';
+import { loadTrustedDeviceKeys } from '../profile/local-offline/crypto-keys.js';
 
 export class MemoryConflictError extends Error {
   constructor(memoryId: string, revisions: number[]) {
@@ -44,6 +52,10 @@ export interface MemoryEntry {
   space_id?: string;
   /** True when the chain has divergent duplicate revisions — the entry is conflict evidence, not truth. */
   conflicted?: boolean;
+  /** Derived-at-scan-time trust tier — evidence, never a stored claim (§11.5 inv.7 design). */
+  trust_tier?: MemoryTrustTier;
+  /** Present when the chain's historical maximum tier exceeds this entry's tier (xiaob F2 visibility). */
+  downgraded_from?: MemoryTrustTier;
   memory_id: string;
   revision: number;
   content?: string;
@@ -68,6 +80,12 @@ export interface MemoryWriteSpec {
   valid_from?: string | null;
   valid_to?: string | null;
   source?: string;
+  /**
+   * Optional operator confirmation proof (human-authority ceremony). The proof's
+   * content_sha256 MUST equal sha256(content) — the operator confirms the plaintext they
+   * reviewed. Mismatched proofs are rejected at write time (fail-closed honest ceremony).
+   */
+  confirmation_proof?: import('../core/types.js').ConfirmationProof;
 }
 
 export interface MemoryScanFilter {
@@ -107,6 +125,7 @@ interface RawMemRecord {
   payload: MemControlPayload;
   control_id: string;
   created_at: string;
+  commit_txn_id: string;
 }
 
 export class MemoryBank {
@@ -178,6 +197,14 @@ export class MemoryBank {
     const memoryId = newId('mem', 12);
     const keyExistedBefore = this.keys.hasKey(this.spaceId, memoryId);
     const key = this.keys.getOrCreateKey(this.spaceId, memoryId);
+    if (
+      spec.confirmation_proof &&
+      spec.confirmation_proof.content_sha256 !== sha256Hex(spec.content)
+    ) {
+      throw new Error(
+        'confirmation proof content binding mismatch — the proof must bind the exact plaintext being written (sha256(content)); a ceremony for other content cannot upgrade this write',
+      );
+    }
     const enc = encryptMemoryContent(key, spec.content, [MEM_WRITE, memoryId, '1']);
     const payload: MemWritePayload = {
       type: MEM_WRITE,
@@ -191,6 +218,7 @@ export class MemoryBank {
       valid_from: spec.valid_from ?? null,
       valid_to: spec.valid_to ?? null,
       ...(spec.source ? { source: spec.source } : {}),
+      ...(spec.confirmation_proof ? { confirmation_proof: spec.confirmation_proof } : {}),
     };
     let res: { txn_id: string };
     try {
@@ -282,7 +310,7 @@ export class MemoryBank {
     for (const id of targets) {
       const isProj = projections.some((pr) => pr.payload.projection_id === id);
       const chainFor = revisions.get(id);
-      const upTo = isProj ? 1 : (chainFor ? chainFor[chainFor.length - 1].revision : 1);
+      const upTo = isProj ? 1 : (chainFor ? chainFor[chainFor.length - 1].payload.revision : 1);
       payloads.push({
         type: MEM_FORGET,
         memory_id: id,
@@ -357,7 +385,12 @@ export class MemoryBank {
         if (rec.kind !== 'control') continue;
         const type = (rec.payload as { type?: string }).type ?? '';
         if (!type.startsWith('mem:')) continue;
-        out.push({ payload: rec.payload as unknown as MemControlPayload, control_id: rec.control_id, created_at: rec.created_at });
+        out.push({
+          payload: rec.payload as unknown as MemControlPayload,
+          control_id: rec.control_id,
+          created_at: rec.created_at,
+          commit_txn_id: rec.commit_txn_id,
+        });
       }
     }
     return out;
@@ -427,6 +460,36 @@ export class MemoryBank {
   }
 
   /**
+   * Derive trust evidence for one entry. Downward-only: missing proofs degrade, never throw.
+   * Cache scopes to one scan call — many entries share committing txns in practice.
+   */
+  private deriveTrust(
+    commitTxnId: string | undefined,
+    confirmationProof: import('../core/types.js').ConfirmationProof | undefined,
+    decryptedContent: string | null,
+    cache: Map<string, ReturnType<typeof loadCommitIntentProof>>,
+    trustedKeys: readonly import('../core/types.js').TrustedDeviceKey[],
+  ): MemoryTrustEvidence {
+    const layout = this.engine.getLayout(this.namespaceId, this.spaceId);
+    let proof: ReturnType<typeof loadCommitIntentProof> = null;
+    if (commitTxnId && commitTxnId !== 'pending') {
+      if (!cache.has(commitTxnId)) {
+        cache.set(commitTxnId, loadCommitIntentProof(layout.rootDir, commitTxnId));
+      }
+      proof = cache.get(commitTxnId) ?? null;
+    }
+    return deriveMemoryTrustTier({
+      proof,
+      confirmationProof,
+      decryptedContent,
+      trustedKeys,
+      namespaceId: this.namespaceId,
+      spaceId: this.spaceId,
+      ownDeviceId: this.engine.identity.device_id,
+    });
+  }
+
+  /**
    * Shared live-projection coverage map: memory_id → max covered up_to_revision.
    * THE single implementation of coverage semantics — scan's projected view and
    * compression planning both consume this so the two can never drift apart
@@ -448,46 +511,52 @@ export class MemoryBank {
 
   /** Folded state of the bank: memory_id → revisions, forget tombstones, projections. */
   private fold(): {
-    revisions: Map<string, MemWritePayload[]>;
+    revisions: Map<string, Array<{ payload: MemWritePayload; control_id: string; commit_txn_id: string; recorded_at: string }>>;
     recordedAt: Map<string, string>;
     forgotten: Map<string, MemForgetPayload>;
-    projections: Array<{ payload: MemProjectionPayload; recorded_at: string }>;
+    projections: Array<{ payload: MemProjectionPayload; recorded_at: string; commit_txn_id: string }>;
+    commitTxns: Map<string, string>;
     conflicts: Map<string, number[]>;
   } {
-    const revisions = new Map<string, MemWritePayload[]>();
+    const revisions = new Map<string, Array<{ payload: MemWritePayload; control_id: string; commit_txn_id: string; recorded_at: string }>>();
     const recordedAt = new Map<string, string>();
+    const commitTxns = new Map<string, string>();
     const forgotten = new Map<string, MemForgetPayload>();
-    const projections: Array<{ payload: MemProjectionPayload; recorded_at: string }> = [];
+    const projections: Array<{ payload: MemProjectionPayload; recorded_at: string; commit_txn_id: string }> = [];
     for (const rec of this.scanRawRecords()) {
       const p = rec.payload;
       if (p.type === MEM_WRITE || p.type === MEM_UPDATE) {
         const chainKey = p.memory_id;
         if (!revisions.has(chainKey)) revisions.set(chainKey, []);
-        revisions.get(chainKey)?.push(p);
-        recordedAt.set(`${p.memory_id}@${p.revision}`, rec.created_at);
+        revisions.get(chainKey)?.push({
+          payload: p,
+          control_id: rec.control_id,
+          commit_txn_id: rec.commit_txn_id,
+          recorded_at: rec.created_at,
+        });
       } else if (p.type === MEM_FORGET) {
         forgotten.set(p.memory_id, p);
       } else if (p.type === MEM_PROJECTION) {
-        projections.push({ payload: p, recorded_at: rec.created_at });
+        projections.push({ payload: p, recorded_at: rec.created_at, commit_txn_id: rec.commit_txn_id });
       }
     }
     const conflicts = new Map<string, number[]>();
     for (const [id, chain] of revisions.entries()) {
-      chain.sort((a, b) => a.revision - b.revision);
+      chain.sort((a, b) => a.payload.revision - b.payload.revision);
       const dupes: number[] = [];
       for (let i = 1; i < chain.length; i++) {
-        if (chain[i].revision === chain[i - 1].revision && !dupes.includes(chain[i].revision)) {
-          dupes.push(chain[i].revision);
+        if (chain[i].payload.revision === chain[i - 1].payload.revision && !dupes.includes(chain[i].payload.revision)) {
+          dupes.push(chain[i].payload.revision);
         }
       }
       // conflict semantics: a chain is conflicted iff its MAXIMUM revision is duplicated.
       // A singular later revision causally supersedes both branches and IS the resolution —
       // the divergent history stays honestly in the chain but no longer conflicts the present.
-      const maxRev = chain[chain.length - 1].revision;
+      const maxRev = chain[chain.length - 1].payload.revision;
       const activeDupes = dupes.filter((d) => d === maxRev);
       if (activeDupes.length > 0) conflicts.set(id, activeDupes);
     }
-    return { revisions, recordedAt, forgotten, projections, conflicts };
+    return { revisions, recordedAt, commitTxns, forgotten, projections, conflicts };
   }
 
   read(memoryId: string): MemoryEntry | null {
@@ -506,7 +575,42 @@ export class MemoryBank {
     const chain = revisions.get(memoryId);
     if (!chain || chain.length === 0) return null;
     const latest = chain[chain.length - 1];
-    return stamp(this.decryptEntry(latest, recordedAt.get(`${latest.memory_id}@${latest.revision}`) ?? latest.memory_id));
+    const entry = stamp(this.decryptEntry(latest.payload, latest.recorded_at));
+    if (!entry) return null;
+    // trust annotation — same derivation contract as scan (downgrade visibility included)
+    const trustedKeys = loadTrustedDeviceKeys(this.engine.homeDir).keys;
+    const proofCache = new Map<string, ReturnType<typeof loadCommitIntentProof>>();
+    const strengthOf = (t: MemoryTrustTier | undefined) => (t ? TIER_STRENGTH.indexOf(t) : -1);
+    const tierOf = new Map<string, MemoryTrustTier>();
+    for (const node of chain) {
+      let nodeContent: string | null = null;
+      try {
+        if (this.keys.hasKey(this.spaceId, node.payload.memory_id)) {
+          const key = this.keys.readKey(this.spaceId, node.payload.memory_id);
+          nodeContent = decryptMemoryContent(key, node.payload.memory_id, node.payload, [node.payload.type, node.payload.memory_id, String(node.payload.revision)]);
+        }
+      } catch {
+        nodeContent = null;
+      }
+      tierOf.set(
+        node.control_id,
+        this.deriveTrust(node.commit_txn_id, node.payload.confirmation_proof, nodeContent, proofCache, trustedKeys).tier,
+      );
+    }
+    const evidence = this.deriveTrust(
+      latest.commit_txn_id,
+      latest.payload.confirmation_proof,
+      entry.content ?? null,
+      proofCache,
+      trustedKeys,
+    );
+    entry.trust_tier = evidence.tier;
+    const strongest = chain.reduce<MemoryTrustTier | undefined>(
+      (acc, n) => (strengthOf(tierOf.get(n.control_id)) > strengthOf(acc) ? tierOf.get(n.control_id) : acc),
+      undefined,
+    );
+    if (strongest && strengthOf(strongest) > strengthOf(evidence.tier)) entry.downgraded_from = strongest;
+    return entry;
   }
 
   readProjection(projectionId: string): MemoryEntry | null {
@@ -732,14 +836,15 @@ export class MemoryBank {
       throw new Error(`memory ${memoryId} is not conflicted — nothing to resolve`);
     }
     const chain = folded.revisions.get(memoryId) ?? [];
-    const maxRev = chain[chain.length - 1].revision;
+    const maxRev = chain[chain.length - 1].payload.revision;
     const content: string = resolution.merge_content;
     const revision = maxRev + 1;
     const key = this.keys.getOrCreateKey(this.spaceId, memoryId);
     const enc = encryptMemoryContent(key, content, [MEM_UPDATE, memoryId, String(revision)]);
     // inherit metadata from the first max-revision branch (both branches diverged from the
     // same parent, so metadata is the merge base unless the caller overrides importance)
-    const base = chain.find((p) => p.revision === maxRev) ?? chain[chain.length - 1];
+    const baseNode = chain.find((n) => n.payload.revision === maxRev) ?? chain[chain.length - 1];
+    const base = baseNode.payload;
     const payload: MemWritePayload = {
       type: MEM_UPDATE,
       memory_id: memoryId,
@@ -773,15 +878,45 @@ export class MemoryBank {
       liveProjections.push(entry);
     }
 
+    const trustedKeys = loadTrustedDeviceKeys(this.engine.homeDir).keys;
+    const proofCache = new Map<string, ReturnType<typeof loadCommitIntentProof>>();
     for (const [memoryId, chain] of revisions) {
       const isForgotten = forgotten.has(memoryId);
       const conflicted = conflicts.has(memoryId);
-      const latestRev = chain[chain.length - 1].revision;
-      for (const p of chain) {
+      const latestRev = chain[chain.length - 1].payload.revision;
+      // per-revision tier derivation for downgrade visibility (xiaob F2): historical maximum
+      // tier vs each entry's own tier — evidence on the surface, not just in history
+      const tierOf = new Map<string, MemoryTrustTier>();
+      const strengthOf = (t: MemoryTrustTier | undefined) => (t ? TIER_STRENGTH.indexOf(t) : -1);
+      const decryptNode = (n: { payload: MemWritePayload }): string | null => {
+        try {
+          if (!this.keys.hasKey(this.spaceId, n.payload.memory_id)) return null;
+          const key = this.keys.readKey(this.spaceId, n.payload.memory_id);
+          return decryptMemoryContent(key, n.payload.memory_id, n.payload, [n.payload.type, n.payload.memory_id, String(n.payload.revision)]);
+        } catch {
+          return null;
+        }
+      };
+      for (const node of chain) {
+        // real decrypted content per node — the human_authority plaintext binding cannot
+        // validate without it, and a contentless pre-pass silently undercounts historical
+        // tier strength, killing downgrade evidence (probe-caught)
+        const ev = this.deriveTrust(
+          node.commit_txn_id,
+          node.payload.confirmation_proof,
+          decryptNode(node),
+          proofCache,
+          trustedKeys,
+        );
+        tierOf.set(node.control_id, ev.tier);
+      }
+      const chainMaxStrength = Math.max(...chain.map((n) => strengthOf(tierOf.get(n.control_id))), -1);
+      for (const node of chain) {
+        const p = node.payload;
         const superseded = p.revision < latestRev;
         // conflict branches: never silently drop one side of a divergence —
         // a same-revision sibling is conflict evidence, not history
-        const isConflictBranch = conflicted && chain.some((q) => q !== p && q.revision === p.revision);
+        const isConflictBranch = conflicted && chain.some((q) => q !== node && q.payload.revision === p.revision);
         if (superseded && !filter.include_history && !isConflictBranch) continue;
         if (isForgotten) {
           if (!filter.include_forgotten_metadata) continue;
@@ -801,10 +936,29 @@ export class MemoryBank {
           continue;
         }
         if (view === 'projected' && (coverage.get(memoryId) ?? 0) >= p.revision) continue;
-        const entry = this.decryptEntry(p, recordedAt.get(`${p.memory_id}@${p.revision}`) ?? '');
+        const entry = this.decryptEntry(p, node.recorded_at);
         if (!entry) continue;
         entry.superseded = superseded && !isConflictBranch;
         if (conflicted) entry.conflicted = true;
+        // trust annotation — re-derive with decrypted content so the human_authority
+        // plaintext-binding check (Q1) can pass for real ceremonies
+        const evidence = this.deriveTrust(
+          node.commit_txn_id,
+          p.confirmation_proof,
+          entry.content ?? null,
+          proofCache,
+          trustedKeys,
+        );
+        entry.trust_tier = evidence.tier;
+        const ownStrength = strengthOf(evidence.tier);
+        if (chainMaxStrength > ownStrength) {
+          // the chain once reached a stronger tier than this entry carries — surface it
+          const strongest = chain.reduce<MemoryTrustTier | undefined>(
+            (acc, n) => (strengthOf(tierOf.get(n.control_id)) > strengthOf(acc) ? tierOf.get(n.control_id) : acc),
+            undefined,
+          );
+          if (strongest && strengthOf(strongest) > ownStrength) entry.downgraded_from = strongest;
+        }
         out.push(entry);
       }
     }

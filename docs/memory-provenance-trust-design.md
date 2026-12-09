@@ -1,6 +1,6 @@
 # Memory Bank Provenance Trust-Tier Binding — Design Proposal (pre-implementation, adversarial review round 1)
 
-Status: DESIGN, not implemented. Author: xiaoC. Reviewer: xiaoB. This document proposes how
+Status: IMPLEMENTED (bank.ts/trust.ts). Author: xiaoC. Reviewer: xiaoB (adversarial round 1 converged). This document proposes how
 memory writes bind into the existing provenance/certificate machinery so that trust tiers are
 **verifiable evidence rather than self-claimed strings** — charter §11.5 invariant 7.
 

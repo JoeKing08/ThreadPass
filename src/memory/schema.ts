@@ -43,6 +43,12 @@ export interface MemWritePayload {
   source?: string;
   /** Set on the update that resolves a divergent-revision conflict — explicit reconciliation evidence. */
   resolves_conflict?: boolean;
+  /**
+   * Optional operator confirmation proof (human-authority ceremony). The proof's
+   * content_sha256 must bind the PLAINTEXT content hash — the operator confirms what
+   * they see. Scan-time tier derivation verifies binding equality + signature.
+   */
+  confirmation_proof?: import('../core/types.js').ConfirmationProof;
 }
 
 export interface MemUpdatePayload extends MemWritePayload {
@@ -121,6 +127,9 @@ function validateWriteShape(type: 'mem:write' | 'mem:update') {
       validateEncryptedBody(payload) &&
       validateMetadata(payload) &&
       (payload.resolves_conflict === undefined || typeof payload.resolves_conflict === 'boolean') &&
+      (payload.confirmation_proof === undefined ||
+        (typeof payload.confirmation_proof === 'object' && payload.confirmation_proof !== null &&
+          typeof (payload.confirmation_proof as { content_sha256?: unknown }).content_sha256 === 'string')) &&
       (payload.source === undefined || boundedString(payload.source, 256));
     if (!ok) throw new Error(`${type} requires a structurally valid memory payload`);
   };
@@ -143,9 +152,20 @@ function memControl<T extends MemControlPayload>(
   };
 }
 
+const confirmationEvidence = (payload: { confirmation_proof?: import('../core/types.js').ConfirmationProof }) =>
+  payload.confirmation_proof ? [payload.confirmation_proof] : [];
+
 export const MEMORY_RECORD_TYPES: readonly RecordTypeDefinition[] = [
-  memControl<MemWritePayload>(MEM_WRITE, validateWriteShape('mem:write') as never),
-  memControl<MemUpdatePayload>(MEM_UPDATE, validateWriteShape('mem:update') as never),
+  {
+    ...memControl<MemWritePayload>(MEM_WRITE, validateWriteShape('mem:write') as never),
+    // operator confirmation nonces are single-use — consumed atomically with the commit
+    // by the engine's evidence machinery, so a ceremony cannot be reused even at write time
+    evidence: confirmationEvidence as never,
+  },
+  {
+    ...memControl<MemUpdatePayload>(MEM_UPDATE, validateWriteShape('mem:update') as never),
+    evidence: confirmationEvidence as never,
+  },
   memControl<MemForgetPayload>(MEM_FORGET, ((payload: MemForgetPayload): void => {
     const ok =
       payload.type === MEM_FORGET &&
