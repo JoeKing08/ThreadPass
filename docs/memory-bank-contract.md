@@ -110,6 +110,23 @@ interface MemoryEntry {
 - `view:'full'` ignores projections entirely. Because sources are never mutated, the transform
   is reversible by construction — the same store serves both views.
 
+## Automatic compression pipeline (charter pillar 1, automation half)
+
+`bank.planCompression(policy?)` is a pure, deterministic scan: a memory is a candidate when it is
+live, not a projection, not already fully covered by a live projection at its current revision,
+at or below the policy importance ceiling (**importance floor protection** — what matters most
+stays verbatim), and older than the age threshold by record time. Groups form per category,
+ordered by record time then id — repeated planning over the same state is byte-identical.
+
+`bank.runCompression(policy, summarize)` executes one pass: plan → caller-supplied summarizer
+over decrypted entries → commit through the SAME `project()` path as manual compression.
+Automatic projections are semantically identical to manual ones (reversible, lossless,
+cascade-forgettable, tagged `auto-compression`); only the trigger is automated. The bank never
+invents content — summarization is model work and stays caller-supplied. Empty summarizer
+output is an honest skip (no empty projection committed), and re-running over already-covered
+state is a convergent no-op. Policy knobs: `older_than_days` (30), `importance_ceiling` (400),
+`categories`, `min_batch` (2 — singletons stay verbatim), `now` (injectable clock).
+
 ## Injection-facing notes for the retrieval layer
 
 - Scoring/ranking is deliberately **not** in the storage layer. `scan` yields entries with all

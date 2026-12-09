@@ -363,6 +363,91 @@ test('pin encryption-key backfill: missing fills, matching idempotent, differing
   );
 });
 
+test('auto-compression pipeline: policy scan groups aged low-importance entries, compression is reversible', () => {
+  const home = homeOf('compress');
+  const { bank } = openBank(home);
+  // aged low-importance cluster in one category
+  const ids: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    ids.push(bank.write({ content: `old episode detail ${i}`, importance: 200, category: 'episode' }).memory_id);
+  }
+  // high-importance entry must survive uncompressed (importance floor protection)
+  const vip = bank.write({ content: 'critical allergy fact', importance: 950, category: 'episode' });
+  // young entry must survive (age threshold)
+  const young = bank.write({ content: 'fresh note', importance: 100, category: 'episode' });
+
+  // fake aging: compression policy with now far in the future makes everything "old"
+  const futureNow = new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString();
+  const plan = bank.planCompression({ now: futureNow, importance_ceiling: 400, min_batch: 2 });
+  assert.equal(plan.length, 1);
+  assert.equal(plan[0].category, 'episode');
+  assert.equal(plan[0].entry_count, 5, 'vip is below ceiling? no — vip is 950, excluded. young IS included by age-simulated clock');
+  assert.ok(!plan[0].memory_ids.includes(vip.memory_id), 'importance floor protection: vip never a candidate');
+
+  const result = bank.runCompression(
+    { now: futureNow, importance_ceiling: 400, min_batch: 2 },
+    (entries) => `compressed summary of ${entries.length} episodes`,
+  );
+  assert.equal(result.compressed_groups, 1);
+  assert.equal(result.projected_ids.length, 1);
+
+  // compressed entries hidden in projected view; vip + young still visible
+  const projected = bank.scan({ view: 'projected', kind: undefined } as never).filter((e) => e.kind === 'memory');
+  const projIds = projected.map((e) => e.memory_id);
+  assert.ok(projIds.includes(vip.memory_id));
+  assert.equal(projected.length, 1, 'only vip survives uncompressed in projected view');
+  // reversibility: full view lossless
+  const full = bank.scan({ view: 'full' });
+  assert.equal(full.filter((e) => e.kind === 'memory' && !e.superseded).length, 6);
+  // auto-projection is semantically identical to manual: readable, tagged, cascade-forgettable
+  const autoProj = bank.read(result.projected_ids[0]);
+  assert.equal(autoProj?.content, 'compressed summary of 5 episodes');
+  assert.ok(autoProj?.tags.includes('auto-compression'));
+
+  // convergent no-op: re-running compression finds nothing new to compress
+  const second = bank.runCompression(
+    { now: futureNow, importance_ceiling: 400, min_batch: 2 },
+    () => 'should never be called',
+  );
+  assert.equal(second.compressed_groups, 0, 'already-covered entries never re-compress');
+});
+
+test('compression planning: min_batch protects singletons, category restriction honored', () => {
+  const home = homeOf('compress-policy');
+  const { bank } = openBank(home);
+  bank.write({ content: 'lone episode', importance: 100, category: 'episode' });
+  bank.write({ content: 'work 1', importance: 100, category: 'work' });
+  bank.write({ content: 'work 2', importance: 100, category: 'work' });
+  const futureNow = new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString();
+  // singleton episode group below min_batch — not planned
+  const plan = bank.planCompression({ now: futureNow, importance_ceiling: 400, min_batch: 2 });
+  assert.equal(plan.length, 1);
+  assert.equal(plan[0].category, 'work');
+  // category restriction
+  const restricted = bank.planCompression({ now: futureNow, importance_ceiling: 400, categories: ['episode'] });
+  assert.equal(restricted.length, 0, 'episode singleton filtered by min_batch even when category-selected');
+});
+
+test('compression never touches forgotten entries and summarizer empty-output skips honestly', () => {
+  const home = homeOf('compress-forget');
+  const { bank } = openBank(home);
+  const a = bank.write({ content: 'a', importance: 100, category: 'episode' });
+  const b = bank.write({ content: 'b', importance: 100, category: 'episode' });
+  bank.forget(a.memory_id, 'erased');
+  const futureNow = new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString();
+  // only b remains — below min_batch, no compression; forgotten a never surfaces
+  const plan = bank.planCompression({ now: futureNow, importance_ceiling: 400 });
+  assert.equal(plan.length, 0);
+  void b;
+  // empty summarizer output = honest skip, no empty projection committed
+  const c = bank.write({ content: 'c', importance: 100, category: 'work' });
+  const d = bank.write({ content: 'd', importance: 100, category: 'work' });
+  void c; void d;
+  const res = bank.runCompression({ now: futureNow, importance_ceiling: 400 }, () => '');
+  assert.equal(res.compressed_groups, 0);
+  assert.deepEqual(res.skipped_groups, ['work']);
+});
+
 test('multi-bank slicing: separate spaces are isolated', () => {
   const home = homeOf('multibank');
   const { engine } = openBank(home);

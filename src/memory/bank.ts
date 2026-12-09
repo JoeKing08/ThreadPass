@@ -69,6 +69,27 @@ export interface MemoryScanFilter {
   limit?: number;
 }
 
+export interface CompressionPolicy {
+  /** compress entries whose record time is older than this many days (default 30) */
+  older_than_days?: number;
+  /** only compress entries at or below this importance (default 400) — the importance floor protection */
+  importance_ceiling?: number;
+  /** restrict compression to these categories (default: all) */
+  categories?: string[];
+  /** minimum group size to compress (default 2) — singletons stay verbatim */
+  min_batch?: number;
+  /** injectable clock override (ISO) for deterministic planning */
+  now?: string;
+}
+
+export interface CompressionGroup {
+  category: string;
+  memory_ids: string[];
+  entry_count: number;
+  total_importance: number;
+  oldest_recorded_at: string;
+}
+
 interface RawMemRecord {
   payload: MemControlPayload;
   control_id: string;
@@ -501,6 +522,113 @@ export class MemoryBank {
       }
     }
     return { imported, identical, skipped_wrong_target: skipped, conflicts };
+  }
+
+  // ─── automatic compression pipeline (charter pillar 1: compression as a
+  //      reversible projection — automation changes the trigger, never the semantics) ───
+
+  /**
+   * Plan compression groups without mutating anything. Pure scan over live entries:
+   * a memory is a compression candidate when it is
+   *   (a) not forgotten, not a projection itself, and not already fully covered by a
+   *       live projection at its current revision (auto-compression never re-compresses
+   *       what is already projected — re-running the pipeline is a convergent no-op),
+   *   (b) at or below the policy importance ceiling (importance floor protection:
+   *       what matters most stays uncompressed and fully detailed),
+   *   (c) older than the policy age threshold by record time.
+   * Groups are formed per category, deterministically ordered (record time then id),
+   * so repeated planning over the same state is byte-identical.
+   */
+  planCompression(policy: CompressionPolicy = {}): CompressionGroup[] {
+    const minBatch = policy.min_batch ?? 2;
+    const ceiling = policy.importance_ceiling ?? 400;
+    const nowMs = Date.parse(policy.now ?? this.engine.clock.wallIso());
+    const ageMs = (policy.older_than_days ?? 30) * 24 * 3600 * 1000;
+
+    // live coverage: memory_id → covered up_to_revision (same logic as scan projected view)
+    const { projections, forgotten } = this.fold();
+    const coverage = new Map<string, number>();
+    for (const pr of projections) {
+      if (forgotten.has(pr.payload.projection_id)) continue;
+      for (const c of pr.payload.covers) {
+        coverage.set(c.memory_id, Math.max(coverage.get(c.memory_id) ?? 0, c.up_to_revision));
+      }
+    }
+
+    const candidates = this.scan({ view: 'full' }).filter((e) => {
+      if (e.kind !== 'memory' || e.forgotten || e.superseded) return false;
+      if ((coverage.get(e.memory_id) ?? 0) >= e.revision) return false;
+      if (e.importance > ceiling) return false;
+      if (policy.categories && !policy.categories.includes(e.category)) return false;
+      const recordedMs = Date.parse(e.recorded_at);
+      if (!Number.isNaN(recordedMs) && nowMs - recordedMs < ageMs) return false;
+      return true;
+    });
+    candidates.sort((a, b) =>
+      a.recorded_at === b.recorded_at
+        ? a.memory_id < b.memory_id
+          ? -1
+          : 1
+        : a.recorded_at < b.recorded_at
+          ? -1
+          : 1,
+    );
+
+    const byCategory = new Map<string, MemoryEntry[]>();
+    for (const e of candidates) {
+      if (!byCategory.has(e.category)) byCategory.set(e.category, []);
+      byCategory.get(e.category)?.push(e);
+    }
+    const groups: CompressionGroup[] = [];
+    for (const [category, entries] of [...byCategory.entries()].sort()) {
+      if (entries.length < minBatch) continue;
+      groups.push({
+        category,
+        memory_ids: entries.map((e) => e.memory_id),
+        entry_count: entries.length,
+        total_importance: entries.reduce((acc, e) => acc + e.importance, 0),
+        oldest_recorded_at: entries[0].recorded_at,
+      });
+    }
+    return groups;
+  }
+
+  /**
+   * Run one compression pass: plan, then for each group invoke the caller's summarizer
+   * over decrypted entries and commit the result through the SAME project() path as
+   * manual compression — automatic projections are semantically identical to manual
+   * ones (reversible, lossless, cascade-forgettable); only the trigger is automated.
+   * The summarizer is caller-supplied because summarization is model work; the bank
+   * is a storage layer and never invents content.
+   */
+  runCompression(
+    policy: CompressionPolicy,
+    summarize: (entries: MemoryEntry[]) => string,
+  ): { compressed_groups: number; projected_ids: string[]; skipped_groups: string[] } {
+    const groups = this.planCompression(policy);
+    const projectedIds: string[] = [];
+    const skipped: string[] = [];
+    for (const group of groups) {
+      const entries = group.memory_ids
+        .map((id) => this.read(id))
+        .filter((e): e is MemoryEntry => e !== null);
+      if (entries.length < (policy.min_batch ?? 2)) {
+        skipped.push(group.category);
+        continue;
+      }
+      const summary = summarize(entries);
+      if (!summary || !summary.trim()) {
+        skipped.push(group.category);
+        continue;
+      }
+      const proj = this.project({
+        memory_ids: entries.map((e) => e.memory_id),
+        summary_content: summary,
+        tags: ['auto-compression', group.category],
+      });
+      projectedIds.push(proj.projection_id);
+    }
+    return { compressed_groups: projectedIds.length, projected_ids: projectedIds, skipped_groups: skipped };
   }
 
   scan(filter: MemoryScanFilter = {}): MemoryEntry[] {
