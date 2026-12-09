@@ -177,6 +177,16 @@ cross-protocol key reuse is an attack surface, not a shortcut.
   packages for memories that do not exist).
 - Compression candidacy fails closed on unparseable record times.
 
+## Divergence honesty (multi-device)
+
+Concurrent cross-device updates of the same memory produce duplicate revision numbers — write-time
+validation cannot see cross-device divergence. The fold detects duplicate revision numbers:
+`read()` of a conflicted memory throws `MemoryConflictError` (silently picking either branch is a
+memory-lie), and `scan` surfaces ALL divergent branches flagged `conflicted: true` (hiding either
+side is a lie). Conflicted chains are never compression candidates — compressing them behind a
+projection would hide the divergence exactly when it must stay visible. Reconciliation (choosing
+or merging branches explicitly) is a deliberate future operation, not an accident of sort order.
+
 ## Known v1.1 boundaries (honest)
 
 - Recipient encryption public keys must reach the exporter through a trusted channel — the
@@ -193,5 +203,10 @@ cross-protocol key reuse is an attack surface, not a shortcut.
   best-effort (standard crypto-shredding caveat; the threat model it defeats is any
   *logical* read path, including backups taken after the shred).
 - `scan` reads shard files per call — fine at v1 scale, index when entries grow.
+- Importance/provenance are self-claimed: any writer can assert `importance: 1000` or
+  `source: 'user-stated'`. In the single-owner threat model the writer is the TCB; in federated
+  multi-agent operation, tag-pollution/floor-riding by low-trust sources needs retrieval-layer
+  trust filtering (the storage layer already carries `source` for exactly this) — binding
+  memory writes into the provenance/certificate machinery is a ledger item, not yet built.
 - Single-writer discipline inherited from Local-Offline; concurrent multi-process writers are
   serialized by the existing lease machinery.

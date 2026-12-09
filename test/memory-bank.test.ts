@@ -8,6 +8,7 @@ import { MemoryBank, scanAcrossBanks } from '../src/memory/bank.js';
 import { memoryRegistry } from '../src/memory/schema.js';
 import { MemoryKeyStore } from '../src/memory/keys.js';
 import { pinTrustedDeviceKey, loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
+import { encryptMemoryContent } from '../src/memory/keys.js';
 
 function homeOf(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-membank-${label}-`));
@@ -486,6 +487,83 @@ test('adversarial F3: failed write leaves no orphan key in the tree', () => {
   const keysDir = path.join(home, 'memory-keys', 'bank');
   const leftovers = fs.existsSync(keysDir) ? fs.readdirSync(keysDir).filter((f) => f.endsWith('.key')) : [];
   assert.equal(leftovers.length, 0, 'no orphan key survives a failed write');
+});
+
+test('adversarial F5: divergent cross-device revisions surface as conflict — never silently resolved', () => {
+  const home = homeOf('divergent');
+  const { bank, engine } = openBank(home);
+  const w = bank.write({ content: 'original fact', importance: 500, category: 'fact' });
+  // honest update creates revision 2
+  bank.update(w.memory_id, { content: 'device A revision' });
+  // simulate the divergent sibling: another device's concurrent revision-2 commit.
+  // Crafted through the engine directly — registry validation passes (supersedes=revision-1),
+  // because write-time validation cannot see cross-device divergence.
+  const store = engine.openStore('memory', 'bank');
+  let head: string | null = null;
+  try {
+    head = store.getLineage('mem_main')?.head_anchor_id ?? null;
+  } finally {
+    store.close();
+  }
+  const keyStore = new MemoryKeyStore(home);
+  const key = keyStore.readKey('bank', w.memory_id);
+  // encrypt different content under same id+revision — the divergent sibling shape
+  const enc = encryptMemoryContent(key, 'device B CONCURRENT revision', ['mem:update', w.memory_id, '2']);
+  const nowIso = new Date().toISOString();
+  const divergent = {
+    type: 'mem:update',
+    memory_id: w.memory_id,
+    revision: 2,
+    supersedes_revision: 1,
+    ...enc,
+    encoding: 'utf8',
+    importance: 500,
+    category: 'fact',
+    tags: [],
+    valid_from: null,
+    valid_to: null,
+  };
+  engine.executeTransaction('memory', {
+    space_id: 'bank',
+    affected_lineages: [
+      {
+        lineage_id: 'mem_main',
+        expected_parent_head: head,
+        anchor: {
+          anchor_id: `anc_divergent_${Date.now()}`,
+          space_id: 'bank',
+          lineage_id: 'mem_main',
+          parents: head ? [head] : [],
+          workspace_manifest: { kind: 'memory_bank', version: 1 },
+          summary: 'divergent sibling commit',
+          head_event_ids: [],
+          control_only_kind: 'mem:update',
+          created_at: nowIso,
+        },
+        events: [],
+        controls: [
+          {
+            schema_version: '1.0.0',
+            kind: 'control',
+            control_id: `ctrl_divergent_${Date.now()}`,
+            lineage_id: 'mem_main',
+            commit_txn_id: 'pending',
+            created_at: nowIso,
+            payload: divergent,
+          } as never,
+        ],
+      },
+    ],
+  });
+
+  // read() must fail closed — silently picking either branch is a memory-lie
+  assert.throws(() => bank.read(w.memory_id), /divergent revision chains/);
+  // scan surfaces BOTH branches flagged as conflict evidence
+  const entries = bank.scan({ include_history: false }).filter((e) => e.memory_id === w.memory_id);
+  assert.equal(entries.length, 2, 'both divergent branches surface — hiding either is a lie');
+  assert.ok(entries.every((e) => e.conflicted === true));
+  const contents = entries.map((e) => e.content).sort();
+  assert.deepEqual(contents, ['device A revision', 'device B CONCURRENT revision'].sort());
 });
 
 test('scanAcrossBanks federation: merged view ordered, space_id annotated, isolation preserved', () => {

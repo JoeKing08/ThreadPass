@@ -30,9 +30,20 @@ import {
 } from './keys.js';
 import { unwrapMemoryKey, wrapMemoryKey, type WrappedMemoryKey } from './keywrap.js';
 
+export class MemoryConflictError extends Error {
+  constructor(memoryId: string, revisions: number[]) {
+    super(
+      `memory ${memoryId} has divergent revision chains (duplicate revision numbers ${revisions.join(',')}) — concurrent cross-device updates must be reconciled explicitly; refusing to silently pick one`,
+    );
+    this.name = 'MemoryConflictError';
+  }
+}
+
 export interface MemoryEntry {
   /** Bank space this entry lives in — set on every scan/read result (multi-bank federation primitive). */
   space_id?: string;
+  /** True when the chain has divergent duplicate revisions — the entry is conflict evidence, not truth. */
+  conflicted?: boolean;
   memory_id: string;
   revision: number;
   content?: string;
@@ -441,6 +452,7 @@ export class MemoryBank {
     recordedAt: Map<string, string>;
     forgotten: Map<string, MemForgetPayload>;
     projections: Array<{ payload: MemProjectionPayload; recorded_at: string }>;
+    conflicts: Map<string, number[]>;
   } {
     const revisions = new Map<string, MemWritePayload[]>();
     const recordedAt = new Map<string, string>();
@@ -459,12 +471,25 @@ export class MemoryBank {
         projections.push({ payload: p, recorded_at: rec.created_at });
       }
     }
-    for (const chain of revisions.values()) chain.sort((a, b) => a.revision - b.revision);
-    return { revisions, recordedAt, forgotten, projections };
+    const conflicts = new Map<string, number[]>();
+    for (const [id, chain] of revisions.entries()) {
+      chain.sort((a, b) => a.revision - b.revision);
+      const dupes: number[] = [];
+      for (let i = 1; i < chain.length; i++) {
+        if (chain[i].revision === chain[i - 1].revision && !dupes.includes(chain[i].revision)) {
+          dupes.push(chain[i].revision);
+        }
+      }
+      if (dupes.length > 0) conflicts.set(id, dupes);
+    }
+    return { revisions, recordedAt, forgotten, projections, conflicts };
   }
 
   read(memoryId: string): MemoryEntry | null {
-    const { revisions, recordedAt, forgotten, projections } = this.fold();
+    const { revisions, recordedAt, forgotten, projections, conflicts } = this.fold();
+    if (conflicts.has(memoryId)) {
+      throw new MemoryConflictError(memoryId, conflicts.get(memoryId) ?? []);
+    }
     if (forgotten.has(memoryId)) return null;
     const stamp = (e: MemoryEntry | null): MemoryEntry | null => {
       if (e) e.space_id = this.spaceId;
@@ -595,6 +620,9 @@ export class MemoryBank {
 
     const candidates = this.scan({ view: 'full' }).filter((e) => {
       if (e.kind !== 'memory' || e.forgotten || e.superseded) return false;
+      // conflicted chains are evidence awaiting reconciliation — compressing them behind
+      // a projection would hide the divergence exactly when it must stay visible
+      if (e.conflicted) return false;
       if ((coverage.get(e.memory_id) ?? 0) >= e.revision) return false;
       if (e.importance > ceiling) return false;
       if (policy.categories && !policy.categories.includes(e.category)) return false;
@@ -673,7 +701,7 @@ export class MemoryBank {
   }
 
   scan(filter: MemoryScanFilter = {}): MemoryEntry[] {
-    const { revisions, recordedAt, forgotten, projections } = this.fold();
+    const { revisions, recordedAt, forgotten, projections, conflicts } = this.fold();
     const view = filter.view ?? 'full';
     const out: MemoryEntry[] = [];
 
@@ -689,10 +717,14 @@ export class MemoryBank {
 
     for (const [memoryId, chain] of revisions) {
       const isForgotten = forgotten.has(memoryId);
+      const conflicted = conflicts.has(memoryId);
       const latestRev = chain[chain.length - 1].revision;
       for (const p of chain) {
         const superseded = p.revision < latestRev;
-        if (superseded && !filter.include_history) continue;
+        // conflict branches: never silently drop one side of a divergence —
+        // a same-revision sibling is conflict evidence, not history
+        const isConflictBranch = conflicted && chain.some((q) => q !== p && q.revision === p.revision);
+        if (superseded && !filter.include_history && !isConflictBranch) continue;
         if (isForgotten) {
           if (!filter.include_forgotten_metadata) continue;
           out.push({
@@ -713,7 +745,8 @@ export class MemoryBank {
         if (view === 'projected' && (coverage.get(memoryId) ?? 0) >= p.revision) continue;
         const entry = this.decryptEntry(p, recordedAt.get(`${p.memory_id}@${p.revision}`) ?? '');
         if (!entry) continue;
-        entry.superseded = superseded;
+        entry.superseded = superseded && !isConflictBranch;
+        if (conflicted) entry.conflicted = true;
         out.push(entry);
       }
     }
