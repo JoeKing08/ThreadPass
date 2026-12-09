@@ -69,7 +69,11 @@ async function callExtractionEndpoint(transcript: string): Promise<{ status: Dis
   const model = process.env.THP_MEMORY_DISTILL_MODEL ?? 'gpt-4o-mini';
   const key = process.env.THP_MEMORY_DISTILL_KEY;
   try {
+    // hook discipline: the endpoint owes us nothing — an unresponsive endpoint must
+    // never hang the host session-end hook. 30s is generous for a tail-distillation
+    // completion; beyond it we honestly skip (the next session's hook retries).
     const res = await fetch(url, {
+      signal: AbortSignal.timeout(30_000),
       method: 'POST',
       headers: {
         'content-type': 'application/json',

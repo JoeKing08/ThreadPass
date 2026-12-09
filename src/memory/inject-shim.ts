@@ -57,6 +57,10 @@ if (invokedDirectly) {
   const finish = (raw: string) => {
     void injectForPromptAsync(home, extractPrompt(raw)).then((block) => {
       if (block) process.stdout.write(`${block}\n`);
+    }).catch(() => {
+      // hook covenant: injection failure must degrade to NO injection silently —
+      // a UserPromptSubmit hook may never break the host session; missing memories
+      // for one prompt beats a corrupted host (charter §11.5 invariant 3)
     });
   };
   if (direct.trim()) {

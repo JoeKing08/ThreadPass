@@ -44,6 +44,9 @@ if (invokedDirectly) {
   process.stdin.on('end', () => {
     void runDistillHook(home, input).then((out) => {
       if (out) process.stdout.write(`${out}\n`);
+    }).catch(() => {
+      // hook covenant: a Stop hook must NEVER break or noise the host session —
+      // distillation failure is silent by design, the next session retries
     });
   });
 }
