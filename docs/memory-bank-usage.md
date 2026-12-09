@@ -35,6 +35,7 @@ npm run build
 {
   "hooks": {
     "UserPromptSubmit": [{
+      "matcher": "",
       "hooks": [{
         "type": "command",
         "command": "node <repo>/dist/src/memory/inject-shim.js --home ~/.thp-memory"
@@ -45,6 +46,8 @@ npm run build
 ```
 
 效果：你每次发消息，shim 先检索记忆库，相关记忆**在模型看到你消息之前**已注入上下文。模型不需要"想到去查"——弱模型同样受益。
+
+**实证状态（2026-12-09）**：该链路已在真实 Claude Code（v2.1.x）上端到端验证——mock 模型端点抓包确认：过敏记忆全文+fencing+provenance+trust tier 出现在发往模型的 payload 中，无关输入零泄漏。两个接线注意点（都是真 e2e 抓出来的）：(1) command 里**不要嵌套引号**——需要包裹逻辑时用独立脚本文件，嵌套引号会导致钩子静默不触发；(2) print 模式（`claude -p`）钩子正常触发，`--bare` 才会跳过。
 
 ### 4. 语义增强（可选）
 
