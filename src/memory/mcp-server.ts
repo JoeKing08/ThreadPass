@@ -27,7 +27,7 @@ import { LocalOfflineEngine } from '../profile/local-offline/txn-engine.js';
 import { sha256Hex } from '../core/canonical.js';
 import { MemoryBank, scanAcrossBanks } from './bank.js';
 import { memoryRegistry } from './schema.js';
-import { formatInjectionBlock, rankForInput } from './retrieval.js';
+import { formatInjectionBlock, rankForInput, selectCoordinationEntries, formatCoordinationSection } from './retrieval.js';
 import { loadDelegation } from './delegate-init.js';
 
 const PROTOCOL_VERSION = '2024-11-05';
@@ -66,6 +66,20 @@ export function openMemoryContext(homeDir: string, scanSpaces?: readonly string[
     .filter((sp) => sp.length > 0);
   const spaces = scanSpaces ?? (envSpaces.length > 0 ? envSpaces : ['bank']);
   return { engine, bank, scanSpaces: spaces };
+}
+
+/**
+ * Deterministic coordination section (charter §12 F1): scan active task-state/claim/decision
+ * entries across the federated banks and format the guaranteed-visibility block. Empty string
+ * when none exist. The guarantor of coordination visibility is this scaffolding, never the model.
+ */
+export function collectCoordinationSection(
+  engine: LocalOfflineEngine,
+  scanSpaces: readonly string[],
+): string {
+  const entries = scanAcrossBanks(engine, scanSpaces, {});
+  const selected = selectCoordinationEntries(entries);
+  return formatCoordinationSection(selected);
 }
 
 const TOOLS = [
@@ -439,12 +453,14 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
         }
         case 'memory_inject': {
           const { ranked, retrieval_path, degraded_reason } = await rankWithOptionalSemantic(bank, String(args.input ?? ''), typeof args.top_k === 'number' ? args.top_k : 5, homeDir, scanSpaces, engine);
+          const coordination = engine && scanSpaces ? collectCoordinationSection(engine, scanSpaces) : '';
           const block = formatInjectionBlock(ranked);
-          if (block.length === 0) return textResult('');
+          if (block.length === 0) return textResult(coordination);
           // provenance header: downstream always knows which retrieval path produced
           // this context and whether recall quality is degraded (charter §5 ruling)
           const provenance = `[memory recall path: ${retrieval_path}${degraded_reason ? ` — degraded: ${degraded_reason}` : ''}]`;
-          return textResult(`${provenance}
+          const coordPrefix = coordination.length > 0 ? `${coordination}\n\n` : '';
+          return textResult(`${coordPrefix}${provenance}
 ${block}`);
         }
         case 'memory_plan_compression': {

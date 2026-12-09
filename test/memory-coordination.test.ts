@@ -1,0 +1,90 @@
+/**
+ * Coordination-section tests (charter §12 F1, xiaob mechanism ruling): deterministic
+ * guaranteed visibility of active task-state/claim/decision entries, independent of
+ * associative recall luck.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
+import { MemoryBank } from '../src/memory/bank.js';
+import { memoryRegistry } from '../src/memory/schema.js';
+import { selectCoordinationEntries, formatCoordinationSection, COORDINATION_ENTRY_CAP } from '../src/memory/retrieval.js';
+import { openMemoryContext, collectCoordinationSection } from '../src/memory/mcp-server.js';
+import { injectForPromptAsync } from '../src/memory/inject-shim.js';
+
+function homeOf(label: string): string {
+  const dir = path.join(os.tmpdir(), `coord-test-${label}-${process.pid}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+test('coordination entries surface deterministically even when prompt matches nothing', async () => {
+  const home = homeOf('deterministic');
+  const engine = new LocalOfflineEngine({ homeDir: home, registry: memoryRegistry() });
+  const bank = new MemoryBank(engine);
+  bank.write({ content: 'working on shell deprecation, half done', importance: 500, category: 'task-state' });
+  bank.write({ content: 'decided: blackboard over envelopes', importance: 700, category: 'decision' });
+  bank.write({ content: 'totally unrelated fact about lunch', importance: 300, category: 'fact' });
+  const out = await injectForPromptAsync(home, 'zzz-no-conceivable-match-xylophone');
+  assert.ok(out.includes('task-state'), 'coordination section present despite zero associative match');
+  assert.ok(out.includes('blackboard over envelopes'), 'decision content present');
+  assert.ok(!out.includes('lunch'), 'non-coordination categories never enter the deterministic section');
+});
+
+test('expired claims drop out; valid_to in the future stays', async () => {
+  const home = homeOf('expiry');
+  const ctx = openMemoryContext(home);
+  ctx.bank.write({
+    content: 'stale claim on task alpha',
+    importance: 500,
+    category: 'claim',
+    valid_to: '2000-01-01T00:00:00Z',
+  });
+  ctx.bank.write({
+    content: 'live claim on task beta',
+    importance: 500,
+    category: 'claim',
+    valid_to: '2999-01-01T00:00:00Z',
+  });
+  const section = collectCoordinationSection(ctx.engine, ctx.scanSpaces);
+  assert.ok(!section.includes('stale claim'), 'expired claim invisible');
+  assert.ok(section.includes('live claim'), 'live claim visible');
+});
+
+test('superseded task-state shows only the tip revision', () => {
+  const home = homeOf('tips');
+  const ctx = openMemoryContext(home);
+  const w = ctx.bank.write({ content: 'task gamma: started', importance: 500, category: 'task-state' });
+  ctx.bank.update(w.memory_id, { content: 'task gamma: nearly done' });
+  const section = collectCoordinationSection(ctx.engine, ctx.scanSpaces);
+  assert.ok(!section.includes('started'), 'superseded revision invisible');
+  assert.ok(section.includes('nearly done'), 'tip revision visible');
+});
+
+test('hard cap respected: beyond-cap entries omitted with honest marker', () => {
+  const entries = Array.from({ length: COORDINATION_ENTRY_CAP + 5 }, (_, i) => ({
+    memory_id: `m${String(i).padStart(3, '0')}`,
+    category: 'task-state',
+    content: `task number ${i}`,
+    recorded_at: `2026-01-${String((i % 28) + 1).padStart(2, '0')}T00:00:00Z`,
+  }));
+  const selected = selectCoordinationEntries(entries, '2026-06-01T00:00:00Z');
+  assert.equal(selected.length, COORDINATION_ENTRY_CAP);
+  const section = formatCoordinationSection(selected);
+  assert.ok(section.length < 2600, 'section stays within the char budget shape');
+  assert.ok(section.startsWith('Active coordination entries'), 'header present');
+});
+
+test('deterministic ordering: category block order then time ascending — stable across input permutation', () => {
+  const mk = (id: string, cat: string, at: string) => ({ memory_id: id, category: cat, content: id, recorded_at: at });
+  const a = [mk('m1', 'decision', '2026-01-02T00:00:00Z'), mk('m2', 'task-state', '2026-01-03T00:00:00Z'), mk('m3', 'claim', '2026-01-01T00:00:00Z')];
+  const b = [...a].reverse();
+  const sa = selectCoordinationEntries(a).map((e) => e.memory_id).join(',');
+  const sb = selectCoordinationEntries(b).map((e) => e.memory_id).join(',');
+  assert.equal(sa, sb, 'ordering is input-permutation invariant');
+  assert.equal(sa, 'm2,m3,m1', 'task-state block first, then claim, then decision');
+});

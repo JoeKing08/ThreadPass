@@ -20,7 +20,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { openMemoryContext, rankWithOptionalSemantic } from './mcp-server.js';
+import { openMemoryContext, rankWithOptionalSemantic, collectCoordinationSection } from './mcp-server.js';
 import { formatInjectionBlock } from './retrieval.js';
 
 function extractPrompt(raw: string): string {
@@ -36,12 +36,16 @@ function extractPrompt(raw: string): string {
 export async function injectForPromptAsync(homeDir: string, prompt: string): Promise<string> {
   if (!prompt.trim() || !fs.existsSync(homeDir)) return '';
   const ctx = openMemoryContext(homeDir);
+  // deterministic coordination section (charter §12 F1): unconditional, even when the
+  // prompt matches nothing associatively — coordination visibility never depends on recall luck
+  const coordination = collectCoordinationSection(ctx.engine, ctx.scanSpaces);
   const { ranked, retrieval_path, degraded_reason } = await rankWithOptionalSemantic(ctx.bank, prompt, 5, homeDir, ctx.scanSpaces, ctx.engine);
   const block = formatInjectionBlock(ranked);
-  if (block.length === 0) return '';
+  const coordPrefix = coordination.length > 0 ? `${coordination}\n\n` : '';
+  if (block.length === 0) return coordination;
   // same provenance discipline as the MCP path — recall quality state is explicit everywhere
   const provenance = `[memory recall path: ${retrieval_path}${degraded_reason ? ` — degraded: ${degraded_reason}` : ''}]`;
-  return `${provenance}\n${block}`;
+  return `${coordPrefix}${provenance}\n${block}`;
 }
 
 const invokedDirectly = process.argv[1]?.replace(/\\/g, '/').includes('memory/inject-shim');
