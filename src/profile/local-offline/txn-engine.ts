@@ -139,10 +139,75 @@ function resolveDeterministicHead(
   return winner?.anchor_id ?? null;
 }
 
+// Shared coverage-credit filter (xiaoc 5r-r2/r4): a certificate's ids earn credit only when
+// the proof blob exists at its content-addressed sha, deep-verifies (merkle recompute +
+// inclusion folding), and cryptographically binds the claimed id. Anything less is a claim
+// without evidence. Used by both the commit-time grading scan and the fsck evidence path.
+function filterCreditableCoverageIds(
+  cert: { proof_blob_ref?: unknown; covered_record_ids?: unknown },
+  spaceRoot: string,
+): string[] {
+  const ids = cert.covered_record_ids;
+  if (!Array.isArray(ids)) return [];
+  const ref = typeof cert.proof_blob_ref === 'string' ? cert.proof_blob_ref : '';
+  if (!/^[0-9a-f]{64}$/.test(ref)) return [];
+  const blobPath = path.join(spaceRoot, 'blobs', 'objects', ref.slice(0, 2), ref);
+  let blobBytes: Buffer;
+  try {
+    blobBytes = fs.readFileSync(blobPath);
+  } catch { return []; }
+  if (createHash('sha256').update(blobBytes).digest('hex') !== ref) return [];
+  if (!verifyProofBlobDeep(new Uint8Array(blobBytes)).ok) return [];
+  let blobCovered: string[] = [];
+  try {
+    blobCovered = (JSON.parse(blobBytes.toString('utf8')) as { covered_record_ids?: string[] }).covered_record_ids ?? [];
+  } catch { return []; }
+  const bound = new Set(blobCovered);
+  return ids.filter((id): id is string => typeof id === 'string' && bound.has(id));
+}
+
 function collectEpochBatchCoverage(committedRoot: string): { coveredIds: Set<string>; certificateCount: number } {
   const coveredIds = new Set<string>();
   let certificateCount = 0;
   if (!fs.existsSync(committedRoot)) return { coveredIds, certificateCount };
+  // xiaoc 5r-r4 probe: coverage credit must bind to transaction-finalized content. The scan
+  // reads raw shard bytes, and sync import is a byte copy — a foreign or hand-crafted shard
+  // line carrying a certificate was credited even though no real transaction ever committed
+  // it (probe: appended cert line erased the low-evidence note on the victim record). The
+  // gate: the line's commit_txn_id must reference a cert-finalized transaction — the same
+  // irreversible-commit evidence bar the rest of the system uses.
+  const spaceRootDir = path.dirname(path.dirname(committedRoot));
+  const txnsCommittedDir = path.join(spaceRootDir, 'transactions', 'committed');
+  const finalizedTxnIds = new Set<string>();
+  try {
+    for (const f of fs.readdirSync(txnsCommittedDir)) {
+      if (f.endsWith('.finalized.json')) finalizedTxnIds.add(f.slice(0, -'.finalized.json'.length));
+    }
+  } catch { /* no committed txns yet — no coverage credit is possible */ }
+  // xiaoc 5r-r4 probe (sharper vector): the finalized-cert existence gate alone is not
+  // sufficient — foreign bytes APPENDED into a legitimate transaction's shard file ride on
+  // that transaction's finalized cert. The binding must be cryptographic: the shard file
+  // containing the certificate line must hash-match the manifest of the very transaction
+  // the line claims as its commit_txn_id. Each transaction writes its own shard file, so
+  // the manifest sha pins exactly the bytes that transaction committed — appended forgery
+  // breaks the match and earns nothing.
+  const shardAuthenticCache = new Map<string, boolean>();
+  const shardAuthentic = (txnId: string, shardFilePath: string, shardRelFromRoot: string): boolean => {
+    const cacheKey = `${txnId}${shardRelFromRoot}`;
+    const cached = shardAuthenticCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    let ok = false;
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(txnsCommittedDir, `${txnId}.manifest.json`), 'utf8')) as {
+        shards?: Array<{ relative_path?: string; sha256?: string }>;
+      };
+      const shardBytes = fs.readFileSync(shardFilePath);
+      const actualSha = createHash('sha256').update(shardBytes).digest('hex');
+      ok = (manifest.shards ?? []).some((sh) => sh.relative_path === shardRelFromRoot && sh.sha256 === actualSha);
+    } catch { ok = false; }
+    shardAuthenticCache.set(cacheKey, ok);
+    return ok;
+  };
   for (const lineageDir of fs.readdirSync(committedRoot)) {
     const dir = path.join(committedRoot, lineageDir);
     try {
@@ -154,6 +219,11 @@ function collectEpochBatchCoverage(committedRoot: string): { coveredIds: Set<str
         try {
           const rec = JSON.parse(line) as { kind?: string; payload?: { type?: string; certificate?: { covered_record_ids?: unknown } } };
           if (rec.kind !== 'control' || rec.payload?.type !== 'core:epoch_batch_certificate') continue;
+          const lineTxnId = (rec as { commit_txn_id?: string }).commit_txn_id;
+          if (!lineTxnId || lineTxnId === 'pending' || !finalizedTxnIds.has(lineTxnId)) continue;
+          const shardFilePath = path.join(dir, shard);
+          const shardRel = path.posix.join('history', 'committed', lineageDir, shard);
+          if (!shardAuthentic(lineTxnId, shardFilePath, shardRel)) continue;
           const ids = rec.payload.certificate?.covered_record_ids;
           if (!Array.isArray(ids)) continue;
           // xiaoc 5r-r2: coverage credit requires a verifiable audit trail. The blob is
@@ -161,31 +231,13 @@ function collectEpochBatchCoverage(committedRoot: string): { coveredIds: Set<str
           // certificate names; deep verification recomputes the merkle tree so an internally
           // inconsistent blob cannot launder coverage either. A certificate whose proof blob
           // is missing or invalid is a claim without evidence — no credit.
-          const cert = rec.payload.certificate as { proof_blob_ref?: unknown };
-          const ref = typeof cert.proof_blob_ref === 'string' ? cert.proof_blob_ref : '';
-          if (!/^[0-9a-f]{64}$/.test(ref)) continue;
-          const spaceRoot = path.dirname(path.dirname(committedRoot));
-          const blobPath = path.join(spaceRoot, 'blobs', 'objects', ref.slice(0, 2), ref);
-          let blobBytes: Buffer;
-          try {
-            blobBytes = fs.readFileSync(blobPath);
-          } catch { continue; }
-          if (createHash('sha256').update(blobBytes).digest('hex') !== ref) continue;
-          const deep = verifyProofBlobDeep(new Uint8Array(blobBytes));
-          if (!deep.ok) continue;
-          // xiaob 5r-r4: the certificate's coverage claim must not exceed what the proof
-          // itself binds. deep verification already guarantees blob.covered_record_ids is
-          // exactly the union bound into the merkle leaves; a certificate listing ids beyond
-          // that union inflates coverage by pure assertion — no credit for the excess.
-          // (Tightening to strict equality is sound but subgroup reporting is legitimate:
-          // the cert may cover a subset when several certificates share one blob range.)
-          let blobCovered: string[] = [];
-          try {
-            blobCovered = (JSON.parse(blobBytes.toString('utf8')) as { covered_record_ids?: string[] }).covered_record_ids ?? [];
-          } catch { continue; }
-          const bound = new Set(blobCovered);
+          const creditable = filterCreditableCoverageIds(
+            rec.payload.certificate as { proof_blob_ref?: unknown; covered_record_ids?: unknown },
+            path.dirname(path.dirname(committedRoot)),
+          );
+          if (creditable.length === 0) continue;
           certificateCount += 1;
-          for (const id of ids) if (typeof id === 'string' && bound.has(id)) coveredIds.add(id);
+          for (const id of creditable) coveredIds.add(id);
         } catch { /* malformed lines are fsck's domain */ }
       }
     }
@@ -3577,6 +3629,7 @@ export class LocalOfflineEngine {
         eventIds: string[];
         messageIds: string[];
         messageToEventId: Map<string, string>;
+        epochCertCandidates: Array<{ proof_blob_ref?: unknown; covered_record_ids?: unknown }>;
         eventLineage: Map<string, string>;
       }
     >();
@@ -3649,6 +3702,7 @@ export class LocalOfflineEngine {
         eventIds: [] as string[],
         messageIds: [] as string[],
         messageToEventId: new Map<string, string>(),
+        epochCertCandidates: [] as Array<{ proof_blob_ref?: unknown; covered_record_ids?: unknown }>,
         eventLineage: new Map<string, string>(),
       };
 
@@ -3841,7 +3895,10 @@ export class LocalOfflineEngine {
             trackEpochRecord('control', def, typeof rec.control_id === 'string' ? rec.control_id : undefined);
             trackUnattested('control', def, typeof rec.control_id === 'string' && fsckUnattestedPins.has(rec.control_id));
             if (cp.type === 'core:epoch_batch_certificate') {
-              for (const id of cp.certificate.covered_record_ids) epochCoveredIds.add(id);
+              // xiaoc 5r-r4 probe: coverage credit must wait for the final verification
+              // verdict — lines scanned before a shard sha mismatch surfaced were credited
+              // even though the transaction is unverifiable (appended-forgery vector).
+              entry.epochCertCandidates.push(cp.certificate as unknown as { proof_blob_ref?: unknown; covered_record_ids?: unknown });
             }
             entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(cp) ?? []));
           }
@@ -4253,6 +4310,19 @@ export class LocalOfflineEngine {
       }
     }
     const verifiedTxns = orderedTxns;
+
+    // Coverage credit is verdict-gated and audit-trail-verified (xiaoc 5r-r4): only
+    // transactions whose final status is verified may mint coverage, and each certificated
+    // id must survive the same proof-blob binding filter the commit-time scan applies —
+    // sync-imported certificates never passed write-time admission, so the fsck evidence
+    // path must replicate that strictness or the import path becomes the inflation vector.
+    for (const d of verifiedTxns) {
+      for (const candidateCert of d.epochCertCandidates ?? []) {
+        for (const id of filterCreditableCoverageIds(candidateCert, layout.rootDir)) {
+          epochCoveredIds.add(id);
+        }
+      }
+    }
 
     // Detect per-stream divergent heads (leaf anchors in same lineage_id)
     const anchorsByLineage = new Map<string, LineageAnchor[]>();

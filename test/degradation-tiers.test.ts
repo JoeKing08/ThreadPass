@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { threadpassRegistry } from '../src/apps/threadpass/registry.js';
+import { canonicalSha256 } from '../src/core/canonical.js';
 import { assessEvidence, isLowEvidence } from '../src/core/evidence.js';
 import { DeterministicRuleArbiter, HLC_LWW_RULE_REF, type DeterministicEvidence } from '../src/core/deterministic-arbiter.js';
 import { compareHlc, HybridLogicalClock } from '../src/core/hlc.js';
@@ -1063,8 +1064,13 @@ test('mirror succeeds for attestation:none types through the L9 annotation path 
 // refs, so fixtures that need a committed certificate must stage a REAL deep-verifiable
 // proof blob in the same transaction; scenarios about missing blobs are constructed as
 // post-commit object loss (the realistic corruption fsck exists to catch).
-const mkValidProofBlob = (scope: string): { bytes: string; sha: string } => {
-  const leaf = createHash('sha256').update(`leaf:${scope}`).digest('hex');
+const mkValidProofBlob = (scope: string, coveredIds: string[] = []): { bytes: string; sha: string } => {
+  // xiaob 5r-r4 binding shape: leaf hash is the canonical hash of the plaintext transition
+  // (tick + state root + sorted record_ids), and the blob must carry the plaintext
+  // transitions plus the exact union as covered_record_ids.
+  const stateRoot = createHash('sha256').update(`state:${scope}`).digest('hex');
+  const transition = { tick: 1, state_root_sha256: stateRoot, record_ids: [...coveredIds].sort() };
+  const leaf = canonicalSha256(transition);
   const blob = {
     algorithm: 'core.batchproof.sha256-binary-merkle.1',
     trust_domain_id: 'td_test',
@@ -1074,6 +1080,8 @@ const mkValidProofBlob = (scope: string): { bytes: string; sha: string } => {
     transition_sha256s: [leaf],
     merkle_nodes: [] as string[],
     state_root_sha256: leaf,
+    transitions: [transition],
+    covered_record_ids: [...coveredIds].sort(),
   };
   const bytes = JSON.stringify(blob);
   return { bytes, sha: createHash('sha256').update(bytes).digest('hex') };
@@ -1133,7 +1141,7 @@ test('epoch_batch record grading is coverage-driven in fsck and dependency resol
     assert.ok(noteBefore.reasons.some((r: string) => r.includes('1/1 scanned records lack certificate coverage')), JSON.stringify(noteBefore.reasons));
 
     // commit a certificate covering the record — with a real staged proof blob
-    const proof = mkValidProofBlob('wavevm:epoch_note');
+    const proof = mkValidProofBlob('wavevm:epoch_note', ['evt_ep_1']);
     commitTxn(anchor('anc_ep_2', ['anc_ep_1']), [], [{
       schema_version: SCHEMA_VERSION, kind: 'control', control_id: 'ctrl_cert_1', lineage_id: 'strm_main',
       commit_txn_id: 'pending', created_at: now,
