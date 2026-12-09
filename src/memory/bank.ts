@@ -161,39 +161,39 @@ export class MemoryBank {
         const waitMs = 15 + Math.floor(Math.random() * 35) + attempt * 5;
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
       }
-      const store = this.engine.openStore(this.namespaceId, this.spaceId);
-      let headAnchorId: string | null;
-      let isGenesis = false;
       try {
-        const row = store.getLineage(MEMORY_LINEAGE);
-        headAnchorId = row?.head_anchor_id ?? null;
-        isGenesis = !row;
-      } finally {
-        store.close();
-      }
+        const store = this.engine.openStore(this.namespaceId, this.spaceId);
+        let headAnchorId: string | null;
+        let isGenesis = false;
+        try {
+          const row = store.getLineage(MEMORY_LINEAGE);
+          headAnchorId = row?.head_anchor_id ?? null;
+          isGenesis = !row;
+        } finally {
+          store.close();
+        }
 
-      const nowIso = this.engine.clock.wallIso();
-      const controls: ControlRecord[] = payloads.map((payload) => ({
-        schema_version: SCHEMA_VERSION,
-        kind: 'control',
-        control_id: newId('ctrl', 8),
-        lineage_id: MEMORY_LINEAGE,
-        commit_txn_id: 'pending',
-        created_at: nowIso,
-        payload: payload as never,
-      }));
-      const anchor: LineageAnchor = {
-        anchor_id: newId('anc', 8),
-        space_id: this.spaceId,
-        lineage_id: MEMORY_LINEAGE,
-        parents: headAnchorId ? [headAnchorId] : [],
-        workspace_manifest: { kind: 'memory_bank', version: 1 },
-        summary: `memory bank ${payloads.map((p) => p.type).join(',')}`,
-        head_event_ids: [],
-        control_only_kind: payloads[0].type,
-        created_at: nowIso,
-      };
-      try {
+        const nowIso = this.engine.clock.wallIso();
+        const controls: ControlRecord[] = payloads.map((payload) => ({
+          schema_version: SCHEMA_VERSION,
+          kind: 'control',
+          control_id: newId('ctrl', 8),
+          lineage_id: MEMORY_LINEAGE,
+          commit_txn_id: 'pending',
+          created_at: nowIso,
+          payload: payload as never,
+        }));
+        const anchor: LineageAnchor = {
+          anchor_id: newId('anc', 8),
+          space_id: this.spaceId,
+          lineage_id: MEMORY_LINEAGE,
+          parents: headAnchorId ? [headAnchorId] : [],
+          workspace_manifest: { kind: 'memory_bank', version: 1 },
+          summary: `memory bank ${payloads.map((p) => p.type).join(',')}`,
+          head_event_ids: [],
+          control_only_kind: payloads[0].type,
+          created_at: nowIso,
+        };
         return this.engine.executeTransaction(this.namespaceId, {
           space_id: this.spaceId,
           ...(isGenesis ? { is_new_space: true } : {}),
@@ -208,6 +208,34 @@ export class MemoryBank {
           ],
         });
       } catch (err) {
+        // Post-hoc commit absorption (xiaob Q1): before ANY retry, check whether this exact
+        // logical write already landed in committed history. Retries are sequential within
+        // one process, so at catch time the failed attempt's file effects are final — if it
+        // committed, the shard records are visible now. Payload identity (memory_id/projection_id
+        // + revision/up_to_revision) is collision-free by construction: the id is minted once
+        // per logical write and only reused across its own retries. This converts even exotic
+        // post-commit-point error shapes into correct idempotent absorption instead of
+        // duplicate writes (stale-twin shape — the exact hazard the retry loop must not create).
+        const identityOf = (pl: MemControlPayload): string => {
+          const anyPl = pl as unknown as Record<string, unknown>;
+          const id = String(anyPl.memory_id ?? anyPl.projection_id ?? '');
+          const rev = String(anyPl.revision ?? anyPl.up_to_revision ?? '');
+          return `${pl.type}:${id}:${rev}`;
+        };
+        const wanted = new Set(payloads.map(identityOf));
+        const committed = this.scanRawRecords()
+          .map((r) => r.payload as MemControlPayload)
+          .filter((pl) => wanted.has(identityOf(pl)));
+        if (committed.length === payloads.length) {
+          // every payload of this logical commit is already in history — the "failure" was
+          // post-commit-point noise; the write is a fact and must not be duplicated
+          const txnIds = this.scanRawRecords()
+            .filter((r) => wanted.has(identityOf(r.payload as MemControlPayload)))
+            .map((r) => r.commit_txn_id)
+            .filter((t) => t && t !== 'pending');
+          return { txn_id: txnIds[0] ?? 'absorbed-post-commit' };
+        }
+
         // Retryable races (all scoped narrow — a deterministic failure must never be retried):
         // - CommitConflictError: head CAS or stream lease held by a concurrent committer
         // - FencingViolationError carrying 'stale fencing_epoch': our staging snapshot was
