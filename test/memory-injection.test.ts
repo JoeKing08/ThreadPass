@@ -348,3 +348,17 @@ test('provenance integration: own-device writes annotate owner_self in scan, inj
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('valid-time window: expired and not-yet-valid memories are excluded from recall, not injected as live truth (xiaob r4)', () => {
+  const now = Date.parse('2026-06-15T00:00:00Z');
+  const entries = [
+    { memory_id: 'live', content: '花生过敏 活事实', category: 'health', importance: 950, tags: ['allergy'], recorded_at: '2026-01-01T00:00:00Z', revision: 1, forgotten: false, valid_to: null },
+    { memory_id: 'expired', content: '花生过敏 死事实', category: 'health', importance: 950, tags: ['allergy'], recorded_at: '2026-01-01T00:00:00Z', revision: 1, forgotten: false, valid_to: '2026-06-01T00:00:00Z' },
+    { memory_id: 'future', content: '花生过敏 未来事实', category: 'health', importance: 950, tags: ['allergy'], recorded_at: '2026-01-01T00:00:00Z', revision: 1, forgotten: false, valid_from: '2026-07-01T00:00:00Z', valid_to: null },
+  ] as never[];
+  const ranked = rankForInput(entries, '花生过敏', { nowMs: now });
+  const ids = ranked.map((r) => r.entry.memory_id);
+  assert.ok(ids.includes('live'), 'in-window entry surfaces');
+  assert.ok(!ids.includes('expired'), 'expired entry excluded — dead fact must not inject as live truth');
+  assert.ok(!ids.includes('future'), 'not-yet-valid entry excluded');
+});

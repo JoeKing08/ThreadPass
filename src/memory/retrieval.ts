@@ -161,7 +161,24 @@ export function applyTrustCeiling(entries: readonly MemoryEntry[]): MemoryEntry[
 export function rankForInput(entries: readonly MemoryEntry[], input: string, options: InjectOptions = {}): ScoredMemory[] {
   const nowMs = options.nowMs ?? Date.now();
   const queryTokens = tokenize(input);
-  const scored = applyTrustCeiling(entries).map((entry) => {
+  // valid-time discipline (charter §11.2 pillar 3 — time is first-class, and recall is
+  // where it must bite): an entry outside its validity window is not a weaker truth,
+  // it is misinformation — injecting "用户正在减肥" after the window closed presents a
+  // dead fact as live. Expired/not-yet-valid entries stay in the store losslessly
+  // (history is sacred); they are excluded from recall, not deleted.
+  const inWindow = entries.filter((entry) => {
+    if (entry.valid_to) {
+      const end = Date.parse(entry.valid_to);
+      if (!Number.isNaN(end) && nowMs > end) return false;
+    }
+    const vf = (entry as { valid_from?: string | null }).valid_from;
+    if (vf) {
+      const start = Date.parse(vf);
+      if (!Number.isNaN(start) && nowMs < start) return false;
+    }
+    return true;
+  });
+  const scored = applyTrustCeiling(inWindow).map((entry) => {
     const lexical = scoreEntry(entry, queryTokens, nowMs);
     if (!options.semanticScorer || !entry.content) return lexical;
     const similarity = options.semanticScorer(`${entry.content} ${entry.tags.join(' ')} ${entry.category}`, input);
