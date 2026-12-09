@@ -335,14 +335,29 @@ export function selectCoordinationEntries(
       // still admit unverified_import unconditionally.
       typeof e.trust_tier === 'string' && COORDINATION_TRUST_ALLOW.has(e.trust_tier),
   );
+  // selection priority BEFORE display ordering (round-11): the cap previously sliced the
+  // ascending-sorted list, silently keeping the OLDEST entries — a freshly written direction
+  // reversal or actively-updated task-state (recent recorded_at) was exactly what got evicted,
+  // while stale untouched entries rode the guaranteed channel forever. Coordination currency
+  // is the entire point of the deterministic channel: conflicted entries are never evicted
+  // (unresolved divergence is the highest-priority coordination state there is), then newest
+  // first. Display order below stays ascending — reading order is a presentation concern,
+  // eviction is a survival concern, and they must not share one sort.
+  const conflicted = active.filter((e) => e.conflicted === true);
+  const rest = active.filter((e) => e.conflicted !== true);
+  rest.sort((a, b) => {
+    if (a.recorded_at !== b.recorded_at) return a.recorded_at > b.recorded_at ? -1 : 1;
+    return a.memory_id < b.memory_id ? -1 : 1;
+  });
+  const survivors = [...conflicted, ...rest].slice(0, COORDINATION_ENTRY_CAP);
   const rank = (c: string) => (COORDINATION_CATEGORIES as readonly string[]).indexOf(c);
-  active.sort((a, b) => {
+  survivors.sort((a, b) => {
     const r = rank(a.category) - rank(b.category);
     if (r !== 0) return r;
     if (a.recorded_at !== b.recorded_at) return a.recorded_at < b.recorded_at ? -1 : 1;
     return a.memory_id < b.memory_id ? -1 : 1;
   });
-  return active.slice(0, COORDINATION_ENTRY_CAP);
+  return survivors;
 }
 
 /**

@@ -152,3 +152,29 @@ test('round-2: garbage valid-time strings fail CLOSED in the deterministic chann
   const selected = selectCoordinationEntries(entries as never, '2026-12-09T20:00:00.000Z').map((e) => e.memory_id);
   assert.deepEqual(selected, ['keep-live']);
 });
+
+test('round-11: cap eviction keeps NEWEST + conflicted entries never evicted (was: oldest survived, fresh reversals evicted)', () => {
+  const mk = (id: string, at: string, extra: object = {}) => ({
+    memory_id: id,
+    category: 'task-state',
+    content: id,
+    recorded_at: at,
+    trust_tier: 'owner_self',
+    ...extra,
+  });
+  // 25 entries: 20 ancient + 5 fresh — cap 20 must keep all 5 fresh ones
+  const ancient = Array.from({ length: 20 }, (_, i) => mk('ancient' + String(i).padStart(2, '0'), '2026-01-0' + (i % 9 + 1) + 'T00:00:00Z'));
+  const fresh = Array.from({ length: 5 }, (_, i) => mk('fresh' + i, '2026-12-0' + (i + 1) + 'T00:00:00Z'));
+  const selected = selectCoordinationEntries([...ancient, ...fresh], '2026-12-10T00:00:00Z');
+  const ids = selected.map((e) => e.memory_id);
+  for (const f of fresh) assert.ok(ids.includes(f.memory_id), 'fresh entry ' + f.memory_id + ' must survive the cap');
+  assert.equal(ids.filter((x) => x.startsWith('ancient')).length, 15, 'ancient entries fill only the remaining slots');
+  // conflicted entries survive even when ancient
+  const crowd = Array.from({ length: 25 }, (_, i) => mk('crowd' + String(i).padStart(2, '0'), '2026-11-' + String((i % 28) + 1).padStart(2, '0') + 'T00:00:00Z'));
+  const conflictedOld = mk('conflicted-ancient', '2026-01-01T00:00:00Z', { conflicted: true });
+  const sel2 = selectCoordinationEntries([conflictedOld, ...crowd], '2026-12-10T00:00:00Z');
+  assert.ok(sel2.map((e) => e.memory_id).includes('conflicted-ancient'), 'conflicted entry never evicted regardless of age');
+  // display ordering unchanged: category block order, ascending within category
+  const order = sel2.map((e) => e.recorded_at);
+  assert.deepEqual([...order].sort(), order, 'display order stays ascending within category');
+});
