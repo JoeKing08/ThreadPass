@@ -24,6 +24,12 @@ inherits the existing durability, fsck, sync-package, and certificate machinery 
    undecryptable. Metadata (tags/category/time/importance — never content) stays plaintext in
    the record so scan-time filtering does not require decryption, and so a forgotten entry
    leaves an auditable tombstone shell.
+   **Erasure is transitive over projections**: a live projection covering the target may carry
+   its information inside the encrypted summary, so `forget` cascade-forgets every live
+   projection covering the target (transitively) — tombstones for the whole set commit in one
+   transaction and all keys shred together. The cascade is conservative: a projection also
+   covering unrelated memories is shredded whole (availability loss is the safe direction;
+   the unrelated sources themselves remain intact and re-projectable).
 3. **Time is first-class, bitemporal.** Record time (when the bank learned it) is the control
    record's immutable `created_at`. Valid time (when the fact is true in the world) is
    `valid_from`/`valid_to` in the payload, `null` = open-ended. `scan({valid_at})` filters by
@@ -54,7 +60,11 @@ class MemoryBank {
     valid_from?: string | null; valid_to?: string | null; source?: string;
   }): { memory_id: string; revision: number; txn_id: string }   // throws if missing or forgotten
 
-  forget(memory_id: string, reason: string): { txn_id: string } // tombstone + key shred, idempotent
+  forget(memory_id: string, reason: string): {
+    txn_id: string | null;            // null when already_forgotten — never a fake id
+    already_forgotten: boolean;
+    cascaded_ids: string[];           // projections cascade-forgotten alongside (see below)
+  }                                    // tombstone + key shred, idempotent
 
   scan(filter?: {
     tags?: string[];              // OR semantics

@@ -189,23 +189,65 @@ export class MemoryBank {
     return { memory_id: memoryId, revision, txn_id: res.txn_id };
   }
 
-  forget(memoryId: string, reason: string): { txn_id: string } {
-    const latest = this.latestRevisionOf(memoryId);
-    if (latest === null) throw new Error(`cannot forget ${memoryId} — memory does not exist`);
-    if (this.isForgotten(memoryId)) {
-      // idempotent: forgetting a forgotten memory is a no-op success shape
-      return { txn_id: 'already-forgotten' };
+  /**
+   * Forgetting is real deletion (contract §2) and it is transitive over projections
+   * (xiaob adversarial F-projection-leak): a live projection covering the target may
+   * carry its information in summary_content, so forgetting the source while leaving
+   * the cover decryptable would bypass the erasure. Covering projections are
+   * cascade-forgotten in the SAME transaction (atomic tombstone set) and their keys
+   * shredded alongside. The cascade is conservative — a projection also covering
+   * unrelated memories is shredded whole; availability loss is the safe direction.
+   */
+  forget(
+    memoryId: string,
+    reason: string,
+  ): { txn_id: string | null; already_forgotten: boolean; cascaded_ids: string[] } {
+    const { revisions, forgotten, projections } = this.fold();
+    const isProjection = projections.some((pr) => pr.payload.projection_id === memoryId);
+    const chain = revisions.get(memoryId);
+    if (!isProjection && (!chain || chain.length === 0)) {
+      throw new Error(`cannot forget ${memoryId} — memory does not exist`);
     }
-    const payload: MemForgetPayload = {
-      type: MEM_FORGET,
-      memory_id: memoryId,
-      forget_up_to_revision: latest,
-      reason,
-      key_shredded: true,
-    };
-    const res = this.commitMemRecords([payload]);
-    this.keys.shredKey(this.spaceId, memoryId);
-    return { txn_id: res.txn_id };
+    if (forgotten.has(memoryId)) {
+      // idempotent: forgetting a forgotten memory is a no-op success shape
+      return { txn_id: null, already_forgotten: true, cascaded_ids: [] };
+    }
+
+    // collect the transitive closure of live projections covering the target(s)
+    const targets = new Set<string>([memoryId]);
+    const cascaded: string[] = [];
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const pr of projections) {
+        const pid = pr.payload.projection_id;
+        if (targets.has(pid) || forgotten.has(pid)) continue;
+        if (pr.payload.covers.some((c) => targets.has(c.memory_id))) {
+          targets.add(pid);
+          cascaded.push(pid);
+          grew = true;
+        }
+      }
+    }
+
+    const payloads: MemForgetPayload[] = [];
+    for (const id of targets) {
+      const isProj = projections.some((pr) => pr.payload.projection_id === id);
+      const chainFor = revisions.get(id);
+      const upTo = isProj ? 1 : (chainFor ? chainFor[chainFor.length - 1].revision : 1);
+      payloads.push({
+        type: MEM_FORGET,
+        memory_id: id,
+        forget_up_to_revision: upTo,
+        reason: id === memoryId ? reason : `cascade: covers forgotten ${memoryId} (${reason})`,
+        key_shredded: true,
+      });
+    }
+    const res = this.commitMemRecords(payloads);
+    for (const id of targets) {
+      this.keys.shredKey(this.spaceId, id);
+    }
+    return { txn_id: res.txn_id, already_forgotten: false, cascaded_ids: cascaded };
   }
 
   project(spec: {

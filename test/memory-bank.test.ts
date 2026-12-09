@@ -74,9 +74,10 @@ test('update on forgotten memory throws; forget is crypto-shredding not just tom
   assert.equal(bank.read(w.memory_id), null, 'read returns null after forget');
   assert.equal(bank.scan().filter((e) => e.memory_id === w.memory_id).length, 0, 'scan excludes forgotten');
   assert.throws(() => bank.update(w.memory_id, { content: 'x' }), /missing or forgotten/);
-  // idempotent forget
+  // idempotent forget — honest sentinel shape, no fake txn id
   const again = bank.forget(w.memory_id, 'duplicate');
-  assert.equal(again.txn_id, 'already-forgotten');
+  assert.equal(again.txn_id, null);
+  assert.equal(again.already_forgotten, true);
 
   // tombstone metadata shell survives for audit, without content
   const shells = bank.scan({ include_forgotten_metadata: true }).filter((e) => e.memory_id === w.memory_id);
@@ -154,6 +155,44 @@ test('persistence across engine restart (fresh instance, no memory fast-path lie
   assert.equal(entry?.content, 'durable memory');
   assert.equal(second.bank.scan().length, 2);
   assert.equal(second.bank.scan({ tags: ['durable'] }).length, 1);
+});
+
+test('forget cascades to covering projections — projection leak cannot bypass erasure (xiaob F-projection-leak)', () => {
+  const home = homeOf('cascade');
+  const { bank } = openBank(home);
+  const peanut = bank.write({ content: '用户对花生过敏', importance: 950, category: 'health', tags: ['allergy'] });
+  const other = bank.write({ content: 'unrelated detail', importance: 100, category: 'episode' });
+  const proj = bank.project({
+    memory_ids: [peanut.memory_id, other.memory_id],
+    summary_content: 'summary mentioning 花生过敏 among other things',
+  });
+  // projection is independently decryptable before the forget
+  assert.equal(bank.readProjection(proj.projection_id)?.content, 'summary mentioning 花生过敏 among other things');
+
+  const res = bank.forget(peanut.memory_id, 'user demanded erasure');
+  assert.deepEqual(res.cascaded_ids, [proj.projection_id], 'covering projection cascade-forgotten');
+  assert.equal(bank.read(peanut.memory_id), null);
+  assert.equal(bank.readProjection(proj.projection_id), null, 'projection no longer decryptable');
+  // the leak path is closed: no scan view can surface the allergy information
+  const leakProbe = bank.scan({ view: 'projected', text: '花生' });
+  assert.equal(leakProbe.length, 0);
+  const leakProbeFull = bank.scan({ view: 'full', text: '花生' });
+  assert.equal(leakProbeFull.length, 0);
+  // unrelated memory survives (its own content intact) even though its covering projection is gone
+  assert.equal(bank.read(other.memory_id)?.content, 'unrelated detail');
+  // key files for both targets shredded
+  assert.equal(fs.existsSync(path.join(home, 'memory-keys', 'bank', `${peanut.memory_id}.key`)), false);
+  assert.equal(fs.existsSync(path.join(home, 'memory-keys', 'bank', `${proj.projection_id}.key`)), false);
+});
+
+test('projection itself is forgettable directly', () => {
+  const home = homeOf('proj-forget');
+  const { bank } = openBank(home);
+  const a = bank.write({ content: 'detail', importance: 100, category: 'episode' });
+  const proj = bank.project({ memory_ids: [a.memory_id], summary_content: 'summary' });
+  bank.forget(proj.projection_id, 'stale summary');
+  assert.equal(bank.readProjection(proj.projection_id), null);
+  assert.equal(bank.read(a.memory_id)?.content, 'detail', 'source memory unaffected by projection forget');
 });
 
 test('projection over forgotten memory fails; malformed metadata rejected at write-time', () => {
