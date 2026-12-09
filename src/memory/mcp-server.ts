@@ -24,7 +24,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { LocalOfflineEngine } from '../profile/local-offline/txn-engine.js';
 import { sha256Hex } from '../core/canonical.js';
-import { MemoryBank } from './bank.js';
+import { MemoryBank, scanAcrossBanks } from './bank.js';
 import { memoryRegistry } from './schema.js';
 import { formatInjectionBlock, rankForInput } from './retrieval.js';
 
@@ -44,6 +44,26 @@ function defaultHome(): string {
 export function openMemoryBank(homeDir: string): MemoryBank {
   const engine = new LocalOfflineEngine({ homeDir, registry: memoryRegistry() });
   return new MemoryBank(engine);
+}
+
+export interface MemoryContext {
+  readonly engine: LocalOfflineEngine;
+  readonly bank: MemoryBank;
+  /** spaces scanned for recall/inject — multi-bank federation via scanAcrossBanks */
+  readonly scanSpaces: readonly string[];
+}
+
+export function openMemoryContext(homeDir: string, scanSpaces?: readonly string[]): MemoryContext {
+  const engine = new LocalOfflineEngine({ homeDir, registry: memoryRegistry() });
+  const bank = new MemoryBank(engine);
+  // THP_MEMORY_BANKS=work,personal federates recall across banks; default is the
+  // write bank alone — writing always targets one bank, reading may federate
+  const envSpaces = (process.env.THP_MEMORY_BANKS ?? '')
+    .split(',')
+    .map((sp) => sp.trim())
+    .filter((sp) => sp.length > 0);
+  const spaces = scanSpaces ?? (envSpaces.length > 0 ? envSpaces : ['bank']);
+  return { engine, bank, scanSpaces: spaces };
 }
 
 const TOOLS = [
@@ -216,8 +236,8 @@ export function saveEmbedCache(homeDir: string, cache: EmbedCacheFile): void {
   }
 }
 
-async function rankWithOptionalSemantic(bank: MemoryBank, input: string, topK: number, homeDir?: string): Promise<RankedWithPath> {
-  const entries = bank.scan();
+export async function rankWithOptionalSemantic(bank: MemoryBank, input: string, topK: number, homeDir?: string, scanSpaces?: readonly string[], engine?: LocalOfflineEngine): Promise<RankedWithPath> {
+  const entries = scanSpaces && scanSpaces.length > 0 && engine ? scanAcrossBanks(engine, scanSpaces) : bank.scan();
   if (!process.env.THP_MEMORY_EMBED_URL || entries.length === 0) {
     return { ranked: rankForInput(entries, input, { topK }), retrieval_path: 'lexical_only' };
   }
@@ -269,7 +289,7 @@ async function rankWithOptionalSemantic(bank: MemoryBank, input: string, topK: n
   };
 }
 
-export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string) {
+export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engine?: LocalOfflineEngine, scanSpaces?: readonly string[]) {
   return async function handleToolCall(name: string, args: Record<string, unknown>): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
     try {
       switch (name) {
@@ -301,14 +321,14 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string) {
           return textResult(`forgotten — key shredded, content unrecoverable (txn ${result.txn_id})`);
         }
         case 'memory_recall': {
-          const { ranked } = await rankWithOptionalSemantic(bank, String(args.query ?? ''), typeof args.top_k === 'number' ? args.top_k : 5, homeDir);
+          const { ranked } = await rankWithOptionalSemantic(bank, String(args.query ?? ''), typeof args.top_k === 'number' ? args.top_k : 5, homeDir, scanSpaces, engine);
           if (ranked.length === 0) return textResult('no relevant memories');
           return textResult(
             ranked.map((r) => `${r.entry.memory_id} [${r.entry.category}, score ${r.score.toFixed(3)}] ${r.entry.content}`).join('\n'),
           );
         }
         case 'memory_inject': {
-          const { ranked, retrieval_path, degraded_reason } = await rankWithOptionalSemantic(bank, String(args.input ?? ''), typeof args.top_k === 'number' ? args.top_k : 5, homeDir);
+          const { ranked, retrieval_path, degraded_reason } = await rankWithOptionalSemantic(bank, String(args.input ?? ''), typeof args.top_k === 'number' ? args.top_k : 5, homeDir, scanSpaces, engine);
           const block = formatInjectionBlock(ranked);
           if (block.length === 0) return textResult('');
           // provenance header: downstream always knows which retrieval path produced
@@ -353,7 +373,8 @@ ${block}`);
 }
 
 export function serveMemoryMcp(homeDir: string): void {
-  const handleToolCall = createMemoryMcpHandler(openMemoryBank(homeDir), homeDir);
+  const ctx = openMemoryContext(homeDir);
+  const handleToolCall = createMemoryMcpHandler(ctx.bank, homeDir, ctx.engine, ctx.scanSpaces);
   const rl = readline.createInterface({ input: process.stdin, terminal: false });
   const send = (msg: unknown) => process.stdout.write(`${JSON.stringify(msg)}\n`);
 

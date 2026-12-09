@@ -20,8 +20,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { openMemoryBank } from './mcp-server.js';
-import { formatInjectionBlock, rankForInput } from './retrieval.js';
+import { openMemoryContext, rankWithOptionalSemantic } from './mcp-server.js';
+import { formatInjectionBlock } from './retrieval.js';
 
 function extractPrompt(raw: string): string {
   // Claude Code UserPromptSubmit passes a JSON payload on stdin; accept plain text too
@@ -33,10 +33,15 @@ function extractPrompt(raw: string): string {
   }
 }
 
-export function injectForPrompt(homeDir: string, prompt: string): string {
+export async function injectForPromptAsync(homeDir: string, prompt: string): Promise<string> {
   if (!prompt.trim() || !fs.existsSync(homeDir)) return '';
-  const bank = openMemoryBank(homeDir);
-  return formatInjectionBlock(rankForInput(bank.scan(), prompt));
+  const ctx = openMemoryContext(homeDir);
+  const { ranked, retrieval_path, degraded_reason } = await rankWithOptionalSemantic(ctx.bank, prompt, 5, homeDir, ctx.scanSpaces, ctx.engine);
+  const block = formatInjectionBlock(ranked);
+  if (block.length === 0) return '';
+  // same provenance discipline as the MCP path — recall quality state is explicit everywhere
+  const provenance = `[memory recall path: ${retrieval_path}${degraded_reason ? ` — degraded: ${degraded_reason}` : ''}]`;
+  return `${provenance}\n${block}`;
 }
 
 const invokedDirectly = process.argv[1]?.replace(/\\/g, '/').includes('memory/inject-shim');
@@ -46,8 +51,9 @@ if (invokedDirectly) {
   const rest = process.argv.slice(2).filter((_, i) => i + 2 !== homeIdx && i + 2 !== homeIdx + 1);
   const direct = rest.join(' ');
   const finish = (raw: string) => {
-    const block = injectForPrompt(home, extractPrompt(raw));
-    if (block) process.stdout.write(`${block}\n`);
+    void injectForPromptAsync(home, extractPrompt(raw)).then((block) => {
+      if (block) process.stdout.write(`${block}\n`);
+    });
   };
   if (direct.trim()) {
     finish(direct);

@@ -8,7 +8,7 @@ import { memoryRegistry } from '../src/memory/schema.js';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { formatInjectionBlock, rankForInput, tokenize } from '../src/memory/retrieval.js';
 import { createMemoryMcpHandler, openMemoryBank } from '../src/memory/mcp-server.js';
-import { injectForPrompt } from '../src/memory/inject-shim.js';
+import { injectForPromptAsync } from '../src/memory/inject-shim.js';
 
 function tempHome(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-memvert-${label}-`));
@@ -83,13 +83,13 @@ test('MCP handler over real bank: write/inject/recall round-trip', async () => {
   }
 });
 
-test('inject shim: prompt in, provenance-tagged context block out, empty home silent', () => {
+test('inject shim: prompt in, provenance-tagged context block out, empty home silent', async () => {
   const home = tempHome('shim');
   try {
-    assert.equal(injectForPrompt(home, '花生'), '', 'empty bank injects nothing');
+    assert.equal(await injectForPromptAsync(home, '花生'), '', 'empty bank injects nothing');
     const bank = openMemoryBank(home);
     bank.write({ content: '用户对花生过敏', category: 'health', importance: 950 });
-    const block = injectForPrompt(home, '花生酱拌面能吃吗');
+    const block = await injectForPromptAsync(home, '花生酱拌面能吃吗');
     assert.match(block, /花生过敏/);
     assert.match(block, /matched: /);
   } finally {
@@ -218,6 +218,28 @@ test('noise budget: floor-riding criticals capped, strong hits never crowded out
     assert.ok(strongHit, 'genuine lexical hit must survive the floor crowd');
     const riders = ranked.filter((r) => r.entry.content?.includes('过敏原') && r.score <= 0.05 + 1e-9);
     assert.equal(riders.length <= 3, true, `floor riders must be budget-capped, got ${riders.length}`);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('multi-bank federation: memories in separate banks both surface through scanAcrossBanks wiring', async () => {
+  const home = tempHome('federated');
+  try {
+    const { openMemoryContext } = await import('../src/memory/mcp-server.js');
+    const { MemoryBank, scanAcrossBanks } = await import('../src/memory/bank.js');
+    const { LocalOfflineEngine } = await import('../src/profile/local-offline/txn-engine.js');
+    const { memoryRegistry } = await import('../src/memory/schema.js');
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: memoryRegistry() });
+    new MemoryBank(engine, { spaceId: 'personal' }).write({ content: '用户对花生过敏', category: 'health', importance: 950 });
+    new MemoryBank(engine, { spaceId: 'work' }).write({ content: 'review 会议改到周三', category: 'work-log', importance: 400 });
+    const entries = scanAcrossBanks(engine, ['personal', 'work']);
+    assert.equal(entries.length, 2);
+    // injection federates: peanut question hits the personal bank memory
+    const { rankWithOptionalSemantic } = await import('../src/memory/mcp-server.js');
+    const ctx = openMemoryContext(home, ['personal', 'work']);
+    const { ranked } = await rankWithOptionalSemantic(ctx.bank, '花生酱能吃吗', 5, home, ctx.scanSpaces, ctx.engine);
+    assert.equal(ranked[0]?.entry.content?.includes('花生过敏'), true);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
