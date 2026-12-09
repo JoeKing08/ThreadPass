@@ -139,3 +139,25 @@ is real and must be counted), the ceremony UI displaying decrypted content LOCAL
 - Not replacing YES/NO (anti-dumb path persists by design).
 - Not cluster-wide ceremony semantics (single-owner single-device v1).
 - Not attestation-chain verification (A5).
+
+## Implementation status (v1 landed)
+
+Xiaob rulings applied: Q1 merged tier + evidence_kind annotation (surfaced on scan/read
+entries); Q2 ES256-only, zero-CBOR path — enrollment extracts the credential public key
+browser-side via getPublicKey(), assertion verification is byte slicing plus ECDSA P-256;
+Q3 browser is the ONLY ceremony channel — no terminal fallback exists, environments
+without a browser honestly have no adversarial-grade upgrade. D2 serial enforcement:
+exactly one pending ceremony, second begin throws; the UI shows memory_id + full content.
+D1 habituation: documented residual risk — the page renders complete content in a
+scrollable bounded box; no technical rate limit in v1.
+
+Zero-CBOR consequence: attestation parsing never happens anywhere in the pipeline, so
+the CBOR attack surface is not reduced but ABSENT. rpId fixed to localhost and verified
+through authenticatorData rpIdHash — portable across ports and machines.
+
+Write-time freshness: ceremony nonce single-use via consumed-nonces registry;
+scan-time needs no nonce state — the challenge binds memory_id + plaintext hash + nonce,
+so cross-memory replay fails the binding equality and same-content replay is semantically
+the same act. Regression matrix: content substitution, cross-memory replay, UP flag
+clear, wrong signing key, unknown credential, serial violation, nonce mismatch — all
+fail closed (7/7).

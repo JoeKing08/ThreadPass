@@ -38,6 +38,7 @@ import {
   type MemoryTrustEvidence,
   type MemoryTrustTier,
 } from './trust.js';
+import { loadHardwareCredentials as hwcertLoadCredentials, consumeCeremony as hwcertConsumeCeremony, issueCeremony as hwcertIssueCeremony } from './hwcert.js';
 import { loadTrustedDeviceKeys } from '../profile/local-offline/crypto-keys.js';
 
 export class MemoryConflictError extends Error {
@@ -56,6 +57,8 @@ export interface MemoryEntry {
   conflicted?: boolean;
   /** Derived-at-scan-time trust tier — evidence, never a stored claim (§11.5 inv.7 design). */
   trust_tier?: MemoryTrustTier;
+  /** Ceremony strength annotation (xiaob Q1) — distinguishes hardware-proofed upgrades from typed YES. */
+  evidence_kind?: 'hardware_webauthn' | 'typed_yes' | null;
   /** Present when the chain's historical maximum tier exceeds this entry's tier (xiaob F2 visibility). */
   downgraded_from?: MemoryTrustTier;
   memory_id: string;
@@ -97,6 +100,8 @@ export interface MemoryWriteSpec {
     identity: import('../profile/local-offline/crypto-keys.js').LocalDeviceIdentity;
     cert: import('./trust.js').DelegationCertificate;
   };
+  /** Hardware ceremony proof (memory-hardware-ceremony-design) — upgrade path evidence. */
+  hardware_proof?: import('./hwcert.js').HardwareProof;
 }
 
 export interface MemoryScanFilter {
@@ -364,6 +369,12 @@ export class MemoryBank {
       }
       payload.delegation_cert = spec.delegation.cert;
     }
+    if (spec.hardware_proof) {
+      if (spec.delegation) {
+        throw new Error('hardware proof on a delegated write is a mixed-evidence shape — rejected');
+      }
+      payload.hardware_proof = spec.hardware_proof;
+    }
     const res = this.commitMemRecords(
       [payload],
       spec.delegation ? { signer_override: spec.delegation.identity } : undefined,
@@ -610,6 +621,47 @@ export class MemoryBank {
   }
 
   /**
+   * Hardware ceremony step 1 (memory-hardware-ceremony-design): issue the challenge. Serial
+   * enforced — a second begin while one is pending throws, so the operator can never be
+   * ambiguous about which memory a touch confirms (xiaob D2). Reads the CURRENT content:
+   * the challenge binds what the operator will be shown in the ceremony UI.
+   */
+  beginHardwareUpgrade(memoryId: string): { nonce: string; issued_at: string; challenge: string; content: string } {
+    const entry = this.read(memoryId);
+    if (!entry || entry.content === undefined || entry.content === null) {
+      throw new Error(`memory ${memoryId} not found or content unreadable — nothing to upgrade`);
+    }
+    const content_sha256 = sha256Hex(entry.content);
+    const issued = hwcertIssueCeremony(this.engine.homeDir, { memory_id: memoryId, content_sha256 });
+    return { ...issued, content: entry.content };
+  }
+
+  /**
+   * Hardware ceremony step 2: consume the pending ceremony and rewrite the content VERBATIM
+   * carrying the hardware proof. The proof's nonce/issued_at must equal the consumed ceremony
+   * values — a mismatch means the assertion was minted for a different challenge. Write-time
+   * consumption is the freshness wall; scan-time binding equality is the second, stateless wall.
+   */
+  completeHardwareUpgrade(
+    memoryId: string,
+    proof: import('./hwcert.js').HardwareProof,
+  ): { memory_id: string; revision: number; txn_id: string } {
+    const consumed = hwcertConsumeCeremony(this.engine.homeDir, memoryId); // throws if none pending — single use
+    if (proof.nonce !== consumed.nonce || proof.issued_at !== consumed.issued_at) {
+      throw new Error('hardware proof does not match the consumed ceremony — wrong challenge');
+    }
+    const entry = this.read(memoryId);
+    if (!entry || entry.content == null) {
+      throw new Error(`memory ${memoryId} unreadable at completion time`);
+    }
+    // verbatim rewrite WITHOUT delegation — the owner device signs, exactly like the typed-YES path
+    return this.update(memoryId, {
+      content: entry.content,
+      hardware_proof: proof,
+    });
+  }
+
+  /**
    * Owner-side endorsement write (r4 endorsement ruling): the operator's init ceremony
    * commits a mem:endorse record embedding the cert identity. Signed by the engine identity
    * — which IS the owner key on the operator's node — making the endorsement unforgeable.
@@ -626,6 +678,14 @@ export class MemoryBank {
     this.commitMemRecords([payload]);
   }
 
+  private hwCredsCache: import('./hwcert.js').HardwareCredential[] | null = null;
+  private hwCredentials(): import('./hwcert.js').HardwareCredential[] {
+    if (this.hwCredsCache === null) {
+      this.hwCredsCache = hwcertLoadCredentials(this.engine.homeDir);
+    }
+    return this.hwCredsCache;
+  }
+
   private deriveTrust(
     commitTxnId: string | undefined,
     confirmationProof: import('../core/types.js').ConfirmationProof | undefined,
@@ -634,6 +694,8 @@ export class MemoryBank {
     trustedKeys: readonly import('../core/types.js').TrustedDeviceKey[],
     extra?: {
       delegationCert?: import('./trust.js').DelegationCertificate;
+      hardwareProof?: import('./hwcert.js').HardwareProof;
+      memoryId?: string;
       operationKind?: string;
       committedAt?: string;
       endorsements?: ReadonlyArray<{
@@ -659,6 +721,9 @@ export class MemoryBank {
       confirmationProof,
       decryptedContent,
       trustedKeys,
+      ...(extra?.hardwareProof ? { hardwareProof: extra.hardwareProof } : {}),
+      hardwareCredentials: this.hwCredentials(),
+      ...(extra?.memoryId ? { memoryId: extra.memoryId } : {}),
       namespaceId: this.namespaceId,
       spaceId: this.spaceId,
       ownDeviceId: this.engine.identity.device_id,
@@ -781,6 +846,8 @@ export class MemoryBank {
         node.control_id,
         this.deriveTrust(node.commit_txn_id, node.payload.confirmation_proof, nodeContent, proofCache, trustedKeys, {
           ...(node.payload.delegation_cert ? { delegationCert: node.payload.delegation_cert } : {}),
+          ...(node.payload.hardware_proof ? { hardwareProof: node.payload.hardware_proof } : {}),
+          memoryId: node.payload.memory_id,
           operationKind: node.payload.type,
           committedAt: node.recorded_at,
           endorsements: endorseFacts,
@@ -795,12 +862,15 @@ export class MemoryBank {
       trustedKeys,
       {
         ...(latest.payload.delegation_cert ? { delegationCert: latest.payload.delegation_cert } : {}),
+        ...(latest.payload.hardware_proof ? { hardwareProof: latest.payload.hardware_proof } : {}),
+        memoryId: latest.payload.memory_id,
         operationKind: latest.payload.type,
         committedAt: latest.recorded_at,
         endorsements: endorseFacts,
       },
     );
     entry.trust_tier = evidence.tier;
+    entry.evidence_kind = evidence.evidence_kind ?? null;
     const strongest = chain.reduce<MemoryTrustTier | undefined>(
       (acc, n) => (strengthOf(tierOf.get(n.control_id)) > strengthOf(acc) ? tierOf.get(n.control_id) : acc),
       undefined,
@@ -1121,6 +1191,8 @@ export class MemoryBank {
           trustedKeys,
           {
             ...(node.payload.delegation_cert ? { delegationCert: node.payload.delegation_cert } : {}),
+            ...(node.payload.hardware_proof ? { hardwareProof: node.payload.hardware_proof } : {}),
+            memoryId: node.payload.memory_id,
             operationKind: node.payload.type,
             committedAt: node.recorded_at,
             endorsements: endorseFacts,
@@ -1168,12 +1240,15 @@ export class MemoryBank {
           trustedKeys,
           {
             ...(p.delegation_cert ? { delegationCert: p.delegation_cert } : {}),
+            ...(p.hardware_proof ? { hardwareProof: p.hardware_proof } : {}),
+            memoryId: p.memory_id,
             operationKind: p.type,
             committedAt: node.recorded_at,
             endorsements: endorseFacts,
           },
         );
         entry.trust_tier = evidence.tier;
+        entry.evidence_kind = evidence.evidence_kind ?? null;
         const ownStrength = strengthOf(evidence.tier);
         if (chainMaxStrength > ownStrength) {
           // the chain once reached a stronger tier than this entry carries — surface it

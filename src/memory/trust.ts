@@ -5,6 +5,7 @@
  * time, never stored. A stored tier is a claim; a derived tier is evidence.
  */
 import crypto from 'node:crypto';
+import { verifyAssertion as verifyHwAssertion } from './hwcert.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalJson, sha256Hex } from '../core/canonical.js';
@@ -113,6 +114,8 @@ export interface MemoryTrustEvidence {
   key_status: string | null;
   proof_present: boolean;
   confirmation_proof_present: boolean;
+  /** xiaob Q1 ruling: same tier, evidence-kind annotation distinguishes ceremony strength. */
+  evidence_kind?: 'hardware_webauthn' | 'typed_yes' | null;
 }
 
 function verifyEd25519ProofSignature(proof: ConfirmationProof): boolean {
@@ -156,10 +159,13 @@ export function deriveMemoryTrustTier(inputs: {
   confirmationProof: ConfirmationProof | undefined;
   decryptedContent: string | null;
   trustedKeys: readonly TrustedDeviceKey[];
+  memoryId?: string;
   namespaceId: string;
   spaceId: string;
   ownDeviceId: string;
   delegationCert?: DelegationCertificate;
+  hardwareProof?: import('./hwcert.js').HardwareProof;
+  hardwareCredentials?: readonly import('./hwcert.js').HardwareCredential[];
   operationKind?: string;
   committedAt?: string;
   /**
@@ -299,6 +305,37 @@ export function deriveMemoryTrustTier(inputs: {
     };
   }
 
+  // hardware-bound ceremony (memory-hardware-ceremony-design.md): the assertion is scan-time
+  // verifiable committed evidence — physical actuation unforgeable by any software action.
+  // Same human_authority tier as typed YES (Q1 ruling) but annotated evidence_kind so audit
+  // can distinguish ceremony strength. Replay needs no scan-time nonce state: the challenge
+  // binds memory_id+content hash+nonce, so reuse on different content or memory fails the
+  // binding equality, and reuse on identical content is semantically the same act.
+  const hp = inputs.hardwareProof;
+  if (hp && inputs.decryptedContent !== null) {
+    const cred = (inputs.hardwareCredentials ?? []).find((c) => c.credential_id === hp.credential_id);
+    if (cred) {
+      // lazy import avoidance: verification lives in hwcert but is pure — inline call via require-style import
+      const verdict = verifyHwAssertion({
+        proof: hp,
+        credential: cred,
+        memory_id: inputs.memoryId ?? '',
+        plaintext_sha256: sha256Hex(inputs.decryptedContent),
+      });
+      if (verdict.ok && inputs.memoryId) {
+        return {
+          tier: 'human_authority',
+          signer_device_id: signerId,
+          key_status: keyStatus,
+          proof_present: true,
+          confirmation_proof_present: inputs.confirmationProof !== undefined,
+          evidence_kind: 'hardware_webauthn',
+        };
+      }
+    }
+    // a hardware proof present but unverifiable is evidence-corrupted — degrade continues below
+  }
+
   // human_authority: operator confirmation proof with VALID signature from a trusted-active
   // signer AND content binding equal to THIS revision's decrypted plaintext hash (xiaob Q1 —
   // the binding equality is the scan-time defense, since nonce consumption is write-time only)
@@ -320,6 +357,7 @@ export function deriveMemoryTrustTier(inputs: {
       key_status: keyStatus,
       proof_present: true,
       confirmation_proof_present: true,
+      evidence_kind: 'typed_yes',
     };
   }
 
