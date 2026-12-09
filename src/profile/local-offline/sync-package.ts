@@ -304,11 +304,14 @@ export function exportSyncPackage(
       if (!kind) throw new Error(`non-canonical sync artifact path ${rel}`);
       const src = path.join(layout.rootDir, ...rel.split('/'));
       if (!fs.existsSync(src) || !fs.statSync(src).isFile()) throw new Error(`missing export artifact ${rel}`);
-      // journal shards are append-only and shared across txns — a delta skip of a shard
-      // would drop the new entries appended since the last sync, so shards are never
-      // skippable; only immutable per-artifact files (manifests, certs, blobs) are
-      const isShard = kind === 'history_shard' || kind === 'journal_shard';
-      if (skipPaths.has(rel) && !isShard) {
+      // probe-verified (shard-growth probe, memory workload): history shards are
+      // per-transaction immutable files (`000001_txn_<id>.jsonl`), so they are as
+      // skippable as manifests/certs/blobs — a path the target holds is byte-identical
+      // by publication immutability. Journal shards stay unskippable conservatively:
+      // they are absent from the memory workload entirely and their cross-txn growth
+      // semantics in other workloads are not probe-verified.
+      const isUnskippableShard = kind === 'journal_shard';
+      if (skipPaths.has(rel) && !isUnskippableShard) {
         excluded.push({ ref: rel, reason: 'delta_already_synced' });
         continue;
       }
