@@ -123,3 +123,27 @@ test('critical-importance floor: 宫保鸡丁-class weak-domain query surfaces s
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('route 1: pluggable semantic scorer blends as max(lexical, semantic) without dependencies', () => {
+  const home = tempHome('semantic');
+  try {
+    const bank = openMemoryBank(home);
+    bank.write({ content: '用户对花生过敏，严重可致休克', category: 'health', importance: 950 });
+    bank.write({ content: '喜欢深烘焙咖啡', category: 'preference', importance: 300 });
+    // mock stand-in for a real embedding backend: pretends world knowledge that
+    // 宫保鸡丁 semantically relates to peanut allergy — proves the wiring, not the embedding
+    const mockEmbedScorer = (entryText: string, input: string): number | null => {
+      if (input.includes('宫保鸡丁') && entryText.includes('过敏')) return 0.8;
+      return null; // abstain — falls back to pure lexical
+    };
+    const ranked = rankForInput(bank.scan(), '宫保鸡丁能吃吗', { semanticScorer: mockEmbedScorer });
+    assert.equal(ranked[0]?.entry.content?.includes('花生过敏'), true, 'semantic route must surface the allergy');
+    assert.ok(ranked[0].matched_tokens.includes('semantic'));
+    // abstention leaves lexical behaviour untouched
+    const lexicalOnly = rankForInput(bank.scan(), '深烘焙怎么样', { semanticScorer: mockEmbedScorer });
+    assert.equal(lexicalOnly[0]?.entry.content?.includes('咖啡'), true);
+    assert.equal(lexicalOnly[0].matched_tokens.includes('semantic'), false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

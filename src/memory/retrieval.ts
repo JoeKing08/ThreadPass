@@ -56,6 +56,14 @@ export interface InjectOptions {
   readonly topK?: number; // default 5
   readonly minScore?: number; // default 0.05 — below this, silence beats noise
   readonly nowMs?: number; // testability seam
+  /**
+   * charter §11.4 route 1: pluggable semantic scorer. The memory bank stays
+   * zero-dependency — callers bring their own embedding/similarity implementation
+   * (API-backed, local model, whatever). Signature: (entry content+metadata text,
+   * input) => similarity 0..1, or null to abstain. Blended as max(lexical, semantic)
+   * so a strong lexical hit never loses to a weak semantic one.
+   */
+  readonly semanticScorer?: (entryText: string, input: string) => number | null;
 }
 
 function recordedMs(entry: MemoryEntry): number {
@@ -105,7 +113,20 @@ export function scoreEntry(entry: MemoryEntry, queryTokens: Set<string>, nowMs: 
 export function rankForInput(entries: readonly MemoryEntry[], input: string, options: InjectOptions = {}): ScoredMemory[] {
   const nowMs = options.nowMs ?? Date.now();
   const queryTokens = tokenize(input);
-  const scored = entries.map((entry) => scoreEntry(entry, queryTokens, nowMs));
+  const scored = entries.map((entry) => {
+    const lexical = scoreEntry(entry, queryTokens, nowMs);
+    if (!options.semanticScorer || !entry.content) return lexical;
+    const similarity = options.semanticScorer(`${entry.content} ${entry.tags.join(' ')} ${entry.category}`, input);
+    if (similarity === null) return lexical;
+    // semantic path applies the same importance/recency shaping as lexical scoring,
+    // so the two routes compete on retrieval quality alone
+    const ageMs = Math.max(0, nowMs - recordedMs(entry));
+    const recencyPrior = 1 / (1 + ageMs / (30 * 24 * 3600 * 1000));
+    const importance = Math.min(1000, Math.max(0, entry.importance)) / 1000;
+    const semantic = similarity * importance * (0.8 + 0.2 * recencyPrior);
+    if (semantic <= lexical.score) return lexical;
+    return { entry, score: semantic, matched_tokens: [...lexical.matched_tokens, 'semantic'] as const };
+  });
   return scored
     .filter((s) => s.score >= (options.minScore ?? 0.05))
     .sort((a, b) => b.score - a.score)
