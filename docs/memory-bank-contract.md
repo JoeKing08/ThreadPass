@@ -1,0 +1,122 @@
+# Memory Bank v1 — Storage-Layer Contract
+
+Status: v1 draft, implemented in `src/memory/`. Audience: retrieval/injection layer (xiaoB) and future consumers.
+
+## Position in the architecture
+
+Upper-layer application on Pure Core + Local-Offline engine. Core is untouched. Every memory
+mutation is a committed transaction carrying control records in a dedicated lineage, so memory
+inherits the existing durability, fsck, sync-package, and certificate machinery for free.
+
+- namespace: `memory`, space: `bank` (default; multi-bank slicing later)
+- lineage: `mem_main` — one append-only chain of control-only anchor transactions
+- record types (control domain, namespace `mem`): `mem:write`, `mem:update`, `mem:forget`, `mem:projection`
+
+## Design invariants
+
+1. **Storage is lossless.** Compression is a reversible *projection*, never a storage transform.
+   Source entries are never mutated or dropped by projection; `scan({view:'full'})` always
+   expands everything back.
+2. **Forgetting is real deletion** — crypto-shredding. Content is AES-256-GCM encrypted under a
+   per-`memory_id` key held in a separate key tree (`<home>/memory-keys/<space>/<memory_id>.key`,
+   mode 0600). `forget` overwrites+unlinks the key and commits a `mem:forget` tombstone. The
+   immutable ciphertext stays in history (core immutability unbroken) but is permanently
+   undecryptable. Metadata (tags/category/time/importance — never content) stays plaintext in
+   the record so scan-time filtering does not require decryption, and so a forgotten entry
+   leaves an auditable tombstone shell.
+3. **Time is first-class, bitemporal.** Record time (when the bank learned it) is the control
+   record's immutable `created_at`. Valid time (when the fact is true in the world) is
+   `valid_from`/`valid_to` in the payload, `null` = open-ended. `scan({valid_at})` filters by
+   world-time containment. Importance (0–1000) is plaintext metadata so retrieval can weigh
+   old-important against recent-trivial without decrypting anything.
+4. **Updates are tombstone-free supersede chains.** `mem:update` carries `revision: n+1` and
+   `supersedes_revision: n` for the same `memory_id`. History keeps every revision;
+   `read`/`scan` surface only the latest non-forgotten revision unless `include_history` is set.
+
+## Storage primitives (the contract xiaoB's retrieval layer consumes)
+
+```ts
+class MemoryBank {
+  constructor(engine: LocalOfflineEngine, options?: { namespaceId?, spaceId? })
+
+  write(spec: {
+    content: string; importance: number;          // 0..1000
+    category: string; tags?: string[];
+    valid_from?: string | null; valid_to?: string | null;   // ISO-8601
+    source?: string;
+  }): { memory_id: string; revision: 1; txn_id: string }
+
+  read(memory_id: string): MemoryEntry | null     // latest live revision, decrypted; null if missing/forgotten
+
+  update(memory_id: string, spec: {
+    content: string; importance?: number;         // defaults to prior revision's metadata
+    category?: string; tags?: string[];
+    valid_from?: string | null; valid_to?: string | null; source?: string;
+  }): { memory_id: string; revision: number; txn_id: string }   // throws if missing or forgotten
+
+  forget(memory_id: string, reason: string): { txn_id: string } // tombstone + key shred, idempotent
+
+  scan(filter?: {
+    tags?: string[];              // OR semantics
+    category?: string;
+    text?: string;                // substring match on decrypted content
+    importance_min?: number;
+    valid_at?: string;            // entries whose valid window contains this instant
+    view?: 'full' | 'projected';  // default 'full' — see projections below
+    include_history?: boolean;    // include superseded revisions (never forgotten content — it can't decrypt)
+    include_forgotten_metadata?: boolean;  // tombstone shells (no content field)
+    limit?: number;
+  }): MemoryEntry[]               // causal/record order; ranking is the retrieval layer's job
+
+  project(spec: {
+    memory_ids: string[];         // entries the summary covers (at their current revisions)
+    summary_content: string; importance?: number; tags?: string[];
+  }): { projection_id: string; txn_id: string }
+
+  readProjection(projection_id: string): MemoryEntry | null
+}
+
+interface MemoryEntry {
+  memory_id: string; revision: number;
+  content?: string;               // absent for forgotten tombstone shells
+  importance: number; category: string; tags: string[];
+  valid_from: string | null; valid_to: string | null;
+  source?: string;
+  recorded_at: string;            // record time (immutable commit time)
+  forgotten: boolean;
+  superseded: boolean;
+  kind: 'memory' | 'projection';
+  covers?: Array<{ memory_id: string; up_to_revision: number }>;  // projections only
+}
+```
+
+## Projection semantics (reversible compression)
+
+- `project()` validates every covered id exists and is live, then commits a `mem:projection`
+  record whose content is the encrypted summary (own key, shreddable like any memory).
+- `scan({view:'projected'})` hides covered revisions behind their projection: an entry whose
+  `revision <= up_to_revision` for some live projection is elided; later revisions of the same
+  memory still surface (the uncovered tail). Projections themselves scan as normal entries.
+- `view:'full'` ignores projections entirely. Because sources are never mutated, the transform
+  is reversible by construction — the same store serves both views.
+
+## Injection-facing notes for the retrieval layer
+
+- Scoring/ranking is deliberately **not** in the storage layer. `scan` yields entries with all
+  plaintext metadata; the retrieval layer computes importance×recency×relevance.
+- `valid_at` filtering belongs in retrieval when the query is time-sensitive ("what did I know
+  about X in March") — the storage layer already supports it.
+- Expected injection scale v1: single-node scan is O(entries) with metadata pre-filtering;
+  decryption cost only for survivors.
+
+## Known v1 boundaries (honest)
+
+- Key tree is local-only in v1: sync carries encrypted entries fine, but key distribution across
+  devices is a v1.1 item (needs device-key wrapping). Cross-device reads of synced memory are
+  undecryptable until then — fail-closed, not silent.
+- Key shredding is overwrite+unlink — on copy-on-write/SSD media physical erasure is
+  best-effort (standard crypto-shredding caveat; the threat model it defeats is any
+  *logical* read path, including backups taken after the shred).
+- `scan` reads shard files per call — fine at v1 scale, index when entries grow.
+- Single-writer discipline inherited from Local-Offline; concurrent multi-process writers are
+  serialized by the existing lease machinery.

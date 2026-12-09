@@ -1,0 +1,447 @@
+/**
+ * MemoryBank — storage engine for memory bank v1 (docs/memory-bank-contract.md).
+ * CRUD + scan + projection over a LocalOfflineEngine whose registry includes the mem types.
+ * Core is untouched: every mutation is a committed control-only anchor transaction in the
+ * mem_main lineage, inheriting durability/fsck/sync for free.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { newId } from '../core/canonical.js';
+import { SCHEMA_VERSION, type ControlRecord, type LineageAnchor } from '../core/types.js';
+import type { LocalOfflineEngine } from '../profile/local-offline/txn-engine.js';
+import {
+  MEMORY_DEFAULT_SPACE,
+  MEMORY_LINEAGE,
+  MEMORY_NAMESPACE,
+  MEM_FORGET,
+  MEM_PROJECTION,
+  MEM_UPDATE,
+  MEM_WRITE,
+  type MemControlPayload,
+  type MemForgetPayload,
+  type MemProjectionPayload,
+  type MemWritePayload,
+} from './schema.js';
+import {
+  decryptMemoryContent,
+  encryptMemoryContent,
+  MemoryKeyMissingError,
+  MemoryKeyStore,
+} from './keys.js';
+
+export interface MemoryEntry {
+  memory_id: string;
+  revision: number;
+  content?: string;
+  importance: number;
+  category: string;
+  tags: string[];
+  valid_from: string | null;
+  valid_to: string | null;
+  source?: string;
+  recorded_at: string;
+  forgotten: boolean;
+  superseded: boolean;
+  kind: 'memory' | 'projection';
+  covers?: Array<{ memory_id: string; up_to_revision: number }>;
+}
+
+export interface MemoryWriteSpec {
+  content: string;
+  importance: number;
+  category: string;
+  tags?: string[];
+  valid_from?: string | null;
+  valid_to?: string | null;
+  source?: string;
+}
+
+export interface MemoryScanFilter {
+  tags?: string[];
+  category?: string;
+  text?: string;
+  importance_min?: number;
+  valid_at?: string;
+  view?: 'full' | 'projected';
+  include_history?: boolean;
+  include_forgotten_metadata?: boolean;
+  limit?: number;
+}
+
+interface RawMemRecord {
+  payload: MemControlPayload;
+  control_id: string;
+  created_at: string;
+}
+
+export class MemoryBank {
+  private readonly keys: MemoryKeyStore;
+  private readonly namespaceId: string;
+  readonly spaceId: string;
+
+  constructor(
+    private readonly engine: LocalOfflineEngine,
+    options: { namespaceId?: string; spaceId?: string } = {},
+  ) {
+    this.namespaceId = options.namespaceId ?? MEMORY_NAMESPACE;
+    this.spaceId = options.spaceId ?? MEMORY_DEFAULT_SPACE;
+    this.keys = new MemoryKeyStore(this.engine.homeDir);
+  }
+
+  // ─── write path ────────────────────────────────────────────────────────────
+
+  private commitMemRecords(payloads: MemControlPayload[]): { txn_id: string } {
+    if (payloads.length === 0) throw new Error('commitMemRecords requires at least one payload');
+    const store = this.engine.openStore(this.namespaceId, this.spaceId);
+    let headAnchorId: string | null;
+    let isGenesis = false;
+    try {
+      const row = store.getLineage(MEMORY_LINEAGE);
+      headAnchorId = row?.head_anchor_id ?? null;
+      isGenesis = !row;
+    } finally {
+      store.close();
+    }
+
+    const nowIso = this.engine.clock.wallIso();
+    const controls: ControlRecord[] = payloads.map((payload) => ({
+      schema_version: SCHEMA_VERSION,
+      kind: 'control',
+      control_id: newId('ctrl', 8),
+      lineage_id: MEMORY_LINEAGE,
+      commit_txn_id: 'pending',
+      created_at: nowIso,
+      payload: payload as never,
+    }));
+    const anchor: LineageAnchor = {
+      anchor_id: newId('anc', 8),
+      space_id: this.spaceId,
+      lineage_id: MEMORY_LINEAGE,
+      parents: headAnchorId ? [headAnchorId] : [],
+      workspace_manifest: { kind: 'memory_bank', version: 1 },
+      summary: `memory bank ${payloads.map((p) => p.type).join(',')}`,
+      head_event_ids: [],
+      control_only_kind: payloads[0].type,
+      created_at: nowIso,
+    };
+    return this.engine.executeTransaction(this.namespaceId, {
+      space_id: this.spaceId,
+      ...(isGenesis ? { is_new_space: true } : {}),
+      affected_lineages: [
+        {
+          lineage_id: MEMORY_LINEAGE,
+          expected_parent_head: headAnchorId,
+          anchor,
+          events: [],
+          controls,
+        },
+      ],
+    });
+  }
+
+  write(spec: MemoryWriteSpec): { memory_id: string; revision: 1; txn_id: string } {
+    const memoryId = newId('mem', 12);
+    const key = this.keys.getOrCreateKey(this.spaceId, memoryId);
+    const enc = encryptMemoryContent(key, spec.content, [MEM_WRITE, memoryId, '1']);
+    const payload: MemWritePayload = {
+      type: MEM_WRITE,
+      memory_id: memoryId,
+      revision: 1,
+      ...enc,
+      encoding: 'utf8',
+      importance: spec.importance,
+      category: spec.category,
+      tags: spec.tags ?? [],
+      valid_from: spec.valid_from ?? null,
+      valid_to: spec.valid_to ?? null,
+      ...(spec.source ? { source: spec.source } : {}),
+    };
+    const res = this.commitMemRecords([payload]);
+    return { memory_id: memoryId, revision: 1, txn_id: res.txn_id };
+  }
+
+  update(
+    memoryId: string,
+    spec: Partial<MemoryWriteSpec> & { content: string },
+  ): { memory_id: string; revision: number; txn_id: string } {
+    const current = this.read(memoryId);
+    if (!current) {
+      throw new Error(`cannot update ${memoryId} — memory is missing or forgotten`);
+    }
+    const revision = current.revision + 1;
+    const key = this.keys.getOrCreateKey(this.spaceId, memoryId);
+    const enc = encryptMemoryContent(key, spec.content, [MEM_UPDATE, memoryId, String(revision)]);
+    const payload: MemWritePayload = {
+      type: MEM_UPDATE,
+      memory_id: memoryId,
+      revision,
+      supersedes_revision: current.revision,
+      ...enc,
+      encoding: 'utf8',
+      importance: spec.importance ?? current.importance,
+      category: spec.category ?? current.category,
+      tags: spec.tags ?? current.tags,
+      valid_from: spec.valid_from !== undefined ? spec.valid_from : current.valid_from,
+      valid_to: spec.valid_to !== undefined ? spec.valid_to : current.valid_to,
+      ...(spec.source ?? current.source ? { source: (spec.source ?? current.source) as string } : {}),
+    } as MemWritePayload;
+    const res = this.commitMemRecords([payload]);
+    return { memory_id: memoryId, revision, txn_id: res.txn_id };
+  }
+
+  forget(memoryId: string, reason: string): { txn_id: string } {
+    const latest = this.latestRevisionOf(memoryId);
+    if (latest === null) throw new Error(`cannot forget ${memoryId} — memory does not exist`);
+    if (this.isForgotten(memoryId)) {
+      // idempotent: forgetting a forgotten memory is a no-op success shape
+      return { txn_id: 'already-forgotten' };
+    }
+    const payload: MemForgetPayload = {
+      type: MEM_FORGET,
+      memory_id: memoryId,
+      forget_up_to_revision: latest,
+      reason,
+      key_shredded: true,
+    };
+    const res = this.commitMemRecords([payload]);
+    this.keys.shredKey(this.spaceId, memoryId);
+    return { txn_id: res.txn_id };
+  }
+
+  project(spec: {
+    memory_ids: string[];
+    summary_content: string;
+    importance?: number;
+    tags?: string[];
+  }): { projection_id: string; txn_id: string } {
+    if (spec.memory_ids.length === 0) throw new Error('projection must cover at least one memory');
+    const covers = spec.memory_ids.map((id) => {
+      const entry = this.read(id);
+      if (!entry) throw new Error(`cannot project over ${id} — memory is missing or forgotten`);
+      return { memory_id: id, up_to_revision: entry.revision };
+    });
+    const projectionId = newId('proj', 12);
+    const key = this.keys.getOrCreateKey(this.spaceId, projectionId);
+    const enc = encryptMemoryContent(key, spec.summary_content, [MEM_PROJECTION, projectionId, '1']);
+    const maxImportance = Math.max(...covers.map((c) => this.read(c.memory_id)?.importance ?? 0));
+    const payload: MemProjectionPayload = {
+      type: MEM_PROJECTION,
+      projection_id: projectionId,
+      covers,
+      ...enc,
+      encoding: 'utf8',
+      importance: spec.importance ?? maxImportance,
+      category: 'projection',
+      tags: spec.tags ?? [],
+      valid_from: null,
+      valid_to: null,
+    };
+    const res = this.commitMemRecords([payload]);
+    return { projection_id: projectionId, txn_id: res.txn_id };
+  }
+
+  // ─── read path ─────────────────────────────────────────────────────────────
+
+  private scanRawRecords(): RawMemRecord[] {
+    const layout = this.engine.getLayout(this.namespaceId, this.spaceId);
+    const dir = path.join(layout.historyCommittedDir, MEMORY_LINEAGE);
+    if (!fs.existsSync(dir)) return [];
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort();
+    const out: RawMemRecord[] = [];
+    for (const file of files) {
+      const text = fs.readFileSync(path.join(dir, file), 'utf8');
+      for (const line of text.split('\n')) {
+        if (!line.trim()) continue;
+        let rec: ControlRecord;
+        try {
+          rec = JSON.parse(line) as ControlRecord;
+        } catch {
+          continue;
+        }
+        if (rec.kind !== 'control') continue;
+        const type = (rec.payload as { type?: string }).type ?? '';
+        if (!type.startsWith('mem:')) continue;
+        out.push({ payload: rec.payload as unknown as MemControlPayload, control_id: rec.control_id, created_at: rec.created_at });
+      }
+    }
+    return out;
+  }
+
+  private latestRevisionOf(memoryId: string): number | null {
+    let latest: number | null = null;
+    for (const rec of this.scanRawRecords()) {
+      const p = rec.payload;
+      if ((p.type === MEM_WRITE || p.type === MEM_UPDATE) && p.memory_id === memoryId) {
+        latest = Math.max(latest ?? 0, p.revision);
+      }
+    }
+    return latest;
+  }
+
+  private isForgotten(memoryId: string): boolean {
+    return this.scanRawRecords().some((rec) => rec.payload.type === MEM_FORGET && rec.payload.memory_id === memoryId);
+  }
+
+  private decryptEntry(p: MemWritePayload, recordedAt: string): MemoryEntry | null {
+    if (!this.keys.hasKey(this.spaceId, p.memory_id)) return null;
+    try {
+      const key = this.keys.readKey(this.spaceId, p.memory_id);
+      const content = decryptMemoryContent(key, p.memory_id, p, [p.type, p.memory_id, String(p.revision)]);
+      return {
+        memory_id: p.memory_id,
+        revision: p.revision,
+        content,
+        importance: p.importance,
+        category: p.category,
+        tags: [...p.tags],
+        valid_from: p.valid_from,
+        valid_to: p.valid_to,
+        ...(p.source ? { source: p.source } : {}),
+        recorded_at: recordedAt,
+        forgotten: false,
+        superseded: false,
+        kind: 'memory',
+      };
+    } catch (err) {
+      if (err instanceof MemoryKeyMissingError) return null;
+      throw err;
+    }
+  }
+
+  private decryptProjection(p: MemProjectionPayload, recordedAt: string): MemoryEntry | null {
+    if (!this.keys.hasKey(this.spaceId, p.projection_id)) return null;
+    const key = this.keys.readKey(this.spaceId, p.projection_id);
+    const content = decryptMemoryContent(key, p.projection_id, p, [MEM_PROJECTION, p.projection_id, '1']);
+    return {
+      memory_id: p.projection_id,
+      revision: 1,
+      content,
+      importance: p.importance,
+      category: p.category,
+      tags: [...p.tags],
+      valid_from: p.valid_from,
+      valid_to: p.valid_to,
+      ...(p.source ? { source: p.source } : {}),
+      recorded_at: recordedAt,
+      forgotten: false,
+      superseded: false,
+      kind: 'projection',
+      covers: p.covers.map((c) => ({ ...c })),
+    };
+  }
+
+  /** Folded state of the bank: memory_id → revisions, forget tombstones, projections. */
+  private fold(): {
+    revisions: Map<string, MemWritePayload[]>;
+    recordedAt: Map<string, string>;
+    forgotten: Map<string, MemForgetPayload>;
+    projections: Array<{ payload: MemProjectionPayload; recorded_at: string }>;
+  } {
+    const revisions = new Map<string, MemWritePayload[]>();
+    const recordedAt = new Map<string, string>();
+    const forgotten = new Map<string, MemForgetPayload>();
+    const projections: Array<{ payload: MemProjectionPayload; recorded_at: string }> = [];
+    for (const rec of this.scanRawRecords()) {
+      const p = rec.payload;
+      if (p.type === MEM_WRITE || p.type === MEM_UPDATE) {
+        const chainKey = p.memory_id;
+        if (!revisions.has(chainKey)) revisions.set(chainKey, []);
+        revisions.get(chainKey)?.push(p);
+        recordedAt.set(`${p.memory_id}@${p.revision}`, rec.created_at);
+      } else if (p.type === MEM_FORGET) {
+        forgotten.set(p.memory_id, p);
+      } else if (p.type === MEM_PROJECTION) {
+        projections.push({ payload: p, recorded_at: rec.created_at });
+      }
+    }
+    for (const chain of revisions.values()) chain.sort((a, b) => a.revision - b.revision);
+    return { revisions, recordedAt, forgotten, projections };
+  }
+
+  read(memoryId: string): MemoryEntry | null {
+    const { revisions, recordedAt, forgotten, projections } = this.fold();
+    if (forgotten.has(memoryId)) return null;
+    // projections are addressable memories too
+    const proj = projections.find((pr) => pr.payload.projection_id === memoryId);
+    if (proj) return this.decryptProjection(proj.payload, proj.recorded_at);
+    const chain = revisions.get(memoryId);
+    if (!chain || chain.length === 0) return null;
+    const latest = chain[chain.length - 1];
+    return this.decryptEntry(latest, recordedAt.get(`${latest.memory_id}@${latest.revision}`) ?? latest.memory_id);
+  }
+
+  readProjection(projectionId: string): MemoryEntry | null {
+    return this.read(projectionId);
+  }
+
+  scan(filter: MemoryScanFilter = {}): MemoryEntry[] {
+    const { revisions, recordedAt, forgotten, projections } = this.fold();
+    const view = filter.view ?? 'full';
+    const out: MemoryEntry[] = [];
+
+    // coverage map for the projected view: memory_id → covered up_to_revision (max across live projections)
+    const coverage = new Map<string, number>();
+    const liveProjections: MemoryEntry[] = [];
+    for (const pr of projections) {
+      if (forgotten.has(pr.payload.projection_id)) continue;
+      const entry = this.decryptProjection(pr.payload, pr.recorded_at);
+      if (!entry) continue;
+      liveProjections.push(entry);
+      for (const c of pr.payload.covers) {
+        coverage.set(c.memory_id, Math.max(coverage.get(c.memory_id) ?? 0, c.up_to_revision));
+      }
+    }
+
+    for (const [memoryId, chain] of revisions) {
+      const isForgotten = forgotten.has(memoryId);
+      const latestRev = chain[chain.length - 1].revision;
+      for (const p of chain) {
+        const superseded = p.revision < latestRev;
+        if (superseded && !filter.include_history) continue;
+        if (isForgotten) {
+          if (!filter.include_forgotten_metadata) continue;
+          out.push({
+            memory_id: p.memory_id,
+            revision: p.revision,
+            importance: p.importance,
+            category: p.category,
+            tags: [...p.tags],
+            valid_from: p.valid_from,
+            valid_to: p.valid_to,
+            recorded_at: recordedAt.get(`${p.memory_id}@${p.revision}`) ?? '',
+            forgotten: true,
+            superseded,
+            kind: 'memory',
+          });
+          continue;
+        }
+        if (view === 'projected' && (coverage.get(memoryId) ?? 0) >= p.revision) continue;
+        const entry = this.decryptEntry(p, recordedAt.get(`${p.memory_id}@${p.revision}`) ?? '');
+        if (!entry) continue;
+        entry.superseded = superseded;
+        out.push(entry);
+      }
+    }
+
+    if (view === 'projected') {
+      out.push(...liveProjections);
+    }
+
+    const filtered = out.filter((e) => {
+      if (filter.category && e.category !== filter.category) return false;
+      if (filter.tags && filter.tags.length > 0 && !filter.tags.some((t) => e.tags.includes(t))) return false;
+      if (filter.importance_min !== undefined && e.importance < filter.importance_min) return false;
+      if (filter.valid_at) {
+        const t = Date.parse(filter.valid_at);
+        if (e.valid_from && Date.parse(e.valid_from) > t) return false;
+        if (e.valid_to && Date.parse(e.valid_to) < t) return false;
+      }
+      if (filter.text) {
+        if (e.content === undefined) return false;
+        if (!e.content.includes(filter.text)) return false;
+      }
+      return true;
+    });
+    return filter.limit !== undefined ? filtered.slice(0, filter.limit) : filtered;
+  }
+}

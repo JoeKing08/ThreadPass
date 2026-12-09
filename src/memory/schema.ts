@@ -1,0 +1,171 @@
+/**
+ * Memory bank v1 record schema (docs/memory-bank-contract.md).
+ * Application-layer control record types in the `mem` namespace — Pure Core carries them
+ * as opaque payload facts; all memory semantics live here.
+ */
+import { type RecordTypeDefinition, RecordTypeRegistry } from '../core/registry.js';
+import { coreRecordTypes } from '../core/core-types.js';
+import { HIGHEST_TIERS, type OperationPolicy } from '../core/types.js';
+
+export const MEM_WRITE = 'mem:write';
+export const MEM_UPDATE = 'mem:update';
+export const MEM_FORGET = 'mem:forget';
+export const MEM_PROJECTION = 'mem:projection';
+
+export const MEMORY_NAMESPACE = 'memory';
+export const MEMORY_DEFAULT_SPACE = 'bank';
+export const MEMORY_LINEAGE = 'mem_main';
+
+const monotonic: OperationPolicy = { policy: 'monotonic', latency: 'sync' };
+
+export const MEM_CONTROL_POLICIES = {
+  [MEM_WRITE]: monotonic,
+  [MEM_UPDATE]: monotonic,
+  [MEM_FORGET]: monotonic,
+  [MEM_PROJECTION]: monotonic,
+} as const satisfies Record<string, OperationPolicy>;
+
+export interface MemWritePayload {
+  type: 'mem:write' | 'mem:update';
+  memory_id: string;
+  revision: number;
+  /** Present on mem:update — the revision this record supersedes. */
+  supersedes_revision?: number;
+  aad_sha256: string;
+  nonce_b64: string;
+  ciphertext_b64: string;
+  encoding: 'utf8';
+  importance: number;
+  category: string;
+  tags: string[];
+  valid_from: string | null;
+  valid_to: string | null;
+  source?: string;
+}
+
+export interface MemUpdatePayload extends MemWritePayload {
+  supersedes_revision: number;
+}
+
+export interface MemForgetPayload {
+  type: 'mem:forget';
+  memory_id: string;
+  forget_up_to_revision: number;
+  reason: string;
+  key_shredded: true;
+}
+
+export interface MemProjectionPayload {
+  type: 'mem:projection';
+  projection_id: string;
+  covers: Array<{ memory_id: string; up_to_revision: number }>;
+  aad_sha256: string;
+  nonce_b64: string;
+  ciphertext_b64: string;
+  encoding: 'utf8';
+  importance: number;
+  category: string;
+  tags: string[];
+  valid_from: string | null;
+  valid_to: string | null;
+  source?: string;
+}
+
+export type MemControlPayload = MemWritePayload | MemUpdatePayload | MemForgetPayload | MemProjectionPayload;
+
+const hex64 = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+const isoOrNull = (v: unknown): boolean =>
+  v === null || (typeof v === 'string' && !Number.isNaN(Date.parse(v)));
+const boundedString = (v: unknown, max: number): v is string =>
+  typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+const tagsValid = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.length <= 64 && v.every((t) => boundedString(t, 128));
+const importanceValid = (v: unknown): v is number =>
+  Number.isSafeInteger(v) && (v as number) >= 0 && (v as number) <= 1000;
+
+function validateEncryptedBody(p: {
+  aad_sha256?: unknown; nonce_b64?: unknown; ciphertext_b64?: unknown; encoding?: unknown;
+}): boolean {
+  if (!hex64(p.aad_sha256)) return false;
+  if (!boundedString(p.nonce_b64, 128)) return false;
+  if (!boundedString(p.ciphertext_b64, 8 * 1024 * 1024)) return false;
+  return p.encoding === 'utf8';
+}
+
+function validateMetadata(p: {
+  importance?: unknown; category?: unknown; tags?: unknown; valid_from?: unknown; valid_to?: unknown;
+}): boolean {
+  if (!importanceValid(p.importance)) return false;
+  if (!boundedString(p.category, 128)) return false;
+  if (!tagsValid(p.tags)) return false;
+  if (!isoOrNull(p.valid_from) || !isoOrNull(p.valid_to)) return false;
+  if (
+    typeof p.valid_from === 'string' && typeof p.valid_to === 'string' &&
+    Date.parse(p.valid_to) < Date.parse(p.valid_from)
+  ) return false;
+  return true;
+}
+
+function validateWriteShape(type: 'mem:write' | 'mem:update') {
+  return (payload: MemWritePayload): void => {
+    const ok =
+      payload.type === type &&
+      boundedString(payload.memory_id, 128) &&
+      Number.isSafeInteger(payload.revision) && payload.revision >= 1 &&
+      (type === 'mem:write'
+        ? payload.revision === 1 && payload.supersedes_revision === undefined
+        : Number.isSafeInteger(payload.supersedes_revision) &&
+          (payload.supersedes_revision as number) === payload.revision - 1) &&
+      validateEncryptedBody(payload) &&
+      validateMetadata(payload) &&
+      (payload.source === undefined || boundedString(payload.source, 256));
+    if (!ok) throw new Error(`${type} requires a structurally valid memory payload`);
+  };
+}
+
+function memControl<T extends MemControlPayload>(
+  type: T['type'],
+  validate: (payload: never) => void,
+): RecordTypeDefinition<T> {
+  return {
+    domain: 'control',
+    type,
+    namespace: 'mem',
+    contract_version: 'mem.record.1',
+    policy: MEM_CONTROL_POLICIES[type],
+    // Same durability basis as core/threadpass control types — signed commit-intent proofs,
+    // synchronous=FULL sqlite, rename+fsync commit point (POSIX; Windows caveat per core audit).
+    tiers: { ...HIGHEST_TIERS },
+    validate,
+  };
+}
+
+export const MEMORY_RECORD_TYPES: readonly RecordTypeDefinition[] = [
+  memControl<MemWritePayload>(MEM_WRITE, validateWriteShape('mem:write') as never),
+  memControl<MemUpdatePayload>(MEM_UPDATE, validateWriteShape('mem:update') as never),
+  memControl<MemForgetPayload>(MEM_FORGET, ((payload: MemForgetPayload): void => {
+    const ok =
+      payload.type === MEM_FORGET &&
+      boundedString(payload.memory_id, 128) &&
+      Number.isSafeInteger(payload.forget_up_to_revision) && payload.forget_up_to_revision >= 1 &&
+      boundedString(payload.reason, 512) &&
+      payload.key_shredded === true;
+    if (!ok) throw new Error('mem:forget requires a structurally valid forget payload');
+  }) as never),
+  memControl<MemProjectionPayload>(MEM_PROJECTION, ((payload: MemProjectionPayload): void => {
+    const ok =
+      payload.type === MEM_PROJECTION &&
+      boundedString(payload.projection_id, 128) &&
+      Array.isArray(payload.covers) && payload.covers.length > 0 && payload.covers.length <= 4096 &&
+      payload.covers.every(
+        (c) => boundedString(c?.memory_id, 128) && Number.isSafeInteger(c?.up_to_revision) && c.up_to_revision >= 1,
+      ) &&
+      validateEncryptedBody(payload) &&
+      validateMetadata(payload);
+    if (!ok) throw new Error('mem:projection requires a structurally valid projection payload');
+  }) as never),
+];
+
+export function memoryRegistry(): RecordTypeRegistry {
+  return new RecordTypeRegistry([...coreRecordTypes(), ...MEMORY_RECORD_TYPES]);
+}

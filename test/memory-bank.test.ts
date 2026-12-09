@@ -3,103 +3,193 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { FileMemoryStore } from '../src/memory/store.js';
-import { formatInjectionBlock, rankForInput, tokenize } from '../src/memory/retrieval.js';
-import { createMemoryMcpHandler } from '../src/memory/mcp-server.js';
+import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
+import { MemoryBank } from '../src/memory/bank.js';
+import { memoryRegistry } from '../src/memory/schema.js';
 
-function tempHome(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'thp-mem-'));
+function homeOf(label: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `thp-membank-${label}-`));
 }
 
-test('peanut test: detailed long-term memory passively injected for a food question in a later session', () => {
-  const home = tempHome();
-  try {
-    // "session 1": user mentions a critical fact in passing
-    const first = new FileMemoryStore(home, 'dev-a');
-    first.write({ kind: 'fact', content: '用户对花生过敏（peanut allergy），严重可致过敏性休克', importance: 0.95, tags: ['health', 'allergy'] });
-    first.write({ kind: 'preference', content: '喜欢深烘焙的咖啡', importance: 0.3, tags: ['food'] });
+function openBank(home: string): { engine: LocalOfflineEngine; bank: MemoryBank } {
+  const engine = new LocalOfflineEngine({ homeDir: home, registry: memoryRegistry() });
+  return { engine, bank: new MemoryBank(engine) };
+}
 
-    // "session 2": a brand-new store instance over the same home (restart shape —
-    // memory must be in the replicated/durable layer, never in process memory)
-    const second = new FileMemoryStore(home, 'dev-a');
-    const ranked = rankForInput(second.scanLive(), '我能吃花生酱吗？');
-    assert.equal(ranked.length >= 1, true, 'allergy memory must surface for the peanut question');
-    assert.equal(ranked[0].entry.content.includes('花生过敏'), true);
-    // the coffee preference must NOT outrank or noise-in on a peanut question
-    assert.equal(ranked.every((r) => !r.entry.content.includes('咖啡') || r.entry.content.includes('花生')), true);
-    const block = formatInjectionBlock(ranked);
-    assert.match(block, /花生过敏/);
-    assert.match(block, /memories were recalled automatically/);
-
-    // negative control: an unrelated input injects nothing
-    const silence = rankForInput(second.scanLive(), '帮我看看这个 TypeScript 类型错误');
-    assert.equal(silence.every((r) => !r.entry.content.includes('花生')), true);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+test('memory bank write/read round-trip with full metadata', () => {
+  const home = homeOf('write-read');
+  const { bank } = openBank(home);
+  const w = bank.write({
+    content: '用户喜欢花生酱饼干',
+    importance: 800,
+    category: 'preference',
+    tags: ['food', 'user-preference'],
+    valid_from: '2026-01-01T00:00:00Z',
+    source: 'user-stated',
+  });
+  assert.equal(w.revision, 1);
+  const entry = bank.read(w.memory_id);
+  assert.ok(entry);
+  assert.equal(entry.content, '用户喜欢花生酱饼干');
+  assert.equal(entry.importance, 800);
+  assert.equal(entry.category, 'preference');
+  assert.deepEqual(entry.tags, ['food', 'user-preference']);
+  assert.equal(entry.valid_from, '2026-01-01T00:00:00Z');
+  assert.equal(entry.valid_to, null);
+  assert.equal(entry.kind, 'memory');
+  assert.equal(entry.forgotten, false);
 });
 
-test('CRUD chain: update supersedes+tombstones, delete hides from recall, forget makes content unrecoverable', () => {
-  const home = tempHome();
-  try {
-    const store = new FileMemoryStore(home);
-    const original = store.write({ kind: 'fact', content: '用户住在北京', importance: 0.6 });
-    // update: successor written, predecessor tombstoned
-    const updated = store.write({ kind: 'correction', content: '用户已搬到上海', importance: 0.6, supersedes: original.memory_id });
-    const live = store.scanLive();
-    assert.equal(live.some((e) => e.memory_id === updated.memory_id), true);
-    assert.equal(live.some((e) => e.memory_id === original.memory_id), false, 'superseded entry must leave recall');
-    assert.equal(store.read(original.memory_id)?.tombstoned, true, 'chain of record survives as tombstone');
+test('update builds supersede chain; read returns latest; scan hides superseded by default', () => {
+  const home = homeOf('update');
+  const { bank } = openBank(home);
+  const w = bank.write({ content: 'v1 fact', importance: 500, category: 'fact' });
+  const u = bank.update(w.memory_id, { content: 'v2 corrected fact', importance: 700 });
+  assert.equal(u.revision, 2);
+  const entry = bank.read(w.memory_id);
+  assert.equal(entry?.content, 'v2 corrected fact');
+  assert.equal(entry?.revision, 2);
+  assert.equal(entry?.importance, 700);
+  // metadata inheritance: category carried over
+  assert.equal(entry?.category, 'fact');
 
-    // delete: logical, out of recall
-    assert.equal(store.delete(updated.memory_id, 'user asked'), true);
-    assert.equal(store.scanLive().length, 0);
-    assert.notEqual(store.read(updated.memory_id), null, 'tombstoned chain still readable');
-
-    // forget: content gone cryptographically, but gone ≠ never-existed
-    assert.equal(store.forget(updated.memory_id), true);
-    assert.equal(store.read(updated.memory_id), null);
-    assert.equal(store.isForgotten(updated.memory_id), true);
-    assert.equal(store.isForgotten('nonexistent'), false);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  const defaultScan = bank.scan().filter((e) => e.memory_id === w.memory_id);
+  assert.equal(defaultScan.length, 1);
+  assert.equal(defaultScan[0].revision, 2);
+  const historyScan = bank.scan({ include_history: true }).filter((e) => e.memory_id === w.memory_id);
+  assert.equal(historyScan.length, 2);
+  assert.ok(historyScan.find((e) => e.revision === 1)?.superseded);
+  assert.equal(historyScan.find((e) => e.revision === 1)?.content, 'v1 fact');
 });
 
-test('time is first-class: old critical memory outranks fresh trivial one', () => {
-  const home = tempHome();
-  try {
-    // HLC wall hex is writable directly for the test — construct entries with controlled stamps
-    const store = new FileMemoryStore(home);
-    const trivial = store.write({ kind: 'event', content: '用户昨天吃了一碗牛肉面', importance: 0.2, tags: ['花生'] });
-    void trivial;
-    const critical = store.write({ kind: 'fact', content: '花生过敏史', importance: 0.95 });
-    const ranked = rankForInput(store.scanLive(), '花生 能吃吗', { nowMs: Date.now() });
-    assert.equal(ranked[0]?.entry.memory_id, critical.memory_id, 'importance must dominate recency');
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+test('update on forgotten memory throws; forget is crypto-shredding not just tombstone', () => {
+  const home = homeOf('forget');
+  const { bank } = openBank(home);
+  const w = bank.write({ content: 'secret to forget', importance: 100, category: 'sensitive' });
+  const keyFile = path.join(home, 'memory-keys', 'bank', `${w.memory_id}.key`);
+  assert.ok(fs.existsSync(keyFile), 'key file exists after write');
+
+  bank.forget(w.memory_id, 'user requested deletion');
+  assert.equal(fs.existsSync(keyFile), false, 'key file shredded after forget');
+  assert.equal(bank.read(w.memory_id), null, 'read returns null after forget');
+  assert.equal(bank.scan().filter((e) => e.memory_id === w.memory_id).length, 0, 'scan excludes forgotten');
+  assert.throws(() => bank.update(w.memory_id, { content: 'x' }), /missing or forgotten/);
+  // idempotent forget
+  const again = bank.forget(w.memory_id, 'duplicate');
+  assert.equal(again.txn_id, 'already-forgotten');
+
+  // tombstone metadata shell survives for audit, without content
+  const shells = bank.scan({ include_forgotten_metadata: true }).filter((e) => e.memory_id === w.memory_id);
+  assert.ok(shells.length > 0);
+  assert.equal(shells[0].forgotten, true);
+  assert.equal(shells[0].content, undefined);
+
+  // crypto-shredding proof: the ciphertext is still in committed history (immutability)
+  // but undecryptable — scan with history finds no content for this id
+  const hist = bank.scan({ include_history: true }).filter((e) => e.memory_id === w.memory_id && e.content !== undefined);
+  assert.equal(hist.length, 0, 'no decryptable revision survives the shred');
 });
 
-test('MCP tool surface: write/inject/recall round-trip through the JSON-RPC handler', () => {
-  const home = tempHome();
-  try {
-    const handler = createMemoryMcpHandler(new FileMemoryStore(home));
-    const write = handler('memory_write', { kind: 'fact', content: '用户对花生过敏', importance: 0.95 });
-    assert.match(write.content[0].text, /^stored [0-9a-f]{32}/);
-    const inject = handler('memory_inject', { input: '这个菜里有花生酱，我能吃吗' });
-    assert.match(inject.content[0].text, /花生过敏/);
-    const recall = handler('memory_recall', { query: '过敏' });
-    assert.match(recall.content[0].text, /花生过敏/);
-    const empty = handler('memory_inject', { input: 'zzzz qqqq' });
-    assert.equal(empty.content[0].text, '');
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+test('scan filters: tags, category, importance_min, valid_at, text', () => {
+  const home = homeOf('scan');
+  const { bank } = openBank(home);
+  bank.write({ content: 'peanut butter preference', importance: 900, category: 'preference', tags: ['food'] });
+  bank.write({ content: 'meeting tuesday', importance: 200, category: 'episode', tags: ['work'], valid_from: '2026-03-01T00:00:00Z', valid_to: '2026-03-31T00:00:00Z' });
+  bank.write({ content: 'minor trivia', importance: 50, category: 'episode', tags: ['misc'] });
+
+  assert.equal(bank.scan({ tags: ['food'] }).length, 1);
+  assert.equal(bank.scan({ category: 'episode' }).length, 2);
+  assert.equal(bank.scan({ importance_min: 500 }).length, 1);
+  assert.equal(bank.scan({ text: 'peanut' }).length, 1);
+  // valid_at inside the window matches only the ranged entry; open-ended entries always match
+  const inWindow = bank.scan({ valid_at: '2026-03-15T00:00:00Z', category: 'episode' });
+  assert.equal(inWindow.length, 2);
+  const outWindow = bank.scan({ valid_at: '2026-06-01T00:00:00Z', tags: ['work'] });
+  assert.equal(outWindow.length, 0, 'valid_to expired entry filtered out');
 });
 
-test('tokenizer: CJK bigrams make 花生酱 match 花生过敏 without shared latin tokens', () => {
-  const query = tokenize('我能吃花生酱吗');
-  const memory = tokenize('用户对花生过敏');
-  assert.equal([...query].some((t) => memory.has(t) && t.includes('花生')), true);
+test('projection collapses covered entries in projected view; full view is lossless', () => {
+  const home = homeOf('projection');
+  const { bank } = openBank(home);
+  const a = bank.write({ content: 'detail A', importance: 300, category: 'episode' });
+  const b = bank.write({ content: 'detail B', importance: 400, category: 'episode' });
+  const c = bank.write({ content: 'detail C', importance: 500, category: 'episode' });
+
+  const proj = bank.project({
+    memory_ids: [a.memory_id, b.memory_id],
+    summary_content: 'summary of A and B',
+  });
+  assert.ok(proj.projection_id);
+
+  const projected = bank.scan({ view: 'projected', category: 'episode' });
+  assert.equal(projected.length, 1, 'covered entries elided, only C remains');
+  assert.equal(projected[0].memory_id, c.memory_id);
+
+  const projEntries = bank.scan({ view: 'projected' }).filter((e) => e.kind === 'projection');
+  assert.equal(projEntries.length, 1);
+  assert.equal(projEntries[0].content, 'summary of A and B');
+  assert.equal(projEntries[0].importance, 400, 'projection inherits max covered importance by default');
+  assert.equal(projEntries[0].covers?.length, 2);
+
+  // reversibility: full view shows everything, projection never destroyed sources
+  const full = bank.scan({ view: 'full', category: 'episode' });
+  assert.equal(full.length, 3);
+
+  // uncovered tail: updating a covered memory surfaces the new revision even in projected view
+  bank.update(a.memory_id, { content: 'detail A revised' });
+  const after = bank.scan({ view: 'projected', category: 'episode' });
+  assert.ok(after.some((e) => e.memory_id === a.memory_id && e.revision === 2), 'post-projection revision not hidden');
+  assert.ok(!after.some((e) => e.memory_id === a.memory_id && e.revision === 1), 'covered revision still hidden');
+});
+
+test('persistence across engine restart (fresh instance, no memory fast-path lies)', () => {
+  const home = homeOf('restart');
+  const first = openBank(home);
+  const w = first.bank.write({ content: 'durable memory', importance: 600, category: 'fact', tags: ['durable'] });
+  first.bank.write({ content: 'second memory', importance: 300, category: 'fact' });
+
+  // fresh engine + bank instance over the same home — simulates process restart
+  const second = openBank(home);
+  const entry = second.bank.read(w.memory_id);
+  assert.equal(entry?.content, 'durable memory');
+  assert.equal(second.bank.scan().length, 2);
+  assert.equal(second.bank.scan({ tags: ['durable'] }).length, 1);
+});
+
+test('projection over forgotten memory fails; malformed metadata rejected at write-time', () => {
+  const home = homeOf('validation');
+  const { bank } = openBank(home);
+  const w = bank.write({ content: 'x', importance: 100, category: 'fact' });
+  bank.forget(w.memory_id, 'cleanup');
+  assert.throws(() => bank.project({ memory_ids: [w.memory_id], summary_content: 's' }), /missing or forgotten/);
+
+  // invalid importance rejected by registry validation
+  assert.throws(
+    () => bank.write({ content: 'bad', importance: 1001, category: 'fact' }),
+    /memory payload|importance|valid/i,
+  );
+  // inverted valid-time window rejected
+  assert.throws(
+    () =>
+      bank.write({
+        content: 'bad',
+        importance: 10,
+        category: 'fact',
+        valid_from: '2026-06-01T00:00:00Z',
+        valid_to: '2026-01-01T00:00:00Z',
+      }),
+    /memory payload|valid/i,
+  );
+});
+
+test('multi-bank slicing: separate spaces are isolated', () => {
+  const home = homeOf('multibank');
+  const { engine } = openBank(home);
+  const work = new MemoryBank(engine, { spaceId: 'bank-work' });
+  const personal = new MemoryBank(engine, { spaceId: 'bank-personal' });
+  const w = work.write({ content: 'work fact', importance: 500, category: 'fact' });
+  personal.write({ content: 'personal fact', importance: 500, category: 'fact' });
+  assert.equal(work.scan().length, 1);
+  assert.equal(personal.scan().length, 1);
+  assert.equal(personal.read(w.memory_id), null, 'cross-bank read isolation');
 });
