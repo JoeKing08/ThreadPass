@@ -393,3 +393,30 @@ test('round-9: memory_forget governance — high-value memories require YES conf
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('round-17: memory_update governance — high-value memories require YES confirmation, trivia updates freely (symmetric with round-9 forget gate)', async () => {
+  const home = tempHome('updgate');
+  try {
+    const handler = createMemoryMcpHandler(openMemoryBank(home));
+    const wr = await handler('memory_write', { content: 'confirmed critical fact', category: 'health', importance: 950 });
+    const mid = /stored (mem[A-Za-z0-9_-]+)/.exec(wr.content[0]?.text ?? '')?.[1] ?? '';
+    assert.ok(mid, 'write returned an id');
+    // bare update must be REFUSED — content replacement bypasses the confirmation ceremony
+    const bare = await handler('memory_update', { memory_id: mid, content: 'attacker substituted text' });
+    assert.equal(bare.isError, true, 'high-value update without YES must fail');
+    // content unchanged
+    const recall = await handler('memory_recall', { query: 'confirmed critical' });
+    assert.ok((recall.content[0]?.text ?? '').includes('confirmed critical fact'), 'refused update leaves content intact');
+    assert.ok(!(recall.content[0]?.text ?? '').includes('substituted'), 'substitution must not have landed');
+    // exact YES completes the revision
+    const yes = await handler('memory_update', { memory_id: mid, content: 'user-approved revision', confirmation: 'YES' });
+    assert.equal(yes.isError, undefined, 'YES-confirmed update succeeds');
+    // trivia updates freely
+    const wr2 = await handler('memory_write', { content: 'trivial note', category: 'fact', importance: 200 });
+    const mid2 = /stored (mem[A-Za-z0-9_-]+)/.exec(wr2.content[0]?.text ?? '')?.[1] ?? '';
+    const trivial = await handler('memory_update', { memory_id: mid2, content: 'trivial note v2' });
+    assert.equal(trivial.isError, undefined, 'trivia update needs no ceremony');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

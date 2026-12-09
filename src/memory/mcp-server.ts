@@ -101,13 +101,16 @@ const TOOLS = [
   },
   {
     name: 'memory_update',
-    description: 'Revise an existing memory. The supersede chain preserves full history; reads surface only the latest revision.',
+    description:
+      'Revise an existing memory. The supersede chain preserves full history; reads surface only the latest revision. ' +
+      'High-value targets (importance >= 850 or trust human_authority) require explicit user confirmation — re-call with confirmation exactly uppercase YES, anything else means NO.',
     inputSchema: {
       type: 'object',
       properties: {
         memory_id: { type: 'string' },
         content: { type: 'string' },
         importance: { type: 'number' },
+        confirmation: { type: 'string', description: 'required exactly uppercase YES for high-value memories' },
         category: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
       },
@@ -380,7 +383,29 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
           return textResult(`stored ${result.memory_id} (revision 1, txn ${result.txn_id})`);
         }
         case 'memory_update': {
-          const result = bank.update(String(args.memory_id ?? ''), {
+          // revision governance (round-17 — symmetric with round-9 forget gate): updating a
+          // high-value memory REPLACES its visible content while importance is inherited by
+          // default — a model could rewrite a YES/hardware-confirmed critical fact into
+          // arbitrary text that keeps riding the critical floor, bypassing the entire
+          // confirmation ceremony machinery without ever touching it. Downgrade annotations
+          // are evidence, but the content is already substituted when anyone reads them.
+          // Same anti-dumb discipline: exact uppercase YES required for high-value targets.
+          const mid = String(args.memory_id ?? '');
+          const target = bank.read(mid);
+          if (target) {
+            const tier = (target as { trust_tier?: string }).trust_tier;
+            const highValue = target.importance >= 850 || tier === 'human_authority';
+            if (highValue && args.confirmation !== 'YES') {
+              return textResult(
+                `refused — memory ${mid} is high-value (importance ${target.importance}/1000, trust ${tier ?? 'unknown'}). ` +
+                  'Updating replaces its visible content while importance is inherited — this bypasses the confirmation ceremony that made it critical. ' +
+                  'If the user explicitly approved THIS revision, re-call with confirmation exactly uppercase YES. Anything else means NO. ' +
+                  'If the fact genuinely changed, prefer writing the correction as a NEW memory and letting the user confirm it.',
+                true,
+              );
+            }
+          }
+          const result = bank.update(mid, {
             content: String(args.content ?? ''),
             importance: typeof args.importance === 'number' ? args.importance : undefined,
             category: typeof args.category === 'string' ? args.category : undefined,
