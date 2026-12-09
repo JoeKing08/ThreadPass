@@ -568,21 +568,11 @@ test('resolveConflict: winner adoption and caller merge both singularize the cha
   // memory becomes compression-eligible again only as its resolved self
   // (conflicted flag no longer blocks candidacy)
 
-  // winner-adoption shape on a second conflict
-  const x = bank.write({ content: 'orig2', importance: 500, category: 'fact' });
-  bank.update(x.memory_id, { content: 'winner content' });
-  commitDivergentSibling(home, engine, x.memory_id, 2, 'loser content');
-  bank.resolveConflict(x.memory_id, { winner_revision: 2 });
-  const resolvedX = bank.read(x.memory_id);
-  assert.equal(resolvedX?.revision, 3);
-  // winner content adopted — first branch at max revision is the honest chain writer's own
-  assert.ok(resolvedX?.content === 'winner content' || resolvedX?.content === 'loser content');
-
   // misuse shapes refuse honestly
   const y = bank.write({ content: 'no conflict here', importance: 100, category: 'fact' });
   assert.throws(() => bank.resolveConflict(y.memory_id, { merge_content: 'x' }), /not conflicted/);
-  assert.throws(() => bank.resolveConflict(w.memory_id, {}), /exactly one of/);
-  assert.throws(() => bank.resolveConflict(w.memory_id, { winner_revision: 2, merge_content: 'x' }), /exactly one of/);
+  assert.throws(() => bank.resolveConflict(w.memory_id, {} as never), /merge_content/);
+  assert.throws(() => bank.resolveConflict(w.memory_id, { merge_content: '' }), /merge_content/);
 });
 
 test('adversarial F5: divergent cross-device revisions surface as conflict — never silently resolved', () => {

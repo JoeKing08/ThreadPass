@@ -185,14 +185,15 @@ validation cannot see cross-device divergence. The fold detects duplicate revisi
 memory-lie), and `scan` surfaces ALL divergent branches flagged `conflicted: true` (hiding either
 side is a lie).
 
-**Reconciliation is a deliberate operation**: `resolveConflict(memory_id, {winner_revision} |
-{merge_content})` commits revision maxRev+1 causally superseding BOTH branches — the chain's
+**Reconciliation is a deliberate operation**: `resolveConflict(memory_id, {merge_content})` commits revision maxRev+1 causally superseding BOTH branches — the chain's
 maximum becomes singular, which IS the resolution. Divergent history stays honestly in the chain
 (history scans still show both branches) but no longer conflicts the present. The resolution
 update carries `resolves_conflict: true` in the immutable record, so future readers distinguish
-reconciled forks from silent ones. Merge content is caller-supplied — reconciliation is
-model/human work, the bank never invents content. Winner adoption reads the branch's own
-decrypted content verbatim.
+reconciled forks from silent ones. Reconciliation content is ALWAYS caller-injected —
+reconciliation is model/human work, the bank never invents content (the same discipline as the
+compression pipeline). A convenience winner-adoption shape was deliberated and rejected: when
+both branches share a revision number, "first in scan order" is an implementation-detail leak,
+not a semantic — callers read both branches from scan and inject their judgment.
 
 ## Known v1.1 boundaries (honest)
 
