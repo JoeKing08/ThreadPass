@@ -90,7 +90,7 @@ test('deterministic ordering: category block order then time ascending — stabl
   assert.equal(sa, 'm2,m3,m1', 'task-state block first, then claim, then decision');
 });
 
-test('trust gate: unverified/revoked/missing-tier coordination entries are excluded from deterministic section (xiaob r2)', () => {
+test('trust gate: unverified/revoked/missing-tier coordination entries are excluded from deterministic section (xiaob r2 + xiaoc r3 merged)', () => {
   const mk = (id: string, tier: string | undefined) => ({ memory_id: id, category: 'decision', content: id, recorded_at: '2026-01-01T00:00:00Z', trust_tier: tier });
   const entries = [
     mk('keep-owner', 'owner_self'),
@@ -103,4 +103,6 @@ test('trust gate: unverified/revoked/missing-tier coordination entries are exclu
   ];
   const selected = selectCoordinationEntries(entries).map((e) => e.memory_id);
   assert.deepEqual(selected.sort(), ['keep-delegated', 'keep-device', 'keep-human', 'keep-owner'].sort());
+  const section = formatCoordinationSection(selectCoordinationEntries(entries));
+  assert.ok(!section.includes('drop-revoked'), 'revoked content never injected through deterministic channel either');
 });

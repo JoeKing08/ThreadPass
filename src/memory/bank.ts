@@ -984,6 +984,12 @@ export class MemoryBank {
     const skipped: string[] = [];
     const conflicts: string[] = [];
     for (const wrap of wraps) {
+      // hostile-charset memory_id in a wrap artifact (r1-F1 family): the key-tree write
+      // would throw mid-import — quarantine as skip evidence instead, never crash the batch
+      if (typeof wrap.memory_id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(wrap.memory_id)) {
+        skipped.push(String(wrap.memory_id));
+        continue;
+      }
       if (wrap.target_device_id !== identity.device_id) {
         skipped.push(wrap.memory_id);
         continue;

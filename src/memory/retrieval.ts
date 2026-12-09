@@ -304,8 +304,12 @@ export function selectCoordinationEntries(
     (e) =>
       (COORDINATION_CATEGORIES as readonly string[]).includes(e.category) &&
       (e.valid_to === null || e.valid_to === undefined || e.valid_to >= now) &&
-      // missing tier fails closed here — unlike associative recall (cap-300 attenuation
-      // exists there), deterministic listing has no gradient, so absence means exclusion
+      // trust gate (merged xiaob-r2 allow-list + xiaoc-r3 invariant-7 note): the
+      // deterministic channel has no attenuation gradient — associative recall caps
+      // unknown trust at 300, but guaranteed-injection has no partial credit. Allow-list
+      // (verified/delegated/owner/human-authority) with missing tier failing closed is
+      // the only honest shape here; revoked_untrusted exclusion alone (deny-list) would
+      // still admit unverified_import unconditionally.
       typeof e.trust_tier === 'string' && COORDINATION_TRUST_ALLOW.has(e.trust_tier),
   );
   const rank = (c: string) => (COORDINATION_CATEGORIES as readonly string[]).indexOf(c);
@@ -332,7 +336,8 @@ export function formatCoordinationSection(entries: readonly CoordinationEntryLik
     let safe = (e.content ?? '').replace(/\s+/g, ' ').trim();
     if (safe.length > 200) safe = `${safe.slice(0, 200)}…`;
     const conflictNote = e.conflicted ? ' [CONFLICTED — unresolved divergent revisions]' : '';
-    const line = `- [${e.category}]${conflictNote} """${safe}"""`;
+    const tierNote = e.trust_tier ? `, trust=${e.trust_tier}` : "";
+    const line = `- [${e.category}${tierNote}]${conflictNote} """${safe}"""`;
     if (lines.length > 0 && line.length > budget) {
       omitted += 1;
       continue;
