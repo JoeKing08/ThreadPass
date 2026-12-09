@@ -163,6 +163,20 @@ cross-protocol key reuse is an attack surface, not a shortcut.
   with an existing local key all throw — a disagreement about the same memory's key is evidence
   of corruption or attack, never a mergeable difference.
 
+## Fail-closed scan semantics (adversarial hardening)
+
+- An unparseable line in a committed memory shard is corruption evidence — committed shards are
+  immutable and atomically published, so no legitimate partial write exists. `scan`/`read` throw
+  rather than serve a silently incomplete view (a skipped `mem:forget` tombstone would resurface
+  erased content — the exact inversion of the erasure promise).
+- Erasure retries complete interrupted shreds: the tombstone alone does not imply the key is gone
+  (crash window between commit and shred). `forget` on an already-forgotten memory re-shreds any
+  surviving key instead of short-circuiting.
+- Failed writes leave no orphan keys: the key created for a memory whose commit throws is
+  shredded in the error path (key-tree litter would otherwise ride `exportWrappedKeys` into sync
+  packages for memories that do not exist).
+- Compression candidacy fails closed on unparseable record times.
+
 ## Known v1.1 boundaries (honest)
 
 - Recipient encryption public keys must reach the exporter through a trusted channel — the

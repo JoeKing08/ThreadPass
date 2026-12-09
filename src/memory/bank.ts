@@ -165,6 +165,7 @@ export class MemoryBank {
 
   write(spec: MemoryWriteSpec): { memory_id: string; revision: 1; txn_id: string } {
     const memoryId = newId('mem', 12);
+    const keyExistedBefore = this.keys.hasKey(this.spaceId, memoryId);
     const key = this.keys.getOrCreateKey(this.spaceId, memoryId);
     const enc = encryptMemoryContent(key, spec.content, [MEM_WRITE, memoryId, '1']);
     const payload: MemWritePayload = {
@@ -180,7 +181,15 @@ export class MemoryBank {
       valid_to: spec.valid_to ?? null,
       ...(spec.source ? { source: spec.source } : {}),
     };
-    const res = this.commitMemRecords([payload]);
+    let res: { txn_id: string };
+    try {
+      res = this.commitMemRecords([payload]);
+    } catch (err) {
+      // orphan-key hygiene: the commit failed, so this memory will never exist — the key
+      // must not outlive it (key-tree litter rides exportWrappedKeys into sync packages)
+      if (!keyExistedBefore) this.keys.shredKey(this.spaceId, memoryId);
+      throw err;
+    }
     return { memory_id: memoryId, revision: 1, txn_id: res.txn_id };
   }
 
@@ -225,7 +234,7 @@ export class MemoryBank {
   forget(
     memoryId: string,
     reason: string,
-  ): { txn_id: string | null; already_forgotten: boolean; cascaded_ids: string[] } {
+  ): { txn_id: string | null; already_forgotten: boolean; cascaded_ids: string[]; shred_completed?: string } {
     const { revisions, forgotten, projections } = this.fold();
     const isProjection = projections.some((pr) => pr.payload.projection_id === memoryId);
     const chain = revisions.get(memoryId);
@@ -233,8 +242,12 @@ export class MemoryBank {
       throw new Error(`cannot forget ${memoryId} — memory does not exist`);
     }
     if (forgotten.has(memoryId)) {
-      // idempotent: forgetting a forgotten memory is a no-op success shape
-      return { txn_id: null, already_forgotten: true, cascaded_ids: [] };
+      // idempotent — but the shred is NOT implied by the tombstone: a crash between the
+      // original commit and the key shred leaves the key file alive, and the ciphertext
+      // stays decryptable forever. Retrying the forget must complete the erasure
+      // (adversarial self-scan: the early-return previously made the gap permanent).
+      const shredCompleted = !this.keys.shredKey(this.spaceId, memoryId) ? 'already-absent' : 'completed-now';
+      return { txn_id: null, already_forgotten: true, cascaded_ids: [], shred_completed: shredCompleted };
     }
 
     // collect the transitive closure of live projections covering the target(s)
@@ -322,7 +335,13 @@ export class MemoryBank {
         try {
           rec = JSON.parse(line) as ControlRecord;
         } catch {
-          continue;
+          // fail-closed: committed shards are immutable and atomically published, so an
+          // unparseable line is corruption evidence — never legitimate. Silently skipping
+          // could hide a forget tombstone (resurfacing erased content, the exact inversion
+          // of the erasure promise) or drop a memory silently. Refuse the scan instead.
+          throw new Error(
+            `memory shard ${file} contains an unparseable line — committed shards are immutable, so this is corruption evidence; refusing to serve a potentially incomplete scan (run fsck)`,
+          );
         }
         if (rec.kind !== 'control') continue;
         const type = (rec.payload as { type?: string }).type ?? '';
@@ -580,7 +599,10 @@ export class MemoryBank {
       if (e.importance > ceiling) return false;
       if (policy.categories && !policy.categories.includes(e.category)) return false;
       const recordedMs = Date.parse(e.recorded_at);
-      if (!Number.isNaN(recordedMs) && nowMs - recordedMs < ageMs) return false;
+      // fail-closed: an unparseable record time is corruption evidence, not a compression
+      // candidate — compressing on a broken clock risks hiding what should stay verbatim
+      if (Number.isNaN(recordedMs)) return false;
+      if (nowMs - recordedMs < ageMs) return false;
       return true;
     });
     candidates.sort((a, b) =>

@@ -448,6 +448,46 @@ test('compression never touches forgotten entries and summarizer empty-output sk
   assert.deepEqual(res.skipped_groups, ['work']);
 });
 
+test('adversarial F1: crash between tombstone and shred — retried forget completes the erasure', () => {
+  const home = homeOf('shred-crash');
+  const { bank } = openBank(home);
+  const w = bank.write({ content: 'must be erased', importance: 100, category: 'sensitive' });
+  bank.forget(w.memory_id, 'erasure');
+  // simulate the crash window: tombstone committed but the key survived
+  // (attacker/operator restores a key file post-forget, or the original shred crashed)
+  const keyFile = path.join(home, 'memory-keys', 'bank', `${w.memory_id}.key`);
+  fs.writeFileSync(keyFile, Buffer.alloc(32, 7), { mode: 0o600 });
+  assert.ok(fs.existsSync(keyFile), 'key resurrected in the crash window');
+  // the idempotent retry must NOT short-circuit past the shred
+  const retry = bank.forget(w.memory_id, 'erasure');
+  assert.equal(retry.already_forgotten, true);
+  assert.equal(fs.existsSync(keyFile), false, 'retried forget completes the interrupted shred');
+});
+
+test('adversarial F2: corrupt shard line fails the scan closed — never a silent partial view', () => {
+  const home = homeOf('corrupt-shard');
+  const { bank } = openBank(home);
+  bank.write({ content: 'x', importance: 100, category: 'fact' });
+  // corrupt one committed shard line
+  const dir = path.join(home, 'namespaces', 'memory', 'spaces', 'bank', 'history', 'committed', 'mem_main');
+  assert.ok(fs.existsSync(dir), 'shard dir exists');
+  const file = fs.readdirSync(dir).find((f) => f.endsWith('.jsonl'));
+  assert.ok(file);
+  fs.appendFileSync(path.join(dir, file), '{corrupt-json-line\n');
+  assert.throws(() => bank.scan(), /corruption evidence|refusing/);
+  assert.throws(() => bank.read('anything'), /corruption evidence|refusing/);
+});
+
+test('adversarial F3: failed write leaves no orphan key in the tree', () => {
+  const home = homeOf('orphan-key');
+  const { bank } = openBank(home);
+  // invalid importance makes the commit throw AFTER key creation
+  assert.throws(() => bank.write({ content: 'bad', importance: 1001, category: 'fact' }));
+  const keysDir = path.join(home, 'memory-keys', 'bank');
+  const leftovers = fs.existsSync(keysDir) ? fs.readdirSync(keysDir).filter((f) => f.endsWith('.key')) : [];
+  assert.equal(leftovers.length, 0, 'no orphan key survives a failed write');
+});
+
 test('scanAcrossBanks federation: merged view ordered, space_id annotated, isolation preserved', () => {
   const home = homeOf('federated');
   const { engine } = openBank(home);
