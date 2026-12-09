@@ -109,3 +109,13 @@ endpoint 故障时自动降级词面检索且**注入块头部显式标注** `[m
 ## 验收探针（花生测试）
 
 会话一 `memory_write` 过敏记忆 → 全新会话/设备提问"我能吃花生酱吗" → 过敏记忆被动注入命中；遗忘后零召回。该探针锁定于 `test/memory-injection.test.ts` / `test/memory-sync.test.ts`。
+
+## 验证级信任降格：delegate-init（推荐，一次性）
+
+distiller 提炼写入默认只在「约定级」低于用户直述（distilled tag）。跑一次 operator 仪式后升级为**验证级**——scan 时可证明地区分，提炼物天花板 800 永不能骑关键地板（850）：
+
+```bash
+node <repo>/dist/src/memory/delegate-init.js --home ~/.thp-memory --days 90
+```
+
+产出 `<home>/delegate/`（子身份私钥+证书，0600 ACL）。distill-shim 自动拾取，无需改任何配置。90 天到期后重跑即可续期；吊销 = 在 trusted-keys 里把该设备标记 revoked（前向单向）。**委托私钥不要出现在不做提炼的机器上**——物理隔离即语义隔离。
