@@ -991,16 +991,31 @@ export class MemoryBank {
 
     // coverage map for the projected view, from the single shared implementation
     const coverage = this.liveCoverage({ forgotten, projections });
+    const trustedKeys = loadTrustedDeviceKeys(this.engine.homeDir).keys;
+    const proofCache = new Map<string, ReturnType<typeof loadCommitIntentProof>>();
     const liveProjections: MemoryEntry[] = [];
     for (const pr of projections) {
       if (forgotten.has(pr.payload.projection_id)) continue;
       const entry = this.decryptProjection(pr.payload, pr.recorded_at);
       if (!entry) continue;
+      // trust annotation for projections too (r3 self-scan F1): the revision-chain loop
+      // never touches projections, so a delegate-written compression summary previously
+      // escaped ALL ceiling mechanics — unannotated is uncapped retrieval-side, and a
+      // distiller-driven projection of a critical memory would ride full importance,
+      // bypassing the owner_delegated ceiling the delegation machinery exists to enforce.
+      // The derivation inputs are at hand (commit txn + decrypted content), zero excuse.
+      const projEvidence = this.deriveTrust(
+        pr.commit_txn_id,
+        undefined,
+        entry.content ?? null,
+        proofCache,
+        trustedKeys,
+        { operationKind: pr.payload.type, committedAt: pr.recorded_at },
+      );
+      entry.trust_tier = projEvidence.tier;
       liveProjections.push(entry);
     }
 
-    const trustedKeys = loadTrustedDeviceKeys(this.engine.homeDir).keys;
-    const proofCache = new Map<string, ReturnType<typeof loadCommitIntentProof>>();
     for (const [memoryId, chain] of revisions) {
       const isForgotten = forgotten.has(memoryId);
       const conflicted = conflicts.has(memoryId);

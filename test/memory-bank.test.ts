@@ -876,6 +876,23 @@ test('sub-delegation: distilled writes cap at owner_delegated, forged cert fails
   );
 });
 
+test('r3 F1: projections carry trust tier — compression output cannot escape ceiling mechanics', () => {
+  const home = homeOf('projtier');
+  const { bank } = openBank(home);
+  const a = bank.write({ content: 'critical allergy fact', importance: 900, category: 'health' });
+  const b = bank.write({ content: 'another health detail', importance: 880, category: 'health' });
+  bank.project({ memory_ids: [a.memory_id, b.memory_id], summary_content: 'summary of health facts', importance: 800 });
+  const projected = bank.scan({ view: 'projected' });
+  const proj = projected.find((e) => e.kind === 'projection');
+  assert.ok(proj, 'projection visible in projected view');
+  assert.equal(
+    proj?.trust_tier,
+    'owner_self',
+    'projection must carry derived trust — unannotated means uncapped retrieval-side, ' +
+      'and a delegate-written compression summary would bypass the owner_delegated ceiling entirely',
+  );
+});
+
 test('scanAcrossBanks federation: merged view ordered, space_id annotated, isolation preserved', () => {
   const home = homeOf('federated');
   const { engine } = openBank(home);
