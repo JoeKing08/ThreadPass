@@ -38,6 +38,37 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
     validateTransactionArtifactBundle(bundle);
     const m = bundle.manifest;
     const log = logId(m.namespace_id, m.space_id);
+    // xiaob 10r2-r2 probe: precondition gates without an idempotency short-circuit kill
+    // exactly-once semantics — a crash-recovery/network retry of the SAME transaction was
+    // rejected as a conflict both pre-activation (its own first intent read as a claimed
+    // position) and post-activation (the head has moved past it). Retries are the normal
+    // flow of distributed commit, not an edge case: after a submit whose outcome is unknown
+    // the client must retry. The retry is recognized by txn identity, not position:
+    // same txn_id + same manifest_hash in the log = the original commit succeeded, return
+    // its certificate and sequence positions idempotently; same txn_id + different hash =
+    // genuine conflicting evidence under one identity, which is never idempotent.
+    const parsedLog = this.backend.readLog(log).value.map((bytes) => {
+      try {
+        return JSON.parse(new TextDecoder().decode(bytes)) as {
+          kind?: string; txn_id?: string; manifest_hash?: string;
+          expected_parent_heads?: Record<string, string | null>; expected_journal_head?: string | null;
+          quorum_certificate?: QuorumCertificate;
+        };
+      } catch { return {}; }
+    });
+    const priorIntentIndex = parsedLog.findIndex((entry) => entry.kind === 'commit_intent' && entry.txn_id === m.txn_id);
+    if (priorIntentIndex >= 0) {
+      const priorIntent = parsedLog[priorIntentIndex];
+      if (priorIntent.manifest_hash !== m.manifest_hash) {
+        throw new QuorumConflictError(
+          `txn ${m.txn_id} already certified with manifest ${priorIntent.manifest_hash} but retry carries ${m.manifest_hash} — same identity with different content is conflict evidence, never a retry`,
+        );
+      }
+      const priorFinalizeIndex = parsedLog.findIndex((entry, idx) => idx > priorIntentIndex && entry.kind === 'finalize' && entry.txn_id === m.txn_id);
+      if (priorFinalizeIndex >= 0 && priorIntent.quorum_certificate) {
+        return { txn_id: m.txn_id, certificate: priorIntent.quorum_certificate, intent_seq: priorIntentIndex + 1, finalize_seq: priorFinalizeIndex + 1 };
+      }
+    }
     // xiaoc 10r2-r1 probe: certification without precondition validation certifies conflicts.
     // Two divergent continuations of the same head were BOTH quorum-certified and appended;
     // whichever activated first won and the loser was certified-but-permanently-unactivatable —
@@ -51,10 +82,7 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
     // claim visible at certification time. Serialization consequence (honest, documented):
     // a continuation can only certify after its predecessor has activated — consensus
     // state-machine application order, not a pipeline.
-    const intentEntries = this.backend.readLog(log).value.map((bytes) => {
-      try { return JSON.parse(new TextDecoder().decode(bytes)) as { kind?: string; expected_parent_heads?: Record<string, string | null>; expected_journal_head?: string | null }; }
-      catch { return {}; }
-    }).filter((entry) => entry.kind === 'commit_intent');
+    const intentEntries = parsedLog.filter((entry) => entry.kind === 'commit_intent');
     for (const [lineageId, expectedHead] of Object.entries(m.expected_parent_heads)) {
       const key = headKey(m.namespace_id, m.space_id, lineageId);
       const read = this.backend.readObject(key);

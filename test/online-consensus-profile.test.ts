@@ -27,6 +27,36 @@ function realBundle(home: string): { bundle: ConsensusTransactionBundle; svc: Th
 }
 
 
+
+test('idempotent retry of the same transaction survives precondition gates in both shapes (xiaob 10r2-r2 probe)', () => {
+  const home = makeHome();
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_online', threadId: 'thr_online', mainStreamId: 'strm_main' });
+    const bundle = bundleForTxn(svc, home, init.txn_id);
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    profile.setActivationTrustedKeys(bundle.trustedKeys);
+    const first = profile.submitTransaction(bundle);
+    // shape 1: pre-activation retry — crash-recovery/network retransmit of the SAME txn
+    const retryPre = profile.submitTransaction(bundle);
+    assert.equal(retryPre.intent_seq, first.intent_seq);
+    assert.equal(retryPre.finalize_seq, first.finalize_seq);
+    // the retry must not append duplicate entries
+    assert.equal(backend.readLog(`spaces/proj_online/thr_online/consensus-log`).value.length, 2);
+    profile.activate('proj_online', 'thr_online', init.txn_id);
+    // shape 2: post-activation retry — the head has moved past it, still not a conflict
+    const retryPost = profile.submitTransaction(bundle);
+    assert.equal(retryPost.intent_seq, first.intent_seq);
+    assert.equal(backend.readLog(`spaces/proj_online/thr_online/consensus-log`).value.length, 2);
+    // legitimate continuation after activation still certifies
+    const obs = svc.observeLifecycle({ projectId: 'proj_online', threadId: 'thr_online', streamId: 'strm_main', state: 'active', source: 'probe', evidence: { purpose: 'continuation after retry' } });
+    const cont = bundleForTxn(svc, home, obs.txn_id);
+    const r = profile.submitTransaction(cont);
+    assert.equal(r.intent_seq, 3);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test('divergent continuations must never both certify — certification is the commit decision (xiaoc 10r2-r1 probe)', () => {
   const homeA = makeHome();
   const homeB = makeHome();
