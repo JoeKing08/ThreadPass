@@ -697,6 +697,12 @@ export class MemoryBank {
     this.commitMemRecords([payload]);
   }
 
+  /** All delegate device ids ever endorsed in memory history (r12 support surface). */
+  endorsedDelegateIds(): string[] {
+    const { endorsements } = this.fold();
+    return [...new Set(endorsements.map((e) => e.payload.delegate_device_id))];
+  }
+
   private hwCredsCache: import('./hwcert.js').HardwareCredential[] | null = null;
   private hwCredentials(): import('./hwcert.js').HardwareCredential[] {
     if (this.hwCredsCache === null) {

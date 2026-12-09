@@ -14,7 +14,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadOrCreateDeviceIdentity, pinTrustedDeviceKey } from '../profile/local-offline/crypto-keys.js';
+import { loadOrCreateDeviceIdentity, pinTrustedDeviceKey, updateTrustedDeviceKeyStatus, loadTrustedDeviceKeys } from '../profile/local-offline/crypto-keys.js';
 import { canonicalJson, newId } from '../core/canonical.js';
 import type { DelegationCertificate, MemoryTrustTier } from './trust.js';
 import { LocalOfflineEngine } from '../profile/local-offline/txn-engine.js';
@@ -108,7 +108,22 @@ export function initDelegate(homeDir: string, options: {
   // Signed by the ephemeral engine's identity, which IS the owner key on this node, so the
   // endorsement is unforgeable; without it every delegated write degrades to unverified_import.
   const engine = new LocalOfflineEngine({ homeDir, registry: memoryRegistry() });
-  new MemoryBank(engine).endorseDelegation(cert);
+  const bank = new MemoryBank(engine);
+  bank.endorseDelegation(cert);
+
+  // predecessor retirement (r12 self-scan): re-running this ceremony (routine renewal at
+  // expiry) previously left every PRIOR delegate pinned active — stale live pins whose key
+  // material may survive in backups, each a valid delegated write path the operator believes
+  // dead. Endorsement history is the only durable record of past delegate ids (the cert files
+  // are overwritten each run), so retire exactly the endorsed-and-still-active predecessors.
+  const predecessors = bank.endorsedDelegateIds().filter((id) => id !== cert.delegate_device_id);
+  const registry = loadTrustedDeviceKeys(homeDir).keys;
+  for (const prev of predecessors) {
+    const pin = registry.find((k) => k.device_id === prev && k.namespace_id === 'memory');
+    if (pin && pin.status === 'active') {
+      updateTrustedDeviceKeyStatus(homeDir, prev, 'memory', 'retired');
+    }
+  }
 
   return {
     delegate_device_id: delegateIdentity.device_id,
