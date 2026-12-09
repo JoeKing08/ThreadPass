@@ -55,10 +55,24 @@ export class MemoryKeyStore {
       }
       return key;
     }
+    // creation race (r11 self-scan): existsSync-then-write is TOCTOU — two processes sharing
+    // a home (CLI + MCP server is a realistic shape) could both mint different keys, the last
+    // write winning and orphaning ciphertext encrypted under the loser (permanent undecryptable
+    // memory that was NEVER forgotten — a shredding-invariant violation by accident).
+    // O_EXCL creation serializes the race: the loser re-reads the winner's key.
     const key = crypto.randomBytes(KEY_LEN);
     fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(p, key, { mode: 0o600 });
-    return key;
+    try {
+      fs.writeFileSync(p, key, { mode: 0o600, flag: 'wx' });
+      return key;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        const winner = fs.readFileSync(p);
+        if (winner.length !== KEY_LEN) throw new MemoryContentIntegrityError(memoryId);
+        return winner;
+      }
+      throw err;
+    }
   }
 
   readKey(spaceId: string, memoryId: string): Buffer {
@@ -98,9 +112,21 @@ export class MemoryKeyStore {
       if (existing.length === KEY_LEN && existing.equals(key)) return 'identical';
       return 'conflict';
     }
+    // same TOCTOU as getOrCreateKey (r11): concurrent conflicting imports could both pass
+    // the existsSync check and last-writer-win WITHOUT surfacing the conflict evidence the
+    // fail-closed semantics exist to produce. O_EXCL makes the loser observe the winner.
     fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(p, key, { mode: 0o600 });
-    return 'written';
+    try {
+      fs.writeFileSync(p, key, { mode: 0o600, flag: 'wx' });
+      return 'written';
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        const existing = fs.readFileSync(p);
+        if (existing.length === KEY_LEN && existing.equals(key)) return 'identical';
+        return 'conflict';
+      }
+      throw err;
+    }
   }
 
   /**
