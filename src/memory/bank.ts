@@ -1007,6 +1007,20 @@ export class MemoryBank {
         skipped.push(String(wrap.memory_id));
         continue;
       }
+      // malformed-shape guard (r7 self-scan): import wraps are JSON.parsed with zero
+      // validation — missing/garbled fields crashed the whole batch mid-unwrap.
+      // Quarantine malformed artifacts as skip evidence instead; batch survives.
+      const shapeOk =
+        typeof wrap.target_device_id === 'string' &&
+        typeof wrap.ephemeral_pub_b64 === 'string' &&
+        typeof wrap.nonce_b64 === 'string' &&
+        typeof wrap.wrapped_b64 === 'string' &&
+        typeof wrap.aad_sha256 === 'string' &&
+        typeof wrap.created_at === 'string';
+      if (!shapeOk) {
+        skipped.push(wrap.memory_id);
+        continue;
+      }
       if (wrap.target_device_id !== identity.device_id) {
         skipped.push(wrap.memory_id);
         continue;
