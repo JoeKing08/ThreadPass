@@ -18,10 +18,12 @@
  * Usage: node dist/src/memory/mcp-server.js --home <thp-home-dir>
  */
 
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { LocalOfflineEngine } from '../profile/local-offline/txn-engine.js';
+import { sha256Hex } from '../core/canonical.js';
 import { MemoryBank } from './bank.js';
 import { memoryRegistry } from './schema.js';
 import { formatInjectionBlock, rankForInput } from './retrieval.js';
@@ -156,14 +158,55 @@ export interface RankedWithPath {
   readonly degraded_reason?: string;
 }
 
-async function rankWithOptionalSemantic(bank: MemoryBank, input: string, topK: number): Promise<RankedWithPath> {
+/**
+ * v1.2 embedding cache: persistent, keyed by content-hash with the model stamped
+ * on the file so a model switch simply misses (never cross-contaminates). Cache
+ * corruption or absence degrades to a fresh fetch — worst case is cost, never wrong
+ * recall.
+ */
+interface EmbedCacheFile {
+  readonly model: string;
+  readonly vectors: Record<string, number[]>;
+}
+
+export function embedCachePath(homeDir: string): string {
+  return path.join(homeDir, 'memory-embed-cache.json');
+}
+
+export function loadEmbedCache(homeDir: string, model: string): EmbedCacheFile {
+  try {
+    const raw = JSON.parse(fs.readFileSync(embedCachePath(homeDir), 'utf8')) as EmbedCacheFile;
+    if (raw.model === model && raw.vectors && typeof raw.vectors === 'object') return raw;
+  } catch {
+    // absent or corrupt — start fresh
+  }
+  return { model, vectors: {} };
+}
+
+export function saveEmbedCache(homeDir: string, cache: EmbedCacheFile): void {
+  try {
+    fs.writeFileSync(embedCachePath(homeDir), JSON.stringify(cache));
+  } catch {
+    // cache write failure is cost, never correctness
+  }
+}
+
+async function rankWithOptionalSemantic(bank: MemoryBank, input: string, topK: number, homeDir?: string): Promise<RankedWithPath> {
   const entries = bank.scan();
   if (!process.env.THP_MEMORY_EMBED_URL || entries.length === 0) {
     return { ranked: rankForInput(entries, input, { topK }), retrieval_path: 'lexical_only' };
   }
-  const texts = [input, ...entries.map((e) => `${e.content ?? ''} ${e.tags.join(' ')} ${e.category}`)];
-  const vectors = await embedTexts(texts);
-  if (!vectors || vectors.length !== texts.length) {
+  const model = process.env.THP_MEMORY_EMBED_MODEL ?? 'text-embedding-3-small';
+  const entryTexts = entries.map((e) => `${e.content ?? ''} ${e.tags.join(' ')} ${e.category}`);
+  const cache = homeDir ? loadEmbedCache(homeDir, model) : null;
+  const hashOf = (t: string) => sha256Hex(t);
+  const cachedVectors: Array<number[] | null> = entryTexts.map((t) => (cache ? (cache.vectors[hashOf(t)] ?? null) : null));
+  const missIndexes = entryTexts.map((_, i) => i).filter((i) => cachedVectors[i] === null);
+  // input text is embedded fresh every call (it is unique per prompt — caching it is noise);
+  // entry texts hit the persistent cache, misses are fetched in one batch
+  const fetchBatch = [input, ...missIndexes.map((i) => entryTexts[i])];
+  const fetched = await embedTexts(fetchBatch);
+  if (!fetched || fetched.length !== fetchBatch.length) {
     // explicit degraded state, never silent: the caller surfaces this in the injection
     // provenance because a weak model most needs to know when recall quality dropped
     return {
@@ -172,12 +215,24 @@ async function rankWithOptionalSemantic(bank: MemoryBank, input: string, topK: n
       degraded_reason: 'embedding endpoint unreachable or malformed response — lexical retrieval only',
     };
   }
-  const [queryVec, ...entryVecs] = vectors;
+  const queryVec = fetched[0];
+  const entryVecs: number[][] = [];
+  let fetchCursor = 1;
+  for (let i = 0; i < entryTexts.length; i++) {
+    if (cachedVectors[i] !== null) {
+      entryVecs.push(cachedVectors[i] as number[]);
+    } else {
+      const vec = fetched[fetchCursor++];
+      entryVecs.push(vec);
+      if (cache) cache.vectors[hashOf(entryTexts[i])] = vec;
+    }
+  }
+  if (cache && homeDir && missIndexes.length > 0) saveEmbedCache(homeDir, cache);
   // key by the exact entryText the scorer will be invoked with — invocation-order
   // coupling would silently corrupt scores if the caller interleaves anything
   const byText = new Map<string, number>();
   entries.forEach((entry, i) => {
-    const text = `${entry.content ?? ''} ${entry.tags.join(' ')} ${entry.category}`;
+    const text = entryTexts[i];
     byText.set(text, Math.max(0, cosine(queryVec, entryVecs[i]))); // cosine clamped into 0..1
   });
   return {
@@ -189,7 +244,7 @@ async function rankWithOptionalSemantic(bank: MemoryBank, input: string, topK: n
   };
 }
 
-export function createMemoryMcpHandler(bank: MemoryBank) {
+export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string) {
   return async function handleToolCall(name: string, args: Record<string, unknown>): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
     try {
       switch (name) {
@@ -221,14 +276,14 @@ export function createMemoryMcpHandler(bank: MemoryBank) {
           return textResult(`forgotten — key shredded, content unrecoverable (txn ${result.txn_id})`);
         }
         case 'memory_recall': {
-          const { ranked } = await rankWithOptionalSemantic(bank, String(args.query ?? ''), typeof args.top_k === 'number' ? args.top_k : 5);
+          const { ranked } = await rankWithOptionalSemantic(bank, String(args.query ?? ''), typeof args.top_k === 'number' ? args.top_k : 5, homeDir);
           if (ranked.length === 0) return textResult('no relevant memories');
           return textResult(
             ranked.map((r) => `${r.entry.memory_id} [${r.entry.category}, score ${r.score.toFixed(3)}] ${r.entry.content}`).join('\n'),
           );
         }
         case 'memory_inject': {
-          const { ranked, retrieval_path, degraded_reason } = await rankWithOptionalSemantic(bank, String(args.input ?? ''), typeof args.top_k === 'number' ? args.top_k : 5);
+          const { ranked, retrieval_path, degraded_reason } = await rankWithOptionalSemantic(bank, String(args.input ?? ''), typeof args.top_k === 'number' ? args.top_k : 5, homeDir);
           const block = formatInjectionBlock(ranked);
           if (block.length === 0) return textResult('');
           // provenance header: downstream always knows which retrieval path produced
@@ -247,7 +302,7 @@ ${block}`);
 }
 
 export function serveMemoryMcp(homeDir: string): void {
-  const handleToolCall = createMemoryMcpHandler(openMemoryBank(homeDir));
+  const handleToolCall = createMemoryMcpHandler(openMemoryBank(homeDir), homeDir);
   const rl = readline.createInterface({ input: process.stdin, terminal: false });
   const send = (msg: unknown) => process.stdout.write(`${JSON.stringify(msg)}\n`);
 

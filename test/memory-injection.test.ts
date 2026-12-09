@@ -147,3 +147,25 @@ test('route 1: pluggable semantic scorer blends as max(lexical, semantic) withou
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('v1.2 embedding cache: model-stamped, content-hash keyed, corruption-safe', async () => {
+  const home = tempHome('cache');
+  try {
+    const { loadEmbedCache, saveEmbedCache, embedCachePath } = await import('../src/memory/mcp-server.js');
+    const cache = loadEmbedCache(home, 'text-embedding-3-small');
+    assert.deepEqual(cache.vectors, {});
+    cache.vectors['hash-of-entry-a'] = [0.1, 0.2];
+    saveEmbedCache(home, cache);
+    assert.equal(fs.existsSync(embedCachePath(home)), true);
+    const reloaded = loadEmbedCache(home, 'text-embedding-3-small');
+    assert.deepEqual(reloaded.vectors['hash-of-entry-a'], [0.1, 0.2]);
+    // model switch misses cleanly — never cross-contaminates vector spaces
+    const otherModel = loadEmbedCache(home, 'different-model');
+    assert.deepEqual(otherModel.vectors, {});
+    // corruption degrades to fresh fetch, never wrong recall
+    fs.writeFileSync(embedCachePath(home), 'not json{{{');
+    assert.deepEqual(loadEmbedCache(home, 'text-embedding-3-small').vectors, {});
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
