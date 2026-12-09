@@ -20,7 +20,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { FileMemoryStore } from './store.js';
+import { openMemoryBank } from './mcp-server.js';
 import { formatInjectionBlock, rankForInput } from './retrieval.js';
 
 function extractPrompt(raw: string): string {
@@ -35,8 +35,8 @@ function extractPrompt(raw: string): string {
 
 export function injectForPrompt(homeDir: string, prompt: string): string {
   if (!prompt.trim() || !fs.existsSync(homeDir)) return '';
-  const store = new FileMemoryStore(homeDir);
-  return formatInjectionBlock(rankForInput(store.scanLive(), prompt));
+  const bank = openMemoryBank(homeDir);
+  return formatInjectionBlock(rankForInput(bank.scan(), prompt));
 }
 
 const invokedDirectly = process.argv[1]?.replace(/\\/g, '/').includes('memory/inject-shim');

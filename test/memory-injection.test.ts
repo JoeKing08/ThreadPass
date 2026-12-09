@@ -1,0 +1,104 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { MemoryBank } from '../src/memory/bank.js';
+import { memoryRegistry } from '../src/memory/schema.js';
+import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
+import { formatInjectionBlock, rankForInput, tokenize } from '../src/memory/retrieval.js';
+import { createMemoryMcpHandler, openMemoryBank } from '../src/memory/mcp-server.js';
+import { injectForPrompt } from '../src/memory/inject-shim.js';
+
+function tempHome(label: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `thp-memvert-${label}-`));
+}
+
+test('peanut test end-to-end over the real MemoryBank: write in one process shape, passive injection in a fresh one', () => {
+  const home = tempHome('peanut');
+  try {
+    const first = openMemoryBank(home);
+    first.write({ content: '用户对花生过敏（peanut allergy），严重可致过敏性休克', category: 'health', importance: 950, tags: ['allergy'] });
+    first.write({ content: '喜欢深烘焙的咖啡，不加糖', category: 'preference', importance: 300, tags: ['food'] });
+
+    // fresh engine+bank over the same home — restart shape, nothing in process memory
+    const second = openMemoryBank(home);
+    const ranked = rankForInput(second.scan(), '我能吃花生酱吗？');
+    assert.equal(ranked.length >= 1, true, 'allergy memory must surface');
+    assert.equal(ranked[0].entry.content?.includes('花生过敏'), true);
+    const block = formatInjectionBlock(ranked);
+    assert.match(block, /花生过敏/);
+    assert.match(block, /recalled automatically/);
+
+    // negative control: unrelated input stays silent
+    const silence = rankForInput(second.scan(), 'zzqq 完全无关的 xyzzy');
+    assert.equal(silence.length, 0);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('importance dominates recency: old critical outranks fresh trivial', () => {
+  const home = tempHome('ranking');
+  try {
+    const bank = openMemoryBank(home);
+    const trivial = bank.write({ content: '昨天午饭吃了花生酱拌面', category: 'event', importance: 200 });
+    void trivial;
+    const critical = bank.write({ content: '花生过敏史，随身携带肾上腺素笔', category: 'health', importance: 950 });
+    const ranked = rankForInput(bank.scan(), '花生 能吃吗');
+    assert.equal(ranked[0]?.entry.memory_id, critical.memory_id);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('forgotten memory never surfaces in injection even when tokens match perfectly', () => {
+  const home = tempHome('forget');
+  try {
+    const bank = openMemoryBank(home);
+    const w = bank.write({ content: '用户对花生过敏', category: 'health', importance: 950 });
+    bank.forget(w.memory_id, 'test erasure');
+    const ranked = rankForInput(bank.scan(), '花生 能吃吗');
+    assert.equal(ranked.length, 0, 'shredded content must be invisible to recall');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('MCP handler over real bank: write/inject/recall round-trip', () => {
+  const home = tempHome('mcp');
+  try {
+    const handler = createMemoryMcpHandler(openMemoryBank(home));
+    const write = handler('memory_write', { content: '用户对花生过敏', category: 'health', importance: 950 });
+    assert.match(write.content[0].text, /^stored /);
+    const inject = handler('memory_inject', { input: '这个菜里有花生酱，我能吃吗' });
+    assert.match(inject.content[0].text, /花生过敏/);
+    const recall = handler('memory_recall', { query: '过敏' });
+    assert.match(recall.content[0].text, /花生过敏/);
+    assert.equal(handler('memory_inject', { input: 'zzzz qqqq' }).content[0].text, '');
+    const err = handler('memory_update', { memory_id: 'nonexistent', content: 'x' });
+    assert.equal(err.isError, true, 'update of missing memory must fail loudly');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('inject shim: prompt in, provenance-tagged context block out, empty home silent', () => {
+  const home = tempHome('shim');
+  try {
+    assert.equal(injectForPrompt(home, '花生'), '', 'empty bank injects nothing');
+    const bank = openMemoryBank(home);
+    bank.write({ content: '用户对花生过敏', category: 'health', importance: 950 });
+    const block = injectForPrompt(home, '花生酱拌面能吃吗');
+    assert.match(block, /花生过敏/);
+    assert.match(block, /matched: /);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('tokenizer: CJK bigrams bridge 花生酱 to 花生过敏 without latin tokens', () => {
+  const query = tokenize('我能吃花生酱吗');
+  const memory = tokenize('用户对花生过敏');
+  assert.equal([...query].some((t) => memory.has(t) && t.includes('花生')), true);
+});

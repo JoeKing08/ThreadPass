@@ -2,27 +2,29 @@
  * MCP server for the memory bank — the low-intrusion access face.
  *
  * stdio transport, newline-delimited JSON-RPC 2.0 (per MCP stdio spec). Zero runtime
- * dependencies: the protocol surface needed for tools is small and stable.
+ * dependencies: the protocol surface needed for tools is small and stable. Storage is
+ * xiaoC's MemoryBank over the local-offline engine (docs/memory-bank-contract.md);
+ * ranking/injection is this layer (retrieval.ts).
  *
  * Tools:
- *   memory_write   — append a memory (kind/content/importance/tags)
- *   memory_update  — replace a memory (supersedes chain, predecessor tombstoned)
- *   memory_delete  — logical delete (tombstone, chain intact)
- *   memory_forget  — cryptographic erasure (per-entry key shredded)
+ *   memory_write   — append a memory (content/category/importance/tags/valid window)
+ *   memory_update  — revise a memory (supersede chain, history kept)
+ *   memory_forget  — cryptographic erasure (per-memory key shredded, irreversible)
  *   memory_recall  — active recall: ranked memories for a query string
  *   memory_inject  — passive injection: the context block for a user input.
  *                    This is the scaffolding hook: a host shim (or the client itself)
  *                    calls memory_inject on each user message and prepends the result.
  *
- * Usage: node dist/memory/mcp-server.js [--home <memory-home-dir>]
+ * Usage: node dist/src/memory/mcp-server.js --home <thp-home-dir>
  */
 
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { FileMemoryStore } from './store.js';
+import { LocalOfflineEngine } from '../profile/local-offline/txn-engine.js';
+import { MemoryBank } from './bank.js';
+import { memoryRegistry } from './schema.js';
 import { formatInjectionBlock, rankForInput } from './retrieval.js';
-import type { MemoryKind } from './types.js';
 
 const PROTOCOL_VERSION = '2024-11-05';
 
@@ -37,6 +39,11 @@ function defaultHome(): string {
   return path.join(os.homedir(), '.thp-memory');
 }
 
+export function openMemoryBank(homeDir: string): MemoryBank {
+  const engine = new LocalOfflineEngine({ homeDir, registry: memoryRegistry() });
+  return new MemoryBank(engine);
+}
+
 const TOOLS = [
   {
     name: 'memory_write',
@@ -44,38 +51,39 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        kind: { type: 'string', enum: ['fact', 'preference', 'event', 'instruction', 'correction'] },
         content: { type: 'string', description: 'Full detailed content — never lossy-compressed' },
-        importance: { type: 'number', description: '0..1 — how critical is this when relevant (allergy=0.95, lunch preference=0.3)' },
+        category: { type: 'string', description: 'Free-form category, e.g. health/preference/project/relationship' },
+        importance: { type: 'number', description: '0..1000 — how critical when relevant (allergy≈950, lunch preference≈300)' },
         tags: { type: 'array', items: { type: 'string' } },
+        valid_from: { type: 'string', description: 'ISO-8601 start of when the fact is true in the world; omit for open-ended' },
+        valid_to: { type: 'string', description: 'ISO-8601 end of validity; omit for open-ended' },
       },
-      required: ['kind', 'content'],
+      required: ['content', 'category', 'importance'],
     },
   },
   {
     name: 'memory_update',
-    description: 'Update an existing memory by writing its successor. The predecessor is tombstoned and the chain is preserved.',
+    description: 'Revise an existing memory. The supersede chain preserves full history; reads surface only the latest revision.',
     inputSchema: {
       type: 'object',
       properties: {
         memory_id: { type: 'string' },
-        kind: { type: 'string', enum: ['fact', 'preference', 'event', 'instruction', 'correction'] },
         content: { type: 'string' },
         importance: { type: 'number' },
+        category: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
       },
-      required: ['memory_id', 'kind', 'content'],
+      required: ['memory_id', 'content'],
     },
   },
   {
-    name: 'memory_delete',
-    description: 'Logically delete a memory (tombstone): it leaves recall but the chain of record survives.',
-    inputSchema: { type: 'object', properties: { memory_id: { type: 'string' }, reason: { type: 'string' } }, required: ['memory_id'] },
-  },
-  {
     name: 'memory_forget',
-    description: 'Cryptographically erase a memory: its key is shredded and content becomes unrecoverable. For privacy/compliance erasure — irreversible.',
-    inputSchema: { type: 'object', properties: { memory_id: { type: 'string' } }, required: ['memory_id'] },
+    description: 'Cryptographically erase a memory: its key is shredded and content becomes permanently unrecoverable. For privacy/compliance erasure — irreversible.',
+    inputSchema: {
+      type: 'object',
+      properties: { memory_id: { type: 'string' }, reason: { type: 'string' } },
+      required: ['memory_id', 'reason'],
+    },
   },
   {
     name: 'memory_recall',
@@ -101,61 +109,59 @@ function textResult(text: string): { content: Array<{ type: 'text'; text: string
   return { content: [{ type: 'text', text }] };
 }
 
-export function createMemoryMcpHandler(store: FileMemoryStore) {
+export function createMemoryMcpHandler(bank: MemoryBank) {
   return function handleToolCall(name: string, args: Record<string, unknown>): { content: Array<{ type: 'text'; text: string }>; isError?: boolean } {
-    switch (name) {
-      case 'memory_write': {
-        const entry = store.write({
-          kind: args.kind as MemoryKind,
-          content: String(args.content ?? ''),
-          importance: typeof args.importance === 'number' ? args.importance : undefined,
-          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
-          source: { actor: 'mcp-client' },
-        });
-        return textResult(`stored ${entry.memory_id} (kind=${entry.kind}, importance=${entry.importance})`);
+    try {
+      switch (name) {
+        case 'memory_write': {
+          const result = bank.write({
+            content: String(args.content ?? ''),
+            category: String(args.category ?? 'general'),
+            importance: typeof args.importance === 'number' ? args.importance : 500,
+            tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+            valid_from: typeof args.valid_from === 'string' ? args.valid_from : null,
+            valid_to: typeof args.valid_to === 'string' ? args.valid_to : null,
+            source: 'mcp-client',
+          });
+          return textResult(`stored ${result.memory_id} (revision 1, txn ${result.txn_id})`);
+        }
+        case 'memory_update': {
+          const result = bank.update(String(args.memory_id ?? ''), {
+            content: String(args.content ?? ''),
+            importance: typeof args.importance === 'number' ? args.importance : undefined,
+            category: typeof args.category === 'string' ? args.category : undefined,
+            tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+            source: 'mcp-client',
+          });
+          return textResult(`updated ${result.memory_id} -> revision ${result.revision}`);
+        }
+        case 'memory_forget': {
+          const result = bank.forget(String(args.memory_id ?? ''), String(args.reason ?? 'requested'));
+          return textResult(`forgotten — key shredded, content unrecoverable (txn ${result.txn_id})`);
+        }
+        case 'memory_recall': {
+          const ranked = rankForInput(bank.scan(), String(args.query ?? ''), { topK: typeof args.top_k === 'number' ? args.top_k : 5 });
+          if (ranked.length === 0) return textResult('no relevant memories');
+          return textResult(
+            ranked.map((r) => `${r.entry.memory_id} [${r.entry.category}, score ${r.score.toFixed(3)}] ${r.entry.content}`).join('\n'),
+          );
+        }
+        case 'memory_inject': {
+          const ranked = rankForInput(bank.scan(), String(args.input ?? ''), { topK: typeof args.top_k === 'number' ? args.top_k : 5 });
+          const block = formatInjectionBlock(ranked);
+          return textResult(block.length > 0 ? block : '');
+        }
+        default:
+          return { ...textResult(`unknown tool: ${name}`), isError: true };
       }
-      case 'memory_update': {
-        const predecessor = String(args.memory_id ?? '');
-        if (!store.read(predecessor)) return { ...textResult(`no such memory: ${predecessor}`), isError: true };
-        const entry = store.write({
-          kind: args.kind as MemoryKind,
-          content: String(args.content ?? ''),
-          importance: typeof args.importance === 'number' ? args.importance : undefined,
-          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
-          source: { actor: 'mcp-client' },
-          supersedes: predecessor,
-        });
-        return textResult(`updated ${predecessor} -> ${entry.memory_id}`);
-      }
-      case 'memory_delete': {
-        const ok = store.delete(String(args.memory_id ?? ''), typeof args.reason === 'string' ? args.reason : undefined);
-        return ok ? textResult('tombstoned') : { ...textResult('no such live memory'), isError: true };
-      }
-      case 'memory_forget': {
-        const ok = store.forget(String(args.memory_id ?? ''));
-        return ok ? textResult('forgotten — key shredded, content unrecoverable') : { ...textResult('no such memory key'), isError: true };
-      }
-      case 'memory_recall': {
-        const ranked = rankForInput(store.scanLive(), String(args.query ?? ''), { topK: typeof args.top_k === 'number' ? args.top_k : 5 });
-        if (ranked.length === 0) return textResult('no relevant memories');
-        return textResult(
-          ranked.map((r) => `${r.entry.memory_id} [${r.entry.kind}, score ${r.score.toFixed(3)}] ${r.entry.content}`).join('\n'),
-        );
-      }
-      case 'memory_inject': {
-        const ranked = rankForInput(store.scanLive(), String(args.input ?? ''), { topK: typeof args.top_k === 'number' ? args.top_k : 5 });
-        const block = formatInjectionBlock(ranked);
-        return textResult(block.length > 0 ? block : '');
-      }
-      default:
-        return { ...textResult(`unknown tool: ${name}`), isError: true };
+    } catch (err) {
+      return { ...textResult(`error: ${err instanceof Error ? err.message : String(err)}`), isError: true };
     }
   };
 }
 
 export function serveMemoryMcp(homeDir: string): void {
-  const store = new FileMemoryStore(homeDir);
-  const handleToolCall = createMemoryMcpHandler(store);
+  const handleToolCall = createMemoryMcpHandler(openMemoryBank(homeDir));
   const rl = readline.createInterface({ input: process.stdin, terminal: false });
   const send = (msg: unknown) => process.stdout.write(`${JSON.stringify(msg)}\n`);
 
@@ -189,7 +195,7 @@ export function serveMemoryMcp(homeDir: string): void {
     if (req.method === 'tools/call') {
       const params = (req.params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
       const result = handleToolCall(String(params.name ?? ''), params.arguments ?? {});
-      send({ jsonrpc: '2.0', id, ...(result.isError ? { result: { ...result, isError: true } } : { result }) });
+      send({ jsonrpc: '2.0', id, result });
       return;
     }
     if (req.method.startsWith('notifications/')) return; // notifications need no reply
