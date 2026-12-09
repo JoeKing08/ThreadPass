@@ -28,6 +28,58 @@ function realBundle(home: string): { bundle: ConsensusTransactionBundle; svc: Th
 
 
 
+
+test('activation re-drive of a superseded txn is honest idempotent success, not false conflict (xiaoc 10r2-r4 probe)', () => {
+  const home = makeHome();
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_online', threadId: 'thr_online', mainStreamId: 'strm_main' });
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    const gb = bundleForTxn(svc, home, init.txn_id);
+    profile.setActivationTrustedKeys(gb.trustedKeys);
+    profile.submitTransaction(gb);
+    profile.activate('proj_online', 'thr_online', init.txn_id);
+    const obs = svc.observeLifecycle({ projectId: 'proj_online', threadId: 'thr_online', streamId: 'strm_main', state: 'active', source: 'probe', evidence: { purpose: 'cont' } });
+    const cb = bundleForTxn(svc, home, obs.txn_id);
+    profile.submitTransaction(cb);
+    profile.activate('proj_online', 'thr_online', obs.txn_id);
+    // genesis is superseded now; re-driving its activation is committed history, not a conflict
+    assert.deepEqual(profile.activate('proj_online', 'thr_online', init.txn_id), { state: 'active_committed', stale_read: false });
+    // exactly one activation record per txn — the re-drive appended nothing
+    const acts = backend.readLog(`spaces/proj_online/thr_online/consensus-log`).value
+      .map((b) => JSON.parse(new TextDecoder().decode(b)) as { kind?: string; txn_id?: string })
+      .filter((e) => e.kind === 'activation' && e.txn_id === init.txn_id);
+    assert.equal(acts.length, 1);
+    // never-submitted still fails closed
+    assert.equal(profile.activate('proj_online', 'thr_online', 'txn_never').state, 'incomplete_closure');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('activation is restart-safe — certificate sourced from the replicated log, not memory (xiaoc 10r2-r4 probe)', () => {
+  const home = makeHome();
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_online', threadId: 'thr_online', mainStreamId: 'strm_main' });
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    const gb = bundleForTxn(svc, home, init.txn_id);
+    profile.setActivationTrustedKeys(gb.trustedKeys);
+    profile.submitTransaction(gb);
+    profile.activate('proj_online', 'thr_online', init.txn_id);
+    const obs = svc.observeLifecycle({ projectId: 'proj_online', threadId: 'thr_online', streamId: 'strm_main', state: 'active', source: 'probe', evidence: { purpose: 'post-restart' } });
+    const cb = bundleForTxn(svc, home, obs.txn_id);
+    profile.submitTransaction(cb);
+    // a fresh profile over the same backend has an empty in-memory certificate map;
+    // pre-fix activation crashed with a bare TypeError, post-fix the certificate comes
+    // from the log's own quorum-signed intent entry
+    const restarted = new OnlineConsensusProfile(backend);
+    restarted.setActivationTrustedKeys(gb.trustedKeys);
+    assert.deepEqual(restarted.activate('proj_online', 'thr_online', obs.txn_id), { state: 'active_committed', stale_read: false });
+    assert.equal(restarted.isActivated(obs.txn_id), true);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test('idempotent retry of the same transaction survives precondition gates in both shapes (xiaob 10r2-r2 probe)', () => {
   const home = makeHome();
   try {
@@ -45,15 +97,17 @@ test('idempotent retry of the same transaction survives precondition gates in bo
     // the retry must not append duplicate entries
     assert.equal(backend.readLog(`spaces/proj_online/thr_online/consensus-log`).value.length, 2);
     profile.activate('proj_online', 'thr_online', init.txn_id);
+    // activation appends its own decision record to the log (10r2-r4) — 2 intents/finalizes + 1 activation
+    assert.equal(backend.readLog(`spaces/proj_online/thr_online/consensus-log`).value.length, 3);
     // shape 2: post-activation retry — the head has moved past it, still not a conflict
     const retryPost = profile.submitTransaction(bundle);
     assert.equal(retryPost.intent_seq, first.intent_seq);
-    assert.equal(backend.readLog(`spaces/proj_online/thr_online/consensus-log`).value.length, 2);
-    // legitimate continuation after activation still certifies
+    assert.equal(backend.readLog(`spaces/proj_online/thr_online/consensus-log`).value.length, 3);
+    // legitimate continuation after activation still certifies, sequenced after the activation record
     const obs = svc.observeLifecycle({ projectId: 'proj_online', threadId: 'thr_online', streamId: 'strm_main', state: 'active', source: 'probe', evidence: { purpose: 'continuation after retry' } });
     const cont = bundleForTxn(svc, home, obs.txn_id);
     const r = profile.submitTransaction(cont);
-    assert.equal(r.intent_seq, 3);
+    assert.equal(r.intent_seq, 4);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 

@@ -152,11 +152,24 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
   activate(namespaceId: string, spaceId: string, txnId: string): { state: OnlineConsensusState; stale_read: boolean; as_of_certificate?: string } {
     if (!this.backend.quorumAvailable()) return { state: 'quorum_unavailable', stale_read: true };
     const logEntries = this.backend.readLog(logId(namespaceId, spaceId)).value.map((bytes) => {
-      try { return JSON.parse(new TextDecoder().decode(bytes)) as { kind?: string; txn_id?: string }; } catch { return {}; }
+      try { return JSON.parse(new TextDecoder().decode(bytes)) as { kind?: string; txn_id?: string; quorum_certificate?: QuorumCertificate }; } catch { return {}; }
     });
     const intentIndex = logEntries.findIndex((entry) => entry.kind === 'commit_intent' && entry.txn_id === txnId);
     const finalizeIndex = logEntries.findIndex((entry) => entry.kind === 'finalize' && entry.txn_id === txnId);
     if (intentIndex < 0 || finalizeIndex <= intentIndex) return { state: 'incomplete_closure', stale_read: false };
+    // xiaoc 10r2-r4 probe (mirrors xiaob's shared-log finding, same family): re-driving
+    // activation of an already-activated superseded txn escaped as a raw CloudCasConflictError
+    // even though the activation is committed history, and worse — the certificate feeding
+    // every head CAS lived only in the in-memory submit-time map, so activating anything
+    // after a profile restart crashed with a bare TypeError. Both are fixed together:
+    // activation is recorded in the log (re-drive short-circuits honestly, and the chain can
+    // only advance through the txn itself so a recorded activation proves the decision held),
+    // and the certificate is sourced from the log's own intent entry, which is quorum-signed
+    // replicated state — restart-safe by construction.
+    const priorActivation = logEntries.find((entry) => entry.kind === 'activation' && entry.txn_id === txnId);
+    if (priorActivation) return { state: 'active_committed', stale_read: false };
+    const intentCertificate = logEntries[intentIndex]?.quorum_certificate;
+    if (!intentCertificate) return { state: 'untrusted_or_invalid', stale_read: false };
     const probe = this.bundleFromQuorum(namespaceId, spaceId, txnId);
     if (!probe) return { state: 'incomplete_closure', stale_read: false };
     try { validateTransactionArtifactBundle(probe); } catch { return { state: 'untrusted_or_invalid', stale_read: false }; }
@@ -167,7 +180,7 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
       const expected = probe.manifest.expected_parent_heads[lineageId] ?? null;
       const idempotent = current?.txn_id === txnId && current.head_anchor_id === anchor.anchor_id;
       if (!idempotent && (current?.head_anchor_id ?? null) !== expected) throw new CloudCasConflictError(key);
-      if (!idempotent) this.backend.casObject(key, read.value ?? null, textBytes({ lineage_id: lineageId, head_anchor_id: anchor.anchor_id, txn_id: txnId }), this.certificates.get(txnId)!);
+      if (!idempotent) this.backend.casObject(key, read.value ?? null, textBytes({ lineage_id: lineageId, head_anchor_id: anchor.anchor_id, txn_id: txnId }), intentCertificate);
       this.lineageHeads.set(`${namespaceId}/${spaceId}/${lineageId}`, anchor.anchor_id);
     }
     if (probe.manifest.journal_shard) {
@@ -179,9 +192,19 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
       const current = read.value ? JSON.parse(new TextDecoder().decode(read.value)) as { journal_head_id?: string; txn_id?: string } : null;
       const idempotent = current?.txn_id === txnId;
       if (!idempotent && (current?.journal_head_id ?? null) !== probe.manifest.expected_journal_head) throw new CloudCasConflictError(journalKey);
-      if (last && !idempotent) this.backend.casObject(journalKey, read.value ?? null, textBytes({ journal_head_id: last.journal_event_id, txn_id: txnId }), this.certificates.get(txnId)!);
+      if (last && !idempotent) this.backend.casObject(journalKey, read.value ?? null, textBytes({ journal_head_id: last.journal_event_id, txn_id: txnId }), intentCertificate);
       if (last) this.journalHeads.set(`${namespaceId}/${spaceId}`, last.journal_event_id);
     }
+    // Record the activation decision in the log AFTER all head CAS writes succeed, so a crash
+    // before the record leaves activation re-drivable (head writes are idempotent replays) and
+    // a crash after it is final — same crash semantics as the shared-log profile's record.
+    const actLog = logId(namespaceId, spaceId);
+    this.backend.appendIfSeq(actLog, this.backend.readLog(actLog).value.length + 1, textBytes({
+      kind: 'activation',
+      txn_id: txnId,
+      manifest_hash: probe.manifest.manifest_hash,
+      activated_anchor_ids: [...this.anchorsInBundle(probe)].map(([, a]) => a.anchor_id),
+    }), intentCertificate);
     this.activated.set(txnId, probe);
     return { state: 'active_committed', stale_read: false };
   }
