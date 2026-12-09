@@ -31,6 +31,8 @@ import {
 import { unwrapMemoryKey, wrapMemoryKey, type WrappedMemoryKey } from './keywrap.js';
 
 export interface MemoryEntry {
+  /** Bank space this entry lives in — set on every scan/read result (multi-bank federation primitive). */
+  space_id?: string;
   memory_id: string;
   revision: number;
   content?: string;
@@ -394,6 +396,26 @@ export class MemoryBank {
     };
   }
 
+  /**
+   * Shared live-projection coverage map: memory_id → max covered up_to_revision.
+   * THE single implementation of coverage semantics — scan's projected view and
+   * compression planning both consume this so the two can never drift apart
+   * (xiaob review observation: the logic existed in two independent copies).
+   */
+  private liveCoverage(folded: {
+    forgotten: Map<string, MemForgetPayload>;
+    projections: Array<{ payload: MemProjectionPayload; recorded_at: string }>;
+  }): Map<string, number> {
+    const coverage = new Map<string, number>();
+    for (const pr of folded.projections) {
+      if (folded.forgotten.has(pr.payload.projection_id)) continue;
+      for (const c of pr.payload.covers) {
+        coverage.set(c.memory_id, Math.max(coverage.get(c.memory_id) ?? 0, c.up_to_revision));
+      }
+    }
+    return coverage;
+  }
+
   /** Folded state of the bank: memory_id → revisions, forget tombstones, projections. */
   private fold(): {
     revisions: Map<string, MemWritePayload[]>;
@@ -425,13 +447,17 @@ export class MemoryBank {
   read(memoryId: string): MemoryEntry | null {
     const { revisions, recordedAt, forgotten, projections } = this.fold();
     if (forgotten.has(memoryId)) return null;
+    const stamp = (e: MemoryEntry | null): MemoryEntry | null => {
+      if (e) e.space_id = this.spaceId;
+      return e;
+    };
     // projections are addressable memories too
     const proj = projections.find((pr) => pr.payload.projection_id === memoryId);
-    if (proj) return this.decryptProjection(proj.payload, proj.recorded_at);
+    if (proj) return stamp(this.decryptProjection(proj.payload, proj.recorded_at));
     const chain = revisions.get(memoryId);
     if (!chain || chain.length === 0) return null;
     const latest = chain[chain.length - 1];
-    return this.decryptEntry(latest, recordedAt.get(`${latest.memory_id}@${latest.revision}`) ?? latest.memory_id);
+    return stamp(this.decryptEntry(latest, recordedAt.get(`${latest.memory_id}@${latest.revision}`) ?? latest.memory_id));
   }
 
   readProjection(projectionId: string): MemoryEntry | null {
@@ -545,15 +571,8 @@ export class MemoryBank {
     const nowMs = Date.parse(policy.now ?? this.engine.clock.wallIso());
     const ageMs = (policy.older_than_days ?? 30) * 24 * 3600 * 1000;
 
-    // live coverage: memory_id → covered up_to_revision (same logic as scan projected view)
-    const { projections, forgotten } = this.fold();
-    const coverage = new Map<string, number>();
-    for (const pr of projections) {
-      if (forgotten.has(pr.payload.projection_id)) continue;
-      for (const c of pr.payload.covers) {
-        coverage.set(c.memory_id, Math.max(coverage.get(c.memory_id) ?? 0, c.up_to_revision));
-      }
-    }
+    const folded = this.fold();
+    const coverage = this.liveCoverage(folded);
 
     const candidates = this.scan({ view: 'full' }).filter((e) => {
       if (e.kind !== 'memory' || e.forgotten || e.superseded) return false;
@@ -636,17 +655,14 @@ export class MemoryBank {
     const view = filter.view ?? 'full';
     const out: MemoryEntry[] = [];
 
-    // coverage map for the projected view: memory_id → covered up_to_revision (max across live projections)
-    const coverage = new Map<string, number>();
+    // coverage map for the projected view, from the single shared implementation
+    const coverage = this.liveCoverage({ forgotten, projections });
     const liveProjections: MemoryEntry[] = [];
     for (const pr of projections) {
       if (forgotten.has(pr.payload.projection_id)) continue;
       const entry = this.decryptProjection(pr.payload, pr.recorded_at);
       if (!entry) continue;
       liveProjections.push(entry);
-      for (const c of pr.payload.covers) {
-        coverage.set(c.memory_id, Math.max(coverage.get(c.memory_id) ?? 0, c.up_to_revision));
-      }
     }
 
     for (const [memoryId, chain] of revisions) {
@@ -684,6 +700,7 @@ export class MemoryBank {
       out.push(...liveProjections);
     }
 
+    for (const e of out) e.space_id = this.spaceId;
     const filtered = out.filter((e) => {
       if (filter.category && e.category !== filter.category) return false;
       if (filter.tags && filter.tags.length > 0 && !filter.tags.some((t) => e.tags.includes(t))) return false;
@@ -701,4 +718,41 @@ export class MemoryBank {
     });
     return filter.limit !== undefined ? filtered.slice(0, filter.limit) : filtered;
   }
+}
+
+/**
+ * Cross-bank federation scan primitive: the retrieval layer should never have to
+ * assemble per-bank loops itself. Scans each listed bank space over one shared engine
+ * and merges into a single entry stream ordered by record time (then bank, then id for
+ * determinism). Bank isolation is preserved — entries carry their space_id and no
+ * cross-bank projection coverage is applied (a projection only covers memories inside
+ * its own bank by construction: covers reference same-bank ids).
+ */
+export function scanAcrossBanks(
+  engine: LocalOfflineEngine,
+  spaceIds: readonly string[],
+  filter: MemoryScanFilter = {},
+  options: { namespaceId?: string } = {},
+): MemoryEntry[] {
+  const merged: MemoryEntry[] = [];
+  for (const spaceId of spaceIds) {
+    const bank = new MemoryBank(engine, { ...(options.namespaceId ? { namespaceId: options.namespaceId } : {}), spaceId });
+    // per-bank limit makes no sense before the merge — apply it after ordering
+    const { limit: _limit, ...rest } = filter;
+    merged.push(...bank.scan(rest));
+  }
+  merged.sort((a, b) =>
+    a.recorded_at === b.recorded_at
+      ? (a.space_id ?? '') === (b.space_id ?? '')
+        ? a.memory_id < b.memory_id
+          ? -1
+          : 1
+        : (a.space_id ?? '') < (b.space_id ?? '')
+          ? -1
+          : 1
+      : a.recorded_at < b.recorded_at
+        ? -1
+        : 1,
+  );
+  return filter.limit !== undefined ? merged.slice(0, filter.limit) : merged;
 }

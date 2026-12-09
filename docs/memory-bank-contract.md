@@ -127,6 +127,14 @@ output is an honest skip (no empty projection committed), and re-running over al
 state is a convergent no-op. Policy knobs: `older_than_days` (30), `importance_ceiling` (400),
 `categories`, `min_batch` (2 — singletons stay verbatim), `now` (injectable clock).
 
+## Multi-bank federation
+
+`scanAcrossBanks(engine, spaceIds, filter?)` merges per-bank scans into one entry stream ordered
+by record time (deterministic tie-breaks), so the retrieval layer never assembles per-bank loops.
+Entries carry their `space_id`; bank isolation is preserved — a projection only ever covers
+memories inside its own bank (covers reference same-bank ids), and the merge applies no
+cross-bank coverage. `limit` applies post-merge. Missing banks scan empty honestly.
+
 ## Injection-facing notes for the retrieval layer
 
 - Scoring/ranking is deliberately **not** in the storage layer. `scan` yields entries with all

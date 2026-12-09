@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
-import { MemoryBank } from '../src/memory/bank.js';
+import { MemoryBank, scanAcrossBanks } from '../src/memory/bank.js';
 import { memoryRegistry } from '../src/memory/schema.js';
 import { MemoryKeyStore } from '../src/memory/keys.js';
 import { pinTrustedDeviceKey, loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
@@ -446,6 +446,34 @@ test('compression never touches forgotten entries and summarizer empty-output sk
   const res = bank.runCompression({ now: futureNow, importance_ceiling: 400 }, () => '');
   assert.equal(res.compressed_groups, 0);
   assert.deepEqual(res.skipped_groups, ['work']);
+});
+
+test('scanAcrossBanks federation: merged view ordered, space_id annotated, isolation preserved', () => {
+  const home = homeOf('federated');
+  const { engine } = openBank(home);
+  const work = new MemoryBank(engine, { spaceId: 'bank-work' });
+  const personal = new MemoryBank(engine, { spaceId: 'bank-personal' });
+  work.write({ content: 'work detail alpha', importance: 300, category: 'fact', tags: ['shared-tag'] });
+  personal.write({ content: 'personal detail beta', importance: 300, category: 'fact', tags: ['shared-tag'] });
+  work.write({ content: 'work detail gamma', importance: 300, category: 'fact' });
+
+  const merged = scanAcrossBanks(engine, ['bank-work', 'bank-personal']);
+  assert.equal(merged.length, 3);
+  assert.ok(merged.every((e) => e.space_id === 'bank-work' || e.space_id === 'bank-personal'));
+  const spaces = new Set(merged.map((e) => e.space_id));
+  assert.equal(spaces.size, 2, 'both banks represented in federation');
+  // ordered by record time deterministically — re-scan is identical
+  const again = scanAcrossBanks(engine, ['bank-work', 'bank-personal']);
+  assert.deepEqual(merged.map((e) => e.memory_id), again.map((e) => e.memory_id));
+  // filters apply across the federation
+  const tagged = scanAcrossBanks(engine, ['bank-work', 'bank-personal'], { tags: ['shared-tag'] });
+  assert.equal(tagged.length, 2);
+  // limit applies post-merge not per-bank
+  const limited = scanAcrossBanks(engine, ['bank-work', 'bank-personal'], { limit: 2 });
+  assert.equal(limited.length, 2);
+  // nonexistent bank scans empty honestly, never throws
+  const withMissing = scanAcrossBanks(engine, ['bank-work', 'bank-never-existed']);
+  assert.equal(withMissing.length, 2);
 });
 
 test('multi-bank slicing: separate spaces are isolated', () => {
