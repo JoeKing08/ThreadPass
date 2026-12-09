@@ -67,3 +67,26 @@ test('Local-Offline to Online-Consensus migration round-trip preserves immutable
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('consensus artifact export is fail-closed on non-authoritative reads — no silently incomplete migration input (xiaob 10r2-r8 probe)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-stale-export-'));
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    svc.initThread({ projectId: 'proj_mig', threadId: 'thr_mig', mainStreamId: 'strm_main' });
+    const exportDir = path.join(home, 'sync-export');
+    svc.exportSyncPackage('proj_mig', 'thr_mig', exportDir);
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    const keys = loadTrustedDeviceKeys(home).keys;
+    importSyncPackageToConsensus(exportDir, profile, keys, ['core:', 'threadpass:']);
+    const outDir = path.join(home, 'rt-out');
+    // healthy export works when quorum is available
+    assert.ok(exportConsensusArtifacts(profile, 'proj_mig', 'thr_mig', outDir).length > 0);
+    // quorum lost: export must refuse rather than emit a minority-shaped artifact tree
+    backend.setReachableMembers([backend.memberIds()[0]!]);
+    assert.throws(() => exportConsensusArtifacts(profile, 'proj_mig', 'thr_mig', outDir), /authoritative/);
+    backend.resetReachable();
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

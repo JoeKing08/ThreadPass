@@ -197,7 +197,34 @@ export function exportSharedLogArtifacts(profile: SharedLogCloudObjectProfile, n
 /** Export consensus-resident canonical objects back to a filesystem artifact tree for round-trip comparison. */
 export function exportConsensusArtifacts(profile: OnlineConsensusProfile, namespaceId: string, spaceId: string, outDir: string): string[] {
   const prefix = `spaces/${namespaceId}/${spaceId}/objects/`;
-  const rows = profile.backend.listObjects(prefix).value;
+  // xiaob 10r2-r8 probe: a non-authoritative (quorum-less) read silently exported whatever
+  // the reachable minority member happened to hold — members that missed writes while
+  // partitioned yield a SHORTER object list, and the silently incomplete artifact tree then
+  // migrates elsewhere as authoritative history, losing committed transactions. Export is a
+  // migration-input-producing operation: it must be fail-closed on read authority.
+  const listing = profile.backend.listObjects(prefix);
+  if (!listing.authoritative) {
+    throw new Error(`consensus export requires an authoritative quorum read — refusing to export a potentially incomplete artifact set (stale_read=${listing.stale_read})`);
+  }
+  // quorum availability alone is not sufficient: listObjects unions keys across ALL members
+  // (including unreachable ones) and consumes each key's read value while dropping its per-key
+  // authority — an object that never reached quorum replication (written through a partition,
+  // or stranded on a minority member) would still be exported as authoritative history.
+  // Migration input must be quorum-backed key by key; anything less is an operator-visible
+  // replication-health failure, not silent data.
+  const rows: Array<{ key: string; bytes: Uint8Array }> = [];
+  const nonAuthoritative: string[] = [];
+  for (const row of listing.value) {
+    const perKey = profile.backend.readObject(row.key);
+    if (!perKey.authoritative) {
+      nonAuthoritative.push(row.key);
+      continue;
+    }
+    rows.push(row);
+  }
+  if (nonAuthoritative.length > 0) {
+    throw new Error(`consensus export refusing non-quorum-backed objects (heal replication first): ${nonAuthoritative.join(', ')}`);
+  }
   fs.rmSync(outDir, { recursive: true, force: true });
   const files: string[] = [];
   for (const row of rows) {
