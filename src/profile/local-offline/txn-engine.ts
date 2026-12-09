@@ -2460,7 +2460,7 @@ export class LocalOfflineEngine {
       {
         const committedEvents = store.listJournalEvents(spec.space_id);
         const stagedEvents = spec.journal_events ?? [];
-        if (stagedEvents.some((je) => je.event_type === 'core:dispatch_committed')) {
+        if (stagedEvents.some((je) => je.event_type === 'core:dispatch_committed' || je.event_type === 'core:grant_issued')) {
           const projected = projectJournalState(spec.space_id, committedEvents);
           // grant consumption accounting mirrors projectJournalState's subtraction, applied
           // to staged events in commit order (the transaction is one linear commit unit —
@@ -2479,25 +2479,50 @@ export class LocalOfflineEngine {
                 simKnownGrants.add(data.grant_id);
                 simRemaining.set(data.grant_id, data.max_total_spawns);
                 const parentId = (je.data as { parent_grant_id?: string }).parent_grant_id;
+                // xiaob 5r-r1-f2: a nested grant naming an unknown parent mints unbounded
+                // quota out of thin air — the quota chain must trace to a root grant, so
+                // an unknown parent at admission is forgery or not-yet-arrived history and
+                // fails closed. Legitimate cross-device flow delivers the parent first via
+                // causal ordering; root grants carry no parent_grant_id and are unaffected.
+                if (parentId && !simKnownGrants.has(parentId)) {
+                  throw new TransactionContractError(
+                    `Nested grant ${data.grant_id} claims unknown parent grant ${parentId}: quota authority must trace to a root grant — a phantom parent mints unbounded quota (write-time quota enforcement)`,
+                  );
+                }
                 if (parentId && simRemaining.has(parentId)) {
                   simRemaining.set(parentId, (simRemaining.get(parentId) ?? 0) - data.max_total_spawns);
                 }
               }
             } else if (je.event_type === 'core:dispatch_committed') {
               const data = je.data as { dispatch_id?: string; grant_id?: string };
-              if (data.grant_id) {
-                if (!simKnownGrants.has(data.grant_id)) {
+              // xiaob 5r-r1-f1: a grantless dispatch is not merely over-quota, it is
+              // NO-quota — zero accounting, zero grant binding, the bounded-quota
+              // semantics of the escrow type bypassed entirely. Unbounded spawning has a
+              // legal path (certified escalation); omitting grant_id is not it.
+              if (!data.grant_id) {
+                // root-authority exemption: the coordinator lineage IS the quota authority —
+                // its own spawns are the legal root of every quota chain (service-level fork
+                // path relies on this; nested forks always carry a matched grant). A non-
+                // coordinator spawn without a grant is NO-quota evasion and fails closed.
+                const jeAuth = je as { actor_lineage_id?: string; coordinator_lineage_id?: string };
+                if (jeAuth.actor_lineage_id !== jeAuth.coordinator_lineage_id) {
                   throw new TransactionContractError(
-                    `Dispatch ${data.dispatch_id} references unknown grant ${data.grant_id} — escrow admission is fail-closed (write-time quota enforcement)`,
+                    `Dispatch ${data.dispatch_id} carries no grant_id: non-coordinator spawning must be quota-bound to a grant — only the coordinator lineage itself is root spawn authority (write-time quota enforcement)`,
                   );
                 }
-                const remaining = (simRemaining.get(data.grant_id) ?? 0) - 1;
-                simRemaining.set(data.grant_id, remaining);
-                if (remaining < 0) {
-                  throw new TransactionContractError(
-                    `Dispatch ${data.dispatch_id} exceeds escrow quota on grant ${data.grant_id}: the bounded-quota contract is enforced at admission because a committed spawn cannot be un-spawned by post-hoc conflict detection — escalate to a new grant or certified path instead`,
-                  );
-                }
+                continue;
+              }
+              if (!simKnownGrants.has(data.grant_id)) {
+                throw new TransactionContractError(
+                  `Dispatch ${data.dispatch_id} references unknown grant ${data.grant_id} — escrow admission is fail-closed (write-time quota enforcement)`,
+                );
+              }
+              const remaining = (simRemaining.get(data.grant_id) ?? 0) - 1;
+              simRemaining.set(data.grant_id, remaining);
+              if (remaining < 0) {
+                throw new TransactionContractError(
+                  `Dispatch ${data.dispatch_id} exceeds escrow quota on grant ${data.grant_id}: the bounded-quota contract is enforced at admission because a committed spawn cannot be un-spawned by post-hoc conflict detection — escalate to a new grant or certified path instead`,
+                );
               }
             }
           }

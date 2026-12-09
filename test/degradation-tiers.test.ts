@@ -1927,6 +1927,107 @@ test('non-deterministic lineage with mixed types keeps honest divergent_heads bl
   }
 });
 
+test('escrow quota admission: grantless dispatch is refused (xiaob 5r r1 f1)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-escq-'));
+  try {
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: threadpassRegistry() });
+    const now = new Date().toISOString();
+    const mkAnchor = (id: string, parents: string[]) => ({
+      anchor_id: id, space_id: 'thr_escq', lineage_id: 'strm_main', parents,
+      workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+      head_event_ids: [], created_at: now,
+    });
+    const je = (id: string, type: string, data: object, preds: string[] = []) => ({
+      schema_version: SCHEMA_VERSION, journal_event_id: id, space_id: 'thr_escq', event_type: type, data,
+      causal_predecessors: preds, created_at: now, commit_txn_id: 'pending',
+      coordinator_lineage_id: 'strm_main', actor_lineage_id: 'strm_main', coordinator_epoch: 1,
+    } as JournalEventRecord);
+    engine.executeTransaction('proj_escq', {
+      space_id: 'thr_escq', is_new_space: true,
+      affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: null, anchor: mkAnchor('anc_1', []), events: [] }],
+      journal_events: [je('je_g1', 'core:grant_issued', {
+        grant_id: 'g1', max_total_spawns: 5, max_depth: 1,
+        grantee_lineage_id: 'strm_w', allowed_actions: ['fork'], workspace_scope: ['*'],
+      })],
+    });
+    // a dispatch with no grant_id at all is NO-quota, not merely over-quota — refused
+    assert.throws(
+      () => engine.executeTransaction('proj_escq', {
+        space_id: 'thr_escq', is_new_space: false,
+        affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: 'anc_1', anchor: mkAnchor('anc_2', ['anc_1']), events: [] }],
+        journal_events: [{ ...je('je_d1', 'core:dispatch_committed', { dispatch_id: 'd1' }, ['je_g1']), actor_lineage_id: 'strm_worker_x' }],
+      }),
+      /no grant_id/,
+    );
+    // within-quota bound dispatch still legal
+    engine.executeTransaction('proj_escq', {
+      space_id: 'thr_escq', is_new_space: false,
+      affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: 'anc_1', anchor: mkAnchor('anc_2', ['anc_1']), events: [] }],
+      journal_events: [je('je_d2', 'core:dispatch_committed', { dispatch_id: 'd2', grant_id: 'g1' }, ['je_g1'])],
+    });
+    // coordinator-actor grantless dispatch is the legal root-authority spawn path
+    engine.executeTransaction('proj_escq', {
+      space_id: 'thr_escq', is_new_space: false,
+      affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: 'anc_2', anchor: mkAnchor('anc_3', ['anc_2']), events: [] }],
+      journal_events: [je('je_d3', 'core:dispatch_committed', { dispatch_id: 'd3' }, ['je_d2'])],
+    });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('escrow quota admission: nested grant with phantom parent is refused (xiaob 5r r1 f2)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-escq-'));
+  try {
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: threadpassRegistry() });
+    const now = new Date().toISOString();
+    const mkAnchor = (id: string, parents: string[]) => ({
+      anchor_id: id, space_id: 'thr_escq', lineage_id: 'strm_main', parents,
+      workspace_manifest: { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] },
+      head_event_ids: [], created_at: now,
+    });
+    const je = (id: string, type: string, data: object, preds: string[] = []) => ({
+      schema_version: SCHEMA_VERSION, journal_event_id: id, space_id: 'thr_escq', event_type: type, data,
+      causal_predecessors: preds, created_at: now, commit_txn_id: 'pending',
+      coordinator_lineage_id: 'strm_main', actor_lineage_id: 'strm_main', coordinator_epoch: 1,
+    } as JournalEventRecord);
+    engine.executeTransaction('proj_escq', {
+      space_id: 'thr_escq', is_new_space: true,
+      affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: null, anchor: mkAnchor('anc_1', []), events: [] }],
+      journal_events: [],
+    });
+    // nested grant claiming a nonexistent parent mints quota out of thin air — refused
+    assert.throws(
+      () => engine.executeTransaction('proj_escq', {
+        space_id: 'thr_escq', is_new_space: false,
+        affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: 'anc_1', anchor: mkAnchor('anc_2', ['anc_1']), events: [] }],
+        journal_events: [je('je_g2', 'core:grant_issued', {
+          grant_id: 'g_child', parent_grant_id: 'g_phantom', max_total_spawns: 99, max_depth: 2,
+          grantee_lineage_id: 'strm_w', allowed_actions: ['fork'], workspace_scope: ['*'],
+        })],
+      }),
+      /unknown parent grant/,
+    );
+    // legitimate chain: root grant then nested child consuming parent quota — admitted
+    engine.executeTransaction('proj_escq', {
+      space_id: 'thr_escq', is_new_space: false,
+      affected_lineages: [{ lineage_id: 'strm_main', expected_parent_head: 'anc_1', anchor: mkAnchor('anc_2', ['anc_1']), events: [] }],
+      journal_events: [
+        je('je_g3', 'core:grant_issued', {
+          grant_id: 'g_root', max_total_spawns: 3, max_depth: 2,
+          grantee_lineage_id: 'strm_w', allowed_actions: ['fork'], workspace_scope: ['*'],
+        }),
+        je('je_g4', 'core:grant_issued', {
+          grant_id: 'g_sub', parent_grant_id: 'g_root', max_total_spawns: 1, max_depth: 1,
+          grantee_lineage_id: 'strm_w', allowed_actions: ['fork'], workspace_scope: ['*'],
+        }, ['je_g3']),
+      ],
+    });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('escrow quota admission enforcement: over-quota dispatch is refused at commit, not just flagged post-hoc (5r r1)', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-escq-'));
   try {

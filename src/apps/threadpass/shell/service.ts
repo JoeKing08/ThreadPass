@@ -6583,7 +6583,13 @@ export class ThreadPassService {
       space_id: params.threadId,
       coordinator_lineage_id: threadRow.coordinator_lineage_id,
       event_type: 'core:dispatch_committed',
-      actor_lineage_id: params.actAsMain ? threadRow.coordinator_lineage_id : originSid,
+      // spawn authority facts must match the authority actually exercised: actAsMain is the
+      // coordinator acting directly; compoundRelayAuthorized is the coordinator's umbrella
+      // authorization of the relay ceremony — in both cases the coordinator lineage is the
+      // root spawn authority, and the journal must say so or escrow admission (correctly)
+      // refuses the grantless spawn. A plain nested fork records its true actor and carries
+      // its matched grant instead.
+      actor_lineage_id: (params.actAsMain || params.compoundRelayAuthorized === true) ? threadRow.coordinator_lineage_id : originSid,
       causal_predecessors: threadRow.journal_head_id ? [threadRow.journal_head_id] : [],
       commit_txn_id: 'pending',
       coordinator_epoch: nextCoordEpoch,
