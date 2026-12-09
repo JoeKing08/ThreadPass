@@ -6,7 +6,7 @@ import path from 'node:path';
 import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
 import { loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
 import type { TransactionFinalizationCertificate, TransactionManifest } from '../src/core/types.js';
-import { MemoryQuorumBackend, LeaderFencingError, QuorumCertificateError, QuorumUnavailableError } from '../src/profile/online-consensus/backend.js';
+import { MemoryQuorumBackend, LeaderFencingError, QuorumCertificateError, QuorumConflictError, QuorumUnavailableError } from '../src/profile/online-consensus/backend.js';
 import { ONLINE_CONSENSUS_PACELC, OnlineConsensusProfile, type ConsensusTransactionBundle } from '../src/profile/online-consensus/profile.js';
 
 function makeHome(): string { return fs.mkdtempSync(path.join(os.tmpdir(), 'tp-online-consensus-')); }
@@ -25,6 +25,66 @@ function realBundle(home: string): { bundle: ConsensusTransactionBundle; svc: Th
   const init = svc.initThread({ projectId: 'proj_online', threadId: 'thr_online', mainStreamId: 'strm_main' });
   return { bundle: bundleForTxn(svc, home, init.txn_id), svc, txnId: init.txn_id };
 }
+
+
+test('divergent continuations must never both certify — certification is the commit decision (xiaoc 10r2-r1 probe)', () => {
+  const homeA = makeHome();
+  const homeB = makeHome();
+  try {
+    const svcA = new ThreadPassService({ homeDir: homeA });
+    const init = svcA.initThread({ projectId: 'proj_online', threadId: 'thr_online', mainStreamId: 'strm_main' });
+    fs.cpSync(homeA, homeB, { recursive: true });
+    const svcB = new ThreadPassService({ homeDir: homeB });
+    // probe construction: two writers continue the same thread from the same genesis head
+    const obsA = svcA.observeLifecycle({ projectId: 'proj_online', threadId: 'thr_online', streamId: 'strm_main', state: 'active', source: 'probeA', evidence: { purpose: 'divergent A' } });
+    const obsB = svcB.observeLifecycle({ projectId: 'proj_online', threadId: 'thr_online', streamId: 'strm_main', state: 'active', source: 'probeB', evidence: { purpose: 'divergent B' } });
+    const bundleA = bundleForTxn(svcA, homeA, obsA.txn_id);
+    const bundleB = bundleForTxn(svcB, homeB, obsB.txn_id);
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    profile.setActivationTrustedKeys(bundleA.trustedKeys);
+    profile.submitTransaction(bundleForTxn(svcA, homeA, init.txn_id));
+    profile.activate('proj_online', 'thr_online', init.txn_id);
+    // first divergent continuation certifies and activates
+    profile.submitTransaction(bundleA);
+    assert.deepEqual(profile.activate('proj_online', 'thr_online', obsA.txn_id), { state: 'active_committed', stale_read: false });
+    // the divergent sibling is rejected BEFORE certification, never reaching the log —
+    // pre-fix it certified and then could never activate, breaking certified-as-commit semantics
+    assert.throws(() => profile.submitTransaction(bundleB), QuorumConflictError);
+    // and the certified winner remains activatable/consistent
+    assert.equal(profile.isActivated(obsA.txn_id), true);
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('conflict rejection also fires pre-activation through claimed-position scan (pipeline attack shape)', () => {
+  const homeA = makeHome();
+  const homeB = makeHome();
+  try {
+    const svcA = new ThreadPassService({ homeDir: homeA });
+    const init = svcA.initThread({ projectId: 'proj_online', threadId: 'thr_online', mainStreamId: 'strm_main' });
+    fs.cpSync(homeA, homeB, { recursive: true });
+    const svcB = new ThreadPassService({ homeDir: homeB });
+    const obsA = svcA.observeLifecycle({ projectId: 'proj_online', threadId: 'thr_online', streamId: 'strm_main', state: 'active', source: 'probeA', evidence: { purpose: 'pipe A' } });
+    const obsB = svcB.observeLifecycle({ projectId: 'proj_online', threadId: 'thr_online', streamId: 'strm_main', state: 'active', source: 'probeB', evidence: { purpose: 'pipe B' } });
+    const bundleA = bundleForTxn(svcA, homeA, obsA.txn_id);
+    const bundleB = bundleForTxn(svcB, homeB, obsB.txn_id);
+    const backend = MemoryQuorumBackend.create(3);
+    const profile = new OnlineConsensusProfile(backend);
+    profile.setActivationTrustedKeys(bundleA.trustedKeys);
+    profile.submitTransaction(bundleForTxn(svcA, homeA, init.txn_id));
+    profile.activate('proj_online', 'thr_online', init.txn_id);
+    // submit A but do NOT activate — the head object has not moved, yet B must still be
+    // rejected because A's pending intent already claims the same position
+    profile.submitTransaction(bundleA);
+    assert.throws(() => profile.submitTransaction(bundleB), QuorumConflictError);
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
 
 test('quorum certificate requires threshold signatures and minority cannot certify writes', () => {
   const backend = MemoryQuorumBackend.create(3);

@@ -3,7 +3,7 @@ import type { JournalEventRecord, LineageAnchor, LineageShardLine, TrustedDevice
 import type { StoragePort } from '../../core/ports.js';
 import { CloudCasConflictError } from '../shared-log-cloud-object/backend.js';
 import { validateTransactionArtifactBundle, type CloudTransactionBundle } from '../shared-log-cloud-object/profile.js';
-import { MemoryQuorumBackend, QuorumCertificateError, QuorumUnavailableError, type QuorumCertificate, type QuorumRead } from './backend.js';
+import { MemoryQuorumBackend, QuorumCertificateError, QuorumConflictError, QuorumUnavailableError, type QuorumCertificate, type QuorumRead } from './backend.js';
 
 export type ConsensusTransactionBundle = CloudTransactionBundle;
 export type OnlineConsensusState = 'active_committed' | 'provisional' | 'certified_pending_publish' | 'incomplete_closure' | 'untrusted_or_invalid' | 'quorum_unavailable' | 'stale_read';
@@ -38,6 +38,59 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getLineageHead
     validateTransactionArtifactBundle(bundle);
     const m = bundle.manifest;
     const log = logId(m.namespace_id, m.space_id);
+    // xiaoc 10r2-r1 probe: certification without precondition validation certifies conflicts.
+    // Two divergent continuations of the same head were BOTH quorum-certified and appended;
+    // whichever activated first won and the loser was certified-but-permanently-unactivatable —
+    // yet certification IS the commit decision in this profile, so a certified transaction
+    // that can never commit breaks certified-as-commit semantics. Preconditions must hold at
+    // certification time: the expected lineage/journal heads are checked against the replicated
+    // state before the quorum is even asked, exactly like the shared-log profile's intent gate.
+    // Positions already claimed by pending intents count too: head objects only move at
+    // activation, so without this a pipeline of two divergent submits (neither yet
+    // activated) both pass the strict head check. Scanning the replicated log makes the
+    // claim visible at certification time. Serialization consequence (honest, documented):
+    // a continuation can only certify after its predecessor has activated — consensus
+    // state-machine application order, not a pipeline.
+    const intentEntries = this.backend.readLog(log).value.map((bytes) => {
+      try { return JSON.parse(new TextDecoder().decode(bytes)) as { kind?: string; expected_parent_heads?: Record<string, string | null>; expected_journal_head?: string | null }; }
+      catch { return {}; }
+    }).filter((entry) => entry.kind === 'commit_intent');
+    for (const [lineageId, expectedHead] of Object.entries(m.expected_parent_heads)) {
+      const key = headKey(m.namespace_id, m.space_id, lineageId);
+      const read = this.backend.readObject(key);
+      const current = read.value
+        ? (JSON.parse(new TextDecoder().decode(read.value)) as { head_anchor_id?: string }).head_anchor_id ?? null
+        : null;
+      if (current !== expectedHead) {
+        throw new QuorumConflictError(
+          `certification precondition failed on ${lineageId}: expected parent head ${expectedHead} but replicated head is ${current} — a conflict must be rejected before certification, not after`,
+        );
+      }
+      const alreadyClaimed = intentEntries.some((entry) => entry.expected_parent_heads?.[lineageId] === expectedHead);
+      if (alreadyClaimed) {
+        throw new QuorumConflictError(
+          `certification precondition failed on ${lineageId}: head position ${expectedHead} is already claimed by a pending certified intent — divergent continuations must never both certify`,
+        );
+      }
+    }
+    if (m.journal_shard) {
+      const key = journalHeadKey(m.namespace_id, m.space_id);
+      const read = this.backend.readObject(key);
+      const current = read.value
+        ? (JSON.parse(new TextDecoder().decode(read.value)) as { journal_head_id?: string }).journal_head_id ?? null
+        : null;
+      if (current !== (m.expected_journal_head ?? null)) {
+        throw new QuorumConflictError(
+          `certification precondition failed on journal head: expected ${m.expected_journal_head ?? null} but replicated head is ${current}`,
+        );
+      }
+      const journalClaimed = intentEntries.some((entry) => entry.expected_journal_head !== undefined && entry.expected_journal_head === (m.expected_journal_head ?? null));
+      if (journalClaimed) {
+        throw new QuorumConflictError(
+          `certification precondition failed on journal head: position ${m.expected_journal_head ?? null} is already claimed by a pending certified intent`,
+        );
+      }
+    }
     const subject = {
       kind: 'consensus_commit_intent',
       txn_id: m.txn_id,
