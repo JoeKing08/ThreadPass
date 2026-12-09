@@ -3,7 +3,7 @@
  * as opaque strings. Core never interprets these values; they are ThreadPass's
  * business semantics layered on top of the generic kernel primitives.
  */
-import type { DispatchRecoveryCapsule } from '../../../core/types.js';
+import type { DispatchRecoveryCapsule } from '../../../../../src/core/types.js';
 
 /** ThreadPass trust classification, carried opaquely in core `trust_tier` fields. */
 export type TrustTier =

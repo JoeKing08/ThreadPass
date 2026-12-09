@@ -7,7 +7,7 @@ import type {
   EventRecord,
   InvocationRecord,
   LineageAnchor,
-} from '../../core/types.js';
+} from '../../../../src/core/types.js';
 
 export interface AdoptedSourceItem {
   source_kind: string;

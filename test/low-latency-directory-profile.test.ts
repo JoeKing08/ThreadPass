@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { sha256Hex } from '../src/core/canonical.js';
-import { threadpassRegistry } from '../src/apps/threadpass/registry.js';
+import { threadpassRegistry } from '../test/fixtures/harness/threadpass/registry.js';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { SCHEMA_VERSION } from '../src/core/types.js';
 import {

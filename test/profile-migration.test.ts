@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { ThreadPassService } from '../test/fixtures/harness/threadpass/shell/service.js';
 import { loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
 import { MemoryQuorumBackend } from '../src/profile/online-consensus/backend.js';
 import { OnlineConsensusProfile } from '../src/profile/online-consensus/profile.js';

@@ -1,7 +1,7 @@
-import { canonicalSha256, sha256Hex } from '../../core/canonical.js';
-import type { ProjectionContext, ProjectionStore } from '../../core/registry.js';
-import { CommitConflictError } from '../../core/errors.js';
-import type { ArbitrationCertificate } from '../../core/types.js';
+import { canonicalSha256, sha256Hex } from '../../../../src/core/canonical.js';
+import type { ProjectionContext, ProjectionStore } from '../../../../src/core/registry.js';
+import { CommitConflictError } from '../../../../src/core/errors.js';
+import type { ArbitrationCertificate } from '../../../../src/core/types.js';
 import type { HostTranscriptLocator, HostWindowMigrationRecord } from './types.js';
 
 export const HOST_BINDING_PROJECTION = 'threadpass.host_binding';

@@ -1,11 +1,11 @@
-import type { ThreadPassEventRecord } from '../src/apps/threadpass/types.js';
+import type { ThreadPassEventRecord } from '../test/fixtures/harness/threadpass/types.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { getHostWindow, listTranscriptLocators, lookupHostBinding, projectHostWindowMigration, projectTranscriptLocator } from '../src/apps/threadpass/projections.js';
-import { threadpassEngineOptions } from '../src/apps/threadpass/registry.js';
+import { getHostWindow, listTranscriptLocators, lookupHostBinding, projectHostWindowMigration, projectTranscriptLocator } from '../test/fixtures/harness/threadpass/projections.js';
+import { threadpassEngineOptions } from '../test/fixtures/harness/threadpass/registry.js';
 import { canonicalSha256, deterministicEventId, newId, sha256Hex } from '../src/core/canonical.js';
 import type { ClockPort } from '../src/core/ports.js';
 import {
@@ -30,7 +30,7 @@ import {
   SlidingWindowRedactor,
   assertOutboundEgressSafe,
 } from '../src/profile/local-offline/redaction.js';
-import { redactRemoteUrlCredentials } from '../src/apps/threadpass/redaction.js';
+import { redactRemoteUrlCredentials } from '../test/fixtures/harness/threadpass/redaction.js';
 import {
   FencingViolationError,
   CommitConflictError,
@@ -39,9 +39,9 @@ import {
   SimulatedCrashError,
   manifestDigestPayload,
 } from '../src/profile/local-offline/txn-engine.js';
-import { ThreadPassService, ForeignCanonicalDetectedError } from '../src/apps/threadpass/shell/service.js';
-import { reconcileAuthorizationContent } from '../src/apps/threadpass/shell/trust.js';
-import { captureWorkspaceManifest } from '../src/apps/threadpass/shell/workspace.js';
+import { ThreadPassService, ForeignCanonicalDetectedError } from '../test/fixtures/harness/threadpass/shell/service.js';
+import { reconcileAuthorizationContent } from '../test/fixtures/harness/threadpass/shell/trust.js';
+import { captureWorkspaceManifest } from '../test/fixtures/harness/threadpass/shell/workspace.js';
 
 function makeTempHome(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-test-${label}-`));

@@ -11,7 +11,7 @@ import { memoryRegistry } from '../src/memory/schema.js';
 import { MemoryKeyStore } from '../src/memory/keys.js';
 import { pinTrustedDeviceKey, loadTrustedDeviceKeys, saveTrustedDeviceKeys, updateTrustedDeviceKeyStatus } from '../src/profile/local-offline/crypto-keys.js';
 import { encryptMemoryContent } from '../src/memory/keys.js';
-import { issueConfirmationProof } from '../src/apps/threadpass/shell/trust.js';
+import { issueConfirmationProof } from '../test/fixtures/harness/threadpass/shell/trust.js';
 import { canonicalJson, sha256Hex } from '../src/core/canonical.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';

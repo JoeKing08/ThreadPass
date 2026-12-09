@@ -1,12 +1,12 @@
-import { coreRecordTypes } from '../../core/core-types.js';
-import { CommitConflictError } from '../../core/errors.js';
-import { type RecordTypeDefinition, RecordTypeRegistry } from '../../core/registry.js';
-import { canonicalJson, newId } from '../../core/canonical.js';
-import { HIGHEST_TIERS, SCHEMA_VERSION, type ArbitrationCertificate, type ConfirmationProof, type OperationPolicy } from '../../core/types.js';
+import { coreRecordTypes } from '../../../../src/core/core-types.js';
+import { CommitConflictError } from '../../../../src/core/errors.js';
+import { type RecordTypeDefinition, RecordTypeRegistry } from '../../../../src/core/registry.js';
+import { canonicalJson, newId } from '../../../../src/core/canonical.js';
+import { HIGHEST_TIERS, SCHEMA_VERSION, type ArbitrationCertificate, type ConfirmationProof, type OperationPolicy } from '../../../../src/core/types.js';
 import type { ThreadPassControlPayload, ThreadPassControlRecord, ThreadPassEventPayload } from './types.js';
 import { redactRemoteUrlCredentials } from './redaction.js';
 import { sanitizeWorkspaceManifest } from './shell/workspace.js';
-import type { LineageIndexExporter, LocalOfflineEngine } from '../../profile/local-offline/txn-engine.js';
+import type { LineageIndexExporter, LocalOfflineEngine } from '../../../../src/profile/local-offline/txn-engine.js';
 import {
   listTranscriptLocators,
   projectHostBinding,

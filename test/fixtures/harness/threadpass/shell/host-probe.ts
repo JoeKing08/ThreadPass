@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { sha256Hex } from '../../../core/canonical.js';
+import { sha256Hex } from '../../../../../src/core/canonical.js';
 import {
   routeHostCapabilities,
   validateHostDescriptor,

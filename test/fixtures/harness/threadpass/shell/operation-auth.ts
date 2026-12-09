@@ -1,4 +1,4 @@
-import { canonicalJson, sha256Hex } from '../../../core/canonical.js';
+import { canonicalJson, sha256Hex } from '../../../../../src/core/canonical.js';
 
 /**
  * Canonical, human-reviewable operation authorization object.

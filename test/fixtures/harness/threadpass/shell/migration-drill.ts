@@ -1,17 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadTrustedDeviceKeys } from '../../../profile/local-offline/crypto-keys.js';
-import { MemoryQuorumBackend } from '../../../profile/online-consensus/backend.js';
-import { OnlineConsensusProfile } from '../../../profile/online-consensus/profile.js';
-import { MemoryCloudBackend } from '../../../profile/shared-log-cloud-object/backend.js';
-import { SharedLogCloudObjectProfile } from '../../../profile/shared-log-cloud-object/profile.js';
+import { loadTrustedDeviceKeys } from '../../../../../src/profile/local-offline/crypto-keys.js';
+import { MemoryQuorumBackend } from '../../../../../src/profile/online-consensus/backend.js';
+import { OnlineConsensusProfile } from '../../../../../src/profile/online-consensus/profile.js';
+import { MemoryCloudBackend } from '../../../../../src/profile/shared-log-cloud-object/backend.js';
+import { SharedLogCloudObjectProfile } from '../../../../../src/profile/shared-log-cloud-object/profile.js';
 import {
   exportConsensusArtifacts,
   exportSharedLogArtifacts,
   importSyncPackageToConsensus,
   importSyncPackageToSharedLog,
   verifyRoundTripArtifacts,
-} from '../../../profile/migration.js';
+} from '../../../../../src/profile/migration.js';
 import type { ThreadPassService } from './service.js';
 
 export function runProfileMigrationDrill(

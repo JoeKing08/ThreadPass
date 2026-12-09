@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { canonicalSha256, sha256Hex } from '../../../core/canonical.js';
-import type { DurabilityEvidence } from '../../../core/types.js';
-import { loadTrustedDeviceKeys, verifyCanonicalObjectSignature } from '../../../profile/local-offline/crypto-keys.js';
+import { canonicalSha256, sha256Hex } from '../../../../../src/core/canonical.js';
+import type { DurabilityEvidence } from '../../../../../src/core/types.js';
+import { loadTrustedDeviceKeys, verifyCanonicalObjectSignature } from '../../../../../src/profile/local-offline/crypto-keys.js';
 
 export const DISASTER_EVIDENCE_VERSION = 'threadpass.disaster-evidence.1';
 

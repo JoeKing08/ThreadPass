@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { sha256Hex } from '../../../core/canonical.js';
+import { sha256Hex } from '../../../../../src/core/canonical.js';
 
 const UNSAFE_CONTROL_CHARS = /[\u0000-\u001f\u007f\u2028\u2029]/;
 const TRANSCRIPT_EXTENSIONS = new Set(['.jsonl', '.ndjson', '.json', '.md', '.txt', '.log']);

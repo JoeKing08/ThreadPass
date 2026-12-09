@@ -1,10 +1,10 @@
-import { canonicalJson, deterministicEventId, newId, sha256Hex } from '../../../core/canonical.js';
+import { canonicalJson, deterministicEventId, newId, sha256Hex } from '../../../../../src/core/canonical.js';
 import {
   SCHEMA_VERSION,
   type EventRecord,
   type InvocationRecord,
   type ProvenanceChain,
-} from '../../../core/types.js';
+} from '../../../../../src/core/types.js';
 import type { TrustTier } from './core-vocabulary.js';
 import type { ContinuityLevel, HandoffMode, HostTranscriptSourceOrigin, ThreadPassEventRecord } from '../types.js';
 import { hasUnsafeControlChars, isValidSessionBeacon } from './locate.js';

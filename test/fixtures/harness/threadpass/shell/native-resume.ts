@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { sha256Hex } from '../../../core/canonical.js';
-import { writeAllToFd } from '../../../profile/local-offline/acl-and-fs.js';
+import { sha256Hex } from '../../../../../src/core/canonical.js';
+import { writeAllToFd } from '../../../../../src/profile/local-offline/acl-and-fs.js';
 
 /**
  * Native Resume writeback primitives, per host-extensions-and-native-resume spec section 4.

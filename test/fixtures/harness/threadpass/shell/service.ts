@@ -8,13 +8,13 @@ import {
   deterministicEventId,
   newId,
   sha256Hex,
-} from '../../../core/canonical.js';
+} from '../../../../../src/core/canonical.js';
 import {
   analyzeCommonAncestors,
   projectJournalState,
   projectLifecycle,
   verifyMailboxReceiptAck,
-} from '../../../core/state-machine.js';
+} from '../../../../../src/core/state-machine.js';
 import {
   SCHEMA_VERSION,
   type ArbitrationCertificate,
@@ -34,31 +34,31 @@ import {
   type LifecycleObservation,
   type LifecycleObservationValue,
   type LineageShardLine,
-} from '../../../core/types.js';
+} from '../../../../../src/core/types.js';
 import { readCapsulePayload, writeCapsulePayload, type ConfirmationPurpose, type ThreadPassCapsulePayload, type TrustTier } from './core-vocabulary.js';
 import type { AdoptedSourceManifest, HostTranscriptLocator, HostTranscriptSourceOrigin, HostWindowMigrationRecord, MemoryGrepHit, MemoryGrepResult, ReconcilePackManifest, ReconcilePackSourceSnapshot, ReconciliationRecord, ThreadPassAnchor, ThreadPassControlRecord, ThreadPassEventRecord, ThreadPassShardLine, WorkspaceManifest } from '../types.js';
-import { ensureExclusiveAcl, publishImmutable } from '../../../profile/local-offline/acl-and-fs.js';
+import { ensureExclusiveAcl, publishImmutable } from '../../../../../src/profile/local-offline/acl-and-fs.js';
 import {
   loadTrustedDeviceKeys,
   pinTrustedDeviceKey,
   signCanonicalObject,
   updateTrustedDeviceKeyStatus,
-} from '../../../profile/local-offline/crypto-keys.js';
-import { assertOutboundEgressSafe } from '../../../profile/local-offline/redaction.js';
+} from '../../../../../src/profile/local-offline/crypto-keys.js';
+import { assertOutboundEgressSafe } from '../../../../../src/profile/local-offline/redaction.js';
 import { redactRemoteUrlCredentials } from '../redaction.js';
-import { StateStore } from '../../../profile/local-offline/state-store.js';
+import { StateStore } from '../../../../../src/profile/local-offline/state-store.js';
 import {
   LocalOfflineEngine,
   type FsckReport,
   type StagedBlobInput,
   type TransactionSpec,
   type TxnFaultHooks,
-} from '../../../profile/local-offline/txn-engine.js';
-import { exportSyncPackage, importSyncPackage } from '../../../profile/local-offline/sync-package.js';
-import { getSpaceProfile, listSpaceProfiles, mirrorSpaceThroughConfiguredProfile, setSpaceProfile, type DeploymentProfileKind } from '../../../profile/runtime-selection.js';
-import { issueTrustTransition, loadTrustedAdminRoots, readTrustEvidence, trustDomainId, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from '../../../profile/local-offline/trust-evidence.js';
-import { BATCH_PROOF_ALGORITHM, buildCheckpointArtifact, type HotPathSequencer } from '../../../core/batch-attestation.js';
-import { openResumedSequencer } from '../../../profile/low-latency-directory/hot-path-session.js';
+} from '../../../../../src/profile/local-offline/txn-engine.js';
+import { exportSyncPackage, importSyncPackage } from '../../../../../src/profile/local-offline/sync-package.js';
+import { getSpaceProfile, listSpaceProfiles, mirrorSpaceThroughConfiguredProfile, setSpaceProfile, type DeploymentProfileKind } from '../../../../../src/profile/runtime-selection.js';
+import { issueTrustTransition, loadTrustedAdminRoots, readTrustEvidence, trustDomainId, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from '../../../../../src/profile/local-offline/trust-evidence.js';
+import { BATCH_PROOF_ALGORITHM, buildCheckpointArtifact, type HotPathSequencer } from '../../../../../src/core/batch-attestation.js';
+import { openResumedSequencer } from '../../../../../src/profile/low-latency-directory/hot-path-session.js';
 import {
   DEFAULT_HOST_BUDGET,
   packBudgetedEnvelope,
@@ -109,7 +109,7 @@ import {
 import { harvestCursorPath, harvestIncremental, loadHarvestCursors, saveHarvestCursors, type HarvestTurn } from './harvest.js';
 import { createPreflightBackup, executeNativeWrite } from './native-resume.js';
 import { getHostWindow, listTranscriptLocators, lookupHostBinding } from '../projections.js';
-import { CORE_DURABILITY_EVIDENCE_PROJECTION, CORE_LIFECYCLE_OBSERVATIONS_PROJECTION, CORE_LIFECYCLE_PROJECTION } from '../../../core/core-types.js';
+import { CORE_DURABILITY_EVIDENCE_PROJECTION, CORE_LIFECYCLE_OBSERVATIONS_PROJECTION, CORE_LIFECYCLE_PROJECTION } from '../../../../../src/core/core-types.js';
 import { hostBindingControl, threadpassEngineOptions } from '../registry.js';
 import { HumanArbiter, isArbitrationCertificate } from './arbiters.js';
 import {

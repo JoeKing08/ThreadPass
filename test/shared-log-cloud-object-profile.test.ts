@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ThreadPassService } from '../src/apps/threadpass/shell/service.js';
+import { ThreadPassService } from '../test/fixtures/harness/threadpass/shell/service.js';
 import { projectJournalState } from '../src/core/state-machine.js';
 import type { TransactionFinalizationCertificate, TransactionManifest } from '../src/core/types.js';
 import { loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';

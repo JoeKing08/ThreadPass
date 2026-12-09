@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { sha256Hex } from '../../../core/canonical.js';
-import { SCHEMA_VERSION } from '../../../core/types.js';
-import { resolveMachineFingerprint } from '../../../profile/local-offline/crypto-keys.js';
+import { sha256Hex } from '../../../../../src/core/canonical.js';
+import { SCHEMA_VERSION } from '../../../../../src/core/types.js';
+import { resolveMachineFingerprint } from '../../../../../src/profile/local-offline/crypto-keys.js';
 import type { WorkspaceManifest } from '../types.js';
 import { redactRemoteUrlCredentials } from '../redaction.js';
 

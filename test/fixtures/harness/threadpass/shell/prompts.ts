@@ -1,9 +1,9 @@
-import { canonicalJson, newHighEntropyToken, newId, sha256Hex } from '../../../core/canonical.js';
+import { canonicalJson, newHighEntropyToken, newId, sha256Hex } from '../../../../../src/core/canonical.js';
 import type {
   EventRecord,
   LineageAnchor,
   LineageShardLine,
-} from '../../../core/types.js';
+} from '../../../../../src/core/types.js';
 import type { TrustTier } from './core-vocabulary.js';
 import type { ContinuityLevel, HostTranscriptLocator, ReconciliationConflict, ReconciliationRecord, ThreadPassAnchor, ThreadPassEventRecord, ThreadPassShardLine, WorkspaceManifest } from '../types.js';
 import {

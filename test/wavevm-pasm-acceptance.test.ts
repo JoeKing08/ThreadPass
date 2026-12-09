@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { canonicalJson, canonicalSha256, sha256Hex } from '../src/core/canonical.js';
 import { buildCheckpointArtifact } from '../src/core/batch-attestation.js';
-import { threadpassRegistry } from '../src/apps/threadpass/registry.js';
+import { threadpassRegistry } from '../test/fixtures/harness/threadpass/registry.js';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { SCHEMA_VERSION, type JournalEventRecord } from '../src/core/types.js';
 import {

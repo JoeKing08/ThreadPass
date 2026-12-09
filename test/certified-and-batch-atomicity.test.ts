@@ -1,4 +1,4 @@
-import { threadpassEngineOptions } from '../src/apps/threadpass/registry.js';
+import { threadpassEngineOptions } from '../test/fixtures/harness/threadpass/registry.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
