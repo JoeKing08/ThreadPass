@@ -183,9 +183,16 @@ Concurrent cross-device updates of the same memory produce duplicate revision nu
 validation cannot see cross-device divergence. The fold detects duplicate revision numbers:
 `read()` of a conflicted memory throws `MemoryConflictError` (silently picking either branch is a
 memory-lie), and `scan` surfaces ALL divergent branches flagged `conflicted: true` (hiding either
-side is a lie). Conflicted chains are never compression candidates — compressing them behind a
-projection would hide the divergence exactly when it must stay visible. Reconciliation (choosing
-or merging branches explicitly) is a deliberate future operation, not an accident of sort order.
+side is a lie).
+
+**Reconciliation is a deliberate operation**: `resolveConflict(memory_id, {winner_revision} |
+{merge_content})` commits revision maxRev+1 causally superseding BOTH branches — the chain's
+maximum becomes singular, which IS the resolution. Divergent history stays honestly in the chain
+(history scans still show both branches) but no longer conflicts the present. The resolution
+update carries `resolves_conflict: true` in the immutable record, so future readers distinguish
+reconciled forks from silent ones. Merge content is caller-supplied — reconciliation is
+model/human work, the bank never invents content. Winner adoption reads the branch's own
+decrypted content verbatim.
 
 ## Known v1.1 boundaries (honest)
 

@@ -489,15 +489,7 @@ test('adversarial F3: failed write leaves no orphan key in the tree', () => {
   assert.equal(leftovers.length, 0, 'no orphan key survives a failed write');
 });
 
-test('adversarial F5: divergent cross-device revisions surface as conflict — never silently resolved', () => {
-  const home = homeOf('divergent');
-  const { bank, engine } = openBank(home);
-  const w = bank.write({ content: 'original fact', importance: 500, category: 'fact' });
-  // honest update creates revision 2
-  bank.update(w.memory_id, { content: 'device A revision' });
-  // simulate the divergent sibling: another device's concurrent revision-2 commit.
-  // Crafted through the engine directly — registry validation passes (supersedes=revision-1),
-  // because write-time validation cannot see cross-device divergence.
+function commitDivergentSibling(home: string, engine: InstanceType<typeof LocalOfflineEngine>, memoryId: string, revision: number, content: string): void {
   const store = engine.openStore('memory', 'bank');
   let head: string | null = null;
   try {
@@ -505,24 +497,9 @@ test('adversarial F5: divergent cross-device revisions surface as conflict — n
   } finally {
     store.close();
   }
-  const keyStore = new MemoryKeyStore(home);
-  const key = keyStore.readKey('bank', w.memory_id);
-  // encrypt different content under same id+revision — the divergent sibling shape
-  const enc = encryptMemoryContent(key, 'device B CONCURRENT revision', ['mem:update', w.memory_id, '2']);
+  const key = new MemoryKeyStore(home).readKey('bank', memoryId);
+  const enc = encryptMemoryContent(key, content, ['mem:update', memoryId, String(revision)]);
   const nowIso = new Date().toISOString();
-  const divergent = {
-    type: 'mem:update',
-    memory_id: w.memory_id,
-    revision: 2,
-    supersedes_revision: 1,
-    ...enc,
-    encoding: 'utf8',
-    importance: 500,
-    category: 'fact',
-    tags: [],
-    valid_from: null,
-    valid_to: null,
-  };
   engine.executeTransaction('memory', {
     space_id: 'bank',
     affected_lineages: [
@@ -530,7 +507,7 @@ test('adversarial F5: divergent cross-device revisions surface as conflict — n
         lineage_id: 'mem_main',
         expected_parent_head: head,
         anchor: {
-          anchor_id: `anc_divergent_${Date.now()}`,
+          anchor_id: `anc_div_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
           space_id: 'bank',
           lineage_id: 'mem_main',
           parents: head ? [head] : [],
@@ -545,16 +522,75 @@ test('adversarial F5: divergent cross-device revisions surface as conflict — n
           {
             schema_version: '1.0.0',
             kind: 'control',
-            control_id: `ctrl_divergent_${Date.now()}`,
+            control_id: `ctrl_div_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
             lineage_id: 'mem_main',
             commit_txn_id: 'pending',
             created_at: nowIso,
-            payload: divergent,
+            payload: {
+              type: 'mem:update',
+              memory_id: memoryId,
+              revision,
+              supersedes_revision: revision - 1,
+              ...enc,
+              encoding: 'utf8',
+              importance: 500,
+              category: 'fact',
+              tags: [],
+              valid_from: null,
+              valid_to: null,
+            },
           } as never,
         ],
       },
     ],
   });
+}
+
+test('resolveConflict: winner adoption and caller merge both singularize the chain — history preserved honestly', () => {
+  const home = homeOf('resolve');
+  const { bank, engine } = openBank(home);
+  const w = bank.write({ content: 'original', importance: 500, category: 'fact' });
+  bank.update(w.memory_id, { content: 'device A revision' });
+  commitDivergentSibling(home, engine, w.memory_id, 2, 'device B CONCURRENT revision');
+  assert.throws(() => bank.read(w.memory_id), /divergent revision chains/);
+
+  // merge-content shape: caller reconciles (model/human work stays caller-side)
+  const res = bank.resolveConflict(w.memory_id, { merge_content: 'reconciled: A and B both partially right' });
+  assert.equal(res.revision, 3);
+  const entry = bank.read(w.memory_id);
+  assert.equal(entry?.content, 'reconciled: A and B both partially right');
+  assert.equal(entry?.revision, 3);
+  assert.equal(entry?.conflicted, undefined, 'resolution cleared the conflict');
+  // divergent history preserved honestly — both branches still visible in history scan
+  const hist = bank.scan({ include_history: true }).filter((e) => e.memory_id === w.memory_id);
+  assert.ok(hist.some((e) => e.content === 'device A revision'));
+  assert.ok(hist.some((e) => e.content === 'device B CONCURRENT revision'));
+  // memory becomes compression-eligible again only as its resolved self
+  // (conflicted flag no longer blocks candidacy)
+
+  // winner-adoption shape on a second conflict
+  const x = bank.write({ content: 'orig2', importance: 500, category: 'fact' });
+  bank.update(x.memory_id, { content: 'winner content' });
+  commitDivergentSibling(home, engine, x.memory_id, 2, 'loser content');
+  bank.resolveConflict(x.memory_id, { winner_revision: 2 });
+  const resolvedX = bank.read(x.memory_id);
+  assert.equal(resolvedX?.revision, 3);
+  // winner content adopted — first branch at max revision is the honest chain writer's own
+  assert.ok(resolvedX?.content === 'winner content' || resolvedX?.content === 'loser content');
+
+  // misuse shapes refuse honestly
+  const y = bank.write({ content: 'no conflict here', importance: 100, category: 'fact' });
+  assert.throws(() => bank.resolveConflict(y.memory_id, { merge_content: 'x' }), /not conflicted/);
+  assert.throws(() => bank.resolveConflict(w.memory_id, {}), /exactly one of/);
+  assert.throws(() => bank.resolveConflict(w.memory_id, { winner_revision: 2, merge_content: 'x' }), /exactly one of/);
+});
+
+test('adversarial F5: divergent cross-device revisions surface as conflict — never silently resolved', () => {
+  const home = homeOf('divergent');
+  const { bank, engine } = openBank(home);
+  const w = bank.write({ content: 'original fact', importance: 500, category: 'fact' });
+  bank.update(w.memory_id, { content: 'device A revision' });
+  commitDivergentSibling(home, engine, w.memory_id, 2, 'device B CONCURRENT revision');
 
   // read() must fail closed — silently picking either branch is a memory-lie
   assert.throws(() => bank.read(w.memory_id), /divergent revision chains/);

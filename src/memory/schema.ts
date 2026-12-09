@@ -41,6 +41,8 @@ export interface MemWritePayload {
   valid_from: string | null;
   valid_to: string | null;
   source?: string;
+  /** Set on the update that resolves a divergent-revision conflict — explicit reconciliation evidence. */
+  resolves_conflict?: boolean;
 }
 
 export interface MemUpdatePayload extends MemWritePayload {
@@ -118,6 +120,7 @@ function validateWriteShape(type: 'mem:write' | 'mem:update') {
           (payload.supersedes_revision as number) === payload.revision - 1) &&
       validateEncryptedBody(payload) &&
       validateMetadata(payload) &&
+      (payload.resolves_conflict === undefined || typeof payload.resolves_conflict === 'boolean') &&
       (payload.source === undefined || boundedString(payload.source, 256));
     if (!ok) throw new Error(`${type} requires a structurally valid memory payload`);
   };

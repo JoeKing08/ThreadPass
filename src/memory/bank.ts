@@ -480,7 +480,12 @@ export class MemoryBank {
           dupes.push(chain[i].revision);
         }
       }
-      if (dupes.length > 0) conflicts.set(id, dupes);
+      // conflict semantics: a chain is conflicted iff its MAXIMUM revision is duplicated.
+      // A singular later revision causally supersedes both branches and IS the resolution —
+      // the divergent history stays honestly in the chain but no longer conflicts the present.
+      const maxRev = chain[chain.length - 1].revision;
+      const activeDupes = dupes.filter((d) => d === maxRev);
+      if (activeDupes.length > 0) conflicts.set(id, activeDupes);
     }
     return { revisions, recordedAt, forgotten, projections, conflicts };
   }
@@ -698,6 +703,66 @@ export class MemoryBank {
       projectedIds.push(proj.projection_id);
     }
     return { compressed_groups: projectedIds.length, projected_ids: projectedIds, skipped_groups: skipped };
+  }
+
+  /**
+   * Reconcile a divergent-revision conflict — the deliberate operation F5 made necessary.
+   * Semantics: commit revision maxRev+1 causally superseding BOTH branches (the chain's
+   * maximum becomes singular, which IS the resolution — divergent history stays honestly
+   * in the chain but no longer conflicts the present). Two shapes:
+   *   winner_revision: adopt one branch's content verbatim (must be a max-revision branch)
+   *   merge_content:   caller-supplied merge (model/human reconciliation work stays caller-side)
+   * The resolution update carries resolves_conflict: true — explicit reconciliation evidence
+   * in the immutable record, so future readers can distinguish resolved forks from silent ones.
+   */
+  resolveConflict(
+    memoryId: string,
+    resolution: { winner_revision?: number; merge_content?: string; importance?: number },
+  ): { memory_id: string; revision: number; txn_id: string } {
+    if ((resolution.winner_revision === undefined) === (resolution.merge_content === undefined)) {
+      throw new Error('resolveConflict requires exactly one of winner_revision or merge_content');
+    }
+    const folded = this.fold();
+    const dupes = folded.conflicts.get(memoryId);
+    if (!dupes) {
+      throw new Error(`memory ${memoryId} is not conflicted — nothing to resolve`);
+    }
+    const chain = folded.revisions.get(memoryId) ?? [];
+    const maxRev = chain[chain.length - 1].revision;
+    let content: string;
+    if (resolution.winner_revision !== undefined) {
+      if (resolution.winner_revision !== maxRev) {
+        throw new Error(`winner_revision must be the divergent maximum revision ${maxRev}`);
+      }
+      const branch = chain.find((p) => p.revision === resolution.winner_revision);
+      if (!branch) throw new Error(`no branch at revision ${resolution.winner_revision}`);
+      const key = this.keys.readKey(this.spaceId, memoryId);
+      content = decryptMemoryContent(key, memoryId, branch, [branch.type, memoryId, String(branch.revision)]);
+    } else {
+      content = resolution.merge_content as string;
+    }
+    const revision = maxRev + 1;
+    const key = this.keys.getOrCreateKey(this.spaceId, memoryId);
+    const enc = encryptMemoryContent(key, content, [MEM_UPDATE, memoryId, String(revision)]);
+    // inherit metadata from the first max-revision branch (both branches diverged from the
+    // same parent, so metadata is the merge base unless the caller overrides importance)
+    const base = chain.find((p) => p.revision === maxRev) ?? chain[chain.length - 1];
+    const payload: MemWritePayload = {
+      type: MEM_UPDATE,
+      memory_id: memoryId,
+      revision,
+      supersedes_revision: maxRev,
+      ...enc,
+      encoding: 'utf8',
+      importance: resolution.importance ?? base.importance,
+      category: base.category,
+      tags: [...base.tags],
+      valid_from: base.valid_from,
+      valid_to: base.valid_to,
+      resolves_conflict: true,
+    } as MemWritePayload;
+    const res = this.commitMemRecords([payload]);
+    return { memory_id: memoryId, revision, txn_id: res.txn_id };
   }
 
   scan(filter: MemoryScanFilter = {}): MemoryEntry[] {
