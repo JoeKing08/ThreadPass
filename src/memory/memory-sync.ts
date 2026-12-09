@@ -12,7 +12,9 @@
  *   node dist/src/memory/memory-sync.js export --home ~/.thp-memory --out <dir>
  *       [--target-device <id> --recipient-pub <spki-b64>] [--skip-manifest <file>]
  *     Export sync package; optionally write X25519-wrapped memory keys for the target
- *     device into <out>/memory-keys-wrapped/*.wrap.json (raw keys never leave device).
+ *     device into the SIBLING directory <out>-wraps/ (raw keys never leave device).
+ *     Wraps must not live inside the package — import validation treats unknown pieces
+ *     as unexpected and fails the whole package.
  *   node dist/src/memory/memory-sync.js import --home ~/.thp-memory --pkg <dir>
  *     Import sync package (verified, idempotent), then apply any wrapped keys in the
  *     package targeted at this device.
@@ -46,9 +48,10 @@ function main(): void {
   const verb = args[0];
   const home = arg(args, 'home');
   if (!verb || !home) {
-    console.log('usage: memory-sync <device|export|import> --home <dir> [--out dir] [--pkg dir] [--target-device id] [--recipient-pub b64] [--skip-manifest file] [--wraps dir]');
+    console.log('usage: memory-sync <device|export|import|pin> --home <dir> [--out dir] [--pkg dir] [--target-device id] [--recipient-pub b64] [--skip-manifest file] [--wraps dir]');
     process.exit(verb ? 1 : 0);
   }
+  if (!['device', 'export', 'import', 'pin'].includes(verb)) fail(`unknown verb: ${verb}`);
   const { engine, bank } = openBank(home);
 
   if (verb === 'device') {
@@ -110,6 +113,9 @@ function main(): void {
     // Trust never travels inside sync packages — that would be self-certifying.
     const devFile = arg(args, 'device-file') ?? fail('pin requires --device-file <json>');
     const dev = JSON.parse(fs.readFileSync(devFile, 'utf8'));
+    if (typeof dev.device_id !== 'string' || typeof dev.public_key_spki_b64 !== 'string' || !dev.device_id || !dev.public_key_spki_b64) {
+      fail('device-file missing required fields device_id/public_key_spki_b64 — refusing to pin unverifiable material');
+    }
     const entry = pinTrustedDeviceKey(home, {
       device_id: dev.device_id,
       namespace_id: 'memory',
@@ -123,7 +129,6 @@ function main(): void {
     return;
   }
 
-  fail(`unknown verb: ${verb}`);
 }
 
 main();
