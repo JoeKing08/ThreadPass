@@ -530,6 +530,16 @@ export interface TrustedDeviceKey {
   encryption_public_key_spki_b64?: string;
   status: DeviceKeyStatus;
   pinned_at: string;
+  /**
+   * Forward-only lifecycle transition log (memory bank r4-fix): each entry records WHEN
+   * the status changed, enabling point-in-time trust derivation — a write committed while
+   * the key was active keeps its write-time tier after later retirement/revocation
+   * (rotation is the normal path; retroactive collective amnesia is doctrine suicide).
+   * Entries are recorded at the status-mutation write path, never backfilled at scan time.
+   * Keys pinned before this field existed lack it; their effective status conservatively
+   * falls back to scan-time semantics.
+   */
+  status_history?: Array<{ status: DeviceKeyStatus; at: string }>;
   pinned_txn_ids: string[];
   trust_epoch?: number;
   note?: string;

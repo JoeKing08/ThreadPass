@@ -9,7 +9,7 @@ import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { MemoryBank, scanAcrossBanks } from '../src/memory/bank.js';
 import { memoryRegistry } from '../src/memory/schema.js';
 import { MemoryKeyStore } from '../src/memory/keys.js';
-import { pinTrustedDeviceKey, loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
+import { pinTrustedDeviceKey, loadTrustedDeviceKeys, saveTrustedDeviceKeys, updateTrustedDeviceKeyStatus } from '../src/profile/local-offline/crypto-keys.js';
 import { encryptMemoryContent } from '../src/memory/keys.js';
 import { issueConfirmationProof } from '../src/apps/threadpass/shell/trust.js';
 import { canonicalJson, sha256Hex } from '../src/core/canonical.js';
@@ -931,4 +931,130 @@ test('multi-bank slicing: separate spaces are isolated', () => {
   assert.equal(work.scan().length, 1);
   assert.equal(personal.scan().length, 1);
   assert.equal(personal.read(w.memory_id), null, 'cross-bank read isolation');
+});
+
+
+// ---------------------------------------------------------------------------
+// r4-fix: point-in-time key-status semantics — rotation must not retroactively
+// erase legitimate history; post-transition writes fail closed (A4 doctrine)
+// ---------------------------------------------------------------------------
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function r4SetupDelegate(home: string, engine: LocalOfflineEngine) {
+  const delegatePair = crypto.generateKeyPairSync('ed25519');
+  const delegatePub = delegatePair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const delegatePriv = delegatePair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+  const delegateIdentity = {
+    device_id: `dev_distiller_r4_${Math.random().toString(36).slice(2, 8)}`,
+    public_key_spki_b64: delegatePub,
+    private_key_pkcs8_b64: delegatePriv,
+    created_at: new Date().toISOString(),
+  };
+  pinTrustedDeviceKey(home, {
+    device_id: delegateIdentity.device_id,
+    namespace_id: 'memory',
+    public_key_spki_b64: delegatePub,
+    status: 'active',
+  });
+  const owner = engine.identity;
+  const unsignedCert = {
+    schema_version: 1 as const,
+    cert_id: `delg_r4_${Math.random().toString(36).slice(2, 8)}`,
+    delegate_device_id: delegateIdentity.device_id,
+    delegate_public_key_spki_b64: delegatePub,
+    owner_device_id: owner.device_id,
+    owner_public_key_spki_b64: owner.public_key_spki_b64,
+    scope: {
+      namespaces: ['memory'],
+      operation_kinds: ['mem:write', 'mem:update'],
+      tier_ceiling: 'owner_delegated' as const,
+    },
+    issued_at: '2020-01-01T00:00:00Z',
+    expires_at: null,
+    revocation_check: 'trusted-keys-presence' as const,
+  };
+  const ownerPriv = crypto.createPrivateKey({
+    key: Buffer.from(owner.private_key_pkcs8_b64, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const cert = {
+    ...unsignedCert,
+    signature_b64: crypto.sign(null, Buffer.from(canonicalJson(unsignedCert), 'utf8'), ownerPriv).toString('base64'),
+  };
+  return { delegateIdentity, cert };
+}
+
+test('r4: pre-revocation delegated write keeps owner_delegated after key revocation', async () => {
+  const home = homeOf('r4pre-revoke');
+  const { bank, engine } = openBank(home);
+  const { delegateIdentity, cert } = r4SetupDelegate(home, engine);
+  const written = bank.write({
+    content: 'distilled before revocation',
+    importance: 500,
+    category: 'inference',
+    delegation: { identity: delegateIdentity, cert },
+  });
+  assert.equal(bank.read(written.memory_id)?.trust_tier, 'owner_delegated');
+  await sleepMs(5);
+  updateTrustedDeviceKeyStatus(home, delegateIdentity.device_id, 'memory', 'revoked');
+  assert.equal(
+    bank.read(written.memory_id)?.trust_tier,
+    'owner_delegated',
+    'write-time-valid delegation must survive later revocation — rotation is the normal path',
+  );
+});
+
+test('r4: write committed after revocation degrades to revoked_untrusted', async () => {
+  const home = homeOf('r4post-revoke');
+  const { bank, engine } = openBank(home);
+  const { delegateIdentity, cert } = r4SetupDelegate(home, engine);
+  updateTrustedDeviceKeyStatus(home, delegateIdentity.device_id, 'memory', 'revoked');
+  await sleepMs(5);
+  const written = bank.write({
+    content: 'distilled after revocation',
+    importance: 500,
+    category: 'inference',
+    delegation: { identity: delegateIdentity, cert },
+  });
+  assert.equal(bank.read(written.memory_id)?.trust_tier, 'revoked_untrusted');
+});
+
+test('r4: pre-retirement owner write keeps owner_self; post-retirement write is retired_legacy', async () => {
+  const home = homeOf('r4retire');
+  const { bank, engine } = openBank(home);
+  const before = bank.write({ content: 'written while key active', importance: 500, category: 'fact' });
+  await sleepMs(5);
+  updateTrustedDeviceKeyStatus(home, engine.identity.device_id, 'memory', 'retired');
+  await sleepMs(5);
+  const after = bank.write({ content: 'written after retirement', importance: 500, category: 'fact' });
+  assert.equal(bank.read(before.memory_id)?.trust_tier, 'owner_self');
+  assert.equal(bank.read(after.memory_id)?.trust_tier, 'retired_legacy');
+});
+
+test('r4: legacy pins without status_history keep scan-time semantics (conservative)', async () => {
+  const home = homeOf('r4legacy');
+  const { bank, engine } = openBank(home);
+  const { delegateIdentity, cert } = r4SetupDelegate(home, engine);
+  const written = bank.write({
+    content: 'distilled with legacy pin',
+    importance: 500,
+    category: 'inference',
+    delegation: { identity: delegateIdentity, cert },
+  });
+  // simulate a pre-r4-fix pin: strip status_history then mark revoked without a recorded transition
+  const reg = loadTrustedDeviceKeys(home);
+  const entry = reg.keys.find((k) => k.device_id === delegateIdentity.device_id);
+  assert.ok(entry);
+  delete entry.status_history;
+  entry.status = 'revoked';
+  saveTrustedDeviceKeys(home, reg);
+  assert.equal(
+    bank.read(written.memory_id)?.trust_tier,
+    'revoked_untrusted',
+    'unknowable transition time must fail closed to scan-time semantics',
+  );
 });

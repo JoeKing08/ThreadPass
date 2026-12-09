@@ -507,6 +507,11 @@ export function updateTrustedDeviceKeyStatus(
       `Invalid trusted device key lifecycle transition ${found.status} -> ${status}; lifecycle is forward-only active -> retired -> revoked`,
     );
   }
+  if (found.status !== status) {
+    // record the transition moment at the mutation write path (r4-fix) — scan-time
+    // backfill is forbidden because it would fabricate the evidence it claims to read
+    found.status_history = [...(found.status_history ?? []), { status, at: new Date().toISOString() }];
+  }
   found.status = status;
   if (addPinnedTxnIds.length > 0) {
     found.pinned_txn_ids = [

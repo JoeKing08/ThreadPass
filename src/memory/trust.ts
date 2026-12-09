@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalJson, sha256Hex } from '../core/canonical.js';
-import type { CommitIntentProof, ConfirmationProof, TrustedDeviceKey } from '../core/types.js';
+import type { CommitIntentProof, ConfirmationProof, DeviceKeyStatus, TrustedDeviceKey } from '../core/types.js';
 
 export type MemoryTrustTier =
   | 'human_authority'
@@ -29,6 +29,38 @@ export const TIER_STRENGTH: readonly MemoryTrustTier[] = [
   'owner_self',
   'human_authority',
 ];
+
+/**
+ * Point-in-time effective key status (r4-fix, docs/memory-sub-delegation-design A4 doctrine):
+ * a write committed at `committedAt` is judged by the key status IN EFFECT at that moment,
+ * not the scan-time status. Routine rotation/retirement must not retroactively erase the
+ * trust of legitimate history — revocation-as-compromise remains distinguishable only by
+ * WHEN it happened, and the status_history log (recorded at the mutation write path) is
+ * the evidence. Entries lacking status_history (pinned before r4-fix) or writes lacking a
+ * commit timestamp conservatively fall back to scan-time status.
+ */
+export function effectiveKeyStatusAt(
+  entry: TrustedDeviceKey,
+  committedAt: string | undefined,
+): DeviceKeyStatus {
+  const history = entry.status_history;
+  if (!history || history.length === 0 || !committedAt) return entry.status;
+  // initial pin state is active; each transition applies from its timestamp forward
+  let effective: DeviceKeyStatus = 'active';
+  let sawApplicable = false;
+  for (const h of history) {
+    if (h.at <= committedAt) {
+      effective = h.status;
+      sawApplicable = true;
+    }
+  }
+  if (!sawApplicable && committedAt < entry.pinned_at) {
+    // write predates the pin itself — impossible for a legitimately signed commit;
+    // conservative scan-time fallback
+    return entry.status;
+  }
+  return effective;
+}
 
 /**
  * Delegation certificate (docs/memory-sub-delegation-design.md §4.1). Carried inside the
@@ -150,13 +182,17 @@ export function deriveMemoryTrustTier(inputs: {
       (k.space_id === undefined || k.space_id === spaceId),
   );
   const keyStatus = ledgerEntry?.status ?? null;
+  const committedAtInput = inputs.committedAt;
+  const effectiveStatus = ledgerEntry ? effectiveKeyStatusAt(ledgerEntry, committedAtInput) : null;
   const keyMaterialMatches =
     ledgerEntry !== undefined &&
     proof.public_key_spki_b64 !== undefined &&
     ledgerEntry.public_key_spki_b64 === proof.public_key_spki_b64;
 
-  // revoked dominates everything — adversarial-grade regardless of other evidence
-  if (ledgerEntry && keyStatus === 'revoked') {
+  // revoked dominates everything — but only point-in-time: writes committed BEFORE the
+  // revocation transition keep their write-time tier (r4-fix; compromise-time is unknowable,
+  // but rotation/retirement are the normal paths and retroactive erasure is doctrine suicide)
+  if (ledgerEntry && effectiveStatus === 'revoked') {
     return {
       tier: 'revoked_untrusted',
       signer_device_id: signerId,
@@ -173,10 +209,9 @@ export function deriveMemoryTrustTier(inputs: {
   // the distiller's inference).
   const dc = inputs.delegationCert;
   if (dc) {
-    const ownerEntry = trustedKeys.find(
+    const ownerEntryScan = trustedKeys.find(
       (k) =>
         k.device_id === dc.owner_device_id &&
-        k.status === 'active' &&
         k.public_key_spki_b64 === dc.owner_public_key_spki_b64 &&
         k.namespace_id === namespaceId &&
         (k.space_id === undefined || k.space_id === spaceId),
@@ -184,9 +219,12 @@ export function deriveMemoryTrustTier(inputs: {
       // owner keys pinned without a space binding still count — pin granularity varies
       (k) =>
         k.device_id === dc.owner_device_id &&
-        k.status === 'active' &&
         k.public_key_spki_b64 === dc.owner_public_key_spki_b64,
     );
+    const ownerEntry =
+      ownerEntryScan && effectiveKeyStatusAt(ownerEntryScan, inputs.committedAt) === 'active'
+        ? ownerEntryScan
+        : undefined;
     const committedAt = inputs.committedAt ?? '';
     const timeValid =
       committedAt !== '' &&
@@ -202,7 +240,7 @@ export function deriveMemoryTrustTier(inputs: {
       timeValid &&
       ledgerEntry !== undefined &&
       keyMaterialMatches &&
-      keyStatus === 'active';
+      effectiveStatus === 'active';
     if (chainValid) {
       return {
         tier: dc.scope.tier_ceiling,
@@ -229,7 +267,7 @@ export function deriveMemoryTrustTier(inputs: {
     cp &&
     inputs.decryptedContent !== null &&
     ledgerEntry &&
-    keyStatus === 'active' &&
+    effectiveStatus === 'active' &&
     keyMaterialMatches &&
     cp.signer_device_id === signerId &&
     cp.public_key_spki_b64 === proof.public_key_spki_b64 &&
@@ -254,7 +292,7 @@ export function deriveMemoryTrustTier(inputs: {
       confirmation_proof_present: cp !== undefined,
     };
   }
-  if (keyStatus === 'retired') {
+  if (effectiveStatus === 'retired') {
     return {
       tier: 'retired_legacy',
       signer_device_id: signerId,
