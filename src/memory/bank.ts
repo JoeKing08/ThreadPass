@@ -59,6 +59,8 @@ export interface MemoryEntry {
   trust_tier?: MemoryTrustTier;
   /** Ceremony strength annotation (xiaob Q1) — distinguishes hardware-proofed upgrades from typed YES. */
   evidence_kind?: 'hardware_webauthn' | 'typed_yes' | null;
+  /** Federation quarantine evidence (r1-F1): hostile-charset memory_id, excluded from live view but surfaced. */
+  quarantined_unsafe_id?: boolean;
   /** Present when the chain's historical maximum tier exceeds this entry's tier (xiaob F2 visibility). */
   downgraded_from?: MemoryTrustTier;
   memory_id: string;
@@ -761,6 +763,7 @@ export class MemoryBank {
     forgotten: Map<string, MemForgetPayload>;
     projections: Array<{ payload: MemProjectionPayload; recorded_at: string; commit_txn_id: string }>;
     endorsements: Array<{ payload: MemEndorsePayload; commit_txn_id: string; recorded_at: string }>;
+    quarantined: MemoryEntry[];
     commitTxns: Map<string, string>;
     conflicts: Map<string, number[]>;
   } {
@@ -770,10 +773,33 @@ export class MemoryBank {
     const forgotten = new Map<string, MemForgetPayload>();
     const projections: Array<{ payload: MemProjectionPayload; recorded_at: string; commit_txn_id: string }> = [];
     const endorsements: Array<{ payload: MemEndorsePayload; commit_txn_id: string; recorded_at: string }> = [];
+    const quarantined: MemoryEntry[] = [];
     for (const rec of this.scanRawRecords()) {
       const p = rec.payload;
       if (p.type === MEM_WRITE || p.type === MEM_UPDATE) {
         const chainKey = p.memory_id;
+        // r1-F1 federation quarantine: a hostile memory_id (unsafe key-tree path charset)
+        // can only arrive via sync from a malicious/compromised device — local writes are
+        // schema-rejected. Such entries must NEVER reach key-tree lookups (the lookup throws
+        // and would crash the whole scan — one evil id was a total recall DoS). Quarantine:
+        // excluded from the live view but surfaced as evidence, never silently dropped.
+        if (!/^[A-Za-z0-9_-]+$/.test(chainKey)) {
+          quarantined.push({
+            memory_id: chainKey,
+            revision: p.revision,
+            importance: p.importance,
+            category: p.category,
+            tags: [...p.tags],
+            valid_from: p.valid_from,
+            valid_to: p.valid_to,
+            recorded_at: rec.created_at,
+            quarantined_unsafe_id: true,
+            forgotten: false,
+            superseded: false,
+            kind: 'memory',
+          });
+          continue;
+        }
         if (!revisions.has(chainKey)) revisions.set(chainKey, []);
         revisions.get(chainKey)?.push({
           payload: p,
@@ -784,6 +810,23 @@ export class MemoryBank {
       } else if (p.type === MEM_FORGET) {
         forgotten.set(p.memory_id, p);
       } else if (p.type === MEM_PROJECTION) {
+        if (!/^[A-Za-z0-9_-]+$/.test(p.projection_id)) {
+          quarantined.push({
+            memory_id: p.projection_id,
+            revision: 1,
+            importance: p.importance,
+            category: p.category,
+            tags: [...p.tags],
+            valid_from: p.valid_from,
+            valid_to: p.valid_to,
+            recorded_at: rec.created_at,
+            quarantined_unsafe_id: true,
+            forgotten: false,
+            superseded: false,
+            kind: 'projection',
+          });
+          continue;
+        }
         projections.push({ payload: p, recorded_at: rec.created_at, commit_txn_id: rec.commit_txn_id });
       } else if (p.type === MEM_ENDORSE) {
         endorsements.push({ payload: p, recorded_at: rec.created_at, commit_txn_id: rec.commit_txn_id });
@@ -805,10 +848,11 @@ export class MemoryBank {
       const activeDupes = dupes.filter((d) => d === maxRev);
       if (activeDupes.length > 0) conflicts.set(id, activeDupes);
     }
-    return { revisions, recordedAt, commitTxns, forgotten, projections, endorsements, conflicts };
+    return { revisions, recordedAt, commitTxns, forgotten, projections, endorsements, quarantined, conflicts };
   }
 
   read(memoryId: string): MemoryEntry | null {
+    if (!/^[A-Za-z0-9_-]+$/.test(memoryId)) return null; // hostile-charset id — quarantined, never readable
     const { revisions, recordedAt, forgotten, projections, conflicts, endorsements } = this.fold();
     if (conflicts.has(memoryId)) {
       throw new MemoryConflictError(memoryId, conflicts.get(memoryId) ?? []);
@@ -1130,7 +1174,7 @@ export class MemoryBank {
   }
 
   scan(filter: MemoryScanFilter = {}): MemoryEntry[] {
-    const { revisions, recordedAt, forgotten, projections, conflicts, endorsements } = this.fold();
+    const { revisions, recordedAt, forgotten, projections, conflicts, endorsements, quarantined } = this.fold();
     const view = filter.view ?? 'full';
     const out: MemoryEntry[] = [];
 
@@ -1266,6 +1310,9 @@ export class MemoryBank {
       out.push(...liveProjections);
     }
 
+    // federation quarantine evidence (r1-F1): hostile-id entries surface as metadata-only
+    // markers — attack evidence visible, live view unpolluted, scan uncrashed
+    out.push(...quarantined);
     for (const e of out) e.space_id = this.spaceId;
     const filtered = out.filter((e) => {
       if (filter.category && e.category !== filter.category) return false;

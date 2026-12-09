@@ -140,6 +140,10 @@ function validateWriteShape(type: 'mem:write' | 'mem:update') {
     const ok =
       payload.type === type &&
       boundedString(payload.memory_id, 128) &&
+      // safe key-tree path component charset (r1-F1): memory_id becomes a filename in the
+      // key tree — anything else is a hostile-federation shape, rejected at write time here
+      // and quarantined at scan time in the bank (defense in depth, both directions)
+      /^[A-Za-z0-9_-]+$/.test(payload.memory_id) &&
       Number.isSafeInteger(payload.revision) && payload.revision >= 1 &&
       (type === 'mem:write'
         ? payload.revision === 1 && payload.supersedes_revision === undefined
@@ -195,6 +199,7 @@ export const MEMORY_RECORD_TYPES: readonly RecordTypeDefinition[] = [
     const ok =
       payload.type === MEM_FORGET &&
       boundedString(payload.memory_id, 128) &&
+      /^[A-Za-z0-9_-]+$/.test(payload.memory_id) &&
       Number.isSafeInteger(payload.forget_up_to_revision) && payload.forget_up_to_revision >= 1 &&
       boundedString(payload.reason, 512) &&
       payload.key_shredded === true;
@@ -204,6 +209,7 @@ export const MEMORY_RECORD_TYPES: readonly RecordTypeDefinition[] = [
     const ok =
       payload.type === MEM_PROJECTION &&
       boundedString(payload.projection_id, 128) &&
+      /^[A-Za-z0-9_-]+$/.test(payload.projection_id) &&
       Array.isArray(payload.covers) && payload.covers.length > 0 && payload.covers.length <= 4096 &&
       payload.covers.every(
         (c) => boundedString(c?.memory_id, 128) && Number.isSafeInteger(c?.up_to_revision) && c.up_to_revision >= 1,

@@ -1145,3 +1145,39 @@ test('r4: cert claiming ceiling above owner_delegated is capped, never honored',
   });
   assert.equal(bank.read(written.memory_id)?.trust_tier, 'owner_delegated');
 });
+
+test('r1-F1: hostile-charset memory_id — write-time schema rejection + scan-time quarantine (federation DoS wall)', () => {
+  const home = homeOf('r1evilid');
+  const { bank } = openBank(home);
+  // wall 1: local writes with hostile ids are schema-rejected
+  const evilPayload = {
+    type: 'mem:write', memory_id: '../evil', revision: 1,
+    aad_sha256: '0'.repeat(64), nonce_b64: 'AAAA', ciphertext_b64: 'AAAA',
+    encoding: 'utf8', importance: 500, category: 'fact', tags: [],
+    valid_from: null, valid_to: null,
+  } as never;
+  assert.throws(() => (bank as unknown as { commitMemRecords(p: unknown[]): void }).commitMemRecords([evilPayload]), /structurally valid/);
+
+  // wall 2: federation-arrival simulation — hostile bytes crafted by a malicious writer
+  // (who controls their own validation) must not crash scan; entries quarantine as evidence
+  const w = bank.write({ content: 'content that becomes hostile', importance: 500, category: 'fact' });
+  const nsDir = `${home}/namespaces`;
+  const walk = (d: string): void => {
+    for (const f of fs.readdirSync(d, { withFileTypes: true })) {
+      const fp = `${d}/${f.name}`;
+      if (f.isDirectory()) walk(fp);
+      else if (f.name.endsWith('.jsonl') || f.name.endsWith('.json')) {
+        const orig = fs.readFileSync(fp, 'utf8');
+        const next = orig.split(w.memory_id).join('../evil');
+        if (next !== orig) fs.writeFileSync(fp, next);
+      }
+    }
+  };
+  walk(nsDir);
+  const entries = bank.scan({});
+  const quarantined = entries.filter((e) => e.quarantined_unsafe_id);
+  assert.equal(quarantined.length, 1, 'hostile entry surfaces as quarantine evidence');
+  assert.equal(quarantined[0].memory_id, '../evil');
+  assert.equal(quarantined[0].content, undefined, 'quarantined entries never carry content');
+  assert.equal(bank.read('../evil'), null, 'hostile id unreadable — never reaches key tree');
+});
