@@ -266,7 +266,16 @@ export interface CoordinationEntryLike {
   recorded_at: string;
   valid_to?: string | null;
   conflicted?: boolean;
+  trust_tier?: string;
 }
+
+// Tiers whose coordination claims may surface deterministically. revoked_untrusted is
+// self-evidently excluded; unverified_import is equally excluded — deterministic
+// unconditional injection is precisely the channel where absent evidence must not
+// ride (associative ranking caps it at 300; here there is no ranking to attenuate it,
+// so exclusion is the only honest shape). device_verified/owner_delegated/owner_self/
+// human_authority pass; anything unrecognized fails closed.
+const COORDINATION_TRUST_ALLOW = new Set(['device_verified', 'owner_delegated', 'owner_self', 'human_authority']);
 
 /** Deterministic ordering: category block order, then recorded_at ascending within each. */
 export function selectCoordinationEntries(
@@ -277,7 +286,10 @@ export function selectCoordinationEntries(
   const active = entries.filter(
     (e) =>
       (COORDINATION_CATEGORIES as readonly string[]).includes(e.category) &&
-      (e.valid_to === null || e.valid_to === undefined || e.valid_to >= now),
+      (e.valid_to === null || e.valid_to === undefined || e.valid_to >= now) &&
+      // missing tier fails closed here — unlike associative recall (cap-300 attenuation
+      // exists there), deterministic listing has no gradient, so absence means exclusion
+      typeof e.trust_tier === 'string' && COORDINATION_TRUST_ALLOW.has(e.trust_tier),
   );
   const rank = (c: string) => (COORDINATION_CATEGORIES as readonly string[]).indexOf(c);
   active.sort((a, b) => {

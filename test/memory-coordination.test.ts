@@ -69,6 +69,7 @@ test('hard cap respected: beyond-cap entries omitted with honest marker', () => 
   const entries = Array.from({ length: COORDINATION_ENTRY_CAP + 5 }, (_, i) => ({
     memory_id: `m${String(i).padStart(3, '0')}`,
     category: 'task-state',
+    trust_tier: 'owner_self',
     content: `task number ${i}`,
     recorded_at: `2026-01-${String((i % 28) + 1).padStart(2, '0')}T00:00:00Z`,
   }));
@@ -80,11 +81,26 @@ test('hard cap respected: beyond-cap entries omitted with honest marker', () => 
 });
 
 test('deterministic ordering: category block order then time ascending — stable across input permutation', () => {
-  const mk = (id: string, cat: string, at: string) => ({ memory_id: id, category: cat, content: id, recorded_at: at });
+  const mk = (id: string, cat: string, at: string) => ({ memory_id: id, category: cat, content: id, recorded_at: at, trust_tier: 'owner_self' });
   const a = [mk('m1', 'decision', '2026-01-02T00:00:00Z'), mk('m2', 'task-state', '2026-01-03T00:00:00Z'), mk('m3', 'claim', '2026-01-01T00:00:00Z')];
   const b = [...a].reverse();
   const sa = selectCoordinationEntries(a).map((e) => e.memory_id).join(',');
   const sb = selectCoordinationEntries(b).map((e) => e.memory_id).join(',');
   assert.equal(sa, sb, 'ordering is input-permutation invariant');
   assert.equal(sa, 'm2,m3,m1', 'task-state block first, then claim, then decision');
+});
+
+test('trust gate: unverified/revoked/missing-tier coordination entries are excluded from deterministic section (xiaob r2)', () => {
+  const mk = (id: string, tier: string | undefined) => ({ memory_id: id, category: 'decision', content: id, recorded_at: '2026-01-01T00:00:00Z', trust_tier: tier });
+  const entries = [
+    mk('keep-owner', 'owner_self'),
+    mk('keep-delegated', 'owner_delegated'),
+    mk('keep-device', 'device_verified'),
+    mk('keep-human', 'human_authority'),
+    mk('drop-unverified', 'unverified_import'),
+    mk('drop-revoked', 'revoked_untrusted'),
+    mk('drop-missing', undefined),
+  ];
+  const selected = selectCoordinationEntries(entries).map((e) => e.memory_id);
+  assert.deepEqual(selected.sort(), ['keep-delegated', 'keep-device', 'keep-human', 'keep-owner'].sort());
 });
