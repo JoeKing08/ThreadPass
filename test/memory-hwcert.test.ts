@@ -4,6 +4,8 @@
  * what a real authenticator produces, so verifier logic is fully exercised; the physical
  * actuation property itself is hardware territory and cannot be CI-tested.
  */
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -15,10 +17,9 @@ import { sha256Hex } from '../src/core/canonical.js';
 import { computeCeremonyChallenge, enrollHardwareCredential, type HardwareProof } from '../src/memory/hwcert.js';
 
 function homeOf(label: string): string {
-  const dir = `/tmp/hwcert-test-${label}-${process.pid}`;
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
+  // os.tmpdir not /tmp — POSIX paths are not real paths on Windows (icacls fails),
+  // cross-platform test-shape rule established in the xproc fixes
+  return fs.mkdtempSync(path.join(os.tmpdir(), `hwcert-${label}-`));
 }
 
 function openBank(home: string): { engine: LocalOfflineEngine; bank: MemoryBank } {
