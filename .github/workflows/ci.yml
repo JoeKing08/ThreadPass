@@ -1,7 +1,6 @@
 name: ThreadPass Multi-Platform CI
 
 on:
-  push:
   workflow_dispatch:
 
 jobs:
