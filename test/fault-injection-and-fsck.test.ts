@@ -42,6 +42,7 @@ import {
 import { ThreadPassService, ForeignCanonicalDetectedError } from '../test/fixtures/harness/threadpass/shell/service.js';
 import { reconcileAuthorizationContent } from '../test/fixtures/harness/threadpass/shell/trust.js';
 import { captureWorkspaceManifest } from '../test/fixtures/harness/threadpass/shell/workspace.js';
+import { parseCertFilePayload, readCommittedCert, readCommittedManifest } from '../src/profile/local-offline/committed-cert.js';
 
 function makeTempHome(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-test-${label}-`));
@@ -57,13 +58,18 @@ function mutateAndResignCommittedTxn(
   const layout = svc.engine.getLayout(namespaceId, spaceId);
   const manifestPath = path.join(layout.txnsCommittedDir, `${txnId}.manifest.json`);
   const certPath = path.join(layout.txnsCommittedDir, `${txnId}.finalized.json`);
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest;
-  const cert = JSON.parse(fs.readFileSync(certPath, 'utf8')) as TransactionFinalizationCertificate;
+  // dual-shape: new-shape transactions carry the manifest embedded in the cert wrapper
+  // file; there is no standalone .manifest.json to mutate. The helper unwraps, mutates
+  // both representations and re-wraps, so tests exercise the same tamper surface
+  // regardless of layout shape.
+  const certPayload = parseCertFilePayload(fs.readFileSync(certPath, 'utf8'));
+  const cert = certPayload.cert;
+  const manifest = (certPayload.embeddedManifest ?? JSON.parse(fs.readFileSync(manifestPath, 'utf8'))) as TransactionManifest;
   mutate(manifest);
   const { manifest_hash: _oldHash, ...unsignedManifest } = manifest;
   const mutatedHash = manifestDigestPayload(unsignedManifest);
   manifest.manifest_hash = mutatedHash;
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
+  if (fs.existsSync(manifestPath)) fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
   cert.manifest_hash = mutatedHash;
   cert.commit_intent_proof = signCommitIntentProof(svc.engine.identity, {
     txn_id: txnId,
@@ -76,7 +82,57 @@ function mutateAndResignCommittedTxn(
     issued_at: cert.commit_intent_proof.issued_at,
   });
   cert.publication_closure_proof = { ...cert.publication_closure_proof, manifest_hash: mutatedHash };
-  fs.writeFileSync(certPath, JSON.stringify(cert), 'utf8');
+  if (certPayload.embeddedManifest) {
+    fs.writeFileSync(certPath, JSON.stringify({ certificate: cert, embedded_manifest: manifest }), 'utf8');
+  } else {
+    fs.writeFileSync(certPath, JSON.stringify(cert), 'utf8');
+  }
+}
+
+
+/**
+ * dual-shape committed-manifest accessors for tamper/fixture tests: new-shape transactions
+ * embed the manifest in the cert wrapper file (no standalone .manifest.json), old-shape and
+ * hand-crafted pairs carry it separately. Writes rewrap into whichever carrier exists so the
+ * tamper surface is identical across shapes.
+ */
+function readCommittedManifestAny(committedDir: string, txnId: string): TransactionManifest {
+  const m = readCommittedManifest(committedDir, txnId);
+  if (!m) throw new Error(`no committed manifest for ${txnId} in either shape`);
+  return m;
+}
+
+function writeCommittedManifestAny(committedDir: string, txnId: string, manifest: TransactionManifest): void {
+  const manifestPath = path.join(committedDir, `${txnId}.manifest.json`);
+  if (fs.existsSync(manifestPath)) {
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
+    return;
+  }
+  const certPath = path.join(committedDir, `${txnId}.finalized.json`);
+  const parsed = JSON.parse(fs.readFileSync(certPath, 'utf8')) as Record<string, unknown>;
+  if (typeof parsed.certificate === 'object' && parsed.certificate !== null) {
+    parsed.embedded_manifest = manifest;
+    fs.writeFileSync(certPath, JSON.stringify(parsed), 'utf8');
+    return;
+  }
+  throw new Error(`no manifest carrier found for ${txnId}`);
+}
+
+function readCommittedCertAny(committedDir: string, txnId: string): TransactionFinalizationCertificate {
+  const payload = readCommittedCert(committedDir, txnId);
+  if (!payload) throw new Error(`no committed cert for ${txnId}`);
+  return payload.cert;
+}
+
+function writeCommittedCertAny(committedDir: string, txnId: string, cert: TransactionFinalizationCertificate): void {
+  const certPath = path.join(committedDir, `${txnId}.finalized.json`);
+  const parsed = JSON.parse(fs.readFileSync(certPath, 'utf8')) as Record<string, unknown>;
+  if (typeof parsed.certificate === 'object' && parsed.certificate !== null) {
+    parsed.certificate = cert;
+    fs.writeFileSync(certPath, JSON.stringify(parsed), 'utf8');
+  } else {
+    fs.writeFileSync(certPath, JSON.stringify(cert), 'utf8');
+  }
 }
 
 class MockClock implements ClockPort {
@@ -670,10 +726,13 @@ test('recoverPendingTransactions fails-closed on tampered .finalized.json before
       .find((f) => f.endsWith('.finalized.json') && !f.startsWith(init.txn_id));
     assert.ok(certFile);
     const certPath = path.join(layout.txnsCommittedDir, certFile);
-    const certObj = JSON.parse(fs.readFileSync(certPath, 'utf8')) as TransactionFinalizationCertificate;
-    // Tamper signature inside .finalized.json
+    const certParsed = JSON.parse(fs.readFileSync(certPath, 'utf8')) as Record<string, unknown>;
+    // Tamper signature inside .finalized.json — dual-shape: wrapper files nest the cert
+    // under .certificate, bare legacy files hold it at top level
+    const isWrapper = typeof certParsed.certificate === 'object' && certParsed.certificate !== null;
+    const certObj = (isWrapper ? certParsed.certificate : certParsed) as TransactionFinalizationCertificate;
     certObj.commit_intent_proof.signature_b64 = Buffer.from('forged-sig').toString('base64');
-    fs.writeFileSync(certPath, JSON.stringify(certObj), 'utf8');
+    fs.writeFileSync(certPath, JSON.stringify(certParsed), 'utf8');
 
     // L9 semantics: fail-closed is preserved (the corrupt txn never reaches projection and its
     // stream stays locked), but the wedge is loud-and-isolated in the blocked report instead of
@@ -1090,16 +1149,16 @@ test('fsck quarantines a signed but lineage-invalid committed shard instead of r
     fs.writeFileSync(shardPath, mutatedShardText, 'utf8');
     const mutatedShardSha = sha256Hex(mutatedShardText);
 
-    const manifestPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.manifest.json`);
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest;
+    const manifest = readCommittedManifestAny(layout.txnsCommittedDir, committed.txn_id);
+    // (dual-shape read — standalone .manifest.json may not exist)
     manifest.shards[0].sha256 = mutatedShardSha;
     const { manifest_hash: _oldHash, ...unsignedManifest } = manifest;
     const mutatedManifestHash = manifestDigestPayload(unsignedManifest);
     manifest.manifest_hash = mutatedManifestHash;
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
+    writeCommittedManifestAny(layout.txnsCommittedDir, committed.txn_id, manifest);
 
     const certPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.finalized.json`);
-    const cert = JSON.parse(fs.readFileSync(certPath, 'utf8')) as TransactionFinalizationCertificate;
+    const cert = readCommittedCertAny(layout.txnsCommittedDir, committed.txn_id);
     const identity = loadOrCreateDeviceIdentity(home);
     cert.manifest_hash = mutatedManifestHash;
     cert.commit_intent_proof = signCommitIntentProof(identity, {
@@ -1117,7 +1176,7 @@ test('fsck quarantines a signed but lineage-invalid committed shard instead of r
       manifest_hash: mutatedManifestHash,
       closure_digest: sha256Hex(mutatedShardSha),
     };
-    fs.writeFileSync(certPath, JSON.stringify(cert), 'utf8');
+    writeCommittedCertAny(layout.txnsCommittedDir, committed.txn_id, cert);
 
     const report = svc.engine.runFsck('proj_fc', 'thr_fc', { rebuildSqlite: true });
     const badTxn = report.txn_reports.find((r) => r.txn_id === committed.txn_id)!;
@@ -1173,16 +1232,16 @@ test('sync whitelist rejects canonical-path escape and malformed artifacts witho
     });
 
     const layout = svc.engine.getLayout('proj_sw', 'thr_sw');
-    const manifestPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.manifest.json`);
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest;
+    const manifest = readCommittedManifestAny(layout.txnsCommittedDir, committed.txn_id);
+    // (dual-shape read — standalone .manifest.json may not exist)
     manifest.shards[0].relative_path = '../../../../device-identity/device-key.json';
     const { manifest_hash: _oldHash, ...unsignedManifest } = manifest;
     const mutatedManifestHash = manifestDigestPayload(unsignedManifest);
     manifest.manifest_hash = mutatedManifestHash;
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
+    writeCommittedManifestAny(layout.txnsCommittedDir, committed.txn_id, manifest);
 
     const certPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.finalized.json`);
-    const cert = JSON.parse(fs.readFileSync(certPath, 'utf8')) as TransactionFinalizationCertificate;
+    const cert = readCommittedCertAny(layout.txnsCommittedDir, committed.txn_id);
     cert.manifest_hash = mutatedManifestHash;
     cert.commit_intent_proof = signCommitIntentProof(svc.engine.identity, {
       txn_id: committed.txn_id,
@@ -1198,7 +1257,7 @@ test('sync whitelist rejects canonical-path escape and malformed artifacts witho
       ...cert.publication_closure_proof,
       manifest_hash: mutatedManifestHash,
     };
-    fs.writeFileSync(certPath, JSON.stringify(cert), 'utf8');
+    writeCommittedCertAny(layout.txnsCommittedDir, committed.txn_id, cert);
 
     fs.writeFileSync(path.join(layout.txnsCommittedDir, 'txn_malformed.manifest.json'), '{bad json', 'utf8');
     fs.writeFileSync(path.join(layout.txnsCommittedDir, 'txn_malformed.finalized.json'), '{}', 'utf8');
@@ -1207,7 +1266,7 @@ test('sync whitelist rejects canonical-path escape and malformed artifacts witho
     assert.ok(whitelist.excludedInvalidTxns.includes(committed.txn_id));
     assert.ok(whitelist.excludedInvalidTxns.includes('txn_malformed'));
     assert.ok(!whitelist.files.some((rel) => rel.includes('..') || rel.includes('device-key.json')));
-    assert.ok(whitelist.files.includes(path.posix.join('transactions', 'committed', `${init.txn_id}.manifest.json`)));
+    assert.ok(whitelist.files.includes(path.posix.join('transactions', 'committed', `${init.txn_id}.finalized.json`)));
 
     const fsck = svc.engine.runFsck('proj_sw', 'thr_sw');
     const invalidReport = fsck.txn_reports.find((r) => r.txn_id === committed.txn_id)!;
@@ -1521,7 +1580,9 @@ test('read and sync paths enforce causal anchor closure before activating child 
     );
 
     const layout = svc.engine.getLayout('proj_closure', 'thr_closure');
-    fs.rmSync(path.join(layout.txnsCommittedDir, `${init.txn_id}.manifest.json`));
+    // dual-shape: in the wrapper layout the manifest lives inside the cert file, so removing
+    // the certificate removes both at once; rmSync force tolerates the absent standalone file
+    fs.rmSync(path.join(layout.txnsCommittedDir, `${init.txn_id}.manifest.json`), { force: true });
     fs.rmSync(path.join(layout.txnsCommittedDir, `${init.txn_id}.finalized.json`));
 
     assert.equal(
@@ -1574,9 +1635,7 @@ test('fsck quarantines duplicate anchor identities instead of relying on insert-
     });
 
     const layout = svc.engine.getLayout('proj_dupanc', 'thr_dupanc');
-    const manifestPath = path.join(layout.txnsCommittedDir, `${child.txn_id}.manifest.json`);
-    const certPath = path.join(layout.txnsCommittedDir, `${child.txn_id}.finalized.json`);
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest;
+    const manifest = readCommittedManifestAny(layout.txnsCommittedDir, child.txn_id);
     const shard = manifest.shards[0];
     const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
     const rows = fs.readFileSync(shardPath, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as LineageShardLine);
@@ -1589,8 +1648,8 @@ test('fsck quarantines duplicate anchor identities instead of relying on insert-
     shard.sha256 = sha256Hex(fs.readFileSync(shardPath));
     const { manifest_hash: _oldHash, ...unsignedManifest } = manifest;
     manifest.manifest_hash = manifestDigestPayload(unsignedManifest);
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
-    const cert = JSON.parse(fs.readFileSync(certPath, 'utf8')) as TransactionFinalizationCertificate;
+    writeCommittedManifestAny(layout.txnsCommittedDir, child.txn_id, manifest);
+    const cert = readCommittedCertAny(layout.txnsCommittedDir, child.txn_id);
     cert.manifest_hash = manifest.manifest_hash;
     cert.commit_intent_proof = signCommitIntentProof(svc.engine.identity, {
       txn_id: child.txn_id,
@@ -1603,7 +1662,7 @@ test('fsck quarantines duplicate anchor identities instead of relying on insert-
       issued_at: cert.commit_intent_proof.issued_at,
     });
     cert.publication_closure_proof.manifest_hash = manifest.manifest_hash;
-    fs.writeFileSync(certPath, JSON.stringify(cert), 'utf8');
+    writeCommittedCertAny(layout.txnsCommittedDir, child.txn_id, cert);
 
     const report = svc.engine.runFsck('proj_dupanc', 'thr_dupanc');
     const duplicateReports = report.txn_reports.filter((txn) =>
@@ -1699,7 +1758,10 @@ test('read and sync enforce journal predecessor closure before activating child 
     });
 
     const layout = svc.engine.getLayout('proj_jc', 'thr_jc');
-    fs.unlinkSync(path.join(layout.txnsCommittedDir, `${parentTxn.txn_id}.manifest.json`));
+    // dual-shape: the standalone manifest file exists only in the old layout — removing the
+    // certificate is what actually orphans the artifact; force-tolerate the absent file
+    try { fs.unlinkSync(path.join(layout.txnsCommittedDir, `${parentTxn.txn_id}.manifest.json`)); } catch { /* absent in wrapper shape */ }
+    fs.unlinkSync(path.join(layout.txnsCommittedDir, `${parentTxn.txn_id}.finalized.json`));
 
     const lines = svc.engine.readCommittedLineageLines('proj_jc', 'thr_jc', init.main_stream_id);
     assert.equal(
@@ -1723,13 +1785,13 @@ test('renamed committed transaction artifacts fail scope validation instead of r
     const layout = svc.engine.getLayout('proj_scope', 'thr_scope');
     const originalTxn = fs
       .readdirSync(layout.txnsCommittedDir)
-      .find((name) => name.endsWith('.manifest.json'))!
-      .slice(0, -'.manifest.json'.length);
+      .find((name) => name.endsWith('.finalized.json'))!
+      .slice(0, -'.finalized.json'.length);
+    // copy whichever shape artifacts exist — the renamed copies must fail scope validation either way
     for (const suffix of ['manifest.json', 'finalized.json']) {
-      fs.copyFileSync(
-        path.join(layout.txnsCommittedDir, `${originalTxn}.${suffix}`),
-        path.join(layout.txnsCommittedDir, `txn_renamed_copy.${suffix}`),
-      );
+      const srcPath = path.join(layout.txnsCommittedDir, `${originalTxn}.${suffix}`);
+      if (!fs.existsSync(srcPath)) continue;
+      fs.copyFileSync(srcPath, path.join(layout.txnsCommittedDir, `txn_renamed_copy.${suffix}`));
     }
 
     const report = svc.engine.runFsck('proj_scope', 'thr_scope');
@@ -2938,9 +3000,9 @@ test('anchor reference cycles: write path rejects self/mutual loops; injected si
     });
     // fix the closure digest over the mutated shard, mirroring the existing tamper harness
     const certPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.finalized.json`);
-    const cert = JSON.parse(fs.readFileSync(certPath, 'utf8')) as TransactionFinalizationCertificate;
+    const cert = readCommittedCertAny(layout.txnsCommittedDir, committed.txn_id);
     cert.publication_closure_proof = { ...cert.publication_closure_proof, closure_digest: sha256Hex(mutatedShardSha) };
-    fs.writeFileSync(certPath, JSON.stringify(cert), 'utf8');
+    writeCommittedCertAny(layout.txnsCommittedDir, committed.txn_id, cert);
 
     const report = svc.engine.runFsck('proj_cyc', 'thr_cyc', { rebuildSqlite: true });
     const badTxn = report.txn_reports.find((r) => r.txn_id === committed.txn_id)!;
@@ -3206,8 +3268,8 @@ test('input dependency cycle across transactions: injected mutual dependency qua
     const t2 = mkTxn('anc_dc2', ['anc_dc1']);
     const layout = svc.engine.getLayout('proj_dcyc', 'thr_dcyc');
     const injectDep = (txnId: string, depId: string, targetAnchor: string) => {
-      const manifestPath = path.join(layout.txnsCommittedDir, `${txnId}.manifest.json`);
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest;
+      const manifest = readCommittedManifestAny(layout.txnsCommittedDir, txnId);
+      // (dual-shape read — standalone .manifest.json may not exist)
       const shard = manifest.shards[0]!;
       const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
       const lines = fs.readFileSync(shardPath, 'utf8').trimEnd().split('\n');
@@ -3241,8 +3303,7 @@ test('input dependency cycle across transactions: injected mutual dependency qua
     const m2 = injectDep(t2.txn_id, 'dep_dc2', 'anc_dc1');
     // rehash + resign both certs
     for (const [txnId, manifest] of [[t1.txn_id, m1], [t2.txn_id, m2]] as const) {
-      const manifestPath = path.join(layout.txnsCommittedDir, `${txnId}.manifest.json`);
-      fs.writeFileSync(manifestPath, JSON.stringify(manifest), 'utf8');
+      writeCommittedManifestAny(layout.txnsCommittedDir, txnId, manifest);
       mutateAndResignCommittedTxn(svc, 'proj_dcyc', 'thr_dcyc', txnId, () => {});
     }
     const fsck = svc.engine.runFsck('proj_dcyc', 'thr_dcyc', { rebuildSqlite: true });
@@ -3588,9 +3649,9 @@ test('L9: recovery isolates wedged txns loudly instead of throwing or silently s
     // shape 1: corrupt the committed manifest — pre-fix recovery threw and wedged the whole loop;
     // post-fix the txn is reported blocked and the loop completes honestly
     const manifestPath = path.join(committedDir, `${stuckTxnId}.manifest.json`);
-    const corrupted = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const corrupted = readCommittedManifestAny(committedDir, stuckTxnId) as unknown as Record<string, unknown>;
     corrupted.txn_id = 'txn_evil_tamper';
-    fs.writeFileSync(manifestPath, JSON.stringify(corrupted));
+    writeCommittedManifestAny(committedDir, stuckTxnId, corrupted as never);
     const rec1 = svc.engine.recoverPendingTransactions('proj_l9', 'thr_l9');
     assert.equal(rec1.rolledForward.length, 0);
     assert.equal(rec1.blocked.length, 1);

@@ -4,6 +4,7 @@ import type { StoragePort } from '../../core/ports.js';
 import { CloudCasConflictError } from '../shared-log-cloud-object/backend.js';
 import { validateTransactionArtifactBundle, type CloudTransactionBundle } from '../shared-log-cloud-object/profile.js';
 import { MemoryQuorumBackend, QuorumCertificateError, QuorumConflictError, QuorumUnavailableError, type QuorumCertificate, type QuorumRead } from './backend.js';
+import { parseCertFilePayload } from '../local-offline/committed-cert.js';
 
 export type ConsensusTransactionBundle = CloudTransactionBundle;
 export type OnlineConsensusState = 'active_committed' | 'provisional' | 'certified_pending_publish' | 'incomplete_closure' | 'untrusted_or_invalid' | 'quorum_unavailable' | 'stale_read';
@@ -140,8 +141,20 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getAnchor'> {
     for (const shard of m.shards) this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, shard.relative_path), bundle.objects[shard.relative_path], cert);
     if (m.journal_shard) this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, m.journal_shard.relative_path), bundle.objects[m.journal_shard.relative_path], cert);
     for (const blob of m.blobs) this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, blob.relative_path), bundle.objects[blob.relative_path], cert);
-    this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, `transactions/committed/${m.txn_id}.manifest.json`), textBytes(m), cert);
-    this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, `transactions/committed/${m.txn_id}.finalized.json`), textBytes(bundle.certificate), cert);
+    const certRelPath = `transactions/committed/${m.txn_id}.finalized.json`;
+    const manifestRelPath = `transactions/committed/${m.txn_id}.manifest.json`;
+    if (bundle.objects[certRelPath]) {
+      // file-backed migration input: replicate the exact artifact bytes, shape included —
+      // never synthesize a separate manifest the post-consolidation source never carried
+      this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, certRelPath), bundle.objects[certRelPath], cert);
+      if (bundle.objects[manifestRelPath]) {
+        this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, manifestRelPath), bundle.objects[manifestRelPath], cert);
+      }
+    } else {
+      // cloud-native commit: synthesize the legacy pair
+      this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, manifestRelPath), textBytes(m), cert);
+      this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, certRelPath), textBytes(bundle.certificate), cert);
+    }
     const finalizeEntry = {
       kind: 'finalize', txn_id: m.txn_id, manifest_hash: m.manifest_hash,
       certificate_sha256: canonicalSha256(bundle.certificate), quorum_certificate_hash: this.backend.certificateHash(cert),
@@ -235,11 +248,14 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getAnchor'> {
     for (const row of listed.value) objects[row.key.slice(prefix.length)] = row.bytes;
     const manifestRel = `transactions/committed/${txnId}.manifest.json`;
     const certRel = `transactions/committed/${txnId}.finalized.json`;
-    if (!objects[manifestRel] || !objects[certRel]) return null;
+    if (!objects[certRel]) return null;
     try {
+      // dual-shape — see the mirrored note in the shared-log profile's bundleFromCloud
+      const certPayload = parseCertFilePayload(new TextDecoder().decode(objects[certRel]));
+      if (!certPayload.embeddedManifest && !objects[manifestRel]) return null;
       return {
-        manifest: JSON.parse(new TextDecoder().decode(objects[manifestRel])),
-        certificate: JSON.parse(new TextDecoder().decode(objects[certRel])),
+        manifest: certPayload.embeddedManifest ?? JSON.parse(new TextDecoder().decode(objects[manifestRel])),
+        certificate: certPayload.cert,
         objects,
         trustedKeys: this.trustedKeysForActivation,
       } as ConsensusTransactionBundle;

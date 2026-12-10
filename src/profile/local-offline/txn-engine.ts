@@ -45,6 +45,7 @@ import {
   type TrustedDeviceKey,
 } from '../../core/types.js';
 import { verifyProofBlobDeep } from '../../core/batch-attestation.js';
+import { parseCertFilePayload, readCommittedCert, readCommittedManifest } from './committed-cert.js';
 import { compareHlc, HybridLogicalClock, type HlcTimestamp } from '../../core/hlc.js';
 import {
   ensureExclusiveAcl,
@@ -215,9 +216,10 @@ function collectEpochBatchCoverage(committedRoot: string): { coveredIds: Set<str
     if (cached !== undefined) return cached;
     let ok = false;
     try {
-      const manifest = JSON.parse(fs.readFileSync(path.join(txnsCommittedDir, `${txnId}.manifest.json`), 'utf8')) as {
+      const manifest = readCommittedManifest(txnsCommittedDir, txnId) as {
         shards?: Array<{ relative_path?: string; sha256?: string }>;
-      };
+      } | null;
+      if (!manifest) throw new Error('manifest unreadable');
       const shardBytes = fs.readFileSync(shardFilePath);
       const actualSha = createHash('sha256').update(shardBytes).digest('hex');
       ok = (manifest.shards ?? []).some((sh) => sh.relative_path === shardRelFromRoot && sh.sha256 === actualSha);
@@ -1610,10 +1612,10 @@ export class LocalOfflineEngine {
           shardLinesByLineage: Map<string, LineageShardLine[]>;
         }> = [];
         for (const f of fs.readdirSync(layout.txnsCommittedDir).sort()) {
-          if (!f.endsWith('.manifest.json')) continue;
-          const txnId = f.slice(0, -'.manifest.json'.length);
-          const certPath = path.join(layout.txnsCommittedDir, `${txnId}.finalized.json`);
-          if (!fs.existsSync(certPath)) continue;
+          // iterate the certificate namespace: `.finalized.json` exists in BOTH layout
+          // shapes (bare-cert pair and cert wrapper), `.manifest.json` only in the old one
+          if (!f.endsWith('.finalized.json')) continue;
+          const txnId = f.slice(0, -'.finalized.json'.length);
           const artifact = this.loadStructurallyValidCommittedTxn(layout, namespaceId, spaceId, txnId);
           if (!artifact) continue;
           artifacts.push(artifact);
@@ -2336,9 +2338,12 @@ export class LocalOfflineEngine {
       publishImmutable(path.dirname(jf.staging_path), target, raw, jf.sha256);
     }
 
-    const manifestTarget = path.join(layout.rootDir, ...ctx.target_manifest_rel.split('/'));
-    const mBytes = fs.readFileSync(ctx.staged_manifest_path);
-    publishImmutable(layout.txnsStagingDir, manifestTarget, mBytes, sha256Hex(mBytes));
+    // shard consolidation phase 3: the manifest is no longer published as a separate
+    // immutable file — it rides inside the certificate wrapper written at finalize
+    // (`{ certificate, embedded_manifest }`), eliminating one full publish ceremony per
+    // transaction. The commit point semantics are unchanged: before the cert wrapper
+    // link the transaction is not final, after it it is — and the manifest bytes are
+    // exactly as durable as the certificate that pins them (same file, same fsync).
   }
 
   /**
@@ -2359,6 +2364,28 @@ export class LocalOfflineEngine {
     const layout = this.getLayout(ctx.manifest.namespace_id, ctx.space_id);
     if (!ctx.commit_intent_proof) {
       throw new Error(`Missing commit_intent_proof for txn ${ctx.txn_id}`);
+    }
+
+    // Pre-flight fencing check: a stale writer (recovery already rolled this txn forward
+    // and bumped the fencing epoch, or reclaimed+aborted it) must surface
+    // FencingViolationError regardless of what state the staging area is in — recovery
+    // legitimately cleans staging up, so any file-system-dependent step ordered before
+    // the in-lock CAS would mask the fencing violation behind an ENOENT. The definitive
+    // CAS check inside the write lock below is unchanged; this pre-flight only restores
+    // error precedence. Reading one row outside the lock is safe: the check is a
+    // fail-fast optimization, never the authority.
+    {
+      const row = store.getTxn(ctx.txn_id);
+      if (
+        !row ||
+        row.state !== 'committed_pending_publish' ||
+        row.owner_token !== ctx.owner_token ||
+        row.fencing_epoch !== ctx.fencing_epoch
+      ) {
+        throw new FencingViolationError(
+          `Finalize blocked for txn ${ctx.txn_id}: stale fencing_epoch (${ctx.fencing_epoch}) or wrong state (${row?.state}) — pre-flight, definitive check recurs inside the write lock`,
+        );
+      }
     }
 
     // 1) OUTSIDE write lock: verify SHA-256 closure
@@ -2391,8 +2418,11 @@ export class LocalOfflineEngine {
       closureHashes.push(actual);
       verifiedCount += 1;
     }
-    const manifestPath = path.join(layout.rootDir, ...ctx.target_manifest_rel.split('/'));
-    const manifestBytes = fs.readFileSync(manifestPath);
+    // the manifest is no longer separately published (shard consolidation phase 3) — the
+    // authoritative bytes are the staged ones that finalize embeds into the cert wrapper.
+    // The digest verification is unchanged: the same bytes, the same pinned hash, only the
+    // durability carrier changed (cert wrapper file instead of a standalone manifest file).
+    const manifestBytes = fs.readFileSync(ctx.staged_manifest_path);
     const parsedManifest = JSON.parse(manifestBytes.toString('utf8')) as TransactionManifest;
     const { manifest_hash, ...unsigned } = parsedManifest;
     if (manifest_hash !== ctx.manifest.manifest_hash || manifestDigestPayload(unsigned) !== manifest_hash) {
@@ -2417,7 +2447,13 @@ export class LocalOfflineEngine {
       finalized_at: nowIso,
     };
 
-    const certBytes = Buffer.from(`${canonicalJson(cert)}\n`, 'utf8');
+    // wrapper shape (shard consolidation phase 3): the certificate file carries the full
+    // manifest alongside the bare certificate, eliminating the separate .manifest.json
+    // publication. The certificate object itself is untouched — the wrapper is a file
+    // layout concern. Readers go through committed-cert.ts dual-shape helpers because
+    // old transactions and other profiles still use the bare-cert + separate-manifest pair.
+    const certFilePayload = { certificate: cert, embedded_manifest: parsedManifest };
+    const certBytes = Buffer.from(`${canonicalJson(certFilePayload)}\n`, 'utf8');
     const certSha = sha256Hex(certBytes);
     const tmpCertPath = path.join(layout.txnsStagingDir, `.${ctx.txn_id}.finalized.tmp`);
     const finalCertPath = path.join(layout.txnsCommittedDir, `${ctx.txn_id}.finalized.json`);
@@ -3407,15 +3443,15 @@ export class LocalOfflineEngine {
           const finalCertPath = path.join(layout.txnsCommittedDir, `${row.txn_id}.finalized.json`);
           const committedManifestPath = path.join(layout.txnsCommittedDir, `${row.txn_id}.manifest.json`);
 
-          if (fs.existsSync(finalCertPath) && fs.existsSync(committedManifestPath)) {
+          const certPayload = fs.existsSync(finalCertPath) ? readCommittedCert(layout.txnsCommittedDir, row.txn_id) : null;
+          const recoveredManifest = certPayload ? readCommittedManifest(layout.txnsCommittedDir, row.txn_id) : null;
+          if (certPayload && recoveredManifest) {
             // Certificate already exists (Certificate-as-Commit): strictly verify proof, signature,
             // manifest hash, and object SHA-256 closure BEFORE rolling forward SQLite projection!
-            const manifest = JSON.parse(
-              fs.readFileSync(committedManifestPath, 'utf8'),
-            ) as TransactionManifest;
-            const cert = JSON.parse(
-              fs.readFileSync(finalCertPath, 'utf8'),
-            ) as TransactionFinalizationCertificate;
+            // dual-shape: the manifest may ride inside the cert wrapper (new) or in the
+            // separate .manifest.json (old / other profiles) — readCommittedManifest abstracts both.
+            const manifest = recoveredManifest;
+            const cert = certPayload.cert;
             const { manifest_hash, ...unsignedManifest } = manifest;
             if (
               cert.txn_id !== row.txn_id ||
@@ -3754,9 +3790,9 @@ export class LocalOfflineEngine {
         eventLineage: new Map<string, string>(),
       };
 
-      if (!fs.existsSync(certPath) || !fs.existsSync(manifestPath)) {
+      if (!fs.existsSync(certPath)) {
         report.status = 'incomplete_unverified_txn';
-        report.reason = 'Missing .finalized.json certificate or .manifest.json';
+        report.reason = 'Missing .finalized.json certificate';
         txnData.set(txnId, entry);
         continue;
       }
@@ -3764,10 +3800,13 @@ export class LocalOfflineEngine {
       let cert: TransactionFinalizationCertificate;
       let manifest: TransactionManifest;
       try {
-        cert = JSON.parse(
-          fs.readFileSync(certPath, 'utf8'),
-        ) as TransactionFinalizationCertificate;
-        manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest;
+        const payload = parseCertFilePayload(fs.readFileSync(certPath, 'utf8'));
+        cert = payload.cert;
+        const m = payload.embeddedManifest ?? (fs.existsSync(manifestPath)
+          ? JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest
+          : null);
+        if (!m) throw new Error('missing manifest (neither embedded nor separate file)');
+        manifest = m;
       } catch (err) {
         report.status = 'incomplete_unverified_txn';
         report.reason = `Malformed JSON in transaction proof files: ${(err as Error).message}`;
@@ -4571,11 +4610,19 @@ export class LocalOfflineEngine {
     if (!isSafeTxnComponent(txnId)) return null;
     const committedDir = layout.txnsCommittedDir;
     const certPath = path.join(committedDir, `${txnId}.finalized.json`);
-    const manifestPath = path.join(committedDir, `${txnId}.manifest.json`);
-    if (!fs.existsSync(certPath) || !fs.existsSync(manifestPath)) return null;
-    const cert = this.parseJsonFileForRead<TransactionFinalizationCertificate>(certPath);
-    const manifest = this.parseJsonFileForRead<TransactionManifest>(manifestPath);
-    if (!cert || !manifest) return null;
+    if (!fs.existsSync(certPath)) return null;
+    let payload: ReturnType<typeof readCommittedCert>;
+    let manifest: ReturnType<typeof readCommittedManifest>;
+    try {
+      payload = readCommittedCert(committedDir, txnId);
+      manifest = readCommittedManifest(committedDir, txnId);
+    } catch {
+      // malformed JSON in committed artifacts is structural garbage, not a crash —
+      // fsck quarantines these files; readers must skip them without throwing
+      return null;
+    }
+    if (!payload || !manifest) return null;
+    const cert = payload.cert;
     if (
       cert.txn_id !== txnId ||
       manifest.txn_id !== txnId ||
@@ -4743,8 +4790,9 @@ export class LocalOfflineEngine {
     }> = [];
 
     for (const f of entries) {
-      if (!f.endsWith('.manifest.json')) continue;
-      const txnId = f.slice(0, -'.manifest.json'.length);
+      // certificate namespace exists in both layout shapes (see collectSyncableWhitelist)
+      if (!f.endsWith('.finalized.json')) continue;
+      const txnId = f.slice(0, -'.finalized.json'.length);
       const verified = this.loadVerifiedCommittedTxnForRead(layout, namespaceId, spaceId, txnId);
       if (!verified) continue;
       structurallyVerifiedTxns.push(verified);
@@ -4841,12 +4889,22 @@ export class LocalOfflineEngine {
       journalEvents: JournalEventRecord[];
       shardLinesByLineage: Map<string, LineageShardLine[]>;
     }> = [];
+    // dual-shape enumeration: new-shape transactions publish NOTHING before the cert
+    // wrapper (no standalone manifest), so a crash mid-commit leaves zero committed
+    // artifacts and the unfinalized case is only observable for old-shape pairs
+    // (manifest published, cert never linked). Union-scan both suffixes.
+    const seenTxnIds = new Set<string>();
+    const unfinalizedCandidates: string[] = [];
     for (const f of fs.readdirSync(layout.txnsCommittedDir).sort()) {
-      if (!f.endsWith('.manifest.json')) continue;
-      const txnId = f.slice(0, -'.manifest.json'.length);
+      const isCert = f.endsWith('.finalized.json');
+      const isManifest = f.endsWith('.manifest.json');
+      if (!isCert && !isManifest) continue;
+      const txnId = f.slice(0, -(isCert ? '.finalized.json'.length : '.manifest.json'.length));
+      if (seenTxnIds.has(txnId)) continue;
+      seenTxnIds.add(txnId);
       const certPath = path.join(layout.txnsCommittedDir, `${txnId}.finalized.json`);
       if (!fs.existsSync(certPath)) {
-        excludedUnfinalizedTxns.push(txnId);
+        unfinalizedCandidates.push(txnId);
         continue;
       }
       const artifact = this.loadStructurallyValidCommittedTxn(layout, namespaceId, spaceId, txnId);
@@ -4856,6 +4914,7 @@ export class LocalOfflineEngine {
       }
       structurallyValidArtifacts.push(artifact);
     }
+    excludedUnfinalizedTxns.push(...unfinalizedCandidates);
 
     const closureVerifiedArtifacts = filterAnchorClosureVerifiedTxns(structurallyValidArtifacts);
     const closureVerifiedTxnIds = new Set(closureVerifiedArtifacts.map((artifact) => artifact.manifest.txn_id));
@@ -4866,7 +4925,10 @@ export class LocalOfflineEngine {
     }
     for (const artifact of closureVerifiedArtifacts) {
       const txnId = artifact.manifest.txn_id;
-      files.push(path.posix.join('transactions', 'committed', `${txnId}.manifest.json`));
+      // the standalone manifest file exists only in the old layout shape — include it
+      // when present, never invent it for cert-wrapper transactions
+      const manifestRel = path.posix.join('transactions', 'committed', `${txnId}.manifest.json`);
+      if (fs.existsSync(path.join(layout.rootDir, ...manifestRel.split('/')))) files.push(manifestRel);
       files.push(path.posix.join('transactions', 'committed', `${txnId}.finalized.json`));
       for (const s of artifact.manifest.shards) files.push(s.relative_path);
       if (artifact.manifest.journal_shard) files.push(artifact.manifest.journal_shard.relative_path);

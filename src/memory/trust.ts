@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalJson, sha256Hex } from '../core/canonical.js';
 import type { CommitIntentProof, ConfirmationProof, DeviceKeyStatus, TrustedDeviceKey } from '../core/types.js';
+import { parseCertFilePayload } from '../profile/local-offline/committed-cert.js';
 
 export type MemoryTrustTier =
   | 'human_authority'
@@ -143,8 +144,8 @@ export function loadCommitIntentProof(spaceRootDir: string, txnId: string): Comm
   try {
     const certPath = path.join(spaceRootDir, 'transactions', 'committed', `${txnId}.finalized.json`);
     if (!fs.existsSync(certPath)) return null;
-    const cert = JSON.parse(fs.readFileSync(certPath, 'utf8')) as { commit_intent_proof?: CommitIntentProof };
-    return cert.commit_intent_proof ?? null;
+    const payload = parseCertFilePayload(fs.readFileSync(certPath, 'utf8'));
+    return payload.cert.commit_intent_proof ?? null;
   } catch {
     return null;
   }

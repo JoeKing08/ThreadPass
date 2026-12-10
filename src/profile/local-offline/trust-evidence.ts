@@ -13,6 +13,7 @@ import {
   verifyCommitIntentProofCryptographicBinding,
   type LocalDeviceIdentity,
 } from './crypto-keys.js';
+import { parseCertFilePayload } from './committed-cert.js';
 
 export interface DeviceTrustTransition {
   schema_version: 'threadpass.device-trust.1';
@@ -274,7 +275,7 @@ function pinnedTxnSignatureValid(
   );
   if (!/^[A-Za-z0-9._-]+$/.test(txnId) || !fs.existsSync(certPath)) return false;
   try {
-    const cert = JSON.parse(fs.readFileSync(certPath, 'utf8')) as {
+    const cert = parseCertFilePayload(fs.readFileSync(certPath, 'utf8')).cert as {
       txn_id?: string;
       commit_intent_proof?: {
         txn_id?: string;

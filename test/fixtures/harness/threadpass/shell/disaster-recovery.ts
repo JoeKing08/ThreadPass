@@ -56,9 +56,11 @@ export function copiedObjectManifestSha256(entries: readonly ArtifactEntryLike[]
 
 function readClosureDigestForTxn(rootDir: string, txnId: string): string | undefined {
   try {
-    const finalized = JSON.parse(fs.readFileSync(path.join(rootDir, 'transactions', 'committed', `${txnId}.finalized.json`), 'utf8')) as {
-      publication_closure_proof?: { closure_digest?: unknown };
-    };
+    const rawFinalized = JSON.parse(fs.readFileSync(path.join(rootDir, 'transactions', 'committed', `${txnId}.finalized.json`), 'utf8')) as Record<string, unknown>;
+    // dual-shape: wrapper files nest the certificate under .certificate
+    const finalized = (typeof rawFinalized.certificate === 'object' && rawFinalized.certificate !== null
+      ? rawFinalized.certificate
+      : rawFinalized) as { publication_closure_proof?: { closure_digest?: unknown } };
     const digest = finalized.publication_closure_proof?.closure_digest;
     return typeof digest === 'string' && /^[0-9a-f]{64}$/.test(digest) ? digest : undefined;
   } catch {
@@ -76,10 +78,19 @@ export function computeLocalTxnClosureDigest(transactionsRoot: string, excludeTx
         const p = path.join(dir, ent.name);
         if (ent.isDirectory()) {
           walk(p);
-        } else if (ent.isFile() && ent.name.endsWith('.manifest.json')) {
+        } else if (ent.isFile() && ent.name.endsWith('.finalized.json')) {
           try {
-            const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as { txn_id?: unknown; manifest_hash?: unknown };
-            if (typeof parsed.txn_id === 'string' && typeof parsed.manifest_hash === 'string' && /^[0-9a-f]{64}$/.test(parsed.manifest_hash)) {
+            // dual-shape: the manifest rides inside the cert wrapper (new shape) or in the
+            // sibling .manifest.json (old shape). `.finalized.json` exists in both.
+            const rawParsed = JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, unknown>;
+            const embedded = (rawParsed.embedded_manifest ?? null) as { txn_id?: unknown; manifest_hash?: unknown } | null;
+            let parsed = embedded;
+            if (!parsed) {
+              const manifestSibling = p.replace(/\.finalized\.json$/, '.manifest.json');
+              if (!fs.existsSync(manifestSibling)) continue;
+              parsed = JSON.parse(fs.readFileSync(manifestSibling, 'utf8')) as { txn_id?: unknown; manifest_hash?: unknown };
+            }
+            if (parsed && typeof parsed.txn_id === 'string' && typeof parsed.manifest_hash === 'string' && /^[0-9a-f]{64}$/.test(parsed.manifest_hash)) {
               entries.push({ txn_id: parsed.txn_id, manifest_hash: parsed.manifest_hash, ...(readClosureDigestForTxn(path.dirname(transactionsRoot), parsed.txn_id) ? { closure_digest: readClosureDigestForTxn(path.dirname(transactionsRoot), parsed.txn_id) } : {}) });
             }
           } catch {
@@ -114,12 +125,20 @@ export function readPackageClosure(packageDir: string): {
   }));
   const entries: TxnClosureEntry[] = [];
   for (const artifact of artifactEntries) {
-    if (!artifact.relative_path.endsWith('.manifest.json')) continue;
-    const parsed = JSON.parse(fs.readFileSync(path.join(packageDir, artifact.relative_path), 'utf8')) as {
-      txn_id?: unknown;
-      manifest_hash?: unknown;
-    };
-    if (typeof parsed.txn_id === 'string' && typeof parsed.manifest_hash === 'string' && /^[0-9a-f]{64}$/.test(parsed.manifest_hash)) {
+    // dual-shape: closure entries are extracted from certificate files — the manifest is
+    // embedded in new-shape wrappers, or a sibling artifact in old-shape packages
+    if (!artifact.relative_path.endsWith('.finalized.json')) continue;
+    const rawParsed = JSON.parse(fs.readFileSync(path.join(packageDir, artifact.relative_path), 'utf8')) as Record<string, unknown>;
+    let parsed = (rawParsed.embedded_manifest ?? null) as { txn_id?: unknown; manifest_hash?: unknown } | null;
+    if (!parsed) {
+      const siblingRel = artifact.relative_path.replace(/\.finalized\.json$/, '.manifest.json');
+      if (!fs.existsSync(path.join(packageDir, siblingRel))) continue;
+      parsed = JSON.parse(fs.readFileSync(path.join(packageDir, siblingRel), 'utf8')) as {
+        txn_id?: unknown;
+        manifest_hash?: unknown;
+      };
+    }
+    if (parsed && typeof parsed.txn_id === 'string' && typeof parsed.manifest_hash === 'string' && /^[0-9a-f]{64}$/.test(parsed.manifest_hash)) {
       entries.push({ txn_id: parsed.txn_id, manifest_hash: parsed.manifest_hash, ...(readClosureDigestForTxn(packageDir, parsed.txn_id) ? { closure_digest: readClosureDigestForTxn(packageDir, parsed.txn_id) } : {}) });
     }
   }

@@ -15,6 +15,7 @@ import type { StoragePort, SyncPackageDescriptor, SyncTransportPort } from '../.
 import { manifestDigestPayload } from '../local-offline/txn-engine.js';
 import { verifyCommitIntentProofSignature } from '../local-offline/crypto-keys.js';
 import { CloudCasConflictError, CloudObjectExistsError, MemoryCloudBackend } from './backend.js';
+import { parseCertFilePayload } from '../local-offline/committed-cert.js';
 
 export interface CloudTransactionBundle {
   manifest: TransactionManifest;
@@ -225,8 +226,14 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
     const publicationObjects = { ...bundle.objects };
     const manifestRel = `transactions/committed/${m.txn_id}.manifest.json`;
     const certRel = `transactions/committed/${m.txn_id}.finalized.json`;
-    publicationObjects[manifestRel] ??= textBytes(m);
-    publicationObjects[certRel] ??= textBytes(bundle.certificate);
+    if (!publicationObjects[certRel]) {
+      // cloud-native commit (no file-backed artifact bytes): synthesize the legacy pair.
+      // file-backed migration input replicates source bytes verbatim — shape included —
+      // so a post-consolidation wrapper cert must NOT sprout a separate manifest object
+      // the source never carried (byte-for-byte round-trip doctrine, L8 bidirectional).
+      publicationObjects[certRel] = textBytes(bundle.certificate);
+      publicationObjects[manifestRel] ??= textBytes(m);
+    }
     for (const [rel, bytes] of Object.entries(publicationObjects)) {
       const key = keyFor(m, rel);
       try {
@@ -433,10 +440,16 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
     for (const obj of this.backend.list(prefix)) objects[obj.key.slice(prefix.length)] = obj.bytes;
     const mrel = `transactions/committed/${txnId}.manifest.json`;
     const crel = `transactions/committed/${txnId}.finalized.json`;
-    if (!objects[mrel] || !objects[crel]) return null;
+    if (!objects[crel]) return null;
     try {
-      const manifest = JSON.parse(new TextDecoder().decode(objects[mrel])) as TransactionManifest;
-      const certificate = JSON.parse(new TextDecoder().decode(objects[crel])) as TransactionFinalizationCertificate;
+      // dual-shape: post-consolidation txns embed the manifest in the cert wrapper file,
+      // pre-consolidation artifacts ship the pair — both shapes persist forever in
+      // immutable artifact closures, so reconstruction accepts either forever
+      const certPayload = parseCertFilePayload(new TextDecoder().decode(objects[crel]));
+      if (!certPayload.embeddedManifest && !objects[mrel]) return null;
+      const manifest = certPayload.embeddedManifest ??
+        (JSON.parse(new TextDecoder().decode(objects[mrel])) as TransactionManifest);
+      const certificate = certPayload.cert;
       // Trust metadata is never read from the cloud. Activation supplies trusted keys out of band.
       const trustedKeys = this.trustedKeysForActivation;
       if (!trustedKeys) return null;
@@ -610,12 +623,25 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
     const linkedRel = new Set<string>();
     for (const txnId of finalized) {
       const mrel = `transactions/committed/${txnId}.manifest.json`;
-      const obj = this.backend.get(`${prefix}${mrel}`);
-      if (!obj) continue;
+      const crel2 = `transactions/committed/${txnId}.finalized.json`;
+      // dual-shape: post-consolidation txns carry the manifest embedded in the cert wrapper —
+      // keying linkage off the separate manifest object alone would treat every
+      // post-consolidation artifact as unlinked and collect the entire committed history
+      const certObj = this.backend.get(`${prefix}${crel2}`);
+      const manifestObj = this.backend.get(`${prefix}${mrel}`);
+      if (!certObj && !manifestObj) continue;
       try {
-        const manifest = JSON.parse(new TextDecoder().decode(obj.bytes)) as TransactionManifest;
-        linkedRel.add(mrel);
-        linkedRel.add(`transactions/committed/${txnId}.finalized.json`);
+        let manifest: TransactionManifest | null = null;
+        if (certObj) {
+          const payload = parseCertFilePayload(new TextDecoder().decode(certObj.bytes));
+          manifest = payload.embeddedManifest;
+        }
+        if (!manifest && manifestObj) {
+          manifest = JSON.parse(new TextDecoder().decode(manifestObj.bytes)) as TransactionManifest;
+        }
+        if (!manifest) continue;
+        if (manifestObj) linkedRel.add(mrel);
+        linkedRel.add(crel2);
         for (const shard of manifest.shards) linkedRel.add(shard.relative_path);
         if (manifest.journal_shard) linkedRel.add(manifest.journal_shard.relative_path);
         for (const blob of manifest.blobs) linkedRel.add(blob.relative_path);

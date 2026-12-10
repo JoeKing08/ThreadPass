@@ -5,6 +5,7 @@ import { entryClosure, kindForPath, txnForPath, type SyncPackageManifest } from 
 import { canonicalJson, canonicalSha256, sha256Hex } from '../core/canonical.js';
 import type { ConsensusTransactionBundle, OnlineConsensusProfile } from './online-consensus/profile.js';
 import { SharedLogCloudObjectProfile, type CloudTransactionBundle } from './shared-log-cloud-object/profile.js';
+import { parseCertFilePayload } from './local-offline/committed-cert.js';
 
 export interface ProfileMigrationReport {
   imported_txn_ids: string[];
@@ -127,10 +128,17 @@ function loadMigrationPackage(
   const bundles: CloudTransactionBundle[] = manifest.included_txn_ids.map((txnId) => {
     const manifestRel = `transactions/committed/${txnId}.manifest.json`;
     const certRel = `transactions/committed/${txnId}.finalized.json`;
-    if (!artifacts[manifestRel] || !artifacts[certRel]) throw new Error(`missing migration transaction closure ${txnId}`);
+    if (!artifacts[certRel]) throw new Error(`missing migration transaction closure ${txnId}`);
+    // dual-shape: new packages carry the manifest embedded in the cert wrapper, old ones
+    // ship a separate .manifest.json artifact — accept both (both shapes persist forever
+    // in immutable ledgers and their sync packages)
+    const certPayload = parseCertFilePayload(new TextDecoder().decode(artifacts[certRel]));
+    const manifestBytes = artifacts[manifestRel];
+    const embedded = certPayload.embeddedManifest;
+    if (!embedded && !manifestBytes) throw new Error(`missing migration transaction closure ${txnId}`);
     return {
-      manifest: JSON.parse(new TextDecoder().decode(artifacts[manifestRel])) as TransactionManifest,
-      certificate: JSON.parse(new TextDecoder().decode(artifacts[certRel])) as TransactionFinalizationCertificate,
+      manifest: embedded ?? (JSON.parse(new TextDecoder().decode(manifestBytes!)) as TransactionManifest),
+      certificate: certPayload.cert,
       objects: artifacts,
       trustedKeys,
     };
@@ -303,7 +311,9 @@ export function exportConsensusArtifactsAsSyncPackage(
       kind,
       ...(txnId ? { txn_id: txnId } : {}),
     });
-    if (kind === 'transaction_manifest' && txnId) included.push(txnId);
+// the finalization certificate is the shape-invariant inclusion signal — it exists in
+    // both artifact layouts, while the separate manifest file vanishes post-consolidation
+    if ((kind === 'finalization_certificate' || kind === 'transaction_manifest') && txnId) included.push(txnId);
   }
   const packageId = `syncpkg_cloud_${Date.now().toString(16)}`;
   const manifest: SyncPackageManifest = {

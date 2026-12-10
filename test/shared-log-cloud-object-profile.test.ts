@@ -9,6 +9,7 @@ import type { TransactionFinalizationCertificate, TransactionManifest } from '..
 import { loadTrustedDeviceKeys } from '../src/profile/local-offline/crypto-keys.js';
 import { MemoryCloudBackend, CloudCasConflictError, CloudLogSeqConflictError, CloudObjectExistsError, CloudUnavailableError } from '../src/profile/shared-log-cloud-object/backend.js';
 import { SHARED_LOG_CLOUD_OBJECT_PACELC, SharedLogCloudObjectProfile, type CloudTransactionBundle } from '../src/profile/shared-log-cloud-object/profile.js';
+import { readCommittedCert } from '../src/profile/local-offline/committed-cert.js';
 
 function tempHome(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `thp-cloudprof-${label}-`));
@@ -16,8 +17,10 @@ function tempHome(label: string): string {
 
 function bundleForTxn(svc: ThreadPassService, home: string, txnId: string): CloudTransactionBundle {
   const layout = svc.engine.getLayout('proj_cloud', 'thr_cloud');
-  const manifest = JSON.parse(fs.readFileSync(path.join(layout.txnsCommittedDir, `${txnId}.manifest.json`), 'utf8')) as TransactionManifest;
-  const certificate = JSON.parse(fs.readFileSync(path.join(layout.txnsCommittedDir, `${txnId}.finalized.json`), 'utf8')) as TransactionFinalizationCertificate;
+  const certPayload = readCommittedCert(layout.txnsCommittedDir, txnId);
+  if (!certPayload) throw new Error(`missing cert for ${txnId}`);
+  const certificate = certPayload.cert;
+  const manifest = (certPayload.embeddedManifest ?? JSON.parse(fs.readFileSync(path.join(layout.txnsCommittedDir, `${txnId}.manifest.json`), 'utf8'))) as TransactionManifest;
   const objects: Record<string, Uint8Array> = {};
   for (const shard of manifest.shards) objects[shard.relative_path] = fs.readFileSync(path.join(layout.rootDir, ...shard.relative_path.split('/')));
   if (manifest.journal_shard) objects[manifest.journal_shard.relative_path] = fs.readFileSync(path.join(layout.rootDir, ...manifest.journal_shard.relative_path.split('/')));

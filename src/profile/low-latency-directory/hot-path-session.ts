@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { HotPathSequencer, verifyProofBlobDeep, type MicroTransition } from '../../core/batch-attestation.js';
+import { readCommittedManifest } from '../local-offline/committed-cert.js';
 
 /**
  * Hot-path session recovery — the production wiring of the epoch_batch machinery's
@@ -52,9 +53,10 @@ export function recoverCommittedCheckpointTick(
     if (cached !== undefined) return cached;
     let ok = false;
     try {
-      const manifest = JSON.parse(fs.readFileSync(path.join(txnsCommittedDir, `${txnId}.manifest.json`), 'utf8')) as {
+      const manifest = readCommittedManifest(txnsCommittedDir, txnId) as {
         shards?: Array<{ relative_path?: string; sha256?: string }>;
-      };
+      } | null;
+      if (!manifest) throw new Error('manifest unreadable');
       const shardBytes = fs.readFileSync(shardFilePath);
       const actualSha = createHash('sha256').update(shardBytes).digest('hex');
       ok = (manifest.shards ?? []).some((sh) => sh.relative_path === shardRelFromRoot && sh.sha256 === actualSha);

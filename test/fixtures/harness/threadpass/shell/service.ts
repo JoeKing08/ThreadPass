@@ -56,6 +56,7 @@ import {
 } from '../../../../../src/profile/local-offline/txn-engine.js';
 import { exportSyncPackage, importSyncPackage } from '../../../../../src/profile/local-offline/sync-package.js';
 import { getSpaceProfile, listSpaceProfiles, mirrorSpaceThroughConfiguredProfile, setSpaceProfile, type DeploymentProfileKind } from '../../../../../src/profile/runtime-selection.js';
+import { parseCertFilePayload } from '../../../../../src/profile/local-offline/committed-cert.js';
 import { issueTrustTransition, loadTrustedAdminRoots, readTrustEvidence, trustDomainId, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from '../../../../../src/profile/local-offline/trust-evidence.js';
 import { BATCH_PROOF_ALGORITHM, buildCheckpointArtifact, type HotPathSequencer } from '../../../../../src/core/batch-attestation.js';
 import { openResumedSequencer } from '../../../../../src/profile/low-latency-directory/hot-path-session.js';
@@ -9361,7 +9362,7 @@ export class ThreadPassService {
       for (const f of fs.readdirSync(layout.txnsCommittedDir)) {
         if (!f.endsWith('.finalized.json')) continue;
         try {
-          const cert = JSON.parse(fs.readFileSync(path.join(layout.txnsCommittedDir, f), 'utf8')) as { txn_id?: string; commit_intent_proof?: { signer_device_id?: string } };
+          const cert = parseCertFilePayload(fs.readFileSync(path.join(layout.txnsCommittedDir, f), 'utf8')).cert;
           if (cert.commit_intent_proof?.signer_device_id === deviceId && typeof cert.txn_id === 'string') out.push(cert.txn_id);
         } catch {
           // unreadable certs are fsck's domain, not pinning's

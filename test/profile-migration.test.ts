@@ -61,7 +61,8 @@ test('Local-Offline to Online-Consensus migration round-trip preserves immutable
 
     const roundtripDir = path.join(home, 'roundtrip-export');
     const files = exportConsensusArtifacts(profile, 'proj_mig', 'thr_mig', roundtripDir);
-    assert.equal(files.includes('transactions/committed/' + report.included_txn_ids[0] + '.manifest.json'), true);
+    // shape-neutral: the cert file exists in both layouts (the manifest rides inside it post-consolidation)
+    assert.equal(files.includes('transactions/committed/' + report.included_txn_ids[0] + '.finalized.json'), true);
     assert.equal(verifyRoundTripArtifacts(exportDir, roundtripDir), true);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
