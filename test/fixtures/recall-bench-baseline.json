@@ -1,0 +1,41 @@
+{
+  "k": 5,
+  "overall": {
+    "n": 24,
+    "hit_at_k": 0.6666666666666666,
+    "chain_cover": 0.5347222222222222,
+    "mrr": 0.5902777777777778,
+    "noise": 1
+  },
+  "by_type": {
+    "single-hop": {
+      "n": 8,
+      "hit_at_k": 0.625,
+      "chain_cover": 0.625,
+      "mrr": 0.625,
+      "noise": 0.875
+    },
+    "multi-hop": {
+      "n": 6,
+      "hit_at_k": 0.8333333333333334,
+      "chain_cover": 0.38888888888888884,
+      "mrr": 0.7222222222222223,
+      "noise": 1.1666666666666667
+    },
+    "temporal": {
+      "n": 5,
+      "hit_at_k": 0.6,
+      "chain_cover": 0.6,
+      "mrr": 0.6,
+      "noise": 0.8
+    },
+    "knowledge-update": {
+      "n": 5,
+      "hit_at_k": 0.6,
+      "chain_cover": 0.5,
+      "mrr": 0.36666666666666664,
+      "noise": 1.2
+    }
+  },
+  "recorded_at": "2026-12-10T06:15:20.900Z"
+}

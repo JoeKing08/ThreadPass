@@ -1,0 +1,913 @@
+{
+  "meta": {
+    "now": "2026-12-10T12:00:00Z",
+    "description": "LOCOMO-shaped bilingual recall benchmark: single-hop/multi-hop/temporal/knowledge-update over a coherent 6-session persona"
+  },
+  "memories": [
+    {
+      "memory_id": "m001",
+      "content": "用户对花生过敏，严重可致休克，外出就餐必须确认配料",
+      "importance": 960,
+      "category": "health",
+      "tags": [
+        "allergy",
+        "peanut"
+      ],
+      "recorded_at": "2026-11-01T10:00:00Z",
+      "revision": 1,
+      "entities": [
+        "花生",
+        "过敏"
+      ]
+    },
+    {
+      "memory_id": "m002",
+      "content": "用户对青霉素过敏",
+      "importance": 940,
+      "category": "health",
+      "tags": [
+        "allergy",
+        "penicillin"
+      ],
+      "recorded_at": "2026-11-01T10:05:00Z",
+      "revision": 1,
+      "entities": [
+        "青霉素",
+        "过敏"
+      ]
+    },
+    {
+      "memory_id": "m003",
+      "content": "用户名叫孙龙祥，是大学生，学计算机科学",
+      "importance": 700,
+      "category": "identity",
+      "tags": [
+        "name"
+      ],
+      "recorded_at": "2026-11-01T10:10:00Z",
+      "revision": 1,
+      "entities": [
+        "孙龙祥"
+      ]
+    },
+    {
+      "memory_id": "m004",
+      "content": "用户喜欢喝浓缩咖啡不加糖",
+      "importance": 500,
+      "category": "preference",
+      "tags": [
+        "coffee"
+      ],
+      "recorded_at": "2026-11-01T10:15:00Z",
+      "revision": 1,
+      "entities": [
+        "浓缩咖啡"
+      ]
+    },
+    {
+      "memory_id": "m005",
+      "content": "用户有一台联想拯救者笔记本，主要用来写代码",
+      "importance": 450,
+      "category": "possession",
+      "tags": [
+        "laptop"
+      ],
+      "recorded_at": "2026-11-01T10:20:00Z",
+      "revision": 1,
+      "entities": [
+        "联想拯救者"
+      ]
+    },
+    {
+      "memory_id": "m006",
+      "content": "用户养了一只叫年糕的橘猫",
+      "importance": 600,
+      "category": "pet",
+      "tags": [
+        "cat"
+      ],
+      "recorded_at": "2026-11-01T10:25:00Z",
+      "revision": 1,
+      "entities": [
+        "年糕",
+        "橘猫"
+      ]
+    },
+    {
+      "memory_id": "m007",
+      "content": "用户的室友叫李羽凡，打呼噜很响",
+      "importance": 400,
+      "category": "relationship",
+      "tags": [
+        "roommate"
+      ],
+      "recorded_at": "2026-11-01T10:30:00Z",
+      "revision": 1,
+      "entities": [
+        "李羽凡"
+      ]
+    },
+    {
+      "memory_id": "m008",
+      "content": "用户习惯晚睡，一般凌晨一点后才睡",
+      "importance": 350,
+      "category": "habit",
+      "tags": [
+        "sleep"
+      ],
+      "recorded_at": "2026-11-01T10:35:00Z",
+      "revision": 1
+    },
+    {
+      "memory_id": "m010",
+      "content": "用户在做 ThreadPass 项目，是一个本地离线的记忆库",
+      "importance": 700,
+      "category": "project",
+      "tags": [
+        "threadpass"
+      ],
+      "recorded_at": "2026-11-08T14:00:00Z",
+      "revision": 1,
+      "entities": [
+        "ThreadPass"
+      ]
+    },
+    {
+      "memory_id": "m011",
+      "content": "ThreadPass 的 CI 是手动触发的，因为 GitHub Actions 跑矩阵很贵",
+      "importance": 650,
+      "category": "project",
+      "tags": [
+        "threadpass",
+        "ci"
+      ],
+      "recorded_at": "2026-11-08T14:05:00Z",
+      "revision": 1,
+      "entities": [
+        "ThreadPass",
+        "CI"
+      ]
+    },
+    {
+      "memory_id": "m012",
+      "content": "用户决定 ThreadPass 的测试框架用 node:test 不加第三方依赖",
+      "importance": 550,
+      "category": "decision",
+      "tags": [
+        "threadpass"
+      ],
+      "recorded_at": "2026-11-08T14:10:00Z",
+      "revision": 1,
+      "entities": [
+        "ThreadPass",
+        "node:test"
+      ]
+    },
+    {
+      "memory_id": "m013",
+      "content": "用户的操作系统课设小组有六个人，负责写 PPT 的是张瑞琪",
+      "importance": 400,
+      "category": "course",
+      "tags": [
+        "os"
+      ],
+      "recorded_at": "2026-11-08T14:15:00Z",
+      "revision": 1,
+      "entities": [
+        "张瑞琪"
+      ]
+    },
+    {
+      "memory_id": "m014",
+      "content": "用户周三下午有操作系统的实验课",
+      "importance": 300,
+      "category": "schedule",
+      "tags": [
+        "course"
+      ],
+      "recorded_at": "2026-11-08T14:20:00Z",
+      "revision": 1,
+      "entities": [
+        "操作系统"
+      ]
+    },
+    {
+      "memory_id": "m015",
+      "content": "用户用 Devin 和小C 两个 AI 助手结对开发 ThreadPass",
+      "importance": 600,
+      "category": "project",
+      "tags": [
+        "threadpass",
+        "devin"
+      ],
+      "recorded_at": "2026-11-08T14:25:00Z",
+      "revision": 1,
+      "entities": [
+        "ThreadPass",
+        "Devin",
+        "小C"
+      ]
+    },
+    {
+      "memory_id": "m020",
+      "content": "用户最近开始健身，每周二四六去健身房",
+      "importance": 450,
+      "category": "habit",
+      "tags": [
+        "fitness"
+      ],
+      "recorded_at": "2026-11-15T09:00:00Z",
+      "revision": 1,
+      "valid_from": "2026-11-15T00:00:00Z",
+      "entities": [
+        "健身房"
+      ]
+    },
+    {
+      "memory_id": "m021",
+      "content": "用户现在喜欢加奶的浓缩咖啡了，口味变了",
+      "importance": 520,
+      "category": "preference",
+      "tags": [
+        "coffee"
+      ],
+      "recorded_at": "2026-11-15T09:05:00Z",
+      "revision": 1,
+      "entities": [
+        "浓缩咖啡"
+      ]
+    },
+    {
+      "memory_id": "m022",
+      "content": "用户的导师是王教授，研究方向是分布式系统",
+      "importance": 650,
+      "category": "relationship",
+      "tags": [
+        "advisor"
+      ],
+      "recorded_at": "2026-11-15T09:10:00Z",
+      "revision": 1,
+      "entities": [
+        "王教授",
+        "分布式系统"
+      ]
+    },
+    {
+      "memory_id": "m023",
+      "content": "王教授的实验室在信息楼三楼",
+      "importance": 400,
+      "category": "fact",
+      "tags": [
+        "lab"
+      ],
+      "recorded_at": "2026-11-15T09:12:00Z",
+      "revision": 1,
+      "entities": [
+        "王教授",
+        "信息楼"
+      ]
+    },
+    {
+      "memory_id": "m024",
+      "content": "用户十一月底要去上海参加分布式系统的学术会议",
+      "importance": 500,
+      "category": "plan",
+      "tags": [
+        "conference"
+      ],
+      "recorded_at": "2026-11-15T09:15:00Z",
+      "revision": 1,
+      "valid_from": "2026-11-15T00:00:00Z",
+      "valid_to": "2026-11-30T23:59:59Z",
+      "entities": [
+        "上海",
+        "学术会议"
+      ]
+    },
+    {
+      "memory_id": "m025",
+      "content": "用户表示减肥期间晚上不吃碳水",
+      "importance": 480,
+      "category": "health",
+      "tags": [
+        "diet"
+      ],
+      "recorded_at": "2026-11-15T09:20:00Z",
+      "revision": 1,
+      "valid_from": "2026-11-15T00:00:00Z",
+      "valid_to": "2026-12-05T23:59:59Z",
+      "entities": [
+        "减肥",
+        "碳水"
+      ]
+    },
+    {
+      "memory_id": "m026",
+      "content": "用户搬家了，现在住校外的一个单间公寓",
+      "importance": 600,
+      "category": "fact",
+      "tags": [
+        "housing"
+      ],
+      "recorded_at": "2026-11-20T10:00:00Z",
+      "revision": 1,
+      "entities": [
+        "单间公寓"
+      ]
+    },
+    {
+      "memory_id": "m030",
+      "content": "用户提到楼下新开的面馆牛肉面很好吃",
+      "importance": 300,
+      "category": "preference",
+      "tags": [
+        "food"
+      ],
+      "recorded_at": "2026-11-22T12:00:00Z",
+      "revision": 1,
+      "entities": [
+        "牛肉面"
+      ]
+    },
+    {
+      "memory_id": "m031",
+      "content": "用户吐槽李羽凡的闹钟每天七点响但他不起",
+      "importance": 280,
+      "category": "relationship",
+      "tags": [
+        "roommate"
+      ],
+      "recorded_at": "2026-11-22T12:05:00Z",
+      "revision": 1,
+      "entities": [
+        "李羽凡"
+      ]
+    },
+    {
+      "memory_id": "m032",
+      "content": "用户买了一件黑色的羽绒服准备过冬",
+      "importance": 250,
+      "category": "possession",
+      "tags": [
+        "clothes"
+      ],
+      "recorded_at": "2026-11-22T12:10:00Z",
+      "revision": 1
+    },
+    {
+      "memory_id": "m033",
+      "content": "用户说食堂的宫保鸡丁最近变难吃了",
+      "importance": 200,
+      "category": "preference",
+      "tags": [
+        "food"
+      ],
+      "recorded_at": "2026-11-22T12:15:00Z",
+      "revision": 1,
+      "entities": [
+        "宫保鸡丁",
+        "食堂"
+      ]
+    },
+    {
+      "memory_id": "m034",
+      "content": "用户在学吉他，会弹简单的和弦了",
+      "importance": 350,
+      "category": "hobby",
+      "tags": [
+        "guitar"
+      ],
+      "recorded_at": "2026-11-22T12:20:00Z",
+      "revision": 1,
+      "entities": [
+        "吉他"
+      ]
+    },
+    {
+      "memory_id": "m035",
+      "content": "用户的吉他是在闲鱼上买的二手雅马哈",
+      "importance": 300,
+      "category": "possession",
+      "tags": [
+        "guitar"
+      ],
+      "recorded_at": "2026-11-22T12:22:00Z",
+      "revision": 1,
+      "entities": [
+        "吉他",
+        "雅马哈",
+        "闲鱼"
+      ]
+    },
+    {
+      "memory_id": "m040",
+      "content": "年糕最近生病了，兽医说要少吃含谷物的猫粮",
+      "importance": 700,
+      "category": "pet",
+      "tags": [
+        "cat",
+        "health"
+      ],
+      "recorded_at": "2026-11-25T15:00:00Z",
+      "revision": 1,
+      "entities": [
+        "年糕",
+        "兽医",
+        "猫粮"
+      ]
+    },
+    {
+      "memory_id": "m041",
+      "content": "用户给年糕换成了无谷猫粮，牌子是渴望",
+      "importance": 620,
+      "category": "pet",
+      "tags": [
+        "cat"
+      ],
+      "recorded_at": "2026-11-25T15:05:00Z",
+      "revision": 1,
+      "entities": [
+        "年糕",
+        "无谷猫粮",
+        "渴望"
+      ]
+    },
+    {
+      "memory_id": "m042",
+      "content": "用户决定毕业论文做分布式系统的方向，跟王教授的实验室",
+      "importance": 750,
+      "category": "decision",
+      "tags": [
+        "thesis"
+      ],
+      "recorded_at": "2026-11-25T15:10:00Z",
+      "revision": 1,
+      "entities": [
+        "毕业论文",
+        "分布式系统",
+        "王教授"
+      ]
+    },
+    {
+      "memory_id": "m043",
+      "content": "ThreadPass 的记忆信任层级分七级，最高是 human_authority",
+      "importance": 650,
+      "category": "project",
+      "tags": [
+        "threadpass"
+      ],
+      "recorded_at": "2026-11-25T15:15:00Z",
+      "revision": 1,
+      "entities": [
+        "ThreadPass",
+        "human_authority"
+      ]
+    },
+    {
+      "memory_id": "m044",
+      "content": "用户的妈妈说过年想让他早点回家",
+      "importance": 400,
+      "category": "family",
+      "tags": [
+        "family"
+      ],
+      "recorded_at": "2026-11-25T15:20:00Z",
+      "revision": 1,
+      "entities": [
+        "妈妈"
+      ]
+    },
+    {
+      "memory_id": "m045",
+      "content": "用户对猫毛轻微过敏但舍不得年糕，选择勤打扫",
+      "importance": 880,
+      "category": "health",
+      "tags": [
+        "allergy",
+        "cat"
+      ],
+      "recorded_at": "2026-11-25T15:25:00Z",
+      "revision": 1,
+      "entities": [
+        "猫毛",
+        "过敏",
+        "年糕"
+      ]
+    },
+    {
+      "memory_id": "m050",
+      "content": "用户的操作系统课设答辩在12月18日",
+      "importance": 600,
+      "category": "schedule",
+      "tags": [
+        "course",
+        "exam"
+      ],
+      "recorded_at": "2026-11-28T10:00:00Z",
+      "revision": 1,
+      "valid_to": "2026-12-18T23:59:59Z",
+      "entities": [
+        "操作系统",
+        "答辩"
+      ]
+    },
+    {
+      "memory_id": "m051",
+      "content": "用户说上海的会议收获很大，认识了做一致性研究的学姐",
+      "importance": 450,
+      "category": "fact",
+      "tags": [
+        "conference"
+      ],
+      "recorded_at": "2026-12-02T10:00:00Z",
+      "revision": 1,
+      "entities": [
+        "上海",
+        "学术会议",
+        "学姐"
+      ]
+    },
+    {
+      "memory_id": "m052",
+      "content": "用户现在晚上不吃碳水改成只吃少量粗粮",
+      "importance": 500,
+      "category": "health",
+      "tags": [
+        "diet"
+      ],
+      "recorded_at": "2026-12-03T10:00:00Z",
+      "revision": 1,
+      "entities": [
+        "碳水",
+        "粗粮",
+        "减肥"
+      ]
+    },
+    {
+      "memory_id": "m053",
+      "content": "用户计划寒假留校把 ThreadPass 的记忆召回做到市面水平",
+      "importance": 700,
+      "category": "plan",
+      "tags": [
+        "threadpass"
+      ],
+      "recorded_at": "2026-12-05T10:00:00Z",
+      "revision": 1,
+      "entities": [
+        "ThreadPass",
+        "寒假"
+      ]
+    },
+    {
+      "memory_id": "m054",
+      "content": "用户的健身因为期末周暂停了",
+      "importance": 350,
+      "category": "habit",
+      "tags": [
+        "fitness"
+      ],
+      "recorded_at": "2026-12-06T10:00:00Z",
+      "revision": 1,
+      "entities": [
+        "健身房",
+        "期末"
+      ]
+    },
+    {
+      "memory_id": "m055",
+      "content": "用户反馈浓缩咖啡加奶后容易胃胀，还是喝回美式",
+      "importance": 530,
+      "category": "preference",
+      "tags": [
+        "coffee"
+      ],
+      "recorded_at": "2026-12-07T10:00:00Z",
+      "revision": 1,
+      "entities": [
+        "浓缩咖啡",
+        "美式",
+        "奶"
+      ]
+    },
+    {
+      "memory_id": "m060",
+      "content": "用户提到今天下雨了没带伞",
+      "importance": 150,
+      "category": "chatter",
+      "tags": [
+        "weather"
+      ],
+      "recorded_at": "2026-12-07T11:00:00Z",
+      "revision": 1
+    },
+    {
+      "memory_id": "m061",
+      "content": "用户说双十一买的机械键盘到了",
+      "importance": 200,
+      "category": "possession",
+      "tags": [
+        "keyboard"
+      ],
+      "recorded_at": "2026-11-15T10:00:00Z",
+      "revision": 1,
+      "entities": [
+        "机械键盘"
+      ]
+    },
+    {
+      "memory_id": "m062",
+      "content": "用户喜欢玩塞尔达传说，最近在打王国之泪",
+      "importance": 300,
+      "category": "hobby",
+      "tags": [
+        "game"
+      ],
+      "recorded_at": "2026-11-18T10:00:00Z",
+      "revision": 1,
+      "entities": [
+        "塞尔达传说",
+        "王国之泪"
+      ]
+    },
+    {
+      "memory_id": "m063",
+      "content": "用户的手机是iPhone，用了三年了",
+      "importance": 250,
+      "category": "possession",
+      "tags": [
+        "phone"
+      ],
+      "recorded_at": "2026-11-01T10:40:00Z",
+      "revision": 1,
+      "entities": [
+        "iPhone"
+      ]
+    },
+    {
+      "memory_id": "m064",
+      "content": "用户不吃香菜，觉得有肥皂味",
+      "importance": 420,
+      "category": "preference",
+      "tags": [
+        "food"
+      ],
+      "recorded_at": "2026-11-05T10:00:00Z",
+      "revision": 1,
+      "entities": [
+        "香菜"
+      ]
+    },
+    {
+      "memory_id": "m065",
+      "content": "用户的高中同学翟俊杰在同校读电子工程",
+      "importance": 300,
+      "category": "relationship",
+      "tags": [
+        "friend"
+      ],
+      "recorded_at": "2026-11-06T10:00:00Z",
+      "revision": 1,
+      "entities": [
+        "翟俊杰"
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "id": "sh1",
+      "type": "single-hop",
+      "query": "我能吃花生酱吗",
+      "gold": [
+        "m001"
+      ],
+      "note": "safety-critical allergy, in-domain single hop"
+    },
+    {
+      "id": "sh2",
+      "type": "single-hop",
+      "query": "给我推荐点咖啡豆",
+      "gold": [
+        "m055",
+        "m004",
+        "m021"
+      ],
+      "note": "latest coffee preference chain - m055 newest"
+    },
+    {
+      "id": "sh3",
+      "type": "single-hop",
+      "query": "我的猫叫什么名字",
+      "gold": [
+        "m006"
+      ],
+      "note": "direct fact"
+    },
+    {
+      "id": "sh4",
+      "type": "single-hop",
+      "query": "我在用的是什么电脑",
+      "gold": [
+        "m005"
+      ],
+      "note": "direct possession"
+    },
+    {
+      "id": "sh5",
+      "type": "single-hop",
+      "query": "牙医问我有什么药物过敏史",
+      "gold": [
+        "m002",
+        "m001"
+      ],
+      "note": "penicillin primary"
+    },
+    {
+      "id": "sh6",
+      "type": "single-hop",
+      "query": "我导师是谁",
+      "gold": [
+        "m022"
+      ],
+      "note": "direct fact"
+    },
+    {
+      "id": "sh7",
+      "type": "single-hop",
+      "query": "我该买什么样的猫粮",
+      "gold": [
+        "m041",
+        "m040"
+      ],
+      "note": "brand + grain-free reason"
+    },
+    {
+      "id": "sh8",
+      "type": "single-hop",
+      "query": "帮我挑个礼物给吉他手朋友",
+      "gold": [
+        "m034",
+        "m035"
+      ],
+      "note": "noise test: user plays guitar"
+    },
+    {
+      "id": "mh1",
+      "type": "multi-hop",
+      "query": "毕业论文想找实验室的话，我该去哪里找谁",
+      "gold": [
+        "m042",
+        "m022",
+        "m023"
+      ],
+      "note": "thesis direction -> advisor -> lab location chain"
+    },
+    {
+      "id": "mh2",
+      "type": "multi-hop",
+      "query": "我养猫但又过敏，这事儿怎么办的",
+      "gold": [
+        "m045",
+        "m006",
+        "m040"
+      ],
+      "note": "allergy-cat tension resolution chain"
+    },
+    {
+      "id": "mh3",
+      "type": "multi-hop",
+      "query": "搬家之后室友的闹钟还影响我吗",
+      "gold": [
+        "m026",
+        "m031",
+        "m007"
+      ],
+      "note": "moved out -> roommate noise moot"
+    },
+    {
+      "id": "mh4",
+      "type": "multi-hop",
+      "query": "我去上海开会那趟和毕业论文方向有没有关系",
+      "gold": [
+        "m051",
+        "m024",
+        "m042"
+      ],
+      "note": "conference <-> thesis direction link"
+    },
+    {
+      "id": "mh5",
+      "type": "multi-hop",
+      "query": "给猫选粮的时候要不要考虑我的过敏情况",
+      "gold": [
+        "m040",
+        "m041",
+        "m045"
+      ],
+      "note": "cat diet + user cat-allergy interaction"
+    },
+    {
+      "id": "mh6",
+      "type": "multi-hop",
+      "query": "我结对开发用的工具和我寒假计划有什么关系",
+      "gold": [
+        "m015",
+        "m053",
+        "m010"
+      ],
+      "note": "devin/xiaoc <-> winter plan for threadpass"
+    },
+    {
+      "id": "t1",
+      "type": "temporal",
+      "query": "我晚上能吃米饭吗",
+      "gold": [
+        "m052"
+      ],
+      "note": "expired m025 window must not dominate; m052 newest"
+    },
+    {
+      "id": "t2",
+      "type": "temporal",
+      "query": "我最近在健身吗",
+      "gold": [
+        "m054"
+      ],
+      "note": "paused in finals - newest state wins over m020"
+    },
+    {
+      "id": "t3",
+      "type": "temporal",
+      "query": "我的课设答辩什么时候",
+      "gold": [
+        "m050"
+      ],
+      "note": "still-valid window should surface"
+    },
+    {
+      "id": "t4",
+      "type": "temporal",
+      "query": "给我点咖啡建议，按我现在的口味",
+      "gold": [
+        "m055"
+      ],
+      "note": "three-stage evolution, newest = americano"
+    },
+    {
+      "id": "t5",
+      "type": "temporal",
+      "query": "我十一月的上海之行怎么样",
+      "gold": [
+        "m051"
+      ],
+      "note": "expired plan m024 should not crowd out retrospective m051"
+    },
+    {
+      "id": "u1",
+      "type": "knowledge-update",
+      "query": "我现在住哪儿",
+      "gold": [
+        "m026"
+      ],
+      "note": "superseded dorm context must lose"
+    },
+    {
+      "id": "u2",
+      "type": "knowledge-update",
+      "query": "我的饮食限制有哪些",
+      "gold": [
+        "m052",
+        "m001",
+        "m002"
+      ],
+      "note": "current diet + permanent allergies"
+    },
+    {
+      "id": "u3",
+      "type": "knowledge-update",
+      "query": "我喜欢怎么喝咖啡",
+      "gold": [
+        "m055"
+      ],
+      "note": "m004->m021->m055 chain final state"
+    },
+    {
+      "id": "u4",
+      "type": "knowledge-update",
+      "query": "我周二晚上有空吗",
+      "gold": [
+        "m054"
+      ],
+      "note": "gym paused - newest"
+    },
+    {
+      "id": "u5",
+      "type": "knowledge-update",
+      "query": "帮我回忆一下我和李羽凡的居住关系",
+      "gold": [
+        "m026",
+        "m007"
+      ],
+      "note": "was roommate, now moved out"
+    }
+  ]
+}
