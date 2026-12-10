@@ -74,7 +74,7 @@ export function initDelegate(homeDir: string, options: {
       // — a cert without it mints projections that scan as unverified_import (round-7's
       // delegation plumbing would be operationally dead). Renewal path for already-issued
       // certs: re-run this ceremony; the predecessor pin retires automatically
-      operation_kinds: ['mem:write', 'mem:update', 'mem:projection'],
+      operation_kinds: ['mem:write', 'mem:update', 'mem:projection', 'mem:forget'],
       tier_ceiling: ceiling,
     },
     issued_at: nowIso,

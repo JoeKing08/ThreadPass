@@ -66,6 +66,12 @@ export interface MemForgetPayload {
   forget_up_to_revision: number;
   reason: string;
   key_shredded: true;
+  /**
+   * Delegated erasure evidence (round-19): forgets mediated by the model previously
+   * signed with the OWNER key — provenance fraud indistinguishable from operator-initiated
+   * erasure. The cert rides the tombstone exactly as it rides writes/projections.
+   */
+  delegation_cert?: import('./trust.js').DelegationCertificate;
 }
 
 export interface MemProjectionPayload {
@@ -207,7 +213,11 @@ export const MEMORY_RECORD_TYPES: readonly RecordTypeDefinition[] = [
       /^[A-Za-z0-9_-]+$/.test(payload.memory_id) &&
       Number.isSafeInteger(payload.forget_up_to_revision) && payload.forget_up_to_revision >= 1 &&
       boundedString(payload.reason, 512) &&
-      payload.key_shredded === true;
+      payload.key_shredded === true &&
+      (payload.delegation_cert === undefined ||
+        (typeof payload.delegation_cert === 'object' && payload.delegation_cert !== null &&
+          boundedString((payload.delegation_cert as { delegate_device_id?: unknown }).delegate_device_id, 128) &&
+          typeof (payload.delegation_cert as { signature_b64?: unknown }).signature_b64 === 'string'));
     if (!ok) throw new Error('mem:forget requires a structurally valid forget payload');
   }) as never),
   memControl<MemProjectionPayload>(MEM_PROJECTION, ((payload: MemProjectionPayload): void => {

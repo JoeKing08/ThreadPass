@@ -486,6 +486,10 @@ export class MemoryBank {
   forget(
     memoryId: string,
     reason: string,
+    delegation?: {
+      identity: import('../profile/local-offline/crypto-keys.js').LocalDeviceIdentity;
+      cert: import('./trust.js').DelegationCertificate;
+    },
   ): { txn_id: string | null; already_forgotten: boolean; cascaded_ids: string[]; shred_completed?: string } {
     const { revisions, forgotten, projections } = this.fold();
     const isProjection = projections.some((pr) => pr.payload.projection_id === memoryId);
@@ -519,6 +523,18 @@ export class MemoryBank {
       }
     }
 
+    // delegation plumbing (round-19 — the last unsigned-as-owner write path): forgets
+    // mediated by the model previously signed with the owner device key, making
+    // model-initiated erasure provenance-indistinguishable from operator-initiated
+    // erasure. Same cert/identity/clock discipline as write/update/project (r7/r13).
+    if (delegation) {
+      if (delegation.cert.delegate_device_id !== delegation.identity.device_id) {
+        throw new Error(
+          'delegation cert/identity mismatch — the cert must bind the exact delegate device signing this forget; mixed evidence is corruption, not configuration',
+        );
+      }
+      assertDelegationClockValid(delegation.cert);
+    }
     const payloads: MemForgetPayload[] = [];
     for (const id of targets) {
       const isProj = projections.some((pr) => pr.payload.projection_id === id);
@@ -530,9 +546,13 @@ export class MemoryBank {
         forget_up_to_revision: upTo,
         reason: id === memoryId ? reason : `cascade: covers forgotten ${memoryId} (${reason})`,
         key_shredded: true,
+        ...(delegation ? { delegation_cert: delegation.cert } : {}),
       });
     }
-    const res = this.commitMemRecords(payloads);
+    const res = this.commitMemRecords(
+      payloads,
+      delegation ? { signer_override: delegation.identity } : undefined,
+    );
     for (const id of targets) {
       this.keys.shredKey(this.spaceId, id);
     }
@@ -1019,6 +1039,7 @@ export class MemoryBank {
           memoryId: f.payload.memory_id,
           committedAt: f.recorded_at,
           endorsements: endorseFacts,
+          ...(f.payload.delegation_cert ? { delegationCert: f.payload.delegation_cert } : {}),
         });
         if (ACCEPT.has(ev.tier)) {
           forgotten.set(f.payload.memory_id, f.payload);

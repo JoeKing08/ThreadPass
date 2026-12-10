@@ -468,7 +468,10 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
               );
             }
           }
-          const result = bank.forget(mid, String(args.reason ?? 'requested'));
+          // delegation plumbing (round-19): the erasure must carry the same provenance
+          // evidence as every other model-mediated write — owner-signed forgets were
+          // provenance fraud indistinguishable from operator-initiated erasure.
+          const result = bank.forget(mid, String(args.reason ?? 'requested'), delegation);
           if (result.already_forgotten) return textResult('already forgotten — no-op (idempotent)');
           return textResult(`forgotten — key shredded, content unrecoverable (txn ${result.txn_id})`);
         }

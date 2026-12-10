@@ -7,13 +7,15 @@ import path from 'node:path';
 import url from 'node:url';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { MemoryBank, scanAcrossBanks } from '../src/memory/bank.js';
-import { memoryRegistry } from '../src/memory/schema.js';
+import { memoryRegistry, MEM_FORGET } from '../src/memory/schema.js';
 import { MemoryKeyStore } from '../src/memory/keys.js';
 import { pinTrustedDeviceKey, loadTrustedDeviceKeys, saveTrustedDeviceKeys, updateTrustedDeviceKeyStatus } from '../src/profile/local-offline/crypto-keys.js';
+import { exportSyncPackage, importSyncPackage } from '../src/profile/local-offline/sync-package.js';
 import { initDelegate } from '../src/memory/delegate-init.js';
 import { encryptMemoryContent } from '../src/memory/keys.js';
 import { issueConfirmationProof } from '../test/fixtures/harness/threadpass/shell/trust.js';
 import { canonicalJson, sha256Hex } from '../src/core/canonical.js';
+import { loadCommitIntentProof } from '../src/memory/trust.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1451,4 +1453,95 @@ test('round-16 CRITICAL: untrusted trailing revision never becomes the tip — c
   // a later TRUSTED revision supersedes normally — the gate is provenance-sensitive not freezing
   bank.update(w.memory_id, { content: 'legitimate owner revision 3' });
   assert.equal(bank.read(w.memory_id)?.content, 'legitimate owner revision 3');
+});
+
+test('round-19: delegated erasure is provenance-honest — forget commits sign the DELEGATE key and carry cert evidence, never silently owner-signed', () => {
+  // the hole was provenance fraud, not gate bypass: pre-fix every model-mediated forget
+  // signed with the OWNER device key, indistinguishable in committed history from
+  // operator-initiated erasure. Regression locks, each red pre-fix:
+  //   (a) the forget commit proof signs the delegate device id, not the owner
+  //   (b) the tombstone payload carries the delegation cert as scan-consumable evidence
+  //   (c) erasure still completes end-to-end (tombstone + shred)
+  // note on scan-time derivation: the gate accepts device_verified-or-better either way
+  // for a pinned delegate — the cert chain decides owner_delegated vs device_verified,
+  // which is audit-grade provenance, not gate effectiveness. The delegationCert input
+  // plumbing in fold is what makes that derivation possible at all.
+  const home = homeOf('delforget');
+  const { bank, engine } = openBank(home);
+  const delegatePair = crypto.generateKeyPairSync('ed25519');
+  const delegatePub = delegatePair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const delegatePriv = delegatePair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+  const delegateIdentity = {
+    device_id: 'dev_delegate_forget_test',
+    public_key_spki_b64: delegatePub,
+    private_key_pkcs8_b64: delegatePriv,
+    created_at: new Date().toISOString(),
+  };
+  pinTrustedDeviceKey(home, {
+    device_id: delegateIdentity.device_id,
+    namespace_id: 'memory',
+    public_key_spki_b64: delegatePub,
+    status: 'active',
+  });
+  const owner = engine.identity;
+  const unsignedCert = {
+    schema_version: 1 as const,
+    cert_id: 'delg_forget_test1',
+    delegate_device_id: delegateIdentity.device_id,
+    delegate_public_key_spki_b64: delegatePub,
+    owner_device_id: owner.device_id,
+    owner_public_key_spki_b64: owner.public_key_spki_b64,
+    scope: {
+      namespaces: ['memory'],
+      operation_kinds: ['mem:write', 'mem:update', 'mem:projection', 'mem:forget'],
+      tier_ceiling: 'owner_delegated' as const,
+    },
+    issued_at: '2020-01-01T00:00:00Z',
+    expires_at: null,
+    revocation_check: 'trusted-keys-presence' as const,
+  };
+  const ownerPriv = crypto.createPrivateKey({
+    key: Buffer.from(owner.private_key_pkcs8_b64, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const certSig = crypto.sign(null, Buffer.from(canonicalJson(unsignedCert), 'utf8'), ownerPriv).toString('base64');
+  const cert = { ...unsignedCert, signature_b64: certSig };
+  bank.endorseDelegation(cert);
+
+  const w = bank.write({ content: 'compliance erasure target', importance: 300, category: 'fact' });
+  const res = bank.forget(w.memory_id, 'compliance test', { identity: delegateIdentity, cert });
+  assert.equal(res.already_forgotten, false);
+  // (c) erasure end-to-end
+  assert.equal(bank.read(w.memory_id), null, 'tombstone+shred complete');
+  // (a) signer honesty — pre-fix this was the owner device id (the fraud)
+  const layout = engine.getLayout('memory', 'bank');
+  const proof = loadCommitIntentProof(layout.rootDir, res.txn_id ?? '');
+  assert.equal(proof?.signer_device_id, delegateIdentity.device_id,
+    'delegated forget must sign the delegate key — owner-signed model erasure is provenance fraud');
+  // (b) cert evidence rides the tombstone
+  const forgetRec = (bank as unknown as { scanRawRecords: () => Array<{ payload: { type: string } }> }).scanRawRecords().find(
+    (r) => r.payload.type === MEM_FORGET && (r.payload as { memory_id?: string }).memory_id === w.memory_id,
+  );
+  assert.ok(forgetRec, 'forget record in raw history');
+  assert.equal((forgetRec.payload as { delegation_cert?: { cert_id?: string } }).delegation_cert?.cert_id, cert.cert_id,
+    'tombstone must carry the delegation cert as scan-consumable evidence');
+});
+
+test('round-19 integration: real delegate-init cert scope covers mem:forget — the round-13 lesson applied to the erasure path', () => {
+  // round-13 hole class: unit-tested手工 certs pass while the REAL ceremony cert lacks the
+  // operation kind, making the fix dead in deployment. initDelegate is the only cert
+  // factory in the product — its scope must list mem:forget or delegated erasure
+  // derives unverified in production while every test stays green.
+  const home = homeOf('delforget-scope');
+  try {
+    initDelegate(home, { days: 90 });
+    const cert = JSON.parse(fs.readFileSync(path.join(home, 'delegate', 'delegate-cert.json'), 'utf8')) as {
+      scope?: { operation_kinds?: string[] };
+    };
+    assert.ok(cert.scope?.operation_kinds?.includes('mem:forget'),
+      'real delegate cert must cover mem:forget or the erasure pipeline is dead in deployment');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
