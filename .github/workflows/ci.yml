@@ -39,10 +39,10 @@ jobs:
 
       - name: Verify CLI shebang uses LF line endings
         run: |
-          node -e "const fs=require('fs'); const firstLine=fs.readFileSync('dist/src/apps/threadpass/shell/cli.js','utf8').split('\n')[0]; if(firstLine!=='#!/usr/bin/env node'||firstLine.includes('\r')){throw new Error('Bad CLI shebang line: '+JSON.stringify(firstLine))} console.log('CLI LF shebang verified.');"
+          node -e "const fs=require('fs'); const firstLine=fs.readFileSync('dist/src/memory/memory-sync.js','utf8').split('\n')[0]; if(firstLine!=='#!/usr/bin/env node'||firstLine.includes('\r')){throw new Error('Bad CLI shebang line: '+JSON.stringify(firstLine))} console.log('CLI LF shebang verified.');"
 
       - name: Run unit, fault-injection, and 7-AI E2E tests
         run: npm test
 
       - name: CLI smoke check
-        run: node dist/src/apps/threadpass/shell/cli.js --help
+        run: node dist/src/memory/memory-sync.js

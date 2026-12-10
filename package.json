@@ -7,7 +7,7 @@
     "node": ">=22.18.0"
   },
   "bin": {
-    "thp": "./dist/src/apps/threadpass/shell/cli.js"
+    "memory-sync": "./dist/src/memory/memory-sync.js"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

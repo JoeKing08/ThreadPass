@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /**
  * memory-sync — thin operator CLI over the sync-package + key-wrap machinery.
  *
