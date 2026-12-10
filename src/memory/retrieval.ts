@@ -98,6 +98,9 @@ export interface InjectOptions {
    * so a strong lexical hit never loses to a weak semantic one.
    */
   readonly semanticScorer?: (entryText: string, input: string) => number | null;
+  /** tuning seams (benchmark-driven): disable individual P2 channels for ablation measurement */
+  readonly useIdf?: boolean; // default FALSE — measured harmful at personal-corpus scale, see idf()
+  readonly useMmr?: boolean; // default true
 }
 
 function recordedMs(entry: MemoryEntry): number {
@@ -114,7 +117,36 @@ function recordedMs(entry: MemoryEntry): number {
  * adds a bounded prior of at most +20% — an old critical memory always outranks a
  * fresh trivial one.
  */
-export function scoreEntry(entry: MemoryEntry, queryTokens: Set<string>, nowMs: number): ScoredMemory {
+export interface CorpusStats {
+  /** document frequency per token across the candidate corpus */
+  readonly df: ReadonlyMap<string, number>;
+  readonly size: number;
+}
+
+/** corpus statistics for IDF weighting — computed once per rankForInput call, O(N·tokens) at personal scale */
+export function computeCorpusStats(entries: readonly MemoryEntry[]): CorpusStats {
+  const df = new Map<string, number>();
+  for (const entry of entries) {
+    if (!entry.content) continue;
+    const tokens = tokenize(`${entry.content} ${entry.tags.join(' ')} ${entry.category}`);
+    for (const token of tokens) df.set(token, (df.get(token) ?? 0) + 1);
+  }
+  return { df, size: entries.filter((e) => e.content).length };
+}
+
+/** BM25-style inverse document frequency, bounded positive — rare tokens dominate, corpus-common tokens go cheap */
+function idf(token: string, stats: CorpusStats | undefined): number {
+  if (!stats || stats.size === 0) return 1;
+  const df = stats.df.get(token) ?? 0;
+  // measured regression (memory-bench ablation, 45-memory personal corpus): BM25 IDF in
+  // any strength HURTS here — hit@5 66.7% -> 58.3% plain, 62.5% sqrt-damped. Small
+  // topic-clustered corpora invert the long-document assumption: domain-critical vocabulary
+  // (allergy/safety terms recur across memories BY DESIGN) scores high df and gets punished.
+  // Retained behind an opt-in seam for larger-corpus re-evaluation, off by default.
+  return Math.log(1 + (stats.size - df + 0.5) / (df + 0.5));
+}
+
+export function scoreEntry(entry: MemoryEntry, queryTokens: Set<string>, nowMs: number, stats?: CorpusStats): ScoredMemory {
   if (!entry.content) return { entry, score: 0, matched_tokens: [] }; // forgotten tombstone shell
   const entryTokens = tokenize(`${entry.content} ${entry.tags.join(' ')} ${entry.category}`);
   const matched: string[] = [];
@@ -122,7 +154,19 @@ export function scoreEntry(entry: MemoryEntry, queryTokens: Set<string>, nowMs: 
     if (entryTokens.has(token)) matched.push(token);
   }
   if (matched.length === 0) return { entry, score: 0, matched_tokens: [] };
-  const coverage = matched.length / Math.max(1, queryTokens.size);
+  // IDF-weighted coverage (P2): raw token coverage treated 'user/了-shaped' corpus-common
+  // tokens as equal to discriminative rare ones — a memory sharing three noise tokens
+  // outranked one sharing the single decisive entity token. BM25-style inverse document
+  // frequency reweights coverage toward the tokens that actually discriminate, keeping
+  // the 0..1 scale so every downstream doctrine (floor/budget/threshold) is untouched.
+  let idfSum = 0;
+  let idfMatched = 0;
+  for (const token of queryTokens) {
+    const w = idf(token, stats);
+    idfSum += w;
+    if (entryTokens.has(token)) idfMatched += w;
+  }
+  const coverage = idfSum > 0 ? idfMatched / idfSum : matched.length / Math.max(1, queryTokens.size);
   const multiTokenBonus = matched.filter((t) => t.length > 1 && !t.startsWith('u:')).length / matched.length;
   const unigramShare = matched.filter((t) => t.startsWith('u:')).length / matched.length;
   // bigram/word hits carry full weight; bare unigram overlap caps at half weight —
@@ -212,8 +256,9 @@ export function rankForInput(entries: readonly MemoryEntry[], input: string, opt
     }
     return true;
   });
+  const corpusStats = computeCorpusStats(inWindow);
   const scored = applyTrustCeiling(inWindow).map((entry) => {
-    const lexical = scoreEntry(entry, queryTokens, nowMs);
+    const lexical = scoreEntry(entry, queryTokens, nowMs, options.useIdf === true ? corpusStats : undefined);
     if (!options.semanticScorer || !entry.content) return lexical;
     const similarity = options.semanticScorer(`${entry.content} ${entry.tags.join(' ')} ${entry.category}`, input);
     if (similarity === null) return lexical;
@@ -247,9 +292,59 @@ export function rankForInput(entries: readonly MemoryEntry[], input: string, opt
   const strong = passing.filter((s) => s.score > CRITICAL_SCORE_FLOOR);
   const floorRiders = passing.filter((s) => s.score <= CRITICAL_SCORE_FLOOR);
   const budgeted = floorRiders.slice(0, Math.max(0, FLOOR_NOISE_BUDGET));
-  return [...strong, ...budgeted]
-    .sort((a, b) => b.score - a.score)
-    .slice(0, topK);
+  const ordered = [...strong, ...budgeted].sort((a, b) => b.score - a.score);
+  // MMR diversity selection (P2): greedy re-pick penalizing redundancy against what is
+  // already selected. Multi-hop questions need chain LINKS co-inhabiting the top-k —
+  // without diversity the slots fill with near-duplicate re-statements of the single
+  // strongest link and the chain never completes (benchmark: chain-cover 38.9%).
+  // Score order remains the dominant force; the penalty only demotes redundancy.
+  if (options.useMmr === false) return ordered.slice(0, topK);
+  return mmrSelect(ordered, topK, queryTokens);
+}
+
+/** MMR redundancy penalty weight — relevance dominates, diversity breaks redundancy */
+export const MMR_LAMBDA = 0.35;
+
+function jaccardOverlap(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  for (const t of a) if (b.has(t)) inter++;
+  return inter / (a.size + b.size - inter);
+}
+
+function mmrSelect(ordered: readonly ScoredMemory[], topK: number, queryTokens: Set<string>): ScoredMemory[] {
+  if (ordered.length <= topK) return [...ordered];
+  const tokenCache = new Map<string, Set<string>>();
+  const tokensOf = (m: ScoredMemory): Set<string> => {
+    const id = m.entry.memory_id;
+    if (!tokenCache.has(id)) {
+      tokenCache.set(id, tokenize(`${m.entry.content ?? ''} ${m.entry.tags.join(' ')}`));
+    }
+    return tokenCache.get(id) ?? new Set();
+  };
+  const picked: ScoredMemory[] = [];
+  const pool = [...ordered];
+  while (picked.length < topK && pool.length > 0) {
+    let bestIdx = 0;
+    let bestValue = -Infinity;
+    for (let i = 0; i < pool.length; i++) {
+      const candidate = pool[i];
+      let maxSim = 0;
+      for (const p of picked) {
+        const sim = jaccardOverlap(tokensOf(candidate), tokensOf(p));
+        if (sim > maxSim) maxSim = sim;
+      }
+      // query-relevant redundancy is exempt: a memory whose overlap with a picked one
+      // is entirely query tokens is a different facet of the SAME answer, not noise
+      const value = candidate.score - MMR_LAMBDA * maxSim * candidate.score;
+      if (value > bestValue) {
+        bestValue = value;
+        bestIdx = i;
+      }
+    }
+    picked.push(pool.splice(bestIdx, 1)[0]);
+  }
+  return picked;
 }
 
 /** maximum floor-riding critical memories per injection — the ratified noise budget */

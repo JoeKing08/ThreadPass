@@ -47,7 +47,10 @@ const entries = fixture.memories.map((m) => ({
 
 const results = [];
 for (const q of fixture.questions) {
-  const ranked = rankForInput(entries, q.query, { topK: optK, nowMs });
+  const benchOpts = { topK: optK, nowMs };
+  if (process.env.BENCH_NO_IDF) benchOpts.useIdf = false;
+  if (process.env.BENCH_NO_MMR) benchOpts.useMmr = false;
+  const ranked = rankForInput(entries, q.query, benchOpts);
   const ids = ranked.map((r) => r.entry.memory_id);
   const goldHits = q.gold.filter((g) => ids.includes(g));
   const firstGoldRank = Math.min(...q.gold.map((g) => (ids.includes(g) ? ids.indexOf(g) + 1 : Infinity)));
