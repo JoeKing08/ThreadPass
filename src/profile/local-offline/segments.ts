@@ -239,11 +239,31 @@ export function extentKeyFor(segRelPath: string, byteOffset: number): string {
 }
 
 const EXTENT_KEY_RE = /^(.*)\.extent_(\d+)$/;
+const EXTENT_GAP_KEY_RE = /^(.*)\.extent_gap_(\d+)_(\d+)$/;
 
 export function parseExtentKey(key: string): { segPath: string; offset: number } | null {
   const m = EXTENT_KEY_RE.exec(key);
   if (!m) return null;
   return { segPath: m[1], offset: Number(m[2]) };
+}
+
+/**
+ * Gap-filler extents (xiaoc 2' review hard point): crash/abort orphan bytes inside a
+ * segment are not pinned by any transaction, so pin-only extent export leaves holes in
+ * the reassembly tiling — one crash would render the segment permanently unmigratable.
+ * Writers therefore also export the byte range preceding their own pin as a filler object
+ * keyed `<segpath>.extent_gap_<start>_<end>`. Fillers are honest full bytes (orphan bytes
+ * are crash/tamper forensics — zero-filled placeholders would destroy evidence), and
+ * overlap with pin extents is byte-consistent by construction (same append-only source).
+ */
+export function extentGapKeyFor(segRelPath: string, start: number, end: number): string {
+  return `${segRelPath}.extent_gap_${start}_${end}`;
+}
+
+export function parseExtentGapKey(key: string): { segPath: string; start: number; end: number } | null {
+  const m = EXTENT_GAP_KEY_RE.exec(key);
+  if (!m) return null;
+  return { segPath: m[1], start: Number(m[2]), end: Number(m[3]) };
 }
 
 /**
@@ -259,28 +279,44 @@ export function materializeSegmentObjects(objects: Record<string, Uint8Array>): 
   const groups = new Map<string, Array<{ offset: number; bytes: Uint8Array; key: string }>>();
   for (const key of Object.keys(objects)) {
     const parsed = parseExtentKey(key);
-    if (!parsed) continue;
-    if (!groups.has(parsed.segPath)) groups.set(parsed.segPath, []);
-    groups.get(parsed.segPath)!.push({ offset: parsed.offset, bytes: objects[key], key });
+    if (parsed) {
+      if (!groups.has(parsed.segPath)) groups.set(parsed.segPath, []);
+      groups.get(parsed.segPath)!.push({ offset: parsed.offset, bytes: objects[key], key });
+      continue;
+    }
+    const gap = parseExtentGapKey(key);
+    if (gap) {
+      if (!groups.has(gap.segPath)) groups.set(gap.segPath, []);
+      groups.get(gap.segPath)!.push({ offset: gap.start, bytes: objects[key], key });
+    }
   }
   for (const [segPath, extents] of groups) {
-    extents.sort((a, b) => a.offset - b.offset);
-    let contiguous = extents.length > 0 && extents[0].offset === 0;
-    let cursor = contiguous ? 0 : -1;
-    const parts: Uint8Array[] = [];
-    if (contiguous) {
+    // overlap-tolerant byte-consistent assembly: pin extents and gap fillers overlap by
+    // design (a filler spans whatever precedes its writer's pin, including earlier pins).
+    // All honest objects derive from the same append-only bytes, so overlaps must agree
+    // byte-for-byte — disagreement means tampering and fails closed exactly like a gap.
+    extents.sort((a, b) => a.offset - b.offset || b.bytes.length - a.bytes.length);
+    const keys = extents.map((e) => e.key);
+    let ok = extents.length > 0 && extents[0].offset === 0;
+    let merged = new Uint8Array(0);
+    if (ok) {
       for (const ext of extents) {
-        if (ext.offset !== cursor) { contiguous = false; break; }
-        parts.push(ext.bytes);
-        cursor += ext.bytes.length;
+        if (ext.offset > merged.length) { ok = false; break; }
+        const overlapLen = Math.min(merged.length - ext.offset, ext.bytes.length);
+        for (let i = 0; i < overlapLen; i++) {
+          if (merged[ext.offset + i] !== ext.bytes[i]) { ok = false; break; }
+        }
+        if (!ok) break;
+        if (ext.offset + ext.bytes.length > merged.length) {
+          const grown = new Uint8Array(ext.offset + ext.bytes.length);
+          grown.set(merged, 0);
+          grown.set(ext.bytes.subarray(merged.length - ext.offset), merged.length);
+          merged = grown;
+        }
       }
     }
-    for (const ext of extents) delete objects[ext.key];
-    if (contiguous) {
-      const total = parts.reduce((n, b) => n + b.length, 0);
-      const merged = new Uint8Array(total);
-      let at = 0;
-      for (const b of parts) { merged.set(b, at); at += b.length; }
+    for (const key of keys) delete objects[key];
+    if (ok && merged.length > 0) {
       objects[segPath] = merged;
     }
   }

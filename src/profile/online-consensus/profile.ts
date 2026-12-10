@@ -5,7 +5,7 @@ import { CloudCasConflictError } from '../shared-log-cloud-object/backend.js';
 import { validateTransactionArtifactBundle, type CloudTransactionBundle } from '../shared-log-cloud-object/profile.js';
 import { MemoryQuorumBackend, QuorumCertificateError, QuorumConflictError, QuorumUnavailableError, type QuorumCertificate, type QuorumRead } from './backend.js';
 import { parseCertFilePayload } from '../local-offline/committed-cert.js';
-import { extentObjectFor, materializeSegmentObjects, txnPinnedBytesFromObject } from '../local-offline/segments.js';
+import { extentGapKeyFor, extentObjectFor, materializeSegmentObjects, txnPinnedBytesFromObject } from '../local-offline/segments.js';
 
 export type ConsensusTransactionBundle = CloudTransactionBundle;
 export type OnlineConsensusState = 'active_committed' | 'provisional' | 'certified_pending_publish' | 'incomplete_closure' | 'untrusted_or_invalid' | 'quorum_unavailable' | 'stale_read';
@@ -152,6 +152,16 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getAnchor'> {
         const rangeBytes = source.slice(shard.byte_offset, shard.byte_offset + shard.byte_length);
         const ext = extentObjectFor(shard.relative_path, shard.byte_offset, rangeBytes);
         this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, ext.key), ext.bytes, cert);
+        // gap filler (xiaoc hard point): orphan bytes before this pin would otherwise hole
+        // the reassembly tiling — one crash would permanently bar cloud migration. The
+        // filler honestly carries the full preceding bytes; overlaps with other pins/fillers
+        // are byte-consistent by construction (same append-only source) and reassembly is
+        // overlap-tolerant.
+        if (shard.byte_offset > 0) {
+          const filler = source.slice(0, shard.byte_offset);
+          const gapKey = extentGapKeyFor(shard.relative_path, 0, shard.byte_offset);
+          this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, gapKey), filler, cert);
+        }
       } else {
         this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, shard.relative_path), source, cert);
       }

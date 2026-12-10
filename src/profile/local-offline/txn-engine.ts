@@ -2164,14 +2164,29 @@ export class LocalOfflineEngine {
       const lineageCommittedDir = path.join(layout.historyCommittedDir, sInput.lineage_id);
       fs.mkdirSync(lineageCommittedDir, { recursive: true });
       const jsonlBytes = Buffer.from(jsonl, 'utf8');
-      const seg = selectAppendSegment(lineageCommittedDir, this.identity.device_id, jsonlBytes.byteLength);
-      const targetRel = path.posix.join('history', 'committed', sInput.lineage_id, seg.fileName);
+      // cross-process collision fix (xiaoc ruling): offset allocation and the append must be
+      // atomic inside the SQLite write lock — BEGIN IMMEDIATE is a file lock, so concurrent
+      // processes on the same home serialize here and the offset naturally equals the physical
+      // append order. Allocating from file size OUTSIDE the lock let two processes pin
+      // overlapping ranges and overwrite each other's committed bytes. The bytes are appended
+      // right here at prepare time; publish re-appends idempotently (a no-op in the normal
+      // flow, the repair path after a torn write). Aborted transactions leave orphan bytes —
+      // the zero-credit orphan design already absorbs that shape.
+      const assignedBox: { v?: { fileName: string; offset: number } } = {};
+      store.runImmediate(() => {
+        const seg = selectAppendSegment(lineageCommittedDir, this.identity.device_id, jsonlBytes.byteLength);
+        appendToSegment(path.join(lineageCommittedDir, seg.fileName), seg.offset, jsonlBytes);
+        assignedBox.v = { fileName: seg.fileName, offset: seg.offset };
+      });
+      const assigned = assignedBox.v;
+      if (!assigned) throw new Error('segment allocation inside write lock produced no assignment');
+      const targetRel = path.posix.join('history', 'committed', sInput.lineage_id, assigned.fileName);
       shards.push({
         relative_path: targetRel,
         sha256: shardSha,
         lineage_id: sInput.lineage_id,
         seq: nextSeq,
-        byte_offset: seg.offset,
+        byte_offset: assigned.offset,
         byte_length: jsonlBytes.byteLength,
         range_sha256: sha256Hex(jsonlBytes),
       } as ShardEntry);
@@ -2204,13 +2219,23 @@ export class LocalOfflineEngine {
       }
       fs.mkdirSync(layout.journalCommittedDir, { recursive: true });
       const jJsonlBytes = Buffer.from(jJsonl, 'utf8');
-      const jSeg = selectAppendSegment(layout.journalCommittedDir, this.identity.device_id, jJsonlBytes.byteLength);
-      const jTargetRel = path.posix.join('coordination', 'journal', 'committed', jSeg.fileName);
+      // journal segments are space-global (not lease-serialized per lineage) — the write-lock
+      // atomic allocation is load-bearing here above all: two concurrent processes writing
+      // DIFFERENT lineages share this exact segment file.
+      const jAssignedBox: { v?: { fileName: string; offset: number } } = {};
+      store.runImmediate(() => {
+        const jSeg = selectAppendSegment(layout.journalCommittedDir, this.identity.device_id, jJsonlBytes.byteLength);
+        appendToSegment(path.join(layout.journalCommittedDir, jSeg.fileName), jSeg.offset, jJsonlBytes);
+        jAssignedBox.v = { fileName: jSeg.fileName, offset: jSeg.offset };
+      });
+      const jAssigned = jAssignedBox.v;
+      if (!jAssigned) throw new Error('journal segment allocation inside write lock produced no assignment');
+      const jTargetRel = path.posix.join('coordination', 'journal', 'committed', jAssigned.fileName);
       journalShard = {
         relative_path: jTargetRel,
         sha256: jSha,
         seq: nextJSeq,
-        byte_offset: jSeg.offset,
+        byte_offset: jAssigned.offset,
         byte_length: jJsonlBytes.byteLength,
         range_sha256: sha256Hex(jJsonlBytes),
       } as ShardEntry;
@@ -3215,8 +3240,12 @@ export class LocalOfflineEngine {
     // Parse journal shard first if present (to discover main_designated)
     const parsedJournalEvents: JournalEventRecord[] = [];
     if (manifest.journal_shard) {
-      const jp = path.join(layout.rootDir, ...manifest.journal_shard.relative_path.split('/'));
-      const jText = fs.readFileSync(jp, 'utf8');
+      // pin-scoped read (xiaoc 2' blocker ruling): shared segments contain co-tenant txns'
+      // bytes — a whole-file read would replay quarantined tampered rows of other txns into
+      // the projection, structurally bypassing the quarantine machine.
+      const jBytes = readShardPinnedBytes(layout.rootDir, manifest.journal_shard);
+      if (!jBytes) throw new Error(`journal shard pinned bytes unreadable for txn ${manifest.txn_id}`);
+      const jText = jBytes.toString('utf8');
       for (const line of jText.split(/\r?\n/)) {
         if (!line.trim()) continue;
         const je = JSON.parse(line) as JournalEventRecord;
@@ -3321,9 +3350,10 @@ export class LocalOfflineEngine {
     // Process each stream shard
     const shardConfirmationProofs: Array<{ proof: ConfirmationProof; consumedAt: string }> = [];
     for (const shard of manifest.shards) {
-      const sp = path.join(layout.rootDir, ...shard.relative_path.split('/'));
-      const lines = fs
-        .readFileSync(sp, 'utf8')
+      const sBytes = readShardPinnedBytes(layout.rootDir, shard);
+      if (!sBytes) throw new Error(`lineage shard pinned bytes unreadable for txn ${manifest.txn_id}`);
+      const lines = sBytes
+        .toString('utf8')
         .split(/\r?\n/)
         .filter((l) => l.trim().length > 0)
         .map((l) => JSON.parse(l) as LineageShardLine);

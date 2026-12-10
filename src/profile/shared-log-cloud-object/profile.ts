@@ -16,7 +16,7 @@ import { manifestDigestPayload } from '../local-offline/txn-engine.js';
 import { verifyCommitIntentProofSignature } from '../local-offline/crypto-keys.js';
 import { CloudCasConflictError, CloudObjectExistsError, MemoryCloudBackend } from './backend.js';
 import { parseCertFilePayload } from '../local-offline/committed-cert.js';
-import { extentKeyFor, extentObjectFor, materializeSegmentObjects, txnPinnedBytesFromObject } from '../local-offline/segments.js';
+import { extentGapKeyFor, extentKeyFor, extentObjectFor, materializeSegmentObjects, parseExtentGapKey, parseExtentKey, txnPinnedBytesFromObject } from '../local-offline/segments.js';
 
 export interface CloudTransactionBundle {
   manifest: TransactionManifest;
@@ -261,6 +261,11 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
       const rangeBytes = source.slice(ranged.byte_offset, ranged.byte_offset + ranged.byte_length);
       const ext = extentObjectFor(ranged.relative_path, ranged.byte_offset, rangeBytes);
       publicationObjects[ext.key] = ext.bytes;
+      // gap filler (xiaoc hard point): orphan bytes preceding this pin must travel too,
+      // or a single crash holes the reassembly tiling and bars migration permanently.
+      if (ranged.byte_offset > 0) {
+        publicationObjects[extentGapKeyFor(ranged.relative_path, 0, ranged.byte_offset)] = source.slice(0, ranged.byte_offset);
+      }
     }
     for (const [rel, bytes] of Object.entries(publicationObjects)) {
       const key = keyFor(m, rel);
@@ -718,9 +723,19 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
         // Corrupt manifests are not evidence of linkage; their objects remain collectible.
       }
     }
+    // gap fillers travel with their segment: any live pin on a segment retains every
+    // filler for that segment — collecting them would hole the reassembly tiling exactly
+    // like collecting the pins themselves.
+    const liveSegPaths = new Set<string>();
+    for (const rel of linkedRel) {
+      const parsed = parseExtentKey(rel);
+      if (parsed) liveSegPaths.add(parsed.segPath);
+    }
     const removed: string[] = [];
     for (const obj of this.backend.list(prefix)) {
       const rel = obj.key.slice(prefix.length);
+      const gap = parseExtentGapKey(rel);
+      if (gap && liveSegPaths.has(gap.segPath)) continue;
       if (!linkedRel.has(rel) && this.backend.delete(obj.key)) removed.push(obj.key);
     }
     return removed;
