@@ -245,7 +245,7 @@ function cosine(a: readonly number[], b: readonly number[]): number {
   return na > 0 && nb > 0 ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
 }
 
-async function embedTexts(texts: string[]): Promise<number[][] | null> {
+export async function embedTexts(texts: string[]): Promise<number[][] | null> {
   const url = process.env.THP_MEMORY_EMBED_URL;
   if (!url) return null;
   try {

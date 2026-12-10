@@ -19,6 +19,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import url from 'node:url';
 import { rankForInput } from '../dist/src/memory/retrieval.js';
+import { embedTexts, loadEmbedCache, saveEmbedCache } from '../dist/src/memory/mcp-server.js';
+import { sha256Hex } from '../dist/src/core/canonical.js';
+import os from 'node:os';
 
 const here = path.dirname(url.fileURLToPath(import.meta.url));
 const fixturePath = path.join(here, '..', 'test', 'fixtures', 'recall-bench.json');
@@ -45,11 +48,56 @@ const entries = fixture.memories.map((m) => ({
   tags: m.tags ?? [],
 }));
 
+// semantic channel measurement (P3): when THP_MEMORY_EMBED_URL is configured the bench
+// measures the production semantic path end-to-end — same batch embedding + content-hash
+// cache the MCP path uses, so numbers reflect what deployment recall would be
+let semanticByText = null;
+if (process.env.THP_MEMORY_EMBED_URL) {
+  const model = process.env.THP_MEMORY_EMBED_MODEL ?? 'text-embedding-3-small';
+  const entryTexts = entries.map((e) => `${e.content ?? ''} ${e.tags.join(' ')} ${e.category}`);
+  const cacheHome = process.env.BENCH_CACHE_HOME ?? fs.mkdtempSync(path.join(os.tmpdir(), 'thp-bench-embed-'));
+  const cache = loadEmbedCache(cacheHome, model);
+  const hashOf = (t) => sha256Hex(t);
+  const queries = fixture.questions.map((q) => q.query);
+  const allTexts = [...queries, ...entryTexts];
+  const misses = allTexts.filter((t) => !cache.vectors[hashOf(t)]);
+  if (misses.length > 0) {
+    const fetched = await embedTexts(misses);
+    if (fetched && fetched.length === misses.length) {
+      misses.forEach((t, i) => { cache.vectors[hashOf(t)] = fetched[i]; });
+      saveEmbedCache(cacheHome, cache);
+    } else {
+      console.error('WARNING: embedding endpoint unreachable/malformed — measuring lexical+entity only');
+    }
+  }
+  const vecOf = (t) => cache.vectors[hashOf(t)] ?? null;
+  const cosine = (a, b) => {
+    if (!a || !b || a.length !== b.length) return 0;
+    let dot = 0, na = 0, nb = 0;
+    for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+    return na > 0 && nb > 0 ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
+  };
+  // per-question similarity maps — built lazily inside the loop instead
+  semanticByText = new Map();
+  globalThis.__benchVecOf = vecOf;
+  globalThis.__benchCosine = cosine;
+  globalThis.__benchEntryTexts = entryTexts;
+  globalThis.__benchSemanticMaps = new Map();
+  for (const q of fixture.questions) {
+    const qv = vecOf(q.query);
+    const m = new Map();
+    if (qv) entryTexts.forEach((t) => m.set(t, Math.max(0, cosine(qv, vecOf(t)))));
+    globalThis.__benchSemanticMaps.set(q.id, m);
+  }
+}
+
 const results = [];
 for (const q of fixture.questions) {
+  if (semanticByText !== null) semanticByText = globalThis.__benchSemanticMaps.get(q.id) ?? null;
   const benchOpts = { topK: optK, nowMs };
   if (process.env.BENCH_NO_IDF) benchOpts.useIdf = false;
   if (process.env.BENCH_NO_MMR) benchOpts.useMmr = false;
+  if (semanticByText) benchOpts.semanticScorer = (t) => semanticByText.get(t) ?? null;
   const ranked = rankForInput(entries, q.query, benchOpts);
   const ids = ranked.map((r) => r.entry.memory_id);
   const goldHits = q.gold.filter((g) => ids.includes(g));
