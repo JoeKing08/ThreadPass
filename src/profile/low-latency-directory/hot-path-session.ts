@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { HotPathSequencer, verifyProofBlobDeep, type MicroTransition } from '../../core/batch-attestation.js';
-import { readCommittedManifest } from '../local-offline/committed-cert.js';
+import { certBindsManifest, readCommittedCert, readCommittedManifest } from '../local-offline/committed-cert.js';
 
 /**
  * Hot-path session recovery — the production wiring of the epoch_batch machinery's
@@ -53,10 +53,18 @@ export function recoverCommittedCheckpointTick(
     if (cached !== undefined) return cached;
     let ok = false;
     try {
+      // twin of the txn-engine coverage scan — same xiaoc shard3-review binding requirement:
+      // the waterline is a scan-time trust effect (it decides what a resumed session treats
+      // as committed), so the manifest must prove it is the cert-pinned one before any
+      // hash-match credit is granted
+      const certPayload = readCommittedCert(txnsCommittedDir, txnId);
       const manifest = readCommittedManifest(txnsCommittedDir, txnId) as {
         shards?: Array<{ relative_path?: string; sha256?: string }>;
       } | null;
-      if (!manifest) throw new Error('manifest unreadable');
+      if (!certPayload || !manifest) throw new Error('proof files unreadable');
+      if (!certBindsManifest(certPayload.cert, manifest as unknown as Record<string, unknown>)) {
+        throw new Error('manifest does not bind to the pinning certificate');
+      }
       const shardBytes = fs.readFileSync(shardFilePath);
       const actualSha = createHash('sha256').update(shardBytes).digest('hex');
       ok = (manifest.shards ?? []).some((sh) => sh.relative_path === shardRelFromRoot && sh.sha256 === actualSha);

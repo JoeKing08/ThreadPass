@@ -45,7 +45,7 @@ import {
   type TrustedDeviceKey,
 } from '../../core/types.js';
 import { verifyProofBlobDeep } from '../../core/batch-attestation.js';
-import { parseCertFilePayload, readCommittedCert, readCommittedManifest } from './committed-cert.js';
+import { certBindsManifest, parseCertFilePayload, readCommittedCert, readCommittedManifest } from './committed-cert.js';
 import { compareHlc, HybridLogicalClock, type HlcTimestamp } from '../../core/hlc.js';
 import {
   ensureExclusiveAcl,
@@ -232,12 +232,9 @@ export function collectEpochBatchCoverage(committedRoot: string): { coveredIds: 
         shards?: Array<{ relative_path?: string; sha256?: string }>;
       } | null;
       if (!certPayload || !manifest) throw new Error('proof files unreadable');
-      const { manifest_hash: scannedHash, ...unsignedManifest } = manifest;
-      if (
-        typeof scannedHash !== 'string' ||
-        certPayload.cert.manifest_hash !== scannedHash ||
-        manifestDigestPayload(unsignedManifest as Parameters<typeof manifestDigestPayload>[0]) !== scannedHash
-      ) throw new Error('manifest does not bind to the pinning certificate');
+      if (!certBindsManifest(certPayload.cert, manifest as unknown as Record<string, unknown>)) {
+        throw new Error('manifest does not bind to the pinning certificate');
+      }
       const shardBytes = fs.readFileSync(shardFilePath);
       const actualSha = createHash('sha256').update(shardBytes).digest('hex');
       ok = (manifest.shards ?? []).some((sh) => sh.relative_path === shardRelFromRoot && sh.sha256 === actualSha);

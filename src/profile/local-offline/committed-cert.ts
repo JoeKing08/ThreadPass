@@ -16,6 +16,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { TransactionFinalizationCertificate, TransactionManifest } from '../../core/types.js';
+import { canonicalSha256 } from '../../core/canonical.js';
 
 export interface CertFilePayload {
   cert: TransactionFinalizationCertificate;
@@ -58,4 +59,23 @@ export function readCommittedManifest(
   const manifestPath = path.join(txnsCommittedDir, `${txnId}.manifest.json`);
   if (!fs.existsSync(manifestPath)) return null;
   return JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TransactionManifest;
+}
+
+/**
+ * Scan-time digest binding (xiaoc shard3-review finding): consumers that grant trust effects
+ * from committed artifacts at scan time — before/outside fsck deep verification — must check
+ * the manifest they trust IS the one the certificate pins. The check is three-way:
+ * cert.manifest_hash === manifest.manifest_hash === digest(unsigned manifest). Anything less
+ * lets a rewritten manifest (cert untouched) launder forged content into scan-time trust.
+ */
+export function certBindsManifest(
+  cert: { manifest_hash?: unknown },
+  manifest: Record<string, unknown>,
+): boolean {
+  const { manifest_hash: scannedHash, ...unsignedManifest } = manifest;
+  return (
+    typeof scannedHash === 'string' &&
+    cert.manifest_hash === scannedHash &&
+    canonicalSha256(unsignedManifest) === scannedHash
+  );
 }
