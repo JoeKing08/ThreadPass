@@ -247,8 +247,13 @@ test('missing or tampered cloud objects fail activation closed instead of activa
     const profile = new SharedLogCloudObjectProfile(backend);
     profile.setActivationTrustedKeys(bundle.trustedKeys);
     profile.submitTransaction(bundle);
-    const rel = bundle.manifest.shards[0]!.relative_path;
-    const key = `spaces/proj_cloud/thr_cloud/objects/${rel}`;
+    // shard consolidation 2′: the adversarial surface is the replicated object underlying
+    // the shard — the extent object for range-pinned entries, the segment/shard object
+    // for legacy ones. Deleting it must break closure; tampering it must break the pin.
+    const shardEntry = bundle.manifest.shards[0]! as { relative_path: string; byte_offset?: number };
+    const rel = shardEntry.relative_path;
+    const objectRel = typeof shardEntry.byte_offset === 'number' ? `${rel}.extent_${shardEntry.byte_offset}` : rel;
+    const key = `spaces/proj_cloud/thr_cloud/objects/${objectRel}`;
     backend.delete(key);
     assert.equal(profile.activate('proj_cloud', 'thr_cloud', txnId).state, 'incomplete_closure');
     backend.putIfAbsent(key, new TextEncoder().encode('tampered'));

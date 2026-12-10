@@ -5,6 +5,7 @@ import { CloudCasConflictError } from '../shared-log-cloud-object/backend.js';
 import { validateTransactionArtifactBundle, type CloudTransactionBundle } from '../shared-log-cloud-object/profile.js';
 import { MemoryQuorumBackend, QuorumCertificateError, QuorumConflictError, QuorumUnavailableError, type QuorumCertificate, type QuorumRead } from './backend.js';
 import { parseCertFilePayload } from '../local-offline/committed-cert.js';
+import { extentObjectFor, materializeSegmentObjects, txnPinnedBytesFromObject } from '../local-offline/segments.js';
 
 export type ConsensusTransactionBundle = CloudTransactionBundle;
 export type OnlineConsensusState = 'active_committed' | 'provisional' | 'certified_pending_publish' | 'incomplete_closure' | 'untrusted_or_invalid' | 'quorum_unavailable' | 'stale_read';
@@ -138,8 +139,25 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getAnchor'> {
     const intentEntry = { ...subject, kind: 'commit_intent' as const, quorum_certificate: cert };
     const nextSeq = this.backend.readLog(log).value.length + 1;
     const intent = this.backend.appendIfSeq(log, nextSeq, textBytes(intentEntry), cert);
-    for (const shard of m.shards) this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, shard.relative_path), bundle.objects[shard.relative_path], cert);
-    if (m.journal_shard) this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, m.journal_shard.relative_path), bundle.objects[m.journal_shard.relative_path], cert);
+    // migration-boundary extents (v2 ruling (C)): range-pinned shard entries live in
+    // append-only segments, which cannot replicate as single immutable objects. The
+    // replication boundary stores each pinned RANGE as an immutable extent object
+    // (idempotent by putIfAbsent — a conflict means already migrated, bytes identical).
+    // Legacy whole-file entries replicate as-is. Cloud-native commits never produce
+    // segments, so this branch is migration-only by construction.
+    const replicateShardObject = (shard: { relative_path: string; byte_offset?: number; byte_length?: number }) => {
+      const source = bundle.objects[shard.relative_path];
+      if (!source) throw new QuorumConflictError(`missing shard object bytes for ${shard.relative_path}`);
+      if (typeof shard.byte_offset === 'number' && typeof shard.byte_length === 'number') {
+        const rangeBytes = source.slice(shard.byte_offset, shard.byte_offset + shard.byte_length);
+        const ext = extentObjectFor(shard.relative_path, shard.byte_offset, rangeBytes);
+        this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, ext.key), ext.bytes, cert);
+      } else {
+        this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, shard.relative_path), source, cert);
+      }
+    };
+    for (const shard of m.shards) replicateShardObject(shard);
+    if (m.journal_shard) replicateShardObject(m.journal_shard);
     for (const blob of m.blobs) this.backend.putIfAbsent(objectKey(m.namespace_id, m.space_id, blob.relative_path), bundle.objects[blob.relative_path], cert);
     const certRelPath = `transactions/committed/${m.txn_id}.finalized.json`;
     const manifestRelPath = `transactions/committed/${m.txn_id}.manifest.json`;
@@ -200,7 +218,9 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getAnchor'> {
     }
     if (probe.manifest.journal_shard) {
       const journalKey = journalHeadKey(namespaceId, spaceId);
-      const journalBytes = probe.objects[probe.manifest.journal_shard.relative_path];
+      const journalRaw = probe.objects[probe.manifest.journal_shard.relative_path];
+      const journalBytes = journalRaw ? txnPinnedBytesFromObject(journalRaw, probe.manifest.journal_shard) : null;
+      if (!journalBytes) return { state: 'incomplete_closure', stale_read: true };
       const events = new TextDecoder().decode(journalBytes).trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as JournalEventRecord);
       const last = events[events.length - 1];
       const read = this.backend.readObject(journalKey);
@@ -246,6 +266,7 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getAnchor'> {
     const listed = this.backend.listObjects(prefix);
     const objects: Record<string, Uint8Array> = {};
     for (const row of listed.value) objects[row.key.slice(prefix.length)] = row.bytes;
+    materializeSegmentObjects(objects);
     const manifestRel = `transactions/committed/${txnId}.manifest.json`;
     const certRel = `transactions/committed/${txnId}.finalized.json`;
     if (!objects[certRel]) return null;
@@ -265,7 +286,11 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getAnchor'> {
   private anchorsInBundle(bundle: ConsensusTransactionBundle): Array<[string, LineageAnchor]> {
     const out: Array<[string, LineageAnchor]> = [];
     for (const shard of bundle.manifest.shards) {
-      const bytes = bundle.objects[shard.relative_path];
+      const rawBytes = bundle.objects[shard.relative_path];
+      if (!rawBytes) continue;
+      // shard consolidation 2′: parse exactly this transaction's pinned bytes — the object
+      // may be a reassembled segment carrying other transactions' records
+      const bytes = txnPinnedBytesFromObject(rawBytes, shard);
       if (!bytes) continue;
       for (const line of new TextDecoder().decode(bytes).trim().split(/\r?\n/).filter(Boolean)) {
         const rec = JSON.parse(line) as LineageShardLine;
@@ -348,7 +373,11 @@ export class OnlineConsensusProfile implements Pick<StoragePort, 'getAnchor'> {
     // post-restart reconstruction: shards are immutable replicated objects — scan the store
     try {
       for (const row of this.backend.listObjects('spaces/').value) {
-        if (!row.key.includes('/history/committed/') || !row.key.endsWith('.jsonl')) continue;
+        // shard consolidation 2′: migrated segment content lives in extent objects
+        // (`.extent_<offset>`), each carrying whole-transaction JSONL line sets — lines
+        // never span extents, so scanning them is as sound as scanning whole shards.
+        if (!row.key.includes('/history/committed/')) continue;
+        if (!row.key.endsWith('.jsonl') && !/\.extent_\d+$/.test(row.key)) continue;
         const hit = fromBytes(row.bytes);
         if (hit) return hit;
       }

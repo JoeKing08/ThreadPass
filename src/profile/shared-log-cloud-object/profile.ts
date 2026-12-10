@@ -16,6 +16,7 @@ import { manifestDigestPayload } from '../local-offline/txn-engine.js';
 import { verifyCommitIntentProofSignature } from '../local-offline/crypto-keys.js';
 import { CloudCasConflictError, CloudObjectExistsError, MemoryCloudBackend } from './backend.js';
 import { parseCertFilePayload } from '../local-offline/committed-cert.js';
+import { extentKeyFor, extentObjectFor, materializeSegmentObjects, txnPinnedBytesFromObject } from '../local-offline/segments.js';
 
 export interface CloudTransactionBundle {
   manifest: TransactionManifest;
@@ -79,13 +80,26 @@ const { manifest_hash: manifestHash, ...unsigned } = bundle.manifest;
   if (closureProof.txn_id !== bundle.manifest.txn_id || closureProof.manifest_hash !== manifestHash) throw new Error('closure proof does not bind transaction manifest');
   const sig = verifyCommitIntentProofSignature(cert.commit_intent_proof, bundle.trustedKeys, bundle.manifest.txn_id, bundle.manifest.namespace_id, bundle.manifest.space_id);
   if (!sig.valid) throw new Error(`commit intent signature untrusted: ${sig.reason ?? 'invalid'}`);
-  const need = [
-    ...bundle.manifest.shards.map((s) => [s.relative_path, s.sha256] as const),
-    ...(bundle.manifest.journal_shard ? [[bundle.manifest.journal_shard.relative_path, bundle.manifest.journal_shard.sha256] as const] : []),
+  // dual-shape (shard consolidation 2′): range-pinned shard entries verify exactly the
+  // pinned byte range inside the shared segment object; legacy entries hash the whole
+  // immutable object. The closure digest semantics are unchanged either way — the pinned
+  // hash is the hash of the bytes the transaction itself committed.
+  const need: Array<{ rel: string; sha: string; entry: { byte_offset?: number; byte_length?: number; range_sha256?: string } }> = [
+    ...bundle.manifest.shards.map((s) => ({ rel: s.relative_path, sha: s.sha256, entry: s as { byte_offset?: number; byte_length?: number; range_sha256?: string } })),
+    ...(bundle.manifest.journal_shard ? [{ rel: bundle.manifest.journal_shard.relative_path, sha: bundle.manifest.journal_shard.sha256, entry: bundle.manifest.journal_shard as { byte_offset?: number; byte_length?: number; range_sha256?: string } }] : []),
   ];
-  for (const [rel, sha] of need) {
+  for (const { rel, sha, entry } of need) {
     const bytes = bundle.objects[rel];
-    if (!bytes || sha256Hex(bytes) !== sha) throw new Error(`missing or corrupt closure object ${rel}`);
+    if (!bytes) throw new Error(`missing or corrupt closure object ${rel}`);
+    if (typeof entry.byte_offset === 'number' && typeof entry.byte_length === 'number' && typeof entry.range_sha256 === 'string') {
+      if (entry.byte_offset < 0 || entry.byte_length <= 0 || entry.byte_offset + entry.byte_length > bytes.length) {
+        throw new Error(`missing or corrupt closure object ${rel} (pinned range out of bounds)`);
+      }
+      const range = bytes.slice(entry.byte_offset, entry.byte_offset + entry.byte_length);
+      if (sha256Hex(Buffer.from(range)) !== entry.range_sha256) throw new Error(`missing or corrupt closure object ${rel} (range pin)`);
+    } else if (sha256Hex(bytes) !== sha) {
+      throw new Error(`missing or corrupt closure object ${rel}`);
+    }
   }
   for (const blob of bundle.manifest.blobs) {
     const bytes = bundle.objects[blob.relative_path];
@@ -234,6 +248,20 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
       publicationObjects[certRel] = textBytes(bundle.certificate);
       publicationObjects[manifestRel] ??= textBytes(m);
     }
+    // migration-boundary extents (v2 ruling (C)): range-pinned shard entries live in
+    // append-only segments which cannot replicate as single immutable objects — each
+    // pinned RANGE replicates as an immutable extent object instead. Cloud-native commits
+    // never produce segments, so this transform is migration-only by construction.
+    for (const shard of [...m.shards, ...(m.journal_shard ? [m.journal_shard] : [])]) {
+      if (typeof (shard as { byte_offset?: number }).byte_offset !== 'number') continue;
+      const ranged = shard as unknown as { relative_path: string; byte_offset: number; byte_length: number };
+      const source = publicationObjects[ranged.relative_path];
+      if (!source) continue;
+      delete publicationObjects[ranged.relative_path];
+      const rangeBytes = source.slice(ranged.byte_offset, ranged.byte_offset + ranged.byte_length);
+      const ext = extentObjectFor(ranged.relative_path, ranged.byte_offset, rangeBytes);
+      publicationObjects[ext.key] = ext.bytes;
+    }
     for (const [rel, bytes] of Object.entries(publicationObjects)) {
       const key = keyFor(m, rel);
       try {
@@ -274,7 +302,7 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
       const replicationReplay: Record<string, 'missing' | 'local_observed' | 'durable_replicated'> = {};
       const probeReplay = this.bundleFromCloud(namespaceId, spaceId, txnId);
       if (probeReplay) {
-        for (const rel of Object.keys(probeReplay.objects)) replicationReplay[rel] = this.backend.replicationState(keyFor(probeReplay.manifest, rel));
+        for (const rel of Object.keys(probeReplay.objects)) replicationReplay[rel] = this.replicationStateForRel(probeReplay.manifest, rel);
       }
       const allRep = Object.values(replicationReplay).length > 0 && Object.values(replicationReplay).every((st) => st === 'durable_replicated');
       return { state: allRep ? 'durable_replicated' : 'local_observed', replication: replicationReplay };
@@ -294,7 +322,7 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
     }
     if (!this.dependencyClosureComplete(probe)) return { state: 'incomplete_closure', replication: {} };
     const replication: Record<string, 'missing' | 'local_observed' | 'durable_replicated'> = {};
-    for (const rel of Object.keys(probe.objects)) replication[rel] = this.backend.replicationState(keyFor(probe.manifest, rel));
+    for (const rel of Object.keys(probe.objects)) replication[rel] = this.replicationStateForRel(probe.manifest, rel);
     const incomplete = Object.values(replication).some((s) => s === 'missing');
     if (incomplete) return { state: 'incomplete_closure', replication };
     for (const [lineage, anchor] of this.anchorsInBundle(probe)) {
@@ -317,7 +345,9 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
       this.lineageHeads.set(`${namespaceId}/${spaceId}/${lineage}`, anchor.anchor_id);
     }
     if (probe.manifest.journal_shard) {
-      const journalEvents = new TextDecoder().decode(probe.objects[probe.manifest.journal_shard.relative_path])
+      const journalPinned = txnPinnedBytesFromObject(probe.objects[probe.manifest.journal_shard.relative_path], probe.manifest.journal_shard);
+      if (!journalPinned) return { state: 'incomplete_closure', replication: {} };
+      const journalEvents = new TextDecoder().decode(journalPinned)
         .trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as JournalEventRecord);
       const lastJournal = journalEvents[journalEvents.length - 1];
       const journalKey = journalHeadKey(namespaceId, spaceId);
@@ -434,10 +464,32 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
   }
 
   private prepareValidate(bundle: CloudTransactionBundle): void { validateTransactionArtifactBundle(bundle); }
+  /**
+   * Replication state of a relative artifact path, segment-aware (shard consolidation 2′):
+   * range-pinned segment content replicates as immutable extent objects, so the segment
+   * path itself has no direct object — its state is the weakest state of its extents
+   * (missing anywhere means the range bytes are not durably replicated everywhere).
+   */
+  private replicationStateForRel(manifest: TransactionManifest, rel: string): 'missing' | 'local_observed' | 'durable_replicated' {
+    const direct = this.backend.replicationState(keyFor(manifest, rel));
+    if (direct !== 'missing') return direct;
+    const prefix = `${keyFor(manifest, rel)}.extent_`;
+    const extents = this.backend.list(prefix);
+    if (extents.length === 0) return direct;
+    let weakest: 'missing' | 'local_observed' | 'durable_replicated' = 'durable_replicated';
+    for (const obj of extents) {
+      const st = this.backend.replicationState(obj.key);
+      if (st === 'missing') return 'missing';
+      if (st === 'local_observed') weakest = 'local_observed';
+    }
+    return weakest;
+  }
+
   private bundleFromCloud(namespaceId: string, spaceId: string, txnId: string): CloudTransactionBundle | null {
     const prefix = `spaces/${namespaceId}/${spaceId}/objects/`;
     const objects: Record<string, Uint8Array> = {};
     for (const obj of this.backend.list(prefix)) objects[obj.key.slice(prefix.length)] = obj.bytes;
+    materializeSegmentObjects(objects);
     const mrel = `transactions/committed/${txnId}.manifest.json`;
     const crel = `transactions/committed/${txnId}.finalized.json`;
     if (!objects[crel]) return null;
@@ -463,7 +515,11 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
   private anchorsInBundle(bundle: CloudTransactionBundle): Array<[string, LineageAnchor]> {
     const out: Array<[string, LineageAnchor]> = [];
     for (const shard of bundle.manifest.shards) {
-      const text = new TextDecoder().decode(bundle.objects[shard.relative_path]);
+      // shard consolidation 2′: parse exactly this transaction's pinned bytes — the object
+      // may be a reassembled segment carrying other transactions' records
+      const pinned = txnPinnedBytesFromObject(bundle.objects[shard.relative_path], shard);
+      if (!pinned) continue;
+      const text = new TextDecoder().decode(pinned);
       for (const line of text.trim().split(/\r?\n/)) {
         const rec = JSON.parse(line) as LineageShardLine;
         if (rec.kind === 'control' && rec.payload.type === 'core:anchor' && shard.lineage_id) {
@@ -553,7 +609,9 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
     // post-restart reconstruction: shards are immutable replicated objects — scan the store
     try {
       for (const obj of this.backend.list('spaces/')) {
-        if (!obj.key.includes('/history/committed/') || !obj.key.endsWith('.jsonl')) continue;
+        if (!obj.key.includes('/history/committed/')) continue;
+        // shard consolidation 2′: extent objects carry whole-transaction JSONL line sets
+        if (!obj.key.endsWith('.jsonl') && !/\.extent_\d+$/.test(obj.key)) continue;
         const hit = fromLines(new TextDecoder().decode(obj.bytes).trim().split(/\r?\n/));
         if (hit) return hit;
       }
@@ -642,8 +700,19 @@ export class SharedLogCloudObjectProfile implements Omit<StoragePort, 'getLineag
         if (!manifest) continue;
         if (manifestObj) linkedRel.add(mrel);
         linkedRel.add(crel2);
-        for (const shard of manifest.shards) linkedRel.add(shard.relative_path);
-        if (manifest.journal_shard) linkedRel.add(manifest.journal_shard.relative_path);
+        // GC linkage is extent-aware (xiaoc migration-extent ruling hard point 3): a
+        // range-pinned shard's live objects are its extent keys, not the segment path —
+        // keying linkage off the segment path alone would collect every migrated segment
+        // artifact as garbage (same hole shape as the shard3 cert-wrapper GC miss).
+        const linkShard = (shard: { relative_path: string; byte_offset?: number }) => {
+          if (typeof shard.byte_offset === 'number') {
+            linkedRel.add(extentKeyFor(shard.relative_path, shard.byte_offset));
+          } else {
+            linkedRel.add(shard.relative_path);
+          }
+        };
+        for (const shard of manifest.shards) linkShard(shard);
+        if (manifest.journal_shard) linkShard(manifest.journal_shard);
         for (const blob of manifest.blobs) linkedRel.add(blob.relative_path);
       } catch {
         // Corrupt manifests are not evidence of linkage; their objects remain collectible.

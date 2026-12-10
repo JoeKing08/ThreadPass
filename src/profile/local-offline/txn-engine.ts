@@ -46,9 +46,11 @@ import {
 } from '../../core/types.js';
 import { verifyProofBlobDeep } from '../../core/batch-attestation.js';
 import { certBindsManifest, parseCertFilePayload, readCommittedCert, readCommittedManifest } from './committed-cert.js';
+import { appendToSegment, isRangePinnedShard, orphanBytesReport, parseSegmentFileName, readSegmentRange, readShardPinnedBytes, selectAppendSegment, shardPinnedHash, SEGMENT_FILE_RE } from './segments.js';
 import { compareHlc, HybridLogicalClock, type HlcTimestamp } from '../../core/hlc.js';
 import {
   ensureExclusiveAcl,
+  fsyncDirAbsolute,
   linkPreparedImmutable,
   probeHardLinkSupport,
   publishImmutable,
@@ -212,9 +214,22 @@ export function collectEpochBatchCoverage(committedRoot: string): { coveredIds: 
   // the line claims as its commit_txn_id. Each transaction writes its own shard file, so
   // the manifest sha pins exactly the bytes that transaction committed — appended forgery
   // breaks the match and earns nothing.
+  // shard consolidation 2′: authenticity is range-aware. A coverage line earns credit only
+  // when (a) the transaction it claims is cert-finalized, (b) the manifest is the one the
+  // cert pins (digest binding, unchanged), (c) the entry for this file hash-verifies, and
+  // (d) the line's own byte span lies inside the pinned range for range-pinned entries —
+  // bytes outside any pinned range are orphans/foreign noise and earn zero credit, exactly
+  // as appended bytes broke the whole-file hash in the legacy shape. Legacy entries keep
+  // the whole-file semantics and pass no span.
   const shardAuthenticCache = new Map<string, boolean>();
-  const shardAuthentic = (txnId: string, shardFilePath: string, shardRelFromRoot: string): boolean => {
-    const cacheKey = `${txnId}${shardRelFromRoot}`;
+  const shardAuthentic = (
+    txnId: string,
+    shardFilePath: string,
+    shardRelFromRoot: string,
+    lineByteStart?: number,
+    lineByteEnd?: number,
+  ): boolean => {
+    const cacheKey = `${txnId}${shardRelFromRoot}${lineByteStart ?? ''}${lineByteEnd ?? ''}`;
     const cached = shardAuthenticCache.get(cacheKey);
     if (cached !== undefined) return cached;
     let ok = false;
@@ -229,15 +244,28 @@ export function collectEpochBatchCoverage(committedRoot: string): { coveredIds: 
       const certPayload = readCommittedCert(txnsCommittedDir, txnId);
       const manifest = readCommittedManifest(txnsCommittedDir, txnId) as {
         manifest_hash?: string;
-        shards?: Array<{ relative_path?: string; sha256?: string }>;
+        shards?: Array<{ relative_path?: string; sha256?: string; byte_offset?: number; byte_length?: number; range_sha256?: string }>;
       } | null;
       if (!certPayload || !manifest) throw new Error('proof files unreadable');
       if (!certBindsManifest(certPayload.cert, manifest as unknown as Record<string, unknown>)) {
         throw new Error('manifest does not bind to the pinning certificate');
       }
-      const shardBytes = fs.readFileSync(shardFilePath);
-      const actualSha = createHash('sha256').update(shardBytes).digest('hex');
-      ok = (manifest.shards ?? []).some((sh) => sh.relative_path === shardRelFromRoot && sh.sha256 === actualSha);
+      const entry = (manifest.shards ?? []).find((sh) => sh.relative_path === shardRelFromRoot);
+      if (!entry) throw new Error('no shard entry for this file');
+      if (typeof entry.byte_offset === 'number' && typeof entry.byte_length === 'number' && typeof entry.range_sha256 === 'string') {
+        if (lineByteStart === undefined || lineByteEnd === undefined) throw new Error('range-pinned entry requires line span');
+        if (lineByteStart < entry.byte_offset || lineByteEnd > entry.byte_offset + entry.byte_length) {
+          throw new Error('line outside pinned range — orphan or foreign bytes earn zero credit');
+        }
+        const range = readSegmentRange(shardFilePath, entry.byte_offset, entry.byte_length);
+        if (!range) throw new Error('pinned range unreadable');
+        const actualSha = createHash('sha256').update(range).digest('hex');
+        ok = actualSha === entry.range_sha256;
+      } else {
+        const shardBytes = fs.readFileSync(shardFilePath);
+        const actualSha = createHash('sha256').update(shardBytes).digest('hex');
+        ok = entry.sha256 === actualSha;
+      }
     } catch { ok = false; }
     shardAuthenticCache.set(cacheKey, ok);
     return ok;
@@ -248,7 +276,17 @@ export function collectEpochBatchCoverage(committedRoot: string): { coveredIds: 
       if (!fs.statSync(dir).isDirectory()) continue;
     } catch { continue; }
     for (const shard of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl'))) {
-      for (const line of fs.readFileSync(path.join(dir, shard), 'utf8').split(/\r?\n/)) {
+      // byte-accurate line iteration: each line's byte span must be known so range-pinned
+      // authenticity can check containment (lines outside the pinned range earn no credit).
+      const fileBuf = fs.readFileSync(path.join(dir, shard));
+      let scanPos = 0;
+      const byteLines: Array<{ line: string; start: number; end: number }> = [];
+      for (const rawLine of fileBuf.toString('utf8').split(/\r?\n/)) {
+        const start = scanPos;
+        scanPos += Buffer.byteLength(rawLine, 'utf8') + 1;
+        byteLines.push({ line: rawLine, start, end: scanPos });
+      }
+      for (const { line, start: lineByteStart, end: lineByteEnd } of byteLines) {
         if (!line.trim() || !line.includes('core:epoch_batch_certificate')) continue;
         try {
           const rec = JSON.parse(line) as { kind?: string; payload?: { type?: string; certificate?: { covered_record_ids?: unknown } } };
@@ -257,7 +295,7 @@ export function collectEpochBatchCoverage(committedRoot: string): { coveredIds: 
           if (!lineTxnId || lineTxnId === 'pending' || !finalizedTxnIds.has(lineTxnId)) continue;
           const shardFilePath = path.join(dir, shard);
           const shardRel = path.posix.join('history', 'committed', lineageDir, shard);
-          if (!shardAuthentic(lineTxnId, shardFilePath, shardRel)) continue;
+          if (!shardAuthentic(lineTxnId, shardFilePath, shardRel, lineByteStart, lineByteEnd)) continue;
           const ids = rec.payload.certificate?.covered_record_ids;
           if (!Array.isArray(ids)) continue;
           // xiaoc 5r-r2: coverage credit requires a verifiable audit trail. The blob is
@@ -548,14 +586,34 @@ function paddedShardSeq(seq: number | undefined): string | null {
   return String(seq).padStart(6, '0');
 }
 
+// shard consolidation phase 2′: canonical shard paths are dual-shape forever. Legacy
+// per-transaction files are `<seq>_<txn>.jsonl`; range-pinned entries live in per-writer
+// segments `seg_<writer>_<NNNNNN>.jsonl`. The writer id in the segment name is path
+// metadata, not trust input — the pin chain validates bytes, never names.
+// segment canonical rule: correct directory + well-formed per-writer segment filename.
+// Anything deeper (which writer, which sequence) is path metadata, never trust input.
+function canonicalSegmentRelPath(shard: ShardEntry, kind: 'lineage' | 'journal'): string | null {
+  if (!isRangePinnedShard(shard)) return null;
+  const parts = shard.relative_path.split('/');
+  const fileName = parts[parts.length - 1] ?? '';
+  if (!SEGMENT_FILE_RE.test(fileName)) return null;
+  const prefix = kind === 'lineage'
+    ? ['history', 'committed', shard.lineage_id ?? '']
+    : ['coordination', 'journal', 'committed'];
+  const expected = path.posix.join(...prefix, fileName);
+  return shard.relative_path === expected ? expected : null;
+}
+
 function canonicalLineageShardPath(shard: ShardEntry, txnId: string): string | null {
   if (!shard.lineage_id || !isSafeTxnComponent(shard.lineage_id)) return null;
+  if (isRangePinnedShard(shard)) return canonicalSegmentRelPath(shard, 'lineage');
   const seq = paddedShardSeq(shard.seq);
   if (!seq) return null;
   return path.posix.join('history', 'committed', shard.lineage_id, `${seq}_${txnId}.jsonl`);
 }
 
 function canonicalJournalShardPath(shard: ShardEntry, txnId: string): string | null {
+  if (isRangePinnedShard(shard)) return canonicalSegmentRelPath(shard, 'journal');
   const seq = paddedShardSeq(shard.seq);
   if (!seq) return null;
   return path.posix.join('coordination', 'journal', 'committed', `${seq}_${txnId}.jsonl`);
@@ -884,6 +942,8 @@ export interface FsckReport {
   space_id: string;
   ok: boolean;
   rebuilt: boolean;
+  /** shard consolidation 2′: unpin'd bytes inside segment files — telemetry only, never a gate */
+  segment_orphans?: Array<{ path: string; orphan_bytes: number; file_size: number }>;
   txn_reports: FsckTxnReport[];
   lineage_health: Record<string, LineageProjectionHealth>;
   divergent_lineage_heads: Record<string, string[]>;
@@ -2096,19 +2156,25 @@ export class LocalOfflineEngine {
       } finally {
         fs.closeSync(fd);
       }
-      const seqStr = String(nextSeq).padStart(6, '0');
-      const targetRel = path.posix.join(
-        'history',
-        'committed',
-        sInput.lineage_id,
-        `${seqStr}_${txnId}.jsonl`,
-      );
+      // shard consolidation phase 2′: append to the writer's open segment instead of
+      // minting a per-transaction file. The range coordinates are assigned HERE at
+      // prepare time (lease serialization makes the segment tail stable between prepare
+      // and publish — any competing commit invalidates this transaction at the CAS
+      // before it can publish), so the manifest pins them cryptographically.
+      const lineageCommittedDir = path.join(layout.historyCommittedDir, sInput.lineage_id);
+      fs.mkdirSync(lineageCommittedDir, { recursive: true });
+      const jsonlBytes = Buffer.from(jsonl, 'utf8');
+      const seg = selectAppendSegment(lineageCommittedDir, this.identity.device_id, jsonlBytes.byteLength);
+      const targetRel = path.posix.join('history', 'committed', sInput.lineage_id, seg.fileName);
       shards.push({
         relative_path: targetRel,
         sha256: shardSha,
         lineage_id: sInput.lineage_id,
         seq: nextSeq,
-      });
+        byte_offset: seg.offset,
+        byte_length: jsonlBytes.byteLength,
+        range_sha256: sha256Hex(jsonlBytes),
+      } as ShardEntry);
       stagedLineageFiles.push({
         lineage_id: sInput.lineage_id,
         seq: nextSeq,
@@ -2136,14 +2202,18 @@ export class LocalOfflineEngine {
       } finally {
         fs.closeSync(fd);
       }
-      const seqStr = String(nextJSeq).padStart(6, '0');
-      const jTargetRel = path.posix.join(
-        'coordination',
-        'journal',
-        'committed',
-        `${seqStr}_${txnId}.jsonl`,
-      );
-      journalShard = { relative_path: jTargetRel, sha256: jSha, seq: nextJSeq };
+      fs.mkdirSync(layout.journalCommittedDir, { recursive: true });
+      const jJsonlBytes = Buffer.from(jJsonl, 'utf8');
+      const jSeg = selectAppendSegment(layout.journalCommittedDir, this.identity.device_id, jJsonlBytes.byteLength);
+      const jTargetRel = path.posix.join('coordination', 'journal', 'committed', jSeg.fileName);
+      journalShard = {
+        relative_path: jTargetRel,
+        sha256: jSha,
+        seq: nextJSeq,
+        byte_offset: jSeg.offset,
+        byte_length: jJsonlBytes.byteLength,
+        range_sha256: sha256Hex(jJsonlBytes),
+      } as ShardEntry;
       stagedJournalFile = {
         seq: nextJSeq,
         staging_path: jStagingPath,
@@ -2343,14 +2413,24 @@ export class LocalOfflineEngine {
     for (const sf of ctx.staged_lineage_files) {
       const target = path.join(layout.rootDir, ...sf.target_rel.split('/'));
       const raw = fs.readFileSync(sf.staging_path);
-      publishImmutable(path.dirname(sf.staging_path), target, raw, sf.sha256);
+      // shard consolidation phase 2′: the shard target is a byte range of the writer's
+      // shared segment, not a per-transaction immutable file. The manifest carries the
+      // pinned coordinates; appendToSegment writes them byte-deterministically at the
+      // pinned offset with the full durability ceremony (fd fsync unconditional),
+      // idempotent over torn prefixes and retries alike.
+      const shardEntry = ctx.manifest.shards.find((s) => s.lineage_id === sf.lineage_id && s.relative_path === sf.target_rel);
+      if (!shardEntry || !isRangePinnedShard(shardEntry)) throw new Error(`missing pinned range coordinates for shard ${sf.target_rel}`);
+      appendToSegment(target, shardEntry.byte_offset!, raw);
+      fsyncDirAbsolute(path.dirname(target));
     }
 
     if (ctx.staged_journal_file) {
       const jf = ctx.staged_journal_file;
       const target = path.join(layout.rootDir, ...jf.target_rel.split('/'));
       const raw = fs.readFileSync(jf.staging_path);
-      publishImmutable(path.dirname(jf.staging_path), target, raw, jf.sha256);
+      if (!ctx.manifest.journal_shard || !isRangePinnedShard(ctx.manifest.journal_shard)) throw new Error(`missing pinned range coordinates for journal shard ${jf.target_rel}`);
+      appendToSegment(target, ctx.manifest.journal_shard.byte_offset!, raw);
+      fsyncDirAbsolute(path.dirname(target));
     }
 
     // shard consolidation phase 3: the manifest is no longer published as a separate
@@ -2406,22 +2486,33 @@ export class LocalOfflineEngine {
     // 1) OUTSIDE write lock: verify SHA-256 closure
     let verifiedCount = 0;
     const closureHashes: string[] = [];
-    for (const s of ctx.manifest.shards) {
+    // dual-shape closure verification (shard consolidation phase 2′): range-pinned entries
+    // verify exactly the pinned bytes of the shared segment; legacy entries hash the whole
+    // immutable file. The closure digest semantics are unchanged — the hash of the bytes the
+    // transaction itself committed, either way.
+    const verifyShardClosure = (s: ShardEntry, label: string): string => {
       const p = path.join(layout.rootDir, ...s.relative_path.split('/'));
+      if (isRangePinnedShard(s)) {
+        const range = readSegmentRange(p, s.byte_offset!, s.byte_length!);
+        if (!range) throw new Error(`Publication closure check failed for ${label}: pinned range absent in ${s.relative_path}`);
+        const actual = sha256Hex(range);
+        if (actual !== s.range_sha256) {
+          throw new Error(`Publication closure check failed for ${label} (range pin)`);
+        }
+        return actual;
+      }
       const actual = sha256Hex(fs.readFileSync(p));
       if (actual !== s.sha256) {
-        throw new Error(`Publication closure check failed for shard ${s.relative_path}`);
+        throw new Error(`Publication closure check failed for ${label === 'journal shard' ? 'journal shard' : `shard ${s.relative_path}`}`);
       }
-      closureHashes.push(actual);
+      return actual;
+    };
+    for (const s of ctx.manifest.shards) {
+      closureHashes.push(verifyShardClosure(s, `shard ${s.relative_path}`));
       verifiedCount += 1;
     }
     if (ctx.manifest.journal_shard) {
-      const jp = path.join(layout.rootDir, ...ctx.manifest.journal_shard.relative_path.split('/'));
-      const actual = sha256Hex(fs.readFileSync(jp));
-      if (actual !== ctx.manifest.journal_shard.sha256) {
-        throw new Error(`Publication closure check failed for journal shard`);
-      }
-      closureHashes.push(actual);
+      closureHashes.push(verifyShardClosure(ctx.manifest.journal_shard, 'journal shard'));
       verifiedCount += 1;
     }
     for (const b of ctx.manifest.blobs) {
@@ -2837,41 +2928,113 @@ export class LocalOfflineEngine {
               try {
                 if (!fs.statSync(dir).isDirectory()) continue;
               } catch { continue; }
-              // L4: running weakest-ingredient aggregate over the lineage's ordered history —
-              // an anchor closes over everything before it, so its grade is the aggregate at
-              // its position. Aggregation can never be stronger than its ingredients.
-              let runningWeakest: string | null = null;
-              for (const shard of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort()) {
+              // L4: running weakest-ingredient aggregate over the lineage's causal history —
+              // an anchor closes over everything causally before it, so its grade is the
+              // aggregate at its position. Aggregation can never be stronger than its
+              // ingredients. shard consolidation 2′ ordering discipline (xiaoc step5 ruling):
+              // the order MUST come from the anchor DAG, not file position or segment
+              // offset — per-writer multi-segment streams interleave cross-writer entries
+              // with no meaningful file order (and federated per-txn files arrive scrambled
+              // too, so this was latently true before segments). Any topological
+              // linearization of the DAG is correct: every ancestor transaction aggregates
+              // before the anchor that closes over it. Cycle/missing-parent remainders
+              // degrade to deterministic txn-id order — causal corruption is fsck's domain,
+              // grading must simply never invent order from readdir noise.
+              type TxnGroup = { txnId: string; lines: string[]; anchorId: string | null; parents: string[] };
+              const groups = new Map<string, TxnGroup>();
+              const orphanLines: string[] = [];
+              for (const shard of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl'))) {
                 for (const line of fs.readFileSync(path.join(dir, shard), 'utf8').split(/\r?\n/)) {
                   if (!line.trim()) continue;
+                  let lineTxnId: string | undefined;
                   try {
-                    const rec = JSON.parse(line) as {
-                      kind?: string; control_id?: string; event_id?: string;
-                      payload?: { type?: string; anchor?: { anchor_id?: string } };
-                    };
-                    if (rec.kind !== 'event' && rec.kind !== 'control') continue;
-                    const type = rec.payload?.type;
-                    const isAnchor = rec.kind === 'control' && type === 'core:anchor';
-                    const def = type ? this.registry.find(rec.kind === 'event' ? 'event' : 'control', type) : undefined;
-                    const recordId = rec.kind === 'event' ? rec.event_id : rec.control_id;
-                    // L9: an unattested-observation pin holds the record at unknown for its
-                    // lifetime — the birth attestation reality cannot be retroactively
-                    // upgraded by any local registration, however strong.
-                    const pinned = !!recordId && unattestedPins!.has(recordId);
-                    const grade = pinned || !def ? 'unknown' : gradeOfDef(def, recordId ?? '');
-                    if (rec.kind === 'event' && recordId) eventGrades.set(recordId, grade);
-                    if (rec.kind === 'event' && type === 'core:cross_stream_message') {
-                      const mid = (rec.payload as { message_id?: string }).message_id;
-                      if (typeof mid === 'string' && mid) messageGrades.set(mid, grade);
-                    }
-                    if (!isAnchor) {
-                      if (runningWeakest === null || GRADE_ORDER[grade] < GRADE_ORDER[runningWeakest]) runningWeakest = grade;
-                    } else {
-                      const anchorId = rec.payload?.anchor?.anchor_id;
-                      if (anchorId) anchorGrades.set(anchorId, runningWeakest ?? 'full');
+                    lineTxnId = (JSON.parse(line) as { commit_txn_id?: string }).commit_txn_id;
+                  } catch { /* unparseable lines are fsck's domain */ }
+                  if (!lineTxnId || lineTxnId === 'pending') { orphanLines.push(line); continue; }
+                  if (!groups.has(lineTxnId)) groups.set(lineTxnId, { txnId: lineTxnId, lines: [], anchorId: null, parents: [] });
+                  groups.get(lineTxnId)!.lines.push(line);
+                }
+              }
+              const anchorToTxn = new Map<string, string>();
+              for (const g of groups.values()) {
+                for (const line of g.lines) {
+                  try {
+                    const rec = JSON.parse(line) as { kind?: string; payload?: { type?: string; anchor?: { anchor_id?: string; parents?: string[] } } };
+                    if (rec.kind === 'control' && rec.payload?.type === 'core:anchor' && rec.payload.anchor?.anchor_id) {
+                      g.anchorId = rec.payload.anchor.anchor_id;
+                      g.parents = Array.isArray(rec.payload.anchor.parents) ? rec.payload.anchor.parents : [];
+                      anchorToTxn.set(g.anchorId, g.txnId);
                     }
                   } catch { /* malformed lines are fsck's domain */ }
                 }
+              }
+              // Kahn topological sort over the txn DAG (parent-txn → child-txn edges),
+              // deterministic txn-id tie-break so grading never depends on readdir order.
+              const indegree = new Map<string, number>();
+              const children = new Map<string, string[]>();
+              for (const g of groups.values()) {
+                let deg = 0;
+                for (const parentAnchor of g.parents) {
+                  const parentTxn = anchorToTxn.get(parentAnchor);
+                  if (parentTxn && parentTxn !== g.txnId) {
+                    deg += 1;
+                    if (!children.has(parentTxn)) children.set(parentTxn, []);
+                    children.get(parentTxn)!.push(g.txnId);
+                  }
+                }
+                indegree.set(g.txnId, deg);
+              }
+              const ready = [...groups.keys()].filter((t) => (indegree.get(t) ?? 0) === 0).sort();
+              const topoOrder: string[] = [];
+              const seen = new Set<string>();
+              while (ready.length > 0) {
+                const t = ready.shift()!;
+                if (seen.has(t)) continue;
+                seen.add(t);
+                topoOrder.push(t);
+                for (const c of (children.get(t) ?? []).sort()) {
+                  indegree.set(c, (indegree.get(c) ?? 0) - 1);
+                  if ((indegree.get(c) ?? 0) <= 0 && !seen.has(c)) ready.push(c);
+                }
+                ready.sort();
+              }
+              for (const t of [...groups.keys()].sort()) if (!seen.has(t)) topoOrder.push(t);
+              const orderedLines: string[] = [];
+              for (const t of topoOrder) orderedLines.push(...groups.get(t)!.lines);
+              // orphan lines carry no verifiable causal position — they aggregate last so
+              // they can never strengthen any anchor's ingredients, only weaken (the safe
+              // direction for a weakest-ingredient aggregate).
+              orderedLines.push(...orphanLines);
+              let runningWeakest: string | null = null;
+              for (const line of orderedLines) {
+                if (!line.trim()) continue;
+                try {
+                  const rec = JSON.parse(line) as {
+                    kind?: string; control_id?: string; event_id?: string;
+                    payload?: { type?: string; anchor?: { anchor_id?: string } };
+                  };
+                  if (rec.kind !== 'event' && rec.kind !== 'control') continue;
+                  const type = rec.payload?.type;
+                  const isAnchor = rec.kind === 'control' && type === 'core:anchor';
+                  const def = type ? this.registry.find(rec.kind === 'event' ? 'event' : 'control', type) : undefined;
+                  const recordId = rec.kind === 'event' ? rec.event_id : rec.control_id;
+                  // L9: an unattested-observation pin holds the record at unknown for its
+                  // lifetime — the birth attestation reality cannot be retroactively
+                  // upgraded by any local registration, however strong.
+                  const pinned = !!recordId && unattestedPins!.has(recordId);
+                  const grade = pinned || !def ? 'unknown' : gradeOfDef(def, recordId ?? '');
+                  if (rec.kind === 'event' && recordId) eventGrades.set(recordId, grade);
+                  if (rec.kind === 'event' && type === 'core:cross_stream_message') {
+                    const mid = (rec.payload as { message_id?: string }).message_id;
+                    if (typeof mid === 'string' && mid) messageGrades.set(mid, grade);
+                  }
+                  if (!isAnchor) {
+                    if (runningWeakest === null || GRADE_ORDER[grade] < GRADE_ORDER[runningWeakest]) runningWeakest = grade;
+                  } else {
+                    const anchorId = rec.payload?.anchor?.anchor_id;
+                    if (anchorId) anchorGrades.set(anchorId, runningWeakest ?? 'full');
+                  }
+                } catch { /* malformed lines are fsck's domain */ }
               }
             }
           }
@@ -3492,18 +3655,17 @@ export class LocalOfflineEngine {
                 `Fail-closed recovery abort: invalid commit_intent_proof signature for txn ${row.txn_id}: ${sigCheck.reason ?? 'untrusted'}`,
               );
             }
+            // dual-shape (shard consolidation 2′): verify exactly the pinned bytes, either
+            // the byte range inside the shared segment or the whole legacy immutable file.
             for (const s of manifest.shards) {
-              const sp = path.join(layout.rootDir, ...s.relative_path.split('/'));
-              if (!fs.existsSync(sp) || sha256Hex(fs.readFileSync(sp)) !== s.sha256) {
+              const pinned = readShardPinnedBytes(layout.rootDir, s);
+              if (!pinned || sha256Hex(pinned) !== shardPinnedHash(s)) {
                 throw new Error(`Fail-closed recovery abort: missing or corrupted shard ${s.relative_path}`);
               }
             }
             if (manifest.journal_shard) {
-              const jp = path.join(layout.rootDir, ...manifest.journal_shard.relative_path.split('/'));
-              if (
-                !fs.existsSync(jp) ||
-                sha256Hex(fs.readFileSync(jp)) !== manifest.journal_shard.sha256
-              ) {
+              const jpinned = readShardPinnedBytes(layout.rootDir, manifest.journal_shard);
+              if (!jpinned || sha256Hex(jpinned) !== shardPinnedHash(manifest.journal_shard)) {
                 throw new Error(`Fail-closed recovery abort: missing or corrupted journal shard`);
               }
             }
@@ -3566,14 +3728,28 @@ export class LocalOfflineEngine {
           for (const s of manifest.shards) {
             const st = path.join(layout.historyStagingDir, row.txn_id, `${s.lineage_id}.jsonl`);
             const tgt = path.join(layout.rootDir, ...s.relative_path.split('/'));
-            if (fs.existsSync(st) && !fs.existsSync(tgt)) {
+            if (isRangePinnedShard(s)) {
+              // shard consolidation 2′: replay is byte-deterministic at the pinned offset —
+              // appendToSegment is idempotent over torn prefixes (partial crash write) and
+              // full replays alike, so roll-forward runs it unconditionally. A crash between
+              // the original append and finalize leaves exactly the state this repairs.
+              if (fs.existsSync(st)) {
+                appendToSegment(tgt, s.byte_offset!, fs.readFileSync(st));
+                fsyncDirAbsolute(path.dirname(tgt));
+              }
+            } else if (fs.existsSync(st) && !fs.existsSync(tgt)) {
               publishImmutable(path.dirname(st), tgt, fs.readFileSync(st), s.sha256);
             }
           }
           if (manifest.journal_shard) {
             const st = path.join(layout.journalStagingDir, `${row.txn_id}.jsonl`);
             const tgt = path.join(layout.rootDir, ...manifest.journal_shard.relative_path.split('/'));
-            if (fs.existsSync(st) && !fs.existsSync(tgt)) {
+            if (isRangePinnedShard(manifest.journal_shard)) {
+              if (fs.existsSync(st)) {
+                appendToSegment(tgt, manifest.journal_shard.byte_offset!, fs.readFileSync(st));
+                fsyncDirAbsolute(path.dirname(tgt));
+              }
+            } else if (fs.existsSync(st) && !fs.existsSync(tgt)) {
               publishImmutable(path.dirname(st), tgt, fs.readFileSync(st), manifest.journal_shard.sha256);
             }
           }
@@ -3910,8 +4086,15 @@ export class LocalOfflineEngine {
           incompleteReason = `Missing or non-regular shard ${s.relative_path}`;
           break;
         }
-        const bytes = fs.readFileSync(sp);
-        if (sha256Hex(bytes) !== s.sha256) {
+        // dual-shape (shard consolidation 2′): range-pinned entries verify exactly the
+        // pinned bytes inside the shared segment; legacy entries the whole file.
+        const pinnedBytes = readShardPinnedBytes(layout.rootDir, s);
+        if (!pinnedBytes) {
+          incompleteReason = `Pinned bytes absent or out of bounds for shard ${s.relative_path}`;
+          break;
+        }
+        const bytes = pinnedBytes;
+        if (sha256Hex(bytes) !== shardPinnedHash(s)) {
           incompleteReason = `SHA-256 mismatch on shard ${s.relative_path}`;
           break;
         }
@@ -4027,8 +4210,9 @@ export class LocalOfflineEngine {
           if (!jp) {
             incompleteReason = `Missing or non-regular journal shard ${manifest.journal_shard.relative_path}`;
           } else {
-            const jBytes = fs.readFileSync(jp);
-            if (sha256Hex(jBytes) !== manifest.journal_shard.sha256) {
+            const jPinnedBytes = readShardPinnedBytes(layout.rootDir, manifest.journal_shard);
+            const jBytes = jPinnedBytes ?? Buffer.alloc(0);
+            if (!jPinnedBytes || sha256Hex(jBytes) !== shardPinnedHash(manifest.journal_shard)) {
               incompleteReason = `SHA-256 mismatch on journal shard`;
             } else {
               for (const l of jBytes.toString('utf8').split(/\r?\n/)) {
@@ -4567,6 +4751,32 @@ export class LocalOfflineEngine {
       space_id: spaceId,
       ok: !hasQuarantine && !hasDivergentHeads && !hasDivergentJournal && !jProj.has_blocking_conflict && proofBlobFindings.every((f) => f.ok),
       rebuilt: Boolean(options.rebuildSqlite),
+      // shard consolidation 2′ orphan telemetry: bytes inside segment files that no verified
+      // manifest pins — crash remnants and tampering are principle-wise indistinguishable,
+      // both inert noise earning zero credit. NEVER truncated (immutability + sync byte
+      // idempotency); this is observability, not a correctness gate.
+      segment_orphans: (() => {
+        const reports: Array<{ path: string; orphan_bytes: number; file_size: number }> = [];
+        const pinnedByFile = new Map<string, Array<{ byte_offset: number; byte_length: number }>>();
+        for (const d of txnData.values()) {
+          if (d.report.status !== 'verified' || !d.manifest) continue;
+          for (const shard of [...d.manifest.shards, ...(d.manifest.journal_shard ? [d.manifest.journal_shard] : [])]) {
+            if (!isRangePinnedShard(shard)) continue;
+            if (!pinnedByFile.has(shard.relative_path)) pinnedByFile.set(shard.relative_path, []);
+            pinnedByFile.get(shard.relative_path)!.push({ byte_offset: shard.byte_offset!, byte_length: shard.byte_length! });
+          }
+        }
+        for (const [rel, ranges] of pinnedByFile) {
+          try {
+            const filePath = path.join(layout.rootDir, ...rel.split('/'));
+            if (!fs.existsSync(filePath)) continue;
+            const stat = fs.statSync(filePath);
+            const report = orphanBytesReport(filePath, ranges);
+            if (report.orphanBytes > 0) reports.push({ path: rel, orphan_bytes: report.orphanBytes, file_size: stat.size });
+          } catch { /* unreadable segments are already covered by the verification chain */ }
+        }
+        return reports;
+      })(),
       txn_reports: txnReports,
       lineage_health: lineageHealth,
       divergent_lineage_heads: divergentLineageHeads,
@@ -4675,10 +4885,10 @@ export class LocalOfflineEngine {
       seenShardLineages.add(shard.lineage_id);
       if (!Object.hasOwn(manifest.expected_parent_heads, shard.lineage_id)) return null;
       if (shard.relative_path !== canonicalLineageShardPath(shard, txnId)) return null;
-      const shardPath = existingRegularFileInsideRoot(layout.rootDir, shard.relative_path);
-      if (!shardPath) return null;
-      const bytes = fs.readFileSync(shardPath);
-      if (sha256Hex(bytes) !== shard.sha256) return null;
+      const shardBytes = readShardPinnedBytes(layout.rootDir, shard);
+      if (!shardBytes) return null;
+      if (sha256Hex(shardBytes) !== shardPinnedHash(shard)) return null;
+      const bytes = shardBytes;
       const rows: LineageShardLine[] = [];
       let anchorCount = 0;
       for (const row of bytes.toString('utf8').split(/\r?\n/)) {
@@ -4723,10 +4933,10 @@ export class LocalOfflineEngine {
 
     if (manifest.journal_shard) {
       if (manifest.journal_shard.relative_path !== canonicalJournalShardPath(manifest.journal_shard, txnId)) return null;
-      const journalPath = existingRegularFileInsideRoot(layout.rootDir, manifest.journal_shard.relative_path);
-      if (!journalPath) return null;
-      const bytes = fs.readFileSync(journalPath);
-      if (sha256Hex(bytes) !== manifest.journal_shard.sha256) return null;
+      const journalBytes = readShardPinnedBytes(layout.rootDir, manifest.journal_shard);
+      if (!journalBytes) return null;
+      if (sha256Hex(journalBytes) !== shardPinnedHash(manifest.journal_shard)) return null;
+      const bytes = journalBytes;
       for (const row of bytes.toString('utf8').split(/\r?\n/)) {
         if (!row.trim()) continue;
         try {

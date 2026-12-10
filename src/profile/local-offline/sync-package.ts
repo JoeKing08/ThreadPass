@@ -1,7 +1,9 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { canonicalJson, canonicalSha256, newId, sha256Hex } from '../../core/canonical.js';
 import { fsyncDirAbsolute, publishImmutable, syncParentDirIfSupported } from './acl-and-fs.js';
+import { SEGMENT_FILE_RE } from './segments.js';
 import { canonicalObjectHash } from './crypto-keys.js';
 import type { LocalOfflineEngine } from './txn-engine.js';
 import { admitTrustEvidence, trustAuthorizationPath, trustDomainId, trustTransitionPath, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from './trust-evidence.js';
@@ -304,13 +306,15 @@ export function exportSyncPackage(
       if (!kind) throw new Error(`non-canonical sync artifact path ${rel}`);
       const src = path.join(layout.rootDir, ...rel.split('/'));
       if (!fs.existsSync(src) || !fs.statSync(src).isFile()) throw new Error(`missing export artifact ${rel}`);
-      // probe-verified (shard-growth probe, memory workload): history shards are
-      // per-transaction immutable files (`000001_txn_<id>.jsonl`), so they are as
-      // skippable as manifests/certs/blobs — a path the target holds is byte-identical
-      // by publication immutability. Journal shards stay unskippable conservatively:
-      // they are absent from the memory workload entirely and their cross-txn growth
-      // semantics in other workloads are not probe-verified.
-      const isUnskippableShard = kind === 'journal_shard';
+      // shard consolidation 2′: history shards are dual-shape. Legacy per-transaction
+      // files are immutable and as skippable as manifests/certs/blobs — a path the target
+      // holds is byte-identical by publication immutability. Per-writer SEGMENTS are
+      // append-only growth files: the path the target holds is a PREFIX, never the final
+      // shape, so delta-skip must never apply — open segments retransmit every round
+      // (ratified cost in the v2 design; import converges idempotently via prefix-merge).
+      // Journal shards are segments now too, same rule.
+      const fileName = rel.split('/').pop() ?? '';
+      const isUnskippableShard = kind === 'journal_shard' || SEGMENT_FILE_RE.test(fileName);
       if (skipPaths.has(rel) && !isUnskippableShard) {
         excluded.push({ ref: rel, reason: 'delta_already_synced' });
         continue;
@@ -637,7 +641,43 @@ export function importSyncPackage(
       try {
         for (const entry of manifest.artifact_entries.filter((e) => e.kind !== 'trust_evidence')) {
           const bytes = fs.readFileSync(path.join(packageDir, ...entry.path.split('/')));
-          const result = publishImmutable(importStaging, path.join(layout.rootDir, ...entry.path.split('/')), bytes, entry.sha256, undefined, dirSyncBatch);
+          const targetPath = path.join(layout.rootDir, ...entry.path.split('/'));
+          const fileName = entry.path.split('/').pop() ?? '';
+          if (SEGMENT_FILE_RE.test(fileName) && fs.existsSync(targetPath)) {
+            // shard consolidation 2′: segments are append-only, not immutable — the local
+            // copy may be behind (prefix), ahead (incoming is a prefix of local), or equal.
+            // Divergent content at any shared offset is a federation invariant violation
+            // (same writer stream must be byte-identical everywhere) and stays an error.
+            const local = fs.readFileSync(targetPath);
+            let merged = false;
+            if (local.equals(bytes)) {
+              idempotent++;
+              merged = true;
+            } else if (bytes.subarray(0, local.length).equals(local)) {
+              // local is a prefix of incoming: append the growth suffix durably
+              const fd = fs.openSync(targetPath, 'r+');
+              try {
+                const suffix = bytes.subarray(local.length);
+                let off = 0;
+                while (off < suffix.length) off += fs.writeSync(fd, suffix, off, suffix.length - off, local.length + off);
+                fs.fsyncSync(fd);
+              } finally { fs.closeSync(fd); }
+              dirSyncBatch.add(path.dirname(targetPath));
+              imported++;
+              merged = true;
+            } else if (local.subarray(0, bytes.length).equals(bytes)) {
+              idempotent++; // local already ahead — incoming adds nothing
+              merged = true;
+            }
+            if (merged) {
+              if (local.length < bytes.length && createHash('sha256').update(fs.readFileSync(targetPath)).digest('hex') !== entry.sha256) {
+                throw new Error(`segment merge verification failed for ${entry.path}`);
+              }
+              continue;
+            }
+            throw new Error(`segment stream diverged for ${entry.path} — same-writer bytes differ across replicas (federation invariant violation)`);
+          }
+          const result = publishImmutable(importStaging, targetPath, bytes, entry.sha256, undefined, dirSyncBatch);
           if (result.status === 'created') imported++; else idempotent++;
         }
       } catch (loopError) {

@@ -135,6 +135,96 @@ function writeCommittedCertAny(committedDir: string, txnId: string, cert: Transa
   }
 }
 
+/**
+ * shard consolidation 2′ tamper helpers: range-pinned shard entries live inside shared
+ * per-writer segments. Tampering must rewrite exactly the pinned byte range (preserving
+ * other transactions' bytes in the segment) and retarget the manifest entry pin —
+ * byte_length/range_sha256 for ranged entries, sha256 either way — so tests exercise the
+ * same adversarial surface regardless of layout shape.
+ */
+function rewriteShardBytesAny(rootDir: string, entry: { relative_path: string; byte_offset?: number; byte_length?: number }, newBytes: Buffer): void {
+  const filePath = path.join(rootDir, ...entry.relative_path.split('/'));
+  if (typeof entry.byte_offset === 'number' && typeof entry.byte_length === 'number') {
+    const existing = fs.readFileSync(filePath);
+    const merged = Buffer.concat([
+      existing.subarray(0, entry.byte_offset),
+      newBytes,
+      existing.subarray(entry.byte_offset + entry.byte_length),
+    ]);
+    fs.writeFileSync(filePath, merged);
+    return;
+  }
+  fs.writeFileSync(filePath, newBytes);
+}
+
+function readShardRowsAny(rootDir: string, entry: { relative_path: string; byte_offset?: number; byte_length?: number }): LineageShardLine[] {
+  const filePath = path.join(rootDir, ...entry.relative_path.split('/'));
+  let bytes: Buffer;
+  if (typeof entry.byte_offset === 'number' && typeof entry.byte_length === 'number') {
+    const whole = fs.readFileSync(filePath);
+    bytes = whole.subarray(entry.byte_offset, entry.byte_offset + entry.byte_length);
+  } else {
+    bytes = fs.readFileSync(filePath);
+  }
+  return bytes.toString('utf8').split(/\r?\n/).filter((l) => l.trim().length > 0).map((l) => JSON.parse(l) as LineageShardLine);
+}
+
+/**
+ * scan-based shard mutation (shard consolidation 2′): locates the transaction's rows by
+ * commit_txn_id directly in the segment byte stream — immune to offset shifts caused by
+ * earlier splices — splices the mutated rows in their place, and retargets the entry pin
+ * to the mutated span. Co-segment transactions positioned BEFORE this one are untouched;
+ * later ones shift, so multi-transaction tampering must re-scan per mutation (this helper
+ * always does).
+ */
+function mutateCommittedTxnShardRowsAny(
+  rootDir: string,
+  entry: { relative_path: string; sha256: string; byte_offset?: number; byte_length?: number; range_sha256?: string },
+  txnId: string,
+  mutator: (rows: LineageShardLine[]) => LineageShardLine[],
+): void {
+  const filePath = path.join(rootDir, ...entry.relative_path.split('/'));
+  const whole = fs.readFileSync(filePath);
+  const text = whole.toString('utf8');
+  const lines = text.split('\n');
+  let pos = 0;
+  let spanStart = -1;
+  let spanEnd = -1;
+  const rows: LineageShardLine[] = [];
+  for (const line of lines) {
+    const start = pos;
+    pos += Buffer.byteLength(line, 'utf8') + 1;
+    if (!line.trim()) continue;
+    let rec: LineageShardLine;
+    try {
+      rec = JSON.parse(line) as LineageShardLine;
+    } catch {
+      continue;
+    }
+    if ((rec as { commit_txn_id?: string }).commit_txn_id === txnId) {
+      if (spanStart === -1) spanStart = start;
+      spanEnd = pos;
+      rows.push(rec);
+    }
+  }
+  if (spanStart === -1) throw new Error(`no rows for txn ${txnId} in ${entry.relative_path}`);
+  const mutated = mutator(rows);
+  const newBytes = Buffer.from(mutated.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+  const merged = Buffer.concat([whole.subarray(0, spanStart), newBytes, whole.subarray(spanEnd)]);
+  fs.writeFileSync(filePath, merged);
+  entry.byte_offset = spanStart;
+  retargetShardPinAny(entry, newBytes);
+}
+
+function retargetShardPinAny(entry: { sha256: string; byte_offset?: number; byte_length?: number; range_sha256?: string }, newBytes: Buffer): void {
+  const sha = sha256Hex(newBytes);
+  entry.sha256 = sha;
+  if (typeof entry.byte_offset === 'number') {
+    entry.byte_length = newBytes.length;
+    entry.range_sha256 = sha;
+  }
+}
+
 class MockClock implements ClockPort {
   public domain = 'clk_test';
   public epoch = 'boot_1';
@@ -1135,23 +1225,19 @@ test('fsck quarantines a signed but lineage-invalid committed shard instead of r
     const layout = svc.engine.getLayout('proj_fc', 'thr_fc');
     const shard = committed.manifest.shards[0];
     const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
-    const rows = fs
-      .readFileSync(shardPath, 'utf8')
-      .split(/\r?\n/)
-      .filter((l) => l.trim().length > 0)
-      .map((l) => JSON.parse(l) as LineageShardLine);
+    const rows = readShardRowsAny(layout.rootDir, shard);
     const anchorRow = rows.find(
       (r): r is ControlRecord => r.kind === 'control' && r.payload.type === 'core:anchor',
     )!;
     (anchorRow.payload as { type: 'core:anchor'; anchor: LineageAnchor }).anchor.lineage_id =
       'strm_unleased';
-    const mutatedShardText = `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`;
-    fs.writeFileSync(shardPath, mutatedShardText, 'utf8');
-    const mutatedShardSha = sha256Hex(mutatedShardText);
+    const mutatedShardBytes = Buffer.from(`${rows.map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf8');
+    rewriteShardBytesAny(layout.rootDir, shard, mutatedShardBytes);
+    const mutatedShardSha = sha256Hex(mutatedShardBytes);
 
     const manifest = readCommittedManifestAny(layout.txnsCommittedDir, committed.txn_id);
     // (dual-shape read — standalone .manifest.json may not exist)
-    manifest.shards[0].sha256 = mutatedShardSha;
+    retargetShardPinAny(manifest.shards[0] as { sha256: string; byte_offset?: number; byte_length?: number; range_sha256?: string }, mutatedShardBytes);
     const { manifest_hash: _oldHash, ...unsignedManifest } = manifest;
     const mutatedManifestHash = manifestDigestPayload(unsignedManifest);
     manifest.manifest_hash = mutatedManifestHash;
@@ -1195,7 +1281,7 @@ test('fsck quarantines a signed but lineage-invalid committed shard instead of r
       'active-context reads must exclude signed but lineage-invalid committed artifacts',
     );
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -1313,9 +1399,11 @@ test('fsck quarantines malformed shard and journal JSONL instead of throwing', (
     const layout = svc.engine.getLayout('proj_mj', 'thr_mj');
     mutateAndResignCommittedTxn(svc, 'proj_mj', 'thr_mj', shardTxn.txn_id, (manifest) => {
       const shard = manifest.shards[0];
-      const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
-      fs.writeFileSync(shardPath, '{malformed jsonl\n', 'utf8');
-      shard.sha256 = sha256Hex('{malformed jsonl\n');
+      // shard consolidation 2′: malformation lives inside the pinned range — the pin is
+      // retargeted so fsck reads the range and finds malformed JSONL (not a bounds error)
+      const malformed = Buffer.from('{malformed jsonl\n', 'utf8');
+      rewriteShardBytesAny(layout.rootDir, shard, malformed);
+      retargetShardPinAny(shard as { sha256: string; byte_offset?: number; byte_length?: number; range_sha256?: string }, malformed);
     });
 
     const journalTxn = svc.engine.executeTransaction('proj_mj', {
@@ -1338,9 +1426,9 @@ test('fsck quarantines malformed shard and journal JSONL instead of throwing', (
     });
     mutateAndResignCommittedTxn(svc, 'proj_mj', 'thr_mj', journalTxn.txn_id, (manifest) => {
       const journal = manifest.journal_shard!;
-      const journalPath = path.join(layout.rootDir, ...journal.relative_path.split('/'));
-      fs.writeFileSync(journalPath, '{malformed journal\n', 'utf8');
-      journal.sha256 = sha256Hex('{malformed journal\n');
+      const malformed = Buffer.from('{malformed journal\n', 'utf8');
+      rewriteShardBytesAny(layout.rootDir, journal, malformed);
+      retargetShardPinAny(journal as { sha256: string; byte_offset?: number; byte_length?: number; range_sha256?: string }, malformed);
     });
 
     const report = svc.engine.runFsck('proj_mj', 'thr_mj');
@@ -1638,14 +1726,15 @@ test('fsck quarantines duplicate anchor identities instead of relying on insert-
     const manifest = readCommittedManifestAny(layout.txnsCommittedDir, child.txn_id);
     const shard = manifest.shards[0];
     const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
-    const rows = fs.readFileSync(shardPath, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as LineageShardLine);
+    const rows = readShardRowsAny(layout.rootDir, shard);
     for (const row of rows) {
       if (row.kind === 'control' && row.payload.type === 'core:anchor') {
         (row.payload as Extract<ControlRecord['payload'], { type: 'core:anchor' }>).anchor.anchor_id = init.anchor_id;
       }
     }
-    fs.writeFileSync(shardPath, rows.map((row) => JSON.stringify(row)).join('\n') + '\n', 'utf8');
-    shard.sha256 = sha256Hex(fs.readFileSync(shardPath));
+    const mutatedBytes = Buffer.from(rows.map((row) => JSON.stringify(row)).join('\n') + '\n', 'utf8');
+    rewriteShardBytesAny(layout.rootDir, shard, mutatedBytes);
+    retargetShardPinAny(shard as { sha256: string; byte_offset?: number; byte_length?: number; range_sha256?: string }, mutatedBytes);
     const { manifest_hash: _oldHash, ...unsignedManifest } = manifest;
     manifest.manifest_hash = manifestDigestPayload(unsignedManifest);
     writeCommittedManifestAny(layout.txnsCommittedDir, child.txn_id, manifest);
@@ -2986,17 +3075,16 @@ test('anchor reference cycles: write path rejects self/mutual loops; injected si
     const layout = svc.engine.getLayout('proj_cyc', 'thr_cyc');
     const shard = committed.manifest.shards[0];
     const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
-    const rows = fs.readFileSync(shardPath, 'utf8').split(/\r?\n/).filter((l) => l.trim().length > 0)
-      .map((l) => JSON.parse(l) as LineageShardLine);
+    const rows = readShardRowsAny(layout.rootDir, shard);
     const anchorRow = rows.find(
       (r): r is ControlRecord => r.kind === 'control' && r.payload.type === 'core:anchor',
     )!;
     (anchorRow.payload as { type: 'core:anchor'; anchor: LineageAnchor }).anchor.parents = [init.anchor_id, 'anc_inject'];
-    const mutatedShardText = `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`;
-    fs.writeFileSync(shardPath, mutatedShardText, 'utf8');
-    const mutatedShardSha = sha256Hex(mutatedShardText);
+    const mutatedShardBytes = Buffer.from(`${rows.map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf8');
+    rewriteShardBytesAny(layout.rootDir, shard, mutatedShardBytes);
+    const mutatedShardSha = sha256Hex(mutatedShardBytes);
     mutateAndResignCommittedTxn(svc, 'proj_cyc', 'thr_cyc', committed.txn_id, (manifest) => {
-      manifest.shards[0].sha256 = mutatedShardSha;
+      retargetShardPinAny(manifest.shards[0] as { sha256: string; byte_offset?: number; byte_length?: number; range_sha256?: string }, mutatedShardBytes);
     });
     // fix the closure digest over the mutated shard, mirroring the existing tamper harness
     const certPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.finalized.json`);
@@ -3272,30 +3360,29 @@ test('input dependency cycle across transactions: injected mutual dependency qua
       // (dual-shape read — standalone .manifest.json may not exist)
       const shard = manifest.shards[0]!;
       const shardPath = path.join(layout.rootDir, ...shard.relative_path.split('/'));
-      const lines = fs.readFileSync(shardPath, 'utf8').trimEnd().split('\n');
-      lines.push(JSON.stringify({
-        schema_version: lines[0] ? (JSON.parse(lines[0]) as { schema_version?: string }).schema_version ?? 'threadpass/v1' : 'threadpass/v1',
-        kind: 'control',
-        lineage_id: init.main_stream_id,
-        commit_txn_id: txnId,
-        payload: {
-          type: 'core:input_dependency_manifest',
-          manifest: {
-            input_dependency_id: depId,
-            items: [{
-              id: `${depId}_item`,
-              ref_type: 'anchor',
-              target_id: targetAnchor,
-              sha256: 'f'.repeat(64),
-              observability: 'exact',
-              required_for_recovery: false,
-            }],
+      mutateCommittedTxnShardRowsAny(layout.rootDir, shard as { relative_path: string; sha256: string; byte_offset?: number; byte_length?: number; range_sha256?: string }, txnId, (rows) => {
+        rows.push(JSON.parse(JSON.stringify({
+          schema_version: (rows[0] as { schema_version?: string }).schema_version ?? 'threadpass/v1',
+          kind: 'control',
+          lineage_id: init.main_stream_id,
+          commit_txn_id: txnId,
+          payload: {
+            type: 'core:input_dependency_manifest',
+            manifest: {
+              input_dependency_id: depId,
+              items: [{
+                id: `${depId}_item`,
+                ref_type: 'anchor',
+                target_id: targetAnchor,
+                sha256: 'f'.repeat(64),
+                observability: 'exact',
+                required_for_recovery: false,
+              }],
+            },
           },
-        },
-      }));
-      const newContent = lines.join('\n') + '\n';
-      fs.writeFileSync(shardPath, newContent);
-      shard.sha256 = sha256Hex(newContent);
+        })) as LineageShardLine);
+        return rows;
+      });
       return manifest;
     };
     // t1 deps on anc_dc2, t2 deps on anc_dc1 — a mutual dependency cycle across committed txns

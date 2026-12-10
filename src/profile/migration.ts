@@ -6,6 +6,7 @@ import { canonicalJson, canonicalSha256, sha256Hex } from '../core/canonical.js'
 import type { ConsensusTransactionBundle, OnlineConsensusProfile } from './online-consensus/profile.js';
 import { SharedLogCloudObjectProfile, type CloudTransactionBundle } from './shared-log-cloud-object/profile.js';
 import { parseCertFilePayload } from './local-offline/committed-cert.js';
+import { materializeSegmentObjects } from './local-offline/segments.js';
 
 export interface ProfileMigrationReport {
   imported_txn_ids: string[];
@@ -235,13 +236,24 @@ export function exportConsensusArtifacts(profile: OnlineConsensusProfile, namesp
     throw new Error(`consensus export refusing non-quorum-backed objects (heal replication first): ${nonAuthoritative.join(', ')}`);
   }
   fs.rmSync(outDir, { recursive: true, force: true });
-  const files: string[] = [];
+  // migration-boundary reassembly (shard consolidation 2′, xiaoc ruling): segment content
+  // replicated as extent objects must be reassembled into whole segment files for the
+  // round-trip — byte-for-byte identity with the source layout is the L8 doctrine, and
+  // the manifest range pins automatically re-verify the reassembled bytes downstream.
+  // Extent gaps mean incomplete migration: the segment is absent from the export, which
+  // downstream closure validation treats as missing evidence (fail-closed).
+  const objectsMap: Record<string, Uint8Array> = {};
   for (const row of rows) {
     const rel = row.key.slice(prefix.length);
     if (!rel || rel.includes('..') || rel.startsWith('/')) throw new Error(`unsafe consensus export path ${rel}`);
+    objectsMap[rel] = row.bytes;
+  }
+  materializeSegmentObjects(objectsMap);
+  const files: string[] = [];
+  for (const [rel, bytes] of Object.entries(objectsMap)) {
     const target = path.join(outDir, ...rel.split('/'));
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, row.bytes);
+    fs.writeFileSync(target, bytes);
     files.push(rel);
   }
   return files.sort();

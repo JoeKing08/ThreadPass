@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 
 import { HotPathSequencer, verifyProofBlobDeep, type MicroTransition } from '../../core/batch-attestation.js';
 import { certBindsManifest, readCommittedCert, readCommittedManifest } from '../local-offline/committed-cert.js';
+import { readSegmentRange } from '../local-offline/segments.js';
 
 /**
  * Hot-path session recovery — the production wiring of the epoch_batch machinery's
@@ -46,28 +47,47 @@ export function recoverCommittedCheckpointTick(
       if (f.endsWith('.finalized.json')) finalizedTxnIds.add(f.slice(0, -'.finalized.json'.length));
     }
   } catch { return { end_tick: endTick, certificate_count: count }; }
+  // twin of the txn-engine coverage scan — same xiaoc shard3-review binding requirement:
+  // the waterline is a scan-time trust effect (it decides what a resumed session treats
+  // as committed), so the manifest must prove it is the cert-pinned one before any
+  // hash-match credit is granted. shard consolidation 2′: range-aware — a certificate
+  // line earns waterline credit only when its own byte span lies inside the pinned
+  // range of the claiming transaction; orphan/foreign bytes earn nothing.
   const shardAuthenticCache = new Map<string, boolean>();
-  const shardAuthentic = (txnId: string, shardFilePath: string, shardRelFromRoot: string): boolean => {
-    const cacheKey = `${txnId} ${shardRelFromRoot}`;
+  const shardAuthentic = (
+    txnId: string,
+    shardFilePath: string,
+    shardRelFromRoot: string,
+    lineByteStart?: number,
+    lineByteEnd?: number,
+  ): boolean => {
+    const cacheKey = `${txnId} ${shardRelFromRoot} ${lineByteStart ?? ''} ${lineByteEnd ?? ''}`;
     const cached = shardAuthenticCache.get(cacheKey);
     if (cached !== undefined) return cached;
     let ok = false;
     try {
-      // twin of the txn-engine coverage scan — same xiaoc shard3-review binding requirement:
-      // the waterline is a scan-time trust effect (it decides what a resumed session treats
-      // as committed), so the manifest must prove it is the cert-pinned one before any
-      // hash-match credit is granted
       const certPayload = readCommittedCert(txnsCommittedDir, txnId);
       const manifest = readCommittedManifest(txnsCommittedDir, txnId) as {
-        shards?: Array<{ relative_path?: string; sha256?: string }>;
+        shards?: Array<{ relative_path?: string; sha256?: string; byte_offset?: number; byte_length?: number; range_sha256?: string }>;
       } | null;
       if (!certPayload || !manifest) throw new Error('proof files unreadable');
       if (!certBindsManifest(certPayload.cert, manifest as unknown as Record<string, unknown>)) {
         throw new Error('manifest does not bind to the pinning certificate');
       }
-      const shardBytes = fs.readFileSync(shardFilePath);
-      const actualSha = createHash('sha256').update(shardBytes).digest('hex');
-      ok = (manifest.shards ?? []).some((sh) => sh.relative_path === shardRelFromRoot && sh.sha256 === actualSha);
+      const entry = (manifest.shards ?? []).find((sh) => sh.relative_path === shardRelFromRoot);
+      if (!entry) throw new Error('no shard entry for this file');
+      if (typeof entry.byte_offset === 'number' && typeof entry.byte_length === 'number' && typeof entry.range_sha256 === 'string') {
+        if (lineByteStart === undefined || lineByteEnd === undefined) throw new Error('range-pinned entry requires line span');
+        if (lineByteStart < entry.byte_offset || lineByteEnd > entry.byte_offset + entry.byte_length) {
+          throw new Error('line outside pinned range');
+        }
+        const range = readSegmentRange(shardFilePath, entry.byte_offset, entry.byte_length);
+        if (!range) throw new Error('pinned range unreadable');
+        ok = createHash('sha256').update(range).digest('hex') === entry.range_sha256;
+      } else {
+        const shardBytes = fs.readFileSync(shardFilePath);
+        ok = entry.sha256 === createHash('sha256').update(shardBytes).digest('hex');
+      }
     } catch { ok = false; }
     shardAuthenticCache.set(cacheKey, ok);
     return ok;
@@ -79,7 +99,15 @@ export function recoverCommittedCheckpointTick(
     } catch { continue; }
     for (const shard of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl'))) {
       const shardFilePath = path.join(dir, shard);
-      for (const line of fs.readFileSync(shardFilePath, 'utf8').split(/\r?\n/)) {
+      const fileBuf = fs.readFileSync(shardFilePath);
+      let scanPos = 0;
+      const byteLines: Array<{ line: string; start: number; end: number }> = [];
+      for (const rawLine of fileBuf.toString('utf8').split(/\r?\n/)) {
+        const start = scanPos;
+        scanPos += Buffer.byteLength(rawLine, 'utf8') + 1;
+        byteLines.push({ line: rawLine, start, end: scanPos });
+      }
+      for (const { line, start: lineByteStart, end: lineByteEnd } of byteLines) {
         if (!line.trim() || !line.includes('core:epoch_batch_certificate')) continue;
         try {
           const rec = JSON.parse(line) as {
@@ -100,7 +128,7 @@ export function recoverCommittedCheckpointTick(
           const lineTxnId = rec.commit_txn_id;
           if (!lineTxnId || lineTxnId === 'pending' || !finalizedTxnIds.has(lineTxnId)) continue;
           const shardRel = path.posix.join('history', 'committed', lineageDir, shard);
-          if (!shardAuthentic(lineTxnId, shardFilePath, shardRel)) continue;
+          if (!shardAuthentic(lineTxnId, shardFilePath, shardRel, lineByteStart, lineByteEnd)) continue;
           const ref = typeof cert.proof_blob_ref === 'string' ? cert.proof_blob_ref : '';
           if (!/^[0-9a-f]{64}$/.test(ref)) continue;
           const blobPath = path.join(spaceRootDir, 'blobs', 'objects', ref.slice(0, 2), ref);

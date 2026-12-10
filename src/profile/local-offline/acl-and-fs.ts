@@ -159,11 +159,13 @@ export interface PublishFaultHooks {
 }
 
 /** fs.writeSync may legally return after a partial write; durability-critical files must loop. */
-export function writeAllToFd(fd: number, content: Uint8Array | string): void {
+export function writeAllToFd(fd: number, content: Uint8Array | string, position?: number): void {
   const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
   let offset = 0;
   while (offset < bytes.length) {
-    const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+    const written = position === undefined
+      ? fs.writeSync(fd, bytes, offset, bytes.length - offset)
+      : fs.writeSync(fd, bytes, offset, bytes.length - offset, position + offset);
     if (written <= 0) throw new Error(`writeSync made no progress after ${offset}/${bytes.length} bytes`);
     offset += written;
   }
