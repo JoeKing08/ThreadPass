@@ -91,7 +91,8 @@ const TOOLS = [
       properties: {
         content: { type: 'string', description: 'Full detailed content — never lossy-compressed' },
         category: { type: 'string', description: 'Free-form category, e.g. health/preference/project/relationship' },
-        importance: { type: 'number', description: '0..1000 — how critical when relevant (allergy≈950, lunch preference≈300)' },
+        importance: { type: 'number', description: '0..1000 — how critical when relevant (allergy≈950, lunch preference≈300). Values >= 850 ride the critical floor and require confirmation exactly uppercase YES' },
+        confirmation: { type: 'string', description: 'required exactly uppercase YES when importance >= 850' },
         tags: { type: 'array', items: { type: 'string' }, description: 'Tags including trigger contexts — for safety-critical memories, include the domains where they must surface (e.g. 饮食/食物/吃 for allergies) so weak-domain queries still recall them' },
         valid_from: { type: 'string', description: 'ISO-8601 start of when the fact is true in the world; omit for open-ended' },
         valid_to: { type: 'string', description: 'ISO-8601 end of validity; omit for open-ended' },
@@ -370,10 +371,30 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
     try {
       switch (name) {
         case 'memory_write': {
+          // birth-side ceremony gate (round-18 — symmetric completion of the round-9/17
+          // family): forget and update of high-value memories were already gated, but a
+          // model could mint a NEW memory self-awarded importance >= 850 and ride the
+          // critical floor from birth — bypassing the confirmation ceremony without ever
+          // touching it. When no delegate cert exists the write signs owner_self whose
+          // retrieval ceiling is 1000, so the trust-tier ceilings structurally cannot
+          // catch it; the anti-dumb YES gate is the only wall here, exactly as r9/r17.
+          // Probe-verified negative-first on the unfixed tree. The distiller writes via
+          // bank.write directly (host-internal path), never through this MCP surface, so
+          // the semi-passive pipeline is unaffected — same scoping discipline as r9/r17.
+          const claimedImportance = typeof args.importance === 'number' ? args.importance : 500;
+          if (claimedImportance >= 850 && args.confirmation !== 'YES') {
+            return textResult(
+              `refused — importance ${claimedImportance}/1000 rides the critical recall floor (>= 850). ` +
+                'Self-awarded criticality bypasses the confirmation ceremony that the floor exists to honor. ' +
+                'If the user explicitly confirmed THIS fact is critical, re-call with confirmation exactly uppercase YES. Anything else means NO. ' +
+                'Otherwise write it below 850 and let the user upgrade it through the ceremony.',
+              true,
+            );
+          }
           const result = bank.write({
             content: String(args.content ?? ''),
             category: String(args.category ?? 'general'),
-            importance: typeof args.importance === 'number' ? args.importance : 500,
+            importance: claimedImportance,
             tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
             valid_from: typeof args.valid_from === 'string' ? args.valid_from : null,
             valid_to: typeof args.valid_to === 'string' ? args.valid_to : null,

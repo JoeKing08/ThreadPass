@@ -33,6 +33,9 @@ test('MCP e2e: official SDK client drives the memory server end-to-end (peanut f
       category: 'health',
       importance: 950,
       tags: ['allergy'],
+      // round-18: critical-importance birth requires the anti-dumb ceremony — the harness
+      // passes YES as the user-confirmed criticality signal (health fact, user-stated)
+      confirmation: 'YES',
     } });
     assert.equal(wr.isError, undefined, `write failed: ${JSON.stringify(wr).slice(0, 200)}`);
     // session 2 shape: fresh client process — stdio server restart models host restart

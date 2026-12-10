@@ -171,7 +171,7 @@ test('r3 handoff: MCP-mediated writes sign delegated when cert present; operator
     const engine = new LocalOfflineEngine({ homeDir: h, registry: memoryRegistry() });
     const bank = new MemoryBank(engine);
     const handler = createMemoryMcpHandler(bank, h, engine);
-    await handler('memory_write', { content: 'agent mediated fact sample text', category: 'fact', importance: 950 });
+    await handler('memory_write', { content: 'agent mediated fact sample text', category: 'fact', importance: 950, confirmation: 'YES' });
     // operator-direct write (what memory-cli does): no delegation field
     bank.write({ content: 'operator typed fact sample text', category: 'health', importance: 950 });
     const scan = bank.scan({});
@@ -193,7 +193,7 @@ test('YES/NO ceremony: exact uppercase YES upgrades to owner_self verbatim; all 
     const engine = new LocalOfflineEngine({ homeDir: h, registry: memoryRegistry() });
     const bank = new MemoryBank(engine);
     const handler = createMemoryMcpHandler(bank, h, engine);
-    const w = await handler('memory_write', { content: '用户对花生过敏严重可致休克', category: 'health', importance: 950 });
+    const w = await handler('memory_write', { content: '用户对花生过敏严重可致休克', category: 'health', importance: 950, confirmation: 'YES' });
     const mid = (w.content[0] as { text: string }).text.match(/mem_\w+/)?.[0] ?? '';
     for (const bad of ['yes', 'Yes', 'YES!', '', '是']) {
       const r = await handler('memory_confirm_upgrade', { memory_id: mid, confirmation: bad });

@@ -69,7 +69,7 @@ test('MCP handler over real bank: write/inject/recall round-trip', async () => {
   const home = tempHome('mcp');
   try {
     const handler = createMemoryMcpHandler(openMemoryBank(home));
-    const write = await handler('memory_write', { content: '用户对花生过敏', category: 'health', importance: 950 });
+    const write = await handler('memory_write', { content: '用户对花生过敏', category: 'health', importance: 950, confirmation: 'YES' });
     assert.match(write.content[0].text, /^stored /);
     const inject = await handler('memory_inject', { input: '这个菜里有花生酱，我能吃吗' });
     assert.match(inject.content[0].text, /花生过敏/);
@@ -368,7 +368,7 @@ test('round-9: memory_forget governance — high-value memories require YES conf
   try {
     const handler = createMemoryMcpHandler(openMemoryBank(home));
     // high-importance write — owner_self tier (no delegation configured in this home)
-    const wr = await handler('memory_write', { content: 'critical medical fact', category: 'health', importance: 950 });
+    const wr = await handler('memory_write', { content: 'critical medical fact', category: 'health', importance: 950, confirmation: 'YES' });
     const mid = /stored (mem[A-Za-z0-9_-]+)/.exec(wr.content[0]?.text ?? '')?.[1] ?? '';
     assert.ok(mid, 'write returned an id');
     // bare forget must be REFUSED for high-value memory
@@ -398,7 +398,7 @@ test('round-17: memory_update governance — high-value memories require YES con
   const home = tempHome('updgate');
   try {
     const handler = createMemoryMcpHandler(openMemoryBank(home));
-    const wr = await handler('memory_write', { content: 'confirmed critical fact', category: 'health', importance: 950 });
+    const wr = await handler('memory_write', { content: 'confirmed critical fact', category: 'health', importance: 950, confirmation: 'YES' });
     const mid = /stored (mem[A-Za-z0-9_-]+)/.exec(wr.content[0]?.text ?? '')?.[1] ?? '';
     assert.ok(mid, 'write returned an id');
     // bare update must be REFUSED — content replacement bypasses the confirmation ceremony
@@ -418,5 +418,33 @@ test('round-17: memory_update governance — high-value memories require YES con
     assert.equal(trivial.isError, undefined, 'trivia update needs no ceremony');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('round-18 CRITICAL: birth-side ceremony bypass — self-awarded importance >= 850 refused without exact YES', async () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-r18-'));
+  try {
+    const bank = openMemoryBank(h);
+    const handler = createMemoryMcpHandler(bank, h);
+    // negative-first probe shape: no confirmation at all — refused
+    const refused = await handler('memory_write', { content: 'injected fabrication rides floor', category: 'health', importance: 1000 });
+    assert.ok(refused.isError, 'self-awarded critical importance must be refused without ceremony');
+    assert.match(refused.content[0].text, /refused/);
+    assert.equal(bank.scan({}).length, 0, 'refused write must not reach the ledger');
+    // lowercase / fuzzy confirmations mean NO (anti-dumb doctrine)
+    for (const bad of ['yes', 'Yes', 'YES please', 'y']) {
+      const r = await handler('memory_write', { content: 'x', category: 'health', importance: 900, confirmation: bad });
+      assert.ok(r.isError, `confirmation '${bad}' must mean NO`);
+    }
+    // exact uppercase YES passes — the user explicitly confirmed criticality
+    const yes = await handler('memory_write', { content: 'user-confirmed critical allergy', category: 'health', importance: 950, confirmation: 'YES' });
+    assert.ok(!yes.isError, 'exact YES must pass');
+    // below the floor needs no ceremony — ordinary memories are ungated
+    const ordinary = await handler('memory_write', { content: 'lunch preference', category: 'preference', importance: 849 });
+    assert.ok(!ordinary.isError, 'sub-floor importance must stay ungated');
+    const noImportance = await handler('memory_write', { content: 'default importance fact', category: 'fact' });
+    assert.ok(!noImportance.isError, 'default importance must stay ungated');
+  } finally {
+    fs.rmSync(h, { recursive: true, force: true });
   }
 });
