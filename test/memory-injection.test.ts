@@ -493,3 +493,27 @@ test('P4 entity channel: canonical entity hit boosts recall, boundary discipline
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('P4b lateral expansion: activation spreads through the hit memory full entity set — chain completes across zero-overlap bridges', () => {
+  const home = tempHome('hop2');
+  try {
+    const bank = openMemoryBank(home);
+    // chain shape mirroring the bench: query names 寒假, the bridge memory links 寒假↔threadpass,
+    // and the zero-overlap tail memory is only reachable through threadpass activation
+    const bridge = bank.write({ content: '用户计划寒假留校攻克记忆库召回质量', category: 'project', importance: 600, tags: [], entities: ['寒假', 'threadpass'] });
+    const tail = bank.write({ content: '本地离线记忆库采用不可变账本加密码学粉碎删除', category: 'project', importance: 600, tags: [], entities: ['threadpass'] });
+    bank.write({ content: ' unrelated filler about cooking recipes and vegetables', category: 'noise', importance: 300, tags: [] });
+    const ranked = rankForInput(bank.scan({}), '寒假有什么安排');
+    const tailHit = ranked.find((r) => r.entry.memory_id === tail.memory_id);
+    assert.ok(tailHit, 'zero-overlap tail memory must surface through lateral entity activation');
+    assert.equal(tailHit!.entity_hop, 2, 'tail must be annotated as second-hop evidence');
+    assert.deepEqual(tailHit!.matched_entities, ['threadpass'], 'the activating entity must be auditable');
+    const bridgeHit = ranked.find((r) => r.entry.memory_id === bridge.memory_id);
+    assert.equal(bridgeHit!.entity_hop, 1, 'bridge is first-hop — query named its entity');
+    // negative control: a memory sharing NO entity with any hit must not be hop-2 boosted
+    const noise = ranked.find((r) => (r.entry.content ?? '').includes('cooking'));
+    assert.ok(!noise || noise.entity_hop !== 2, 'unrelated memory must never ride lateral activation');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

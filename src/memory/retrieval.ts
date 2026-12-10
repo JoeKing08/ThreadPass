@@ -47,11 +47,15 @@ export interface ScoredMemory {
   readonly matched_tokens: readonly string[];
   /** which canonical entities matched the query (P4 entity channel) — auditable, RRF-ready */
   readonly matched_entities?: readonly string[];
+  /** 1 = entity named in the query; 2 = lateral expansion through a shared first-hop entity (P4b) */
+  readonly entity_hop?: 1 | 2;
 }
 
 /** additive boost per entity hit — high-precision channel, capped so it never swamps strong lexical hits */
 export const ENTITY_HIT_BOOST = 0.25;
 export const ENTITY_BOOST_CAP = 0.5;
+/** second-hop attenuation — lateral association is weaker evidence than a direct entity mention */
+export const ENTITY_HOP2_BOOST = 0.15;
 
 const ESCAPE_RE = /[.*+?^${}()|[\]\\]/g;
 
@@ -278,10 +282,34 @@ export function rankForInput(entries: readonly MemoryEntry[], input: string, opt
     const hits = matchEntities(scored0.entry, input.toLowerCase());
     if (hits.length === 0) return scored0;
     const boost = Math.min(ENTITY_BOOST_CAP, hits.length * ENTITY_HIT_BOOST);
-    return { ...scored0, score: scored0.score + boost, matched_entities: hits.sort() };
+    return { ...scored0, score: scored0.score + boost, matched_entities: hits.sort(), entity_hop: 1 as const };
+  });
+  // P4b lateral expansion (second hop): memories sharing an entity with a first-hop hit are
+  // associatively relevant even when they share zero lexical overlap with the query — this is
+  // the human "mention A and B jumps in uninvited" shape the header describes, and the direct
+  // remedy for multi-hop chain incompleteness (bench: chain-cover 38.9%). Attenuated below the
+  // first-hop boost: lateral association is weaker evidence. Noise discipline: hop-2 never
+  // re-boosts an entity the query itself named (already first-hop), and the topK/noise-budget
+  // governor downstream bounds hub-entity flooding.
+  // activation spreads through the hit memory's FULL entity set, not merely the entities the
+  // query named — the associative shape is "寒假 → the 寒假/ThreadPass memory → ThreadPass is
+  // now active → other ThreadPass memories surface". Expanding only through query-named
+  // entities breaks the chain exactly at the bridge memory (bench-verified: zero chain-cover
+  // improvement with the naive shape).
+  const firstHopEntities = new Set<string>();
+  for (const hit of scored) {
+    if ((hit.matched_entities ?? []).length === 0) continue;
+    for (const e of (hit.entry as { entities?: string[] }).entities ?? []) firstHopEntities.add(e);
+  }
+  const expanded = firstHopEntities.size === 0 ? scored : scored.map((candidate) => {
+    if ((candidate.matched_entities ?? []).length > 0 || !candidate.entry.content) return candidate;
+    const shared = ((candidate.entry as { entities?: string[] }).entities ?? []).filter((e) => firstHopEntities.has(e));
+    if (shared.length === 0) return candidate;
+    const boost = Math.min(ENTITY_BOOST_CAP, shared.length * ENTITY_HOP2_BOOST);
+    return { ...candidate, score: candidate.score + boost, matched_entities: shared.sort(), entity_hop: 2 as const };
   });
   const topK = options.topK ?? 5;
-  const passing = scored
+  const passing = expanded
     .filter((s) => s.score >= (options.minScore ?? 0.05))
     .sort((a, b) => b.score - a.score);
   // noise budget (charter §11.4 route-2 governor): floor-riding critical memories —
