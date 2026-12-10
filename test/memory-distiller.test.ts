@@ -268,3 +268,27 @@ test('round-20 CRITICAL: distilled importance capped below the critical floor; c
     fs.rmSync(h, { recursive: true, force: true });
   }
 });
+
+test('P4: distiller extraction parses entities lowercase-canonical and writes them into the bank', async () => {
+  const { h, bank } = home('r-p4');
+  try {
+    const { url, close } = await mockEndpoint(() => ({
+      choices: [{ message: { content: JSON.stringify([
+        { content: 'user maintains the ThreadPass project with Alice', category: 'project', importance: 600, tags: [], entities: ['ThreadPass', 'Alice', ''] },
+        { content: 'user likes simple interfaces very much', category: 'preference', importance: 400, tags: [] },
+      ]) } }],
+    }));
+    process.env.THP_MEMORY_DISTILL_URL = url;
+    const r = await distillTranscript(bank, 'user: me and alice work on threadpass\nassistant: noted');
+    close();
+    delete process.env.THP_MEMORY_DISTILL_URL;
+    assert.equal(r.extraction_status, 'ok');
+    const entries = bank.scan({});
+    const proj = entries.find((e) => (e.content ?? '').includes('ThreadPass'));
+    assert.deepEqual(proj?.entities, ['threadpass', 'alice'], `entities must be lowercased canonical, empty strings dropped — got ${JSON.stringify(proj?.entities)}`);
+    const plain = entries.find((e) => (e.content ?? '').includes('interfaces'));
+    assert.equal(plain?.entities, undefined, 'absent entities stay absent — never fabricated');
+  } finally {
+    fs.rmSync(h, { recursive: true, force: true });
+  }
+});

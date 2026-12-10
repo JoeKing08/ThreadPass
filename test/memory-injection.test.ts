@@ -448,3 +448,48 @@ test('round-18 CRITICAL: birth-side ceremony bypass — self-awarded importance 
     fs.rmSync(h, { recursive: true, force: true });
   }
 });
+
+test('P4 entity channel: canonical entity hit boosts recall, boundary discipline holds, round-trip lossless', () => {
+  const home = tempHome('entities');
+  try {
+    const bank = openMemoryBank(home);
+    // entity-carrying memory whose content never repeats the entity name verbatim
+    const w = bank.write({ content: 'prefers hot-brewed jasmine tea every afternoon', category: 'preference', importance: 500, tags: [], entities: ['alice'] });
+    // control: identical content, no entities
+    bank.write({ content: 'prefers hot-brewed jasmine tea every afternoon', category: 'preference', importance: 500, tags: [] });
+    const entries = bank.scan({});
+    const stored = entries.find((e) => e.memory_id === w.memory_id);
+    assert.deepEqual(stored?.entities, ['alice'], 'entities round-trip lossless through write/scan');
+
+    // entity hit yields recall even when lexical overlap with the query is zero —
+    // the query 'alice' shares no content token with the memory text
+    const ranked = rankForInput(entries, 'what does alice usually drink?');
+    const hit = ranked.find((r) => r.entry.memory_id === w.memory_id);
+    assert.ok(hit, 'entity-carrying memory must surface on entity mention');
+    assert.deepEqual(hit!.matched_entities, ['alice'], 'entity hit must be auditable');
+    const control = ranked.find((r) => r.entry.memory_id !== w.memory_id);
+    if (control) {
+      assert.ok(hit!.score > control.score, 'entity hit must outrank the identical-content control');
+      assert.equal(control.matched_entities, undefined, 'control carries no entity hit');
+    }
+
+    // latin boundary discipline: entity 'al' must NOT hit the query 'alice'
+    const bank2entries = entries.map((e) => ({ ...e, entities: ['al'] }));
+    const ranked2 = rankForInput(bank2entries, 'what does alice usually drink?');
+    assert.ok(!ranked2.some((r) => (r.matched_entities ?? []).includes('al')), 'word-boundary discipline — no substring false positives');
+
+    // CJK entity: substring matching (no word boundaries in CJK)
+    const cjkEntries = entries.map((e) => ({ ...e, entities: ['花生'] }));
+    const ranked3 = rankForInput(cjkEntries, '这个菜里有花生酱能吃吗');
+    assert.ok(ranked3.some((r) => (r.matched_entities ?? []).includes('花生')), 'CJK entity substring hit');
+
+    // update inheritance: entities preserved when unspecified, replaced when given
+    const u = bank.write({ content: 'x fact sample text', category: 'fact', importance: 300, entities: ['threadpass'] });
+    bank.update(u.memory_id, { content: 'x fact sample text revised' });
+    assert.deepEqual(bank.read(u.memory_id)?.entities, ['threadpass'], 'update inherits entities');
+    bank.update(u.memory_id, { content: 'x fact sample text revised again', entities: ['alice', 'threadpass'] });
+    assert.deepEqual(bank.read(u.memory_id)?.entities, ['alice', 'threadpass'], 'update replaces entities when given');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -45,6 +45,40 @@ export interface ScoredMemory {
   readonly score: number;
   /** which query tokens matched — injected context should be auditable */
   readonly matched_tokens: readonly string[];
+  /** which canonical entities matched the query (P4 entity channel) — auditable, RRF-ready */
+  readonly matched_entities?: readonly string[];
+}
+
+/** additive boost per entity hit — high-precision channel, capped so it never swamps strong lexical hits */
+export const ENTITY_HIT_BOOST = 0.25;
+export const ENTITY_BOOST_CAP = 0.5;
+
+const ESCAPE_RE = /[.*+?^${}()|[\]\\]/g;
+
+/**
+ * Entity channel matching (P4): canonical entity names against the raw query text.
+ * Zero-dependency by invariant — no query-side LLM call in the hot path. Latin entities
+ * match on word boundaries (no 'al' hitting 'alice'); entities containing CJK characters
+ * match as plain substrings (CJK has no word boundaries — the tokenizer's bigram logic
+ * already treats CJK as character sequences). Designed as a separable channel: hits are
+ * surfaced in matched_entities so the coming RRF fusion (P2) can consume entity rank
+ * as its own list instead of this interim additive boost.
+ */
+export function matchEntities(entry: MemoryEntry, inputLower: string): string[] {
+  const entities = (entry as { entities?: string[] }).entities;
+  if (!entities || entities.length === 0) return [];
+  const hits: string[] = [];
+  for (const entity of entities) {
+    if (!entity) continue;
+    const hasCjk = /[一-鿿぀-ヿ가-힯]/.test(entity);
+    if (hasCjk) {
+      if (inputLower.includes(entity)) hits.push(entity);
+    } else {
+      const re = new RegExp(`(^|[^a-z0-9_])${entity.replace(ESCAPE_RE, '\\$&')}([^a-z0-9_]|$)`);
+      if (re.test(inputLower)) hits.push(entity);
+    }
+  }
+  return hits;
 }
 
 /** importance (0..1000 scale) at or above which the floor applies — health/safety grade */
@@ -191,6 +225,15 @@ export function rankForInput(entries: readonly MemoryEntry[], input: string, opt
     const semantic = similarity * importance * (0.8 + 0.2 * recencyPrior);
     if (semantic <= lexical.score) return lexical;
     return { entry, score: semantic, matched_tokens: [...lexical.matched_tokens, 'semantic'] as const };
+  }).map((scored0) => {
+    // entity channel (P4): a canonical entity hit is high-precision relevance evidence —
+    // additive, bounded, and applies even when lexical overlap is zero (the entity IS the
+    // relevance signal; content need not repeat the name verbatim, e.g. pronoun-shaped facts).
+    if (!scored0.entry.content) return scored0;
+    const hits = matchEntities(scored0.entry, input.toLowerCase());
+    if (hits.length === 0) return scored0;
+    const boost = Math.min(ENTITY_BOOST_CAP, hits.length * ENTITY_HIT_BOOST);
+    return { ...scored0, score: scored0.score + boost, matched_entities: hits.sort() };
   });
   const topK = options.topK ?? 5;
   const passing = scored

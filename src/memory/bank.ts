@@ -69,6 +69,8 @@ export interface MemoryEntry {
   importance: number;
   category: string;
   tags: string[];
+  /** Canonical entity names (P4 entity channel) — optional metadata, lossless. */
+  entities?: string[];
   valid_from: string | null;
   valid_to: string | null;
   source?: string;
@@ -84,6 +86,7 @@ export interface MemoryWriteSpec {
   importance: number;
   category: string;
   tags?: string[];
+  entities?: string[];
   valid_from?: string | null;
   valid_to?: string | null;
   source?: string;
@@ -369,6 +372,7 @@ export class MemoryBank {
       importance: spec.importance,
       category: spec.category,
       tags: spec.tags ?? [],
+      ...(spec.entities ? { entities: spec.entities } : {}),
       valid_from: spec.valid_from ?? null,
       valid_to: spec.valid_to ?? null,
       ...(spec.source ? { source: spec.source } : {}),
@@ -431,6 +435,7 @@ export class MemoryBank {
       importance: spec.importance ?? current.importance,
       category: spec.category ?? current.category,
       tags: spec.tags ?? current.tags,
+      ...(spec.entities ?? current.entities ? { entities: [...(spec.entities ?? current.entities ?? [])] } : {}),
       valid_from: spec.valid_from !== undefined ? spec.valid_from : current.valid_from,
       valid_to: spec.valid_to !== undefined ? spec.valid_to : current.valid_to,
       ...(spec.source ?? current.source ? { source: (spec.source ?? current.source) as string } : {}),
@@ -676,6 +681,7 @@ export class MemoryBank {
         importance: p.importance,
         category: p.category,
         tags: [...p.tags],
+        ...(p.entities ? { entities: [...p.entities] } : {}),
         valid_from: p.valid_from,
         valid_to: p.valid_to,
         ...(p.source ? { source: p.source } : {}),
@@ -701,6 +707,7 @@ export class MemoryBank {
       importance: p.importance,
       category: p.category,
       tags: [...p.tags],
+        ...(p.entities ? { entities: [...p.entities] } : {}),
       valid_from: p.valid_from,
       valid_to: p.valid_to,
       ...(p.source ? { source: p.source } : {}),
@@ -961,6 +968,7 @@ export class MemoryBank {
             importance: p.importance,
             category: p.category,
             tags: [...p.tags],
+        ...(p.entities ? { entities: [...p.entities] } : {}),
             valid_from: p.valid_from,
             valid_to: p.valid_to,
             recorded_at: rec.created_at,
@@ -988,6 +996,7 @@ export class MemoryBank {
             importance: p.importance,
             category: p.category,
             tags: [...p.tags],
+        ...(p.entities ? { entities: [...p.entities] } : {}),
             valid_from: p.valid_from,
             valid_to: p.valid_to,
             recorded_at: rec.created_at,
@@ -1555,6 +1564,7 @@ export class MemoryBank {
             importance: p.importance,
             category: p.category,
             tags: [...p.tags],
+        ...(p.entities ? { entities: [...p.entities] } : {}),
             valid_from: p.valid_from,
             valid_to: p.valid_to,
             recorded_at: recordedAt.get(`${p.memory_id}@${p.revision}`) ?? '',

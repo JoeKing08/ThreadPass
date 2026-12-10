@@ -40,6 +40,9 @@ export interface MemWritePayload {
   importance: number;
   category: string;
   tags: string[];
+  /** Canonical entity names extracted from the content (P4 entity channel) — lowercase proper-noun
+   *  strings (people/projects/places/orgs). Query-side matching is lexical subset, zero-dependency. */
+  entities?: string[];
   valid_from: string | null;
   valid_to: string | null;
   source?: string;
@@ -85,6 +88,8 @@ export interface MemProjectionPayload {
   importance: number;
   category: string;
   tags: string[];
+  /** Entity channel carried through compression — union of covered entities when present. */
+  entities?: string[];
   valid_from: string | null;
   valid_to: string | null;
   source?: string;
@@ -123,6 +128,10 @@ const tagsValid = (v: unknown): v is string[] =>
 const importanceValid = (v: unknown): v is number =>
   Number.isSafeInteger(v) && (v as number) >= 0 && (v as number) <= 1000;
 
+/** entities are canonical lowercase names — bounded count and length, hostile-federation discipline */
+const entitiesValid = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.length <= 16 && v.every((e) => typeof e === 'string' && e.length >= 1 && e.length <= 64);
+
 function validateEncryptedBody(p: {
   aad_sha256?: unknown; nonce_b64?: unknown; ciphertext_b64?: unknown; encoding?: unknown;
 }): boolean {
@@ -133,11 +142,12 @@ function validateEncryptedBody(p: {
 }
 
 function validateMetadata(p: {
-  importance?: unknown; category?: unknown; tags?: unknown; valid_from?: unknown; valid_to?: unknown;
+  importance?: unknown; category?: unknown; tags?: unknown; entities?: unknown; valid_from?: unknown; valid_to?: unknown;
 }): boolean {
   if (!importanceValid(p.importance)) return false;
   if (!boundedString(p.category, 128)) return false;
   if (!tagsValid(p.tags)) return false;
+  if (p.entities !== undefined && !entitiesValid(p.entities)) return false;
   if (!isoOrNull(p.valid_from) || !isoOrNull(p.valid_to)) return false;
   if (
     typeof p.valid_from === 'string' && typeof p.valid_to === 'string' &&

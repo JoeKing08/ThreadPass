@@ -29,6 +29,8 @@ export interface DistilledCandidate {
   category: string;
   importance: number;
   tags: string[];
+  /** Canonical lowercase entity names (P4 entity channel) — extraction-side. */
+  entities?: string[];
 }
 
 export interface DistillResult {
@@ -49,7 +51,9 @@ function extractionPrompt(transcript: string): string {
     'ONLY facts worth persisting long-term about the user or their projects: durable preferences,',
     'stated facts about the user, decisions made, bugs fixed and how, project direction changes.',
     'Do NOT extract: small talk, transient task state, anything already obvious, speculation.',
-    'Return STRICT JSON array only, no prose: [{"content":"...","category":"...","importance":0-1000,"tags":["..."]}]',
+    'Return STRICT JSON array only, no prose: [{"content":"...","category":"...","importance":0-1000,"tags":["..."],"entities":["..."]}]',
+    'entities: canonical lowercase names of the people, projects, organizations, products or places the fact is about',
+    '(e.g. "threadpass", "alice", "acme corp") — proper-noun grade only, never generic nouns; [] when none.',
     'importance guide: user health/safety facts 900+, explicit user decisions 700-850, preferences 400-700, minor context 200-400.',
     'If nothing is memory-worthy, return [].',
     '',
@@ -114,6 +118,9 @@ async function callExtractionEndpoint(transcript: string): Promise<{ status: Dis
         // never inferred.
         importance: Number.isInteger(c.importance) ? Math.max(0, Math.min(DISTILLER_IMPORTANCE_CAP, c.importance as number)) : 400,
         tags: Array.isArray(c.tags) ? c.tags.filter((t): t is string => typeof t === 'string').slice(0, 8) : ['distilled'],
+        ...(Array.isArray((c as { entities?: unknown }).entities)
+          ? { entities: ((c as { entities?: unknown }).entities as unknown[]).filter((e): e is string => typeof e === 'string' && e.length > 0 && e.length <= 64).map((e) => e.toLowerCase()).slice(0, 16) }
+          : {}),
       });
     }
     return { status: candidates.length > 0 ? 'ok' : 'empty', candidates };
@@ -212,11 +219,11 @@ export async function distillTranscript(bank: MemoryBank, transcript: string, op
         // losslessly, so a refinement overwriting detail never destroys information.
         // importance is NOT overwritten (round-20): the existing assessment — possibly
         // user-influenced — stands; batch inference has no mandate to re-rate.
-        const u = bank.update(dup.memory_id, { content: c.content, category: c.category, tags: [...c.tags, 'distilled'], ...(options.delegation ? { delegation: options.delegation } : {}) });
+        const u = bank.update(dup.memory_id, { content: c.content, category: c.category, tags: [...c.tags, 'distilled'], ...(c.entities ? { entities: c.entities } : {}), ...(options.delegation ? { delegation: options.delegation } : {}) });
         result.updated.push(u.memory_id);
         continue;
       }
-      const w = bank.write({ content: c.content, category: c.category, importance: c.importance, tags: [...c.tags, 'distilled'], ...(options.delegation ? { delegation: options.delegation } : {}) });
+      const w = bank.write({ content: c.content, category: c.category, importance: c.importance, tags: [...c.tags, 'distilled'], ...(c.entities ? { entities: c.entities } : {}), ...(options.delegation ? { delegation: options.delegation } : {}) });
       result.written.push(w.memory_id);
     } catch (err) {
       result.rejected.push({ content: c.content.slice(0, 60), reason: err instanceof Error ? err.message : String(err) });
