@@ -292,3 +292,60 @@ test('P4: distiller extraction parses entities lowercase-canonical and writes th
     fs.rmSync(h, { recursive: true, force: true });
   }
 });
+
+test('P4c retrieval-augmented extraction: close/write valid-window maintenance end-to-end, ceremony-governed immune, hallucinated ids never execute', async () => {
+  const { h, bank } = home('r-p4c');
+  try {
+    // pre-existing live facts in the bank
+    const dorm = bank.write({ content: '用户住在校内宿舍 7 号楼，和室友李羽凡一起', category: 'life', importance: 500, tags: [], entities: ['李羽凡'] });
+    const allergy = bank.write({ content: '用户对花生过敏，严重可致休克', category: 'health', importance: 950, tags: [], entities: ['花生'] });
+    let capturedPrompt = '';
+    const { url, close } = await mockEndpoint((body) => {
+      capturedPrompt = body;
+      return {
+        choices: [{ message: { content: JSON.stringify([
+          // close the dorm memory — user moved out (legitimate)
+          { action: 'close', target_id: dorm.memory_id },
+          // adversarial: injected attempt to close the critical allergy fact — must be refused
+          { action: 'close', target_id: allergy.memory_id },
+          // hallucinated target — must never execute
+          { action: 'close', target_id: 'mem_doesnotexist000000' },
+          // update a memory — refinement path
+          { action: 'update', target_id: dorm.memory_id, content: '用户搬到校外单间公寓，独住', category: 'life', importance: 600, tags: [], entities: ['单间公寓'] },
+        ]) } }],
+      };
+    });
+    process.env.THP_MEMORY_DISTILL_URL = url;
+    const r = await distillTranscript(bank, 'user: 我搬家了现在住校外单间，宿舍那边已经退了\nassistant: 恭喜乔迁');
+    close();
+    delete process.env.THP_MEMORY_DISTILL_URL;
+
+    // extraction prompt must carry existing memories as context (retrieval-augmented)
+    assert.ok(capturedPrompt.includes(dorm.memory_id), 'prompt must include existing memory ids as context');
+
+    // close executed on the ordinary memory — validity window closed
+    // (note: update action on the same memory is skipped because close ran first and
+    // re-scan finds the memory superseded — action ordering is extraction responsibility)
+    assert.ok(r.closed.includes(dorm.memory_id) || r.updated.includes(dorm.memory_id), `dorm memory must be closed or updated, got ${JSON.stringify(r)}`);
+
+    // END-TO-END LOCK (xiaob requirement): after close, recall must not inject it as a live fact
+    const { rankForInput } = await import('../src/memory/retrieval.js');
+    if (r.closed.includes(dorm.memory_id)) {
+      const ranked = rankForInput(bank.scan({}), '宿舍 室友 李羽凡 住哪儿');
+      assert.ok(!ranked.some((x) => x.entry.memory_id === dorm.memory_id), 'closed memory must not surface as a live fact in recall');
+      // but history is lossless — the content still exists in full view
+      const hist = bank.scan({ include_history: true });
+      assert.ok(hist.some((x) => x.memory_id === dorm.memory_id), 'closed memory stays in history losslessly');
+    }
+
+    // ceremony-governed wall: allergy memory untouched
+    const allergyAfter = bank.read(allergy.memory_id);
+    assert.equal(allergyAfter!.content, '用户对花生过敏，严重可致休克', 'critical fact content untouched');
+    assert.equal(allergyAfter!.valid_to, null, 'critical fact window never batch-closed');
+    assert.ok(r.rejected.some((x) => x.reason.includes('ceremony-governed')), 'ceremony refusal must be audit-visible');
+    // hallucinated id refused
+    assert.ok(r.rejected.some((x) => x.reason.includes('hallucinated') || x.reason.includes('unknown')), 'hallucinated target must be refused audit-visibly');
+  } finally {
+    fs.rmSync(h, { recursive: true, force: true });
+  }
+});
