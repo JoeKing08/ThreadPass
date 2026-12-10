@@ -17,6 +17,8 @@ import { wavevmPageStatusType } from './fixtures/heterogeneous-records.js';
 import { LocalOfflineEngine, collectEpochBatchCoverage, manifestDigestPayload } from '../src/profile/local-offline/txn-engine.js';
 import { ThreadPassService } from '../test/fixtures/harness/threadpass/shell/service.js';
 import { pinTrustedDeviceKey } from '../src/profile/local-offline/crypto-keys.js';
+import { recoverCommittedCheckpointTick } from '../src/profile/low-latency-directory/hot-path-session.js';
+import { trustDomainId } from '../src/profile/local-offline/trust-evidence.js';
 import { setSpaceProfile, getSpaceProfile } from '../src/profile/runtime-selection.js';
 import { exportSyncPackage } from '../src/profile/local-offline/sync-package.js';
 import { SCHEMA_VERSION } from '../src/core/types.js';
@@ -2026,6 +2028,68 @@ test('scan-time coverage credit requires cert-bound manifest — forged embedded
       false,
       'forged embedded manifest must not sustain scan-time coverage credit — the digest binding must revoke it',
     );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('waterline resume scan requires cert-bound manifest — forged embedded manifest drops the waterline (xiaoc twin-probe ruling)', () => {
+  // xiaoc twinfix review ruling: the coverage probe locks certBindsManifest itself, but the
+  // hot-path CALL SITE regression (someone deletes the binding call or reverts to bare hash
+  // matching) is invisible to it — and the call site is the very shape of the defended hole.
+  // Twin probe: same fixture shape as scanbind, observed at the waterline surface directly.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-wlbind-'));
+  try {
+    const epochType = {
+      domain: 'event' as const, type: 'wavevm:wl_note', namespace: 'wavevm', contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: { attestation: 'epoch_batch' as const, conflict_evidence: 'preserve_receipt' as const, durability: 'certified_durable' as const },
+    };
+    const svc = new ThreadPassService({ homeDir: home, registry: threadpassRegistry().register(epochType) });
+    const now = new Date().toISOString();
+    const wsMan = { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] };
+    svc.engine.executeTransaction('proj_wl', {
+      space_id: 'thr_wl', is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main', expected_parent_head: null,
+        anchor: { anchor_id: 'anc_wl_1', space_id: 'thr_wl', lineage_id: 'strm_main', parents: [], workspace_manifest: wsMan, head_event_ids: [], created_at: now },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_wl_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now, payload: { type: 'wavevm:wl_note', note: 'target' },
+        }],
+        controls: [],
+      }],
+    });
+    svc.openHotPathSession({ projectId: 'proj_wl', threadId: 'thr_wl', resourceScope: 'wavevm:wl_note' });
+    svc.recordHotPathTransition({ projectId: 'proj_wl', threadId: 'thr_wl', resourceScope: 'wavevm:wl_note', tick: 0, stateRootSha256: 'aa'.repeat(32), recordIds: ['evt_wl_1'] });
+    svc.recordHotPathTransition({ projectId: 'proj_wl', threadId: 'thr_wl', resourceScope: 'wavevm:wl_note', tick: 1, stateRootSha256: 'bb'.repeat(32) });
+    svc.recordHotPathTransition({ projectId: 'proj_wl', threadId: 'thr_wl', resourceScope: 'wavevm:wl_note', tick: 2, stateRootSha256: 'cc'.repeat(32) });
+    const committed = svc.commitHotPathCheckpoint({ projectId: 'proj_wl', threadId: 'thr_wl', streamId: 'strm_main', resourceScope: 'wavevm:wl_note' });
+
+    const layout = svc.engine.getLayout('proj_wl', 'thr_wl');
+    const committedRoot = path.join(layout.rootDir, 'history', 'committed');
+    const domain = trustDomainId('proj_wl', 'thr_wl');
+
+    // baseline: legitimate checkpoint advances the waterline
+    const baseline = recoverCommittedCheckpointTick(committedRoot, 'wavevm:wl_note', domain);
+    assert.equal(baseline.end_tick, 2, 'legitimate checkpoint must advance the waterline before tampering');
+    assert.equal(baseline.certificate_count, 1);
+
+    // attack: rewrite the embedded manifest (cert untouched), exactly as in scanbind
+    const certPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.finalized.json`);
+    const wrapper = JSON.parse(fs.readFileSync(certPath, 'utf8')) as { certificate?: unknown; embedded_manifest?: Record<string, unknown> };
+    assert.ok(wrapper.embedded_manifest, 'new-shape checkpoint txn must carry the embedded manifest');
+    const forged = { ...wrapper.embedded_manifest, expected_parent_heads: { ...(wrapper.embedded_manifest.expected_parent_heads as object), strm_main: 'anc_attacker_controlled' } } as Record<string, unknown>;
+    const { manifest_hash: _drop, ...unsignedForged } = forged;
+    (forged as { manifest_hash?: string }).manifest_hash = manifestDigestPayload(unsignedForged as never);
+    fs.writeFileSync(certPath, JSON.stringify({ certificate: wrapper.certificate, embedded_manifest: forged }), 'utf8');
+
+    // post-fix: the waterline must fall — the forged manifest cannot sustain scan-time trust
+    const after = recoverCommittedCheckpointTick(committedRoot, 'wavevm:wl_note', domain);
+    assert.equal(after.certificate_count, 0, 'forged embedded manifest must not sustain waterline credit');
+    assert.equal(after.end_tick, -1, 'waterline must drop when the digest binding fails');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
