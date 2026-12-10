@@ -86,7 +86,8 @@ if (process.env.THP_MEMORY_EMBED_URL) {
   for (const q of fixture.questions) {
     const qv = vecOf(q.query);
     const m = new Map();
-    if (qv) entryTexts.forEach((t) => m.set(t, Math.max(0, cosine(qv, vecOf(t)))));
+    const floor = Number(process.env.BENCH_SEM_FLOOR ?? 0);
+    if (qv) entryTexts.forEach((t) => { const c = Math.max(0, cosine(qv, vecOf(t))); m.set(t, c < floor ? 0 : c); });
     globalThis.__benchSemanticMaps.set(q.id, m);
   }
 }

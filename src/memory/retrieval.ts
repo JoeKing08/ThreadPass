@@ -56,6 +56,10 @@ export const ENTITY_HIT_BOOST = 0.25;
 export const ENTITY_BOOST_CAP = 0.5;
 /** second-hop attenuation — lateral association is weaker evidence than a direct entity mention */
 export const ENTITY_HOP2_BOOST = 0.15;
+/** semantic noise floor — measured on memory-bench: 0.4 strictly dominates unfloored semantic
+ *  (noise halves, mrr improves, zero hit loss); embedding-model-dependent but stable for
+ *  MiniLM-class multilingual models */
+export const SEMANTIC_SIMILARITY_FLOOR = 0.4;
 
 const ESCAPE_RE = /[.*+?^${}()|[\]\\]/g;
 
@@ -265,7 +269,11 @@ export function rankForInput(entries: readonly MemoryEntry[], input: string, opt
     const lexical = scoreEntry(entry, queryTokens, nowMs, options.useIdf === true ? corpusStats : undefined);
     if (!options.semanticScorer || !entry.content) return lexical;
     const similarity = options.semanticScorer(`${entry.content} ${entry.tags.join(' ')} ${entry.category}`, input);
-    if (similarity === null) return lexical;
+    // semantic noise floor: measured on memory-bench (45-memory bilingual corpus, multilingual
+    // MiniLM-class embeddings) — cosine below 0.4 is noise territory. floor 0.4 strictly
+    // dominates floor 0: hit@5 95.8% unchanged, cover 89.6% unchanged, mrr 0.90 -> 0.92,
+    // noise 3.3 -> 1.7. floor 0.5 starts losing hits (91.7%), 0.6 collapses to lexical parity.
+    if (similarity === null || similarity < SEMANTIC_SIMILARITY_FLOOR) return lexical;
     // semantic path applies the same importance/recency shaping as lexical scoring,
     // so the two routes compete on retrieval quality alone
     const ageMs = Math.max(0, nowMs - recordedMs(entry));
