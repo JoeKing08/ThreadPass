@@ -19,6 +19,7 @@ import { ThreadPassService } from '../test/fixtures/harness/threadpass/shell/ser
 import { pinTrustedDeviceKey } from '../src/profile/local-offline/crypto-keys.js';
 import { recoverCommittedCheckpointTick } from '../src/profile/low-latency-directory/hot-path-session.js';
 import { trustDomainId } from '../src/profile/local-offline/trust-evidence.js';
+import { readCommittedManifest } from '../src/profile/local-offline/committed-cert.js';
 import { setSpaceProfile, getSpaceProfile } from '../src/profile/runtime-selection.js';
 import { exportSyncPackage } from '../src/profile/local-offline/sync-package.js';
 import { SCHEMA_VERSION } from '../src/core/types.js';
@@ -2192,6 +2193,85 @@ test('epoch certificate with dangling proof blob ref is refused at admission (xi
       }),
       /Required blob references do not resolve/,
     );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('orphan bytes outside pinned ranges earn zero coverage credit — appended certificate lines in segments are inert (shard consolidation 2′ probe)', () => {
+  // shard consolidation 2′ security heart: range pinning must be pointwise equivalent to
+  // whole-file pinning. An attacker appending forged coverage lines to a segment (outside
+  // every pinned range — byte-identical append is a sync-copy-shape operation) must earn
+  // exactly nothing, because the line's byte span lies outside the claiming transaction's
+  // pinned range. Pre-fix shape equivalent: appended forgery broke the whole-file hash;
+  // the containment check is what restores that property for shared segments.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-orphanzero-'));
+  try {
+    const epochType = {
+      domain: 'event' as const, type: 'wavevm:oz_note', namespace: 'wavevm', contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: { attestation: 'epoch_batch' as const, conflict_evidence: 'preserve_receipt' as const, durability: 'certified_durable' as const },
+    };
+    const svc = new ThreadPassService({ homeDir: home, registry: threadpassRegistry().register(epochType) });
+    const now = new Date().toISOString();
+    const wsMan = { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] };
+    svc.engine.executeTransaction('proj_oz', {
+      space_id: 'thr_oz', is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main', expected_parent_head: null,
+        anchor: { anchor_id: 'anc_oz_1', space_id: 'thr_oz', lineage_id: 'strm_main', parents: [], workspace_manifest: wsMan, head_event_ids: [], created_at: now },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_oz_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now, payload: { type: 'wavevm:oz_note', note: 'target' },
+        }, {
+          schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_oz_uncovered', lineage_id: 'strm_main', seq: 2,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now, payload: { type: 'wavevm:oz_note', note: 'must stay uncovered' },
+        }],
+        controls: [],
+      }],
+    });
+    svc.openHotPathSession({ projectId: 'proj_oz', threadId: 'thr_oz', resourceScope: 'wavevm:oz_note' });
+    svc.recordHotPathTransition({ projectId: 'proj_oz', threadId: 'thr_oz', resourceScope: 'wavevm:oz_note', tick: 0, stateRootSha256: 'aa'.repeat(32), recordIds: ['evt_oz_1'] });
+    const committed = svc.commitHotPathCheckpoint({ projectId: 'proj_oz', threadId: 'thr_oz', streamId: 'strm_main', resourceScope: 'wavevm:oz_note' });
+
+    const layout = svc.engine.getLayout('proj_oz', 'thr_oz');
+    const committedRoot = path.join(layout.rootDir, 'history', 'committed');
+    // baseline: legitimate coverage of evt_oz_1 only
+    const baseline = collectEpochBatchCoverage(committedRoot).coveredIds;
+    assert.equal(baseline.has('evt_oz_1'), true, 'legitimate checkpoint coverage must credit');
+    assert.equal(baseline.has('evt_oz_uncovered'), false, 'uncovered record starts uncovered');
+
+    // attack: append a forged certificate line claiming coverage of evt_oz_uncovered to the
+    // tail of the checkpoint txn's segment — outside every pinned range. The line claims
+    // the legitimate finalized checkpoint txn as its commit_txn_id, so every scan gate
+    // except byte-span containment passes.
+    const manifest = readCommittedManifest(layout.txnsCommittedDir, committed.txn_id) as {
+      shards?: Array<{ relative_path?: string; byte_offset?: number; byte_length?: number }>;
+    } | null;
+    assert.ok(manifest?.shards?.[0], 'checkpoint txn must have a range-pinned shard entry');
+    const shardEntry = manifest.shards[0];
+    const segPath = path.join(layout.rootDir, ...shardEntry.relative_path!.split('/'));
+    const originalBytes = fs.readFileSync(segPath);
+    // clone the legitimate certificate line from inside the pinned range, mutating only the
+    // covered id set — the strongest forgery shape: structurally valid in every way
+    const pinnedText = originalBytes.subarray(shardEntry.byte_offset!, shardEntry.byte_offset! + shardEntry.byte_length!).toString('utf8');
+    const certLine = pinnedText.split(/\r?\n/).find((l) => l.includes('core:epoch_batch_certificate'))!;
+    assert.ok(certLine, 'fixture must contain a certificate line to clone');
+    const forgedLine = certLine.replace('evt_oz_1', 'evt_oz_uncovered');
+    assert.notEqual(forgedLine, certLine, 'forgery must differ from the original line');
+    fs.appendFileSync(segPath, forgedLine + '\n', 'utf8');
+
+    const after = collectEpochBatchCoverage(committedRoot).coveredIds;
+    assert.equal(
+      after.has('evt_oz_uncovered'),
+      false,
+      'appended certificate lines outside the pinned range must earn zero coverage credit — orphan bytes are inert',
+    );
+    assert.equal(after.has('evt_oz_1'), true, 'legitimate coverage must survive the append');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
