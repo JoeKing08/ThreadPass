@@ -184,7 +184,10 @@ function filterCreditableCoverageIds(
   return ids.filter((id): id is string => typeof id === 'string' && bound.has(id));
 }
 
-function collectEpochBatchCoverage(committedRoot: string): { coveredIds: Set<string>; certificateCount: number } {
+// exported for the scan-binding adversarial probe (degradation-tiers.test) — the scan is
+// the trust-issuing surface xiaoc's shard3 review found unguarded, and locking it requires
+// direct observation rather than inference through downstream consumers
+export function collectEpochBatchCoverage(committedRoot: string): { coveredIds: Set<string>; certificateCount: number } {
   const coveredIds = new Set<string>();
   let certificateCount = 0;
   if (!fs.existsSync(committedRoot)) return { coveredIds, certificateCount };
@@ -216,10 +219,25 @@ function collectEpochBatchCoverage(committedRoot: string): { coveredIds: Set<str
     if (cached !== undefined) return cached;
     let ok = false;
     try {
+      // xiaoc shard3-review probe (shape-invariant hole the wrapper made visible): the scan
+      // must not only hash-match the shard against the manifest — it must verify the manifest
+      // IS the one the certificate pins. Pre-fix an attacker rewrote the embedded (or separate)
+      // manifest to a forged copy whose shard entries pin tampered shard bytes, cert untouched,
+      // and scan-time coverage credit was granted without any digest binding — fsck would catch
+      // it later, but the trust effect was already issued at scan time. The binding is cheap:
+      // cert.manifest_hash must equal the digest of the very manifest being trusted.
+      const certPayload = readCommittedCert(txnsCommittedDir, txnId);
       const manifest = readCommittedManifest(txnsCommittedDir, txnId) as {
+        manifest_hash?: string;
         shards?: Array<{ relative_path?: string; sha256?: string }>;
       } | null;
-      if (!manifest) throw new Error('manifest unreadable');
+      if (!certPayload || !manifest) throw new Error('proof files unreadable');
+      const { manifest_hash: scannedHash, ...unsignedManifest } = manifest;
+      if (
+        typeof scannedHash !== 'string' ||
+        certPayload.cert.manifest_hash !== scannedHash ||
+        manifestDigestPayload(unsignedManifest as Parameters<typeof manifestDigestPayload>[0]) !== scannedHash
+      ) throw new Error('manifest does not bind to the pinning certificate');
       const shardBytes = fs.readFileSync(shardFilePath);
       const actualSha = createHash('sha256').update(shardBytes).digest('hex');
       ok = (manifest.shards ?? []).some((sh) => sh.relative_path === shardRelFromRoot && sh.sha256 === actualSha);

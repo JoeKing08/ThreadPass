@@ -632,14 +632,26 @@ export function importSyncPackage(
     // meaningful commit point is the completed batch — a partial import is invalid either
     // way and re-import is idempotent.
     const dirSyncBatch = new Set<string>();
+    let inFlightError = false;
     try {
-      for (const entry of manifest.artifact_entries.filter((e) => e.kind !== 'trust_evidence')) {
-        const bytes = fs.readFileSync(path.join(packageDir, ...entry.path.split('/')));
-        const result = publishImmutable(importStaging, path.join(layout.rootDir, ...entry.path.split('/')), bytes, entry.sha256, undefined, dirSyncBatch);
-        if (result.status === 'created') imported++; else idempotent++;
+      try {
+        for (const entry of manifest.artifact_entries.filter((e) => e.kind !== 'trust_evidence')) {
+          const bytes = fs.readFileSync(path.join(packageDir, ...entry.path.split('/')));
+          const result = publishImmutable(importStaging, path.join(layout.rootDir, ...entry.path.split('/')), bytes, entry.sha256, undefined, dirSyncBatch);
+          if (result.status === 'created') imported++; else idempotent++;
+        }
+      } catch (loopError) {
+        inFlightError = true;
+        throw loopError;
       }
     } finally {
-      for (const dir of dirSyncBatch) fsyncDirAbsolute(dir);
+      // captured rather than thrown-in-finally: masking the in-flight import error behind a
+      // flush failure would invert which failure the operator sees (xiaoc bookkeeping)
+      try {
+        for (const dir of dirSyncBatch) fsyncDirAbsolute(dir);
+      } catch (flushError) {
+        if (!inFlightError) throw flushError;
+      }
       dirSyncBatch.clear();
     }
   } catch (error) {
@@ -664,6 +676,10 @@ export function importSyncPackage(
     }
   }
   const trustDirSyncBatch = new Set<string>();
+  // flush-error capture (xiaoc bookkeeping): a throwing flush inside finally would mask the
+  // original in-flight exception. Capture instead — it rethrows only when the body completed
+  // without its own error, so the louder failure always wins and nothing is silently masked.
+  let trustFlushError: Error | null = null;
   const existingTxnIds = fs.existsSync(layout.txnsCommittedDir)
     ? fs.readdirSync(layout.txnsCommittedDir).filter((f) => f.endsWith('.finalized.json')).map((f) => f.slice(0, -'.finalized.json'.length))
     : [];
@@ -671,25 +687,34 @@ export function importSyncPackage(
   const closureVerifiedTxnIds = preTrustFsck.txn_reports.filter((r) => r.status === 'verified').map((r) => r.txn_id);
   const admission = admitTrustEvidence(engine.homeDir, namespaceId, spaceId, evidenceObjects, [...new Set([...existingTxnIds, ...manifest.included_txn_ids])], { ...options, closureVerifiedTxnIds });
   const quarantineByRef = new Map(admission.quarantined.map((q) => [q.ref, q.reason]));
-  for (const entry of manifest.artifact_entries.filter((e) => e.kind === 'trust_evidence')) {
-    const obj = readJsonFile<DeviceTrustTransition | DeviceTrustAdminAuthorization>(path.join(packageDir, ...entry.path.split('/')));
-    const ref = (obj as DeviceTrustTransition | undefined)?.transition_id ?? (obj as DeviceTrustAdminAuthorization | undefined)?.authorization_id;
-    if (!obj || !ref) continue;
-    if (!admission.accepted.includes(ref)) {
-      if (!trustReport.some((r) => r.ref === entry.path)) trustReport.push({ ref, status: 'quarantined', reason: quarantineByRef.get(ref) ?? 'trust evidence not admitted' });
-      continue;
+  // symmetric with the main artifact loop (xiaoc bookkeeping): the flush lives in a
+  // finally — a non-captured escape from the loop body must not skip the durability fence.
+  try {
+    for (const entry of manifest.artifact_entries.filter((e) => e.kind === 'trust_evidence')) {
+      const obj = readJsonFile<DeviceTrustTransition | DeviceTrustAdminAuthorization>(path.join(packageDir, ...entry.path.split('/')));
+      const ref = (obj as DeviceTrustTransition | undefined)?.transition_id ?? (obj as DeviceTrustAdminAuthorization | undefined)?.authorization_id;
+      if (!obj || !ref) continue;
+      if (!admission.accepted.includes(ref)) {
+        if (!trustReport.some((r) => r.ref === entry.path)) trustReport.push({ ref, status: 'quarantined', reason: quarantineByRef.get(ref) ?? 'trust evidence not admitted' });
+        continue;
+      }
+      const target = path.join(engine.homeDir, ...entry.path.split('/'));
+      try {
+        publishImmutable(importStaging, target, fs.readFileSync(path.join(packageDir, ...entry.path.split('/'))), entry.sha256, undefined, trustDirSyncBatch);
+        trustReport.push({ ref, status: 'accepted' });
+      } catch (error) {
+        trustReport.push({ ref, status: 'quarantined', reason: (error as Error).message });
+      }
     }
-    const target = path.join(engine.homeDir, ...entry.path.split('/'));
+  } finally {
     try {
-      publishImmutable(importStaging, target, fs.readFileSync(path.join(packageDir, ...entry.path.split('/'))), entry.sha256, undefined, trustDirSyncBatch);
-      trustReport.push({ ref, status: 'accepted' });
-    } catch (error) {
-      trustReport.push({ ref, status: 'quarantined', reason: (error as Error).message });
+      for (const dir of trustDirSyncBatch) fsyncDirAbsolute(dir);
+    } catch (e) {
+      trustFlushError = e as Error;
     }
+    trustDirSyncBatch.clear();
   }
-
-  for (const dir of trustDirSyncBatch) fsyncDirAbsolute(dir);
-  trustDirSyncBatch.clear();
+  if (trustFlushError) throw trustFlushError;
 
   const fsck = engine.runFsck(namespaceId, spaceId, { rebuildSqlite: true });
   const unknownCount = scanUnknownRecordTypes(engine, layout.rootDir);

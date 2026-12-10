@@ -14,7 +14,7 @@ import { coreRecordTypes } from '../src/core/core-types.js';
 import { RecordTypeRegistry } from '../src/core/registry.js';
 import { HIGHEST_TIERS, type DegradationTiers, type JournalEventRecord, type OperationPolicy } from '../src/core/types.js';
 import { wavevmPageStatusType } from './fixtures/heterogeneous-records.js';
-import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
+import { LocalOfflineEngine, collectEpochBatchCoverage, manifestDigestPayload } from '../src/profile/local-offline/txn-engine.js';
 import { ThreadPassService } from '../test/fixtures/harness/threadpass/shell/service.js';
 import { pinTrustedDeviceKey } from '../src/profile/local-offline/crypto-keys.js';
 import { setSpaceProfile, getSpaceProfile } from '../src/profile/runtime-selection.js';
@@ -1960,6 +1960,74 @@ test('non-deterministic lineage with mixed types keeps honest divergent_heads bl
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });
     fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('scan-time coverage credit requires cert-bound manifest — forged embedded manifest earns nothing (xiaoc shard3-review probe)', () => {
+  // xiaoc shard3 adversarial finding: the coverage scan hash-matched shards against the
+  // committed manifest but never verified the manifest IS the one the certificate pins.
+  // Rewriting the embedded manifest (cert object untouched) let forged content inherit
+  // scan-time trust — fsck deep-verification catches it only when explicitly run, while the
+  // trust effect was already issued at scan time. Fix: digest binding inside shardAuthentic.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-scanbind-'));
+  try {
+    const epochType = {
+      domain: 'event' as const, type: 'wavevm:sb_note', namespace: 'wavevm', contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: { attestation: 'epoch_batch' as const, conflict_evidence: 'preserve_receipt' as const, durability: 'certified_durable' as const },
+    };
+    const svc = new ThreadPassService({ homeDir: home, registry: threadpassRegistry().register(epochType) });
+    const now = new Date().toISOString();
+    const wsMan = { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] };
+    svc.engine.executeTransaction('proj_sb', {
+      space_id: 'thr_sb', is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main', expected_parent_head: null,
+        anchor: { anchor_id: 'anc_sb_1', space_id: 'thr_sb', lineage_id: 'strm_main', parents: [], workspace_manifest: wsMan, head_event_ids: [], created_at: now },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_sb_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now, payload: { type: 'wavevm:sb_note', note: 'target' },
+        }],
+        controls: [],
+      }],
+    });
+    svc.openHotPathSession({ projectId: 'proj_sb', threadId: 'thr_sb', resourceScope: 'wavevm:sb_note' });
+    svc.recordHotPathTransition({ projectId: 'proj_sb', threadId: 'thr_sb', resourceScope: 'wavevm:sb_note', tick: 0, stateRootSha256: 'aa'.repeat(32), recordIds: ['evt_sb_1'] });
+    const committed = svc.commitHotPathCheckpoint({ projectId: 'proj_sb', threadId: 'thr_sb', streamId: 'strm_main', resourceScope: 'wavevm:sb_note' });
+
+    // baseline: coverage credit legitimately earned at the scan surface itself
+    const layout0 = svc.engine.getLayout('proj_sb', 'thr_sb');
+    const baselineCoverage = collectEpochBatchCoverage(path.join(layout0.rootDir, 'history', 'committed')).coveredIds;
+    assert.equal(baselineCoverage.has('evt_sb_1'), true, 'legitimately committed coverage must be credited before tampering');
+
+    // attack: rewrite the checkpoint txn's embedded manifest — mutate a benign field,
+    // recompute the manifest's self-hash (the attacker can — it is self-referential),
+    // keep the certificate object byte-identical. Pre-fix the scan trusted this manifest;
+    // post-fix the digest binding cert.manifest_hash !== digest(forged) denies all credit.
+    const layout = svc.engine.getLayout('proj_sb', 'thr_sb');
+    const certPath = path.join(layout.txnsCommittedDir, `${committed.txn_id}.finalized.json`);
+    const wrapper = JSON.parse(fs.readFileSync(certPath, 'utf8')) as { certificate?: unknown; embedded_manifest?: Record<string, unknown> };
+    assert.ok(wrapper.embedded_manifest, 'new-shape checkpoint txn must carry the embedded manifest');
+    const forged = { ...wrapper.embedded_manifest, expected_parent_heads: { ...(wrapper.embedded_manifest.expected_parent_heads as object), strm_main: 'anc_attacker_controlled' } } as Record<string, unknown>;
+    const { manifest_hash: _drop, ...unsignedForged } = forged;
+    // recompute the self-referential hash exactly the way the write path does
+    (forged as { manifest_hash?: string }).manifest_hash = manifestDigestPayload(unsignedForged as never);
+    fs.writeFileSync(certPath, JSON.stringify({ certificate: wrapper.certificate, embedded_manifest: forged }), 'utf8');
+
+    // post-fix: scan-time credit revoked — observed directly at the trust-issuing surface
+    // (fsck deep validation independently quarantines the tampered txn, which would mask the
+    // scan-level mechanism behind a downstream consumer; the probe must observe the scan itself)
+    const committedRoot = path.join(layout.rootDir, 'history', 'committed');
+    const coverage = collectEpochBatchCoverage(committedRoot).coveredIds;
+    assert.equal(
+      coverage.has('evt_sb_1'),
+      false,
+      'forged embedded manifest must not sustain scan-time coverage credit — the digest binding must revoke it',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
