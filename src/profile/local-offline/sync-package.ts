@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalJson, canonicalSha256, newId, sha256Hex } from '../../core/canonical.js';
-import { publishImmutable, syncParentDirIfSupported } from './acl-and-fs.js';
+import { fsyncDirAbsolute, publishImmutable, syncParentDirIfSupported } from './acl-and-fs.js';
 import { canonicalObjectHash } from './crypto-keys.js';
 import type { LocalOfflineEngine } from './txn-engine.js';
 import { admitTrustEvidence, trustAuthorizationPath, trustDomainId, trustTransitionPath, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from './trust-evidence.js';
@@ -625,10 +625,22 @@ export function importSyncPackage(
         syncParentDirIfSupported(ledgerPath);
       }
     }
-    for (const entry of manifest.artifact_entries.filter((e) => e.kind !== 'trust_evidence')) {
-      const bytes = fs.readFileSync(path.join(packageDir, ...entry.path.split('/')));
-      const result = publishImmutable(importStaging, path.join(layout.rootDir, ...entry.path.split('/')), bytes, entry.sha256);
-      if (result.status === 'created') imported++; else idempotent++;
+    // batched directory fsync (pca-bench: per-file dir flushes dominated sync import —
+    // 166s for n=1000 on Windows). Unique parent dirs are collected across all artifact
+    // publishes and flushed once per directory after the loop. File data durability is
+    // unchanged (per-file fd fsync is unconditional inside publishImmutable); the import's
+    // meaningful commit point is the completed batch — a partial import is invalid either
+    // way and re-import is idempotent.
+    const dirSyncBatch = new Set<string>();
+    try {
+      for (const entry of manifest.artifact_entries.filter((e) => e.kind !== 'trust_evidence')) {
+        const bytes = fs.readFileSync(path.join(packageDir, ...entry.path.split('/')));
+        const result = publishImmutable(importStaging, path.join(layout.rootDir, ...entry.path.split('/')), bytes, entry.sha256, undefined, dirSyncBatch);
+        if (result.status === 'created') imported++; else idempotent++;
+      }
+    } finally {
+      for (const dir of dirSyncBatch) fsyncDirAbsolute(dir);
+      dirSyncBatch.clear();
     }
   } catch (error) {
     errors.push((error as Error).message);
@@ -651,6 +663,7 @@ export function importSyncPackage(
       evidenceObjects.push(obj);
     }
   }
+  const trustDirSyncBatch = new Set<string>();
   const existingTxnIds = fs.existsSync(layout.txnsCommittedDir)
     ? fs.readdirSync(layout.txnsCommittedDir).filter((f) => f.endsWith('.finalized.json')).map((f) => f.slice(0, -'.finalized.json'.length))
     : [];
@@ -668,12 +681,15 @@ export function importSyncPackage(
     }
     const target = path.join(engine.homeDir, ...entry.path.split('/'));
     try {
-      publishImmutable(importStaging, target, fs.readFileSync(path.join(packageDir, ...entry.path.split('/'))), entry.sha256);
+      publishImmutable(importStaging, target, fs.readFileSync(path.join(packageDir, ...entry.path.split('/'))), entry.sha256, undefined, trustDirSyncBatch);
       trustReport.push({ ref, status: 'accepted' });
     } catch (error) {
       trustReport.push({ ref, status: 'quarantined', reason: (error as Error).message });
     }
   }
+
+  for (const dir of trustDirSyncBatch) fsyncDirAbsolute(dir);
+  trustDirSyncBatch.clear();
 
   const fsck = engine.runFsck(namespaceId, spaceId, { rebuildSqlite: true });
   const unknownCount = scanUnknownRecordTypes(engine, layout.rootDir);
