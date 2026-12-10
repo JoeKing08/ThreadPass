@@ -21,6 +21,9 @@ import fs from 'node:fs';
 import { MemoryBank, MemoryEntry } from './bank.js';
 import { rankForInput, tokenize } from './retrieval.js';
 
+/** just below the critical recall floor (850) — batch-inferred importance must never ride it */
+export const DISTILLER_IMPORTANCE_CAP = 849;
+
 export interface DistilledCandidate {
   content: string;
   category: string;
@@ -100,7 +103,16 @@ async function callExtractionEndpoint(transcript: string): Promise<{ status: Dis
       candidates.push({
         content: c.content.trim(),
         category: typeof c.category === 'string' && c.category ? c.category : 'distilled',
-        importance: Number.isInteger(c.importance) ? Math.max(0, Math.min(1000, c.importance as number)) : 400,
+        // critical-floor discipline (round-20 — the last ungated birth channel): distillation
+        // is model inference over transcript text that may carry injected content, and the
+        // batch path has no interactive user in the loop. In the default no-delegation
+        // deployment these writes sign owner_self whose retrieval ceiling is 1000 — so
+        // self-awarded importance >= 850 would ride the critical floor with zero ceremony
+        // (probe-verified). Round-18 gated the realtime MCP birth path behind exact YES;
+        // here the honest cap is just below the floor. The user upgrades truly-critical
+        // distilled facts through the confirmation ceremony — criticality is ratified,
+        // never inferred.
+        importance: Number.isInteger(c.importance) ? Math.max(0, Math.min(DISTILLER_IMPORTANCE_CAP, c.importance as number)) : 400,
         tags: Array.isArray(c.tags) ? c.tags.filter((t): t is string => typeof t === 'string').slice(0, 8) : ['distilled'],
       });
     }
@@ -186,10 +198,21 @@ export async function distillTranscript(bank: MemoryBank, transcript: string, op
     }
     try {
       if (dup) {
+        // ceremony-governed memories are immutable to batch inference (round-20): a dup at
+        // or above the critical floor — possibly user-confirmed — must not have its content
+        // rewritten by model inference over adversarial-carriage transcript text. Round-17
+        // gated this on the realtime MCP path; the batch path skips silently instead (there
+        // is no user in loop to answer YES). Recorded in rejected for auditability.
+        if (dup.importance >= 850) {
+          result.rejected.push({ content: c.content.slice(0, 60), reason: 'duplicate is ceremony-governed (importance >= 850) — batch inference never rewrites it' });
+          continue;
+        }
         // charter invariant 10: when in doubt prefer UPDATE of the existing id — the only
         // path that creates no new ambiguity. The supersede chain preserves the old revision
         // losslessly, so a refinement overwriting detail never destroys information.
-        const u = bank.update(dup.memory_id, { content: c.content, category: c.category, importance: c.importance, tags: [...c.tags, 'distilled'], ...(options.delegation ? { delegation: options.delegation } : {}) });
+        // importance is NOT overwritten (round-20): the existing assessment — possibly
+        // user-influenced — stands; batch inference has no mandate to re-rate.
+        const u = bank.update(dup.memory_id, { content: c.content, category: c.category, tags: [...c.tags, 'distilled'], ...(options.delegation ? { delegation: options.delegation } : {}) });
         result.updated.push(u.memory_id);
         continue;
       }
