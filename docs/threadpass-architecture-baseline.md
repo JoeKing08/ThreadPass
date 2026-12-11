@@ -116,7 +116,7 @@ ThreadPass、WaveVM、PASM 以及其他涉及分布式状态的项目，均可�
 
    同时为正常连通期声明延迟档：`sync`（先取证书再生效，侧重 C）或 `async_bounded`（先本地生效、在声明的时间窗内补齐证书，超时按策略回滚或补偿，侧重 L）。
 4. **可插拔仲裁者（`ArbiterPort`）：** `Pure Core` 只定义仲裁者接口，不绑定具体裁决方式。接口输入为待定 / 冲突事实集与资源当前 epoch，输出为签名的 `Arbitration Certificate` 或 `Conflict Receipt`。Profile 可按资源选用或组合：
-   - **`HumanArbiter`**：经 `ConfirmationProof` 的真人授权（ThreadPass 默认实现）；
+   - **`HumanArbiter`**：经 `ConfirmationProof` 的真人授权（ThreadPass 默认实现）。凭证有效性的引擎层地板为：Ed25519 签名自洽 + 签名者为该命名空间当前 active 的 pinned 设备 + key material 一致（commit 路径强制，fsck scan 对 committed history 做 crypto-static 验签）；内容绑定（`content_sha256` 与被确认内容的相等性）属应用语义，由类型 verifier 承担。**尽职声明：采用 hmac-only 通道凭证的类型，其 verifier 必须自行验证 HMAC——引擎无法裁决 channel secret，verifier 不验即等同裸奔**（xiaoc 裁决记账 2026-12-11）；
    - **`OwnerLeaseArbiter`**：持有当前 `fencing_epoch` 与租约的单一所有者（适用于 WaveVM 页 / vCPU 所有权、PASM 的 Authority Cell Primary）；
    - **`QuorumArbiter`**：按资源组建的 k-of-n 签名门限证书，不要求全集群常驻 Leader；
    - **`DeterministicRuleArbiter`**：确定性合并规则（如基于 HLC 的确定性排序），适用于经证明满足 `I-Confluence` 的域。
