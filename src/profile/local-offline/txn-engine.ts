@@ -221,6 +221,12 @@ export function collectEpochBatchCoverage(committedRoot: string): { coveredIds: 
   // bytes outside any pinned range are orphans/foreign noise and earn zero credit, exactly
   // as appended bytes broke the whole-file hash in the legacy shape. Legacy entries keep
   // the whole-file semantics and pass no span.
+  // scope derivation for scan-time signature verification (xiaoc 10+10 round-1): committedRoot
+  // is <home>/namespaces/<ns>/spaces/<space>/history/committed — keys live at home level.
+  const scanSpaceId = path.basename(spaceRootDir);
+  const scanNamespaceId = path.basename(path.dirname(path.dirname(spaceRootDir)));
+  const scanHomeDir = path.dirname(path.dirname(path.dirname(path.dirname(spaceRootDir))));
+  const scanTrustedKeys = loadTrustedDeviceKeys(scanHomeDir).keys;
   const shardAuthenticCache = new Map<string, boolean>();
   const shardAuthentic = (
     txnId: string,
@@ -249,6 +255,23 @@ export function collectEpochBatchCoverage(committedRoot: string): { coveredIds: 
       if (!certPayload || !manifest) throw new Error('proof files unreadable');
       if (!certBindsManifest(certPayload.cert, manifest as unknown as Record<string, unknown>)) {
         throw new Error('manifest does not bind to the pinning certificate');
+      }
+      // xiaoc 10+10 round-1: hash self-consistency is not authority. Pre-fix a malicious sync
+      // source could fabricate an entire committed transaction — self-consistent hashes, stale
+      // or absent signature — and scan-time coverage credit laundered trust effects onto victim
+      // record ids with zero cryptographic authority (probe: wholesale-forged fixture, red-green
+      // locked). ed25519 proofs must verify against pinned keys at scan time (genesis self-pinning
+      // covers the honest single-device path); local_hash_integrity asserts nothing cryptographic
+      // by construction and keeps its single-device-TCB meaning — a signature has nothing to add.
+      if (certPayload.cert.commit_intent_proof?.mode === 'ed25519_signed') {
+        const sigCheck = verifyCommitIntentProofSignature(
+          certPayload.cert.commit_intent_proof,
+          scanTrustedKeys,
+          txnId,
+          scanNamespaceId,
+          scanSpaceId,
+        );
+        if (!sigCheck.valid) throw new Error(`commit intent signature invalid at scan time: ${sigCheck.reason ?? 'untrusted'}`);
       }
       const entry = (manifest.shards ?? []).find((sh) => sh.relative_path === shardRelFromRoot);
       if (!entry) throw new Error('no shard entry for this file');
@@ -2965,12 +2988,82 @@ export class LocalOfflineEngine {
               // before the anchor that closes over it. Cycle/missing-parent remainders
               // degrade to deterministic txn-id order — causal corruption is fsck's domain,
               // grading must simply never invent order from readdir noise.
+              // xiaob 10+10 round-1: the evidence index was the third whole-file segment
+              // consumer (after the coverage scan and apply) — lines outside every verified
+              // pinned range were graded as committed history, so appended forgery bytes
+              // fabricated full-grade dependencies and defeated the mandatory-annotation
+              // contract. The index may only consume byte spans a cert-bound manifest pins
+              // and hash-verifies — the same authenticity bar as coverage credit.
+              type VerifiedCoverage = Array<{ start: number; end: number }> | 'whole';
+              const verifiedRangesByRel = new Map<string, VerifiedCoverage>();
+              {
+                const txnsDir = path.join(this.getLayout(namespaceId, spec.space_id).rootDir, 'transactions', 'committed');
+                try {
+                  for (const f of fs.readdirSync(txnsDir)) {
+                    if (!f.endsWith('.finalized.json')) continue;
+                    const txnId = f.slice(0, -'.finalized.json'.length);
+                    try {
+                      const certPayload = readCommittedCert(txnsDir, txnId);
+                      const man = readCommittedManifest(txnsDir, txnId) as {
+                        shards?: Array<{ relative_path?: string; sha256?: string; byte_offset?: number; byte_length?: number; range_sha256?: string }>;
+                      } | null;
+                      if (!certPayload || !man) continue;
+                      if (!certBindsManifest(certPayload.cert, man as unknown as Record<string, unknown>)) continue;
+                      // xiaoc 10+10 round-1: same scan-time signature bar as coverage credit —
+                      // the evidence index is a trust-grading input, not a byte oracle.
+                      if (certPayload.cert.commit_intent_proof?.mode === 'ed25519_signed') {
+                        const sig = verifyCommitIntentProofSignature(
+                          certPayload.cert.commit_intent_proof,
+                          loadTrustedDeviceKeys(this.homeDir).keys,
+                          txnId,
+                          namespaceId,
+                          spec.space_id,
+                        );
+                        if (!sig.valid) continue;
+                      }
+                      for (const entry of man.shards ?? []) {
+                        if (!entry.relative_path) continue;
+                        const filePath = path.join(this.getLayout(namespaceId, spec.space_id).rootDir, ...entry.relative_path.split('/'));
+                        if (typeof entry.byte_offset === 'number' && typeof entry.byte_length === 'number' && typeof entry.range_sha256 === 'string') {
+                          const range = readSegmentRange(filePath, entry.byte_offset, entry.byte_length);
+                          if (!range || createHash('sha256').update(range).digest('hex') !== entry.range_sha256) continue;
+                          if (!verifiedRangesByRel.has(entry.relative_path)) verifiedRangesByRel.set(entry.relative_path, []);
+                          const arr = verifiedRangesByRel.get(entry.relative_path)!;
+                          if (arr !== 'whole') (arr as Array<{ start: number; end: number }>).push({ start: entry.byte_offset, end: entry.byte_offset + entry.byte_length });
+                        } else if (typeof entry.sha256 === 'string') {
+                          try {
+                            if (createHash('sha256').update(fs.readFileSync(filePath)).digest('hex') !== entry.sha256) continue;
+                          } catch { continue; }
+                          verifiedRangesByRel.set(entry.relative_path, 'whole');
+                        }
+                      }
+                    } catch { /* unreadable proof files earn no verified ranges */ }
+                  }
+                } catch { /* no committed transactions yet */ }
+              }
               type TxnGroup = { txnId: string; lines: string[]; anchorId: string | null; parents: string[] };
               const groups = new Map<string, TxnGroup>();
               const orphanLines: string[] = [];
               for (const shard of fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl'))) {
-                for (const line of fs.readFileSync(path.join(dir, shard), 'utf8').split(/\r?\n/)) {
+                const shardRel = `history/committed/${lineageDir}/${shard}`;
+                const verified = verifiedRangesByRel.get(shardRel);
+                const fileBuf = fs.readFileSync(path.join(dir, shard));
+                let scanPos = 0;
+                const spanLines: Array<{ line: string; start: number; end: number }> = [];
+                for (const rawLine of fileBuf.toString('utf8').split(/\r?\n/)) {
+                  const start = scanPos;
+                  scanPos += Buffer.byteLength(rawLine, 'utf8') + 1;
+                  spanLines.push({ line: rawLine, start, end: scanPos });
+                }
+                for (const { line, start: lStart, end: lEnd } of spanLines) {
                   if (!line.trim()) continue;
+                  // pin-containment gate: bytes no verified manifest pins are orphan/foreign
+                  // noise — they carry no committed reality and must never enter grading.
+                  if (verified === undefined) continue;
+                  if (verified !== 'whole') {
+                    const contained = verified.some((r) => lStart >= r.start && lEnd <= r.end);
+                    if (!contained) continue;
+                  }
                   let lineTxnId: string | undefined;
                   try {
                     lineTxnId = (JSON.parse(line) as { commit_txn_id?: string }).commit_txn_id;

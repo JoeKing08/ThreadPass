@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { HotPathSequencer, verifyProofBlobDeep, type MicroTransition } from '../../core/batch-attestation.js';
 import { certBindsManifest, readCommittedCert, readCommittedManifest } from '../local-offline/committed-cert.js';
 import { readSegmentRange } from '../local-offline/segments.js';
+import { loadTrustedDeviceKeys, verifyCommitIntentProofSignature } from '../local-offline/crypto-keys.js';
 
 /**
  * Hot-path session recovery — the production wiring of the epoch_batch machinery's
@@ -73,6 +74,23 @@ export function recoverCommittedCheckpointTick(
       if (!certPayload || !manifest) throw new Error('proof files unreadable');
       if (!certBindsManifest(certPayload.cert, manifest as unknown as Record<string, unknown>)) {
         throw new Error('manifest does not bind to the pinning certificate');
+      }
+      // xiaoc 10+10 round-1: the waterline is a scan-time trust effect — it decides what a
+      // resumed session treats as committed — so ed25519 proofs must verify against pinned
+      // keys here exactly as in coverage credit. Hash self-consistency without signature is
+      // wholesale-forgeable by a malicious sync source.
+      if (certPayload.cert.commit_intent_proof?.mode === 'ed25519_signed') {
+        const wlSpaceId = path.basename(spaceRootDir);
+        const wlNamespaceId = path.basename(path.dirname(path.dirname(spaceRootDir)));
+        const wlHomeDir = path.dirname(path.dirname(path.dirname(path.dirname(spaceRootDir))));
+        const sigCheck = verifyCommitIntentProofSignature(
+          certPayload.cert.commit_intent_proof,
+          loadTrustedDeviceKeys(wlHomeDir).keys,
+          txnId,
+          wlNamespaceId,
+          wlSpaceId,
+        );
+        if (!sigCheck.valid) throw new Error(`commit intent signature invalid at scan time: ${sigCheck.reason ?? 'untrusted'}`);
       }
       const entry = (manifest.shards ?? []).find((sh) => sh.relative_path === shardRelFromRoot);
       if (!entry) throw new Error('no shard entry for this file');

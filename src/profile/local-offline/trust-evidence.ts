@@ -319,9 +319,27 @@ export function admitTrustEvidence(
     ...loadTrustedAdminRoots(homeDir).roots.map((r) => r.authorization_ref),
     ...(options.trustedRootAuthorizationRefs ?? []),
   ]);
-  const auths = evidence.filter((e): e is DeviceTrustAdminAuthorization => (e as DeviceTrustAdminAuthorization).schema_version === 'threadpass.trust-admin-auth.1');
-  const transitions = evidence.filter((e): e is DeviceTrustTransition => (e as DeviceTrustTransition).schema_version === 'threadpass.device-trust.1');
   const localEvidence = readTrustEvidence(homeDir);
+  // xiaob 10+10 round-3: the authorization validation pool must be the UNION of package and
+  // locally-resident evidence. Pre-fix only the current package's authorizations were
+  // validated — in federation multi-source sync a transition legitimately arrives from a
+  // device whose evidence store never held the authorizing chain (the chain lives on the
+  // genesis device and already resides locally on the receiver). The transition then failed
+  // admission as 'missing verified trust-admin authorization' with no possible healing
+  // retransmission — a permanent fleet-expansion wedge. Local authorizations re-validate
+  // through the exact same pipeline (shape, issuer signature, chain narrowing, expiry), so
+  // the security waterline is unchanged: an authorization that no longer validates (issuer
+  // retired, expiry passed) correctly stops authorizing new transitions.
+  const packageAuths = evidence.filter((e): e is DeviceTrustAdminAuthorization => (e as DeviceTrustAdminAuthorization).schema_version === 'threadpass.trust-admin-auth.1');
+  const seenAuthHashes = new Set(packageAuths.map((a) => canonicalObjectHash(a)));
+  const auths: DeviceTrustAdminAuthorization[] = [...packageAuths];
+  for (const e of localEvidence) {
+    if ((e as DeviceTrustAdminAuthorization).schema_version !== 'threadpass.trust-admin-auth.1') continue;
+    const a = e as DeviceTrustAdminAuthorization;
+    const h = canonicalObjectHash(a);
+    if (!seenAuthHashes.has(h)) { auths.push(a); seenAuthHashes.add(h); }
+  }
+  const transitions = evidence.filter((e): e is DeviceTrustTransition => (e as DeviceTrustTransition).schema_version === 'threadpass.device-trust.1');
   const localTransitionIds = new Set(localEvidence.map((e) => (e as DeviceTrustTransition).transition_id).filter(Boolean));
   const localAuthorizationIds = new Set(localEvidence.map((e) => (e as DeviceTrustAdminAuthorization).authorization_id).filter(Boolean));
   const knownTransitionIds = new Set(localTransitionIds);

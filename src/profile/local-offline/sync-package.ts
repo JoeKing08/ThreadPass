@@ -4,7 +4,8 @@ import path from 'node:path';
 import { canonicalJson, canonicalSha256, newId, sha256Hex } from '../../core/canonical.js';
 import { fsyncDirAbsolute, publishImmutable, syncParentDirIfSupported } from './acl-and-fs.js';
 import { SEGMENT_FILE_RE } from './segments.js';
-import { canonicalObjectHash } from './crypto-keys.js';
+import { canonicalObjectHash, loadTrustedDeviceKeys, verifyCommitIntentProofSignature } from './crypto-keys.js';
+import { certBindsManifest, parseCertFilePayload } from './committed-cert.js';
 import type { LocalOfflineEngine } from './txn-engine.js';
 import { admitTrustEvidence, trustAuthorizationPath, trustDomainId, trustTransitionPath, type DeviceTrustAdminAuthorization, type DeviceTrustTransition } from './trust-evidence.js';
 
@@ -635,6 +636,96 @@ export function importSyncPackage(
     // unchanged (per-file fd fsync is unconditional inside publishImmutable); the import's
     // meaningful commit point is the completed batch — a partial import is invalid either
     // way and re-import is idempotent.
+    // xiaob 10+10 round-2: segment replication must be pin-aware. Pre-fix the prefix-merge
+    // wrote incoming growth bytes before any verification and never rolled back — a malicious
+    // sync source extended the victim writer's segment with a garbage tail (unpinned by
+    // design), and every honest future growth diverged at those offsets: permanent sync
+    // wedge, with the poison package even reporting imported_verified. Post-fix the only
+    // bytes that may land in a segment replica are cryptographically verified pinned ranges,
+    // written at their exact offsets; everything outside verified pins is noise — never
+    // written, never compared (orphan bytes are zero-credit noise by design; their
+    // byte-identity is not a convergence requirement).
+    const verifiedRangesBySeg = new Map<string, Array<{ offset: number; length: number }>>();
+    {
+      const trustedKeys = loadTrustedDeviceKeys(engine.homeDir).keys;
+      const certEntries = manifest.artifact_entries.filter((e) => e.kind === 'finalization_certificate');
+      // xiaoc 10+10 round-2: delta-skip x pin-aware merge convergence wedge. Certificates are
+      // immutable and delta-skippable on export, but segments always retransmit — so once a cert
+      // has landed locally, later packages carry the segment WITHOUT the cert that authorizes
+      // its pins. Pre-fix the verification loop only consulted package certs: a receiver that
+      // imported before pinning (zero verified ranges, bytes correctly rejected) could never
+      // heal after pinning, because the cert never re-arrives — permanent convergence wedge in
+      // honest operations. The authorizing evidence is the same whether the cert travels in
+      // this package or already resides in the local committed dir — verify the union.
+      const certRaws: string[] = [];
+      const packageTxnIds = new Set<string>();
+      for (const certEntry of certEntries) {
+        try {
+          certRaws.push(fs.readFileSync(path.join(packageDir, ...certEntry.path.split('/')), 'utf8'));
+          const base = certEntry.path.split('/').pop() ?? '';
+          if (base.endsWith('.finalized.json')) packageTxnIds.add(base.slice(0, -'.finalized.json'.length));
+        } catch { /* unreadable package certs earn nothing — the local scan still runs */ }
+      }
+      try {
+        for (const f of fs.readdirSync(layout.txnsCommittedDir)) {
+          if (!f.endsWith('.finalized.json')) continue;
+          const txnId = f.slice(0, -'.finalized.json'.length);
+          if (packageTxnIds.has(txnId)) continue;
+          try {
+            certRaws.push(fs.readFileSync(path.join(layout.txnsCommittedDir, f), 'utf8'));
+          } catch { /* unreadable local certs are fsck's domain */ }
+        }
+      } catch { /* no local committed transactions yet */ }
+      for (const certRaw of certRaws) {
+        try {
+          const payload = parseCertFilePayload(certRaw);
+          const txnId = (payload.cert as { txn_id?: string }).txn_id ?? '';
+          if (!txnId) continue;
+          let man: Record<string, unknown> | null = payload.embeddedManifest as unknown as Record<string, unknown> | null;
+          if (!man) {
+            const manEntry = manifest.artifact_entries.find((e) => e.kind === 'transaction_manifest' && e.txn_id === txnId);
+            if (manEntry) man = JSON.parse(fs.readFileSync(path.join(packageDir, ...manEntry.path.split('/')), 'utf8')) as Record<string, unknown>;
+          }
+          // dual-shape fallback for the union-verification (xiaoc round-2): legacy bare-cert
+          // transactions carry the manifest in a separate file — which is itself delta-skippable,
+          // so for locally-resident certs it may only exist in the local committed dir.
+          if (!man) {
+            try {
+              const localManPath = path.join(layout.txnsCommittedDir, `${txnId}.manifest.json`);
+              if (fs.existsSync(localManPath)) man = JSON.parse(fs.readFileSync(localManPath, 'utf8')) as Record<string, unknown>;
+            } catch { /* unreadable local manifest earns nothing */ }
+          }
+          if (!man) continue;
+          if (!certBindsManifest(payload.cert as { manifest_hash?: unknown }, man)) continue;
+          const sigCheck = verifyCommitIntentProofSignature(
+            (payload.cert as unknown as { commit_intent_proof?: import('../../core/types.js').CommitIntentProof }).commit_intent_proof!,
+            trustedKeys,
+            txnId,
+            namespaceId,
+            spaceId,
+          );
+          if (!sigCheck.valid) continue;
+          const shardList = [
+            ...((man.shards as Array<{ relative_path?: string; byte_offset?: number; byte_length?: number; range_sha256?: string }> | undefined) ?? []),
+            ...((man.journal_shard as { relative_path?: string; byte_offset?: number; byte_length?: number; range_sha256?: string } | undefined) ? [man.journal_shard as { relative_path?: string; byte_offset?: number; byte_length?: number; range_sha256?: string }] : []),
+          ];
+          for (const shard of shardList) {
+            if (!shard?.relative_path) continue;
+            const fileName = shard.relative_path.split('/').pop() ?? '';
+            if (!SEGMENT_FILE_RE.test(fileName)) continue;
+            if (typeof shard.byte_offset !== 'number' || typeof shard.byte_length !== 'number' || typeof shard.range_sha256 !== 'string') continue;
+            const segPkgEntry = manifest.artifact_entries.find((e) => e.path === shard.relative_path);
+            if (!segPkgEntry) continue;
+            const segBytes = fs.readFileSync(path.join(packageDir, ...shard.relative_path.split('/')));
+            if (shard.byte_offset < 0 || shard.byte_length <= 0 || shard.byte_offset + shard.byte_length > segBytes.length) continue;
+            const rangeBytes = segBytes.subarray(shard.byte_offset, shard.byte_offset + shard.byte_length);
+            if (createHash('sha256').update(rangeBytes).digest('hex') !== shard.range_sha256) continue;
+            if (!verifiedRangesBySeg.has(shard.relative_path)) verifiedRangesBySeg.set(shard.relative_path, []);
+            verifiedRangesBySeg.get(shard.relative_path)!.push({ offset: shard.byte_offset, length: shard.byte_length });
+          }
+        } catch { /* unverifiable proof artifacts earn no pinned ranges */ }
+      }
+    }
     const dirSyncBatch = new Set<string>();
     let inFlightError = false;
     try {
@@ -643,39 +734,47 @@ export function importSyncPackage(
           const bytes = fs.readFileSync(path.join(packageDir, ...entry.path.split('/')));
           const targetPath = path.join(layout.rootDir, ...entry.path.split('/'));
           const fileName = entry.path.split('/').pop() ?? '';
-          if (SEGMENT_FILE_RE.test(fileName) && fs.existsSync(targetPath)) {
-            // shard consolidation 2′: segments are append-only, not immutable — the local
-            // copy may be behind (prefix), ahead (incoming is a prefix of local), or equal.
-            // Divergent content at any shared offset is a federation invariant violation
-            // (same writer stream must be byte-identical everywhere) and stays an error.
-            const local = fs.readFileSync(targetPath);
-            let merged = false;
-            if (local.equals(bytes)) {
+          if (SEGMENT_FILE_RE.test(fileName)) {
+            // pin-aware segment replication (xiaob round-2): only cryptographically verified
+            // pinned ranges land, written at their exact offsets. Positions already holding
+            // the correct bytes are idempotent no-ops; a mismatch at a verified position is
+            // the real federation invariant violation (one side's pinned bytes were tampered).
+            // Noise outside verified pins is never written and never compared.
+            const ranges = verifiedRangesBySeg.get(entry.path) ?? [];
+            if (ranges.length === 0) {
+              // nothing in this package verifiably pins any byte of this segment — writing
+              // the container wholesale would admit unattested noise (the wedge vector).
               idempotent++;
-              merged = true;
-            } else if (bytes.subarray(0, local.length).equals(local)) {
-              // local is a prefix of incoming: append the growth suffix durably
-              const fd = fs.openSync(targetPath, 'r+');
-              try {
-                const suffix = bytes.subarray(local.length);
-                let off = 0;
-                while (off < suffix.length) off += fs.writeSync(fd, suffix, off, suffix.length - off, local.length + off);
-                fs.fsyncSync(fd);
-              } finally { fs.closeSync(fd); }
-              dirSyncBatch.add(path.dirname(targetPath));
-              imported++;
-              merged = true;
-            } else if (local.subarray(0, bytes.length).equals(bytes)) {
-              idempotent++; // local already ahead — incoming adds nothing
-              merged = true;
-            }
-            if (merged) {
-              if (local.length < bytes.length && createHash('sha256').update(fs.readFileSync(targetPath)).digest('hex') !== entry.sha256) {
-                throw new Error(`segment merge verification failed for ${entry.path}`);
-              }
               continue;
             }
-            throw new Error(`segment stream diverged for ${entry.path} — same-writer bytes differ across replicas (federation invariant violation)`);
+            fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+            const fd = fs.openSync(targetPath, fs.existsSync(targetPath) ? 'r+' : 'w+', 0o600);
+            try {
+              let wrote = false;
+              // divergence comparison is bounded by the pre-existing file size: writes at
+              // higher offsets zero-fill the gap, and those zeros must never be mistaken
+              // for committed local content (they are unwritten noise, not evidence).
+              const initialSize = fs.fstatSync(fd).size;
+              for (const range of ranges) {
+                const want = bytes.subarray(range.offset, range.offset + range.length);
+                const overlapLen = Math.max(0, Math.min(range.length, initialSize - range.offset));
+                if (overlapLen > 0) {
+                  const cur = Buffer.alloc(overlapLen);
+                  fs.readSync(fd, cur, 0, overlapLen, range.offset);
+                  if (!cur.equals(want.subarray(0, overlapLen))) {
+                    throw new Error(`segment pinned bytes diverge for ${entry.path} at offset ${range.offset} — verified same-writer bytes differ across replicas (federation invariant violation)`);
+                  }
+                  if (overlapLen === range.length) continue;
+                }
+                let off = 0;
+                while (off < want.length) off += fs.writeSync(fd, want, off, want.length - off, range.offset + off);
+                wrote = true;
+              }
+              fs.fsyncSync(fd);
+              dirSyncBatch.add(path.dirname(targetPath));
+              if (wrote) imported++; else idempotent++;
+            } finally { fs.closeSync(fd); }
+            continue;
           }
           const result = publishImmutable(importStaging, targetPath, bytes, entry.sha256, undefined, dirSyncBatch);
           if (result.status === 'created') imported++; else idempotent++;

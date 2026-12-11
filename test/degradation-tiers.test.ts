@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { threadpassRegistry } from '../test/fixtures/harness/threadpass/registry.js';
-import { canonicalSha256 } from '../src/core/canonical.js';
+import { canonicalJson, canonicalSha256 } from '../src/core/canonical.js';
 import { assessEvidence, isLowEvidence } from '../src/core/evidence.js';
 import { DeterministicRuleArbiter, HLC_LWW_RULE_REF, type DeterministicEvidence } from '../src/core/deterministic-arbiter.js';
 import { compareHlc, HybridLogicalClock } from '../src/core/hlc.js';
@@ -16,12 +16,14 @@ import { HIGHEST_TIERS, type DegradationTiers, type JournalEventRecord, type Ope
 import { wavevmPageStatusType } from './fixtures/heterogeneous-records.js';
 import { LocalOfflineEngine, collectEpochBatchCoverage, manifestDigestPayload } from '../src/profile/local-offline/txn-engine.js';
 import { ThreadPassService } from '../test/fixtures/harness/threadpass/shell/service.js';
-import { pinTrustedDeviceKey } from '../src/profile/local-offline/crypto-keys.js';
+import { pinTrustedDeviceKey, loadTrustedDeviceKeys, canonicalObjectHash } from '../src/profile/local-offline/crypto-keys.js';
 import { recoverCommittedCheckpointTick } from '../src/profile/low-latency-directory/hot-path-session.js';
-import { trustDomainId } from '../src/profile/local-offline/trust-evidence.js';
+import { trustDomainId, issueTrustAdminAuthorization, issueTrustTransition, readTrustEvidence } from '../src/profile/local-offline/trust-evidence.js';
 import { readCommittedManifest } from '../src/profile/local-offline/committed-cert.js';
+import { buildCheckpointArtifact } from '../src/core/batch-attestation.js';
+import { sha256Hex } from '../src/core/canonical.js';
 import { setSpaceProfile, getSpaceProfile } from '../src/profile/runtime-selection.js';
-import { exportSyncPackage } from '../src/profile/local-offline/sync-package.js';
+import { exportSyncPackage, importSyncPackage } from '../src/profile/local-offline/sync-package.js';
 import { SCHEMA_VERSION } from '../src/core/types.js';
 
 const monotonic = { policy: 'monotonic', latency: 'sync' } as const;
@@ -2277,6 +2279,183 @@ test('orphan bytes outside pinned ranges earn zero coverage credit — appended 
   }
 });
 
+test('evidence index consumes only pin-verified bytes — forged segment lines cannot fabricate full-grade history (xiaob 10+10 round-1 probe)', () => {
+  // round-1 finding: the evidence index (input-dependency grading for certified transactions)
+  // read lineage segment files whole with zero pin verification — the third whole-file consumer
+  // after the coverage scan and apply. An attacker appending a forged event line outside every
+  // pinned range fabricates a 'committed' record that resolves full-grade, letting a certified
+  // transaction silently depend on nonexistent history without the mandatory annotation.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-evidx-'));
+  try {
+    const strongEventType = {
+      domain: 'event' as const, type: 'wavevm:strong_fact', namespace: 'wavevm', contract_version: 'wavevm.test.1',
+      policy: { policy: 'certified' as const, latency: 'sync' as const, arbiter: 'owner_lease' as const },
+      tiers: { attestation: 'per_record' as const, conflict_evidence: 'preserve_receipt' as const, durability: 'certified_durable' as const },
+    };
+    const certType = {
+      domain: 'journal' as const, type: 'wavevm:certified_ruling', namespace: 'wavevm', contract_version: 'wavevm.test.1',
+      policy: { policy: 'certified' as const, latency: 'sync' as const, arbiter: 'owner_lease' as const },
+      tiers: { attestation: 'per_record' as const, conflict_evidence: 'preserve_receipt' as const, durability: 'certified_durable' as const },
+    };
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: threadpassRegistry().register(strongEventType).register(certType) });
+    const now = new Date().toISOString();
+    const wsMan = { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] };
+    const mkJournal = (id: string, type: string) => ({
+      schema_version: SCHEMA_VERSION, journal_event_id: id, space_id: 'thr_evidx', coordinator_lineage_id: 'strm_main',
+      event_type: type, actor_lineage_id: 'strm_main', causal_predecessors: [], commit_txn_id: 'pending',
+      coordinator_epoch: 1, created_at: now, data: {},
+    });
+    // txn1: legitimate empty bootstrap — its committed segment gives the attacker a writable file
+    const txn1 = engine.executeTransaction('proj_evidx', {
+      space_id: 'thr_evidx', is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main', expected_parent_head: null,
+        anchor: { anchor_id: 'anc_evidx_1', space_id: 'thr_evidx', lineage_id: 'strm_main', parents: [], workspace_manifest: wsMan, head_event_ids: [], created_at: now },
+        events: [],
+      }],
+    });
+    // attack: append a forged strong-tier event line to txn1's segment, outside the pinned range.
+    // The line claims txn1 as its commit_txn_id — pre-fix the evidence index treats it as committed
+    // history and grades it 'full'.
+    const layout = engine.getLayout('proj_evidx', 'thr_evidx');
+    const manifest = readCommittedManifest(layout.txnsCommittedDir, txn1.txn_id) as {
+      shards?: Array<{ relative_path?: string; byte_offset?: number; byte_length?: number }>;
+    } | null;
+    assert.ok(manifest?.shards?.[0], 'bootstrap txn must carry a range-pinned shard entry');
+    const shardEntry = manifest.shards[0];
+    const segPath = path.join(layout.rootDir, ...shardEntry.relative_path!.split('/'));
+    const forgedLine = canonicalJson({
+      schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_forged_fact', lineage_id: 'strm_main', seq: 99,
+      commit_txn_id: txn1.txn_id, trust_tier: 'untrusted_observation',
+      provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+      created_at: now, payload: { type: 'wavevm:strong_fact' },
+    });
+    fs.appendFileSync(segPath, forgedLine + '\n', 'utf8');
+
+    // txn2: a certified transaction silently depending on the forged record — no annotation.
+    // Post-fix the dependency is unresolved (the forged bytes are not committed reality) and the
+    // mandatory-annotation rejection must fire. Pre-fix it committed cleanly: evidence fraud.
+    const txn2Spec = {
+      space_id: 'thr_evidx',
+      affected_lineages: [{
+        lineage_id: 'strm_main', expected_parent_head: 'anc_evidx_1',
+        anchor: { anchor_id: 'anc_evidx_2', space_id: 'thr_evidx', lineage_id: 'strm_main', parents: ['anc_evidx_1'], workspace_manifest: wsMan, head_event_ids: [], created_at: now },
+        events: [],
+      }],
+      journal_events: [mkJournal('je_evidx_cert', 'wavevm:certified_ruling')],
+      input_dependency_manifests: [{
+        input_dependency_id: 'idm_evidx_1',
+        items: [{
+          id: 'dep_1', ref_type: 'event' as const, target_id: 'evt_forged_fact',
+          sha256: 'ab'.repeat(32), observability: 'exact' as const, required_for_recovery: false,
+        }],
+      }],
+    };
+    assert.throws(
+      () => engine.executeTransaction('proj_evidx', txn2Spec as never),
+      /cannot be resolved here|evidence grade/,
+      'a dependency on pin-foreign forged bytes must never resolve — the mandatory-annotation rejection must fire',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+
+test('sync import segment merge wedges permanent divergence on garbage suffix (xiaob 10+10 round-2 probe)', () => {
+  // round-2 finding: the segment prefix-merge in importSyncPackage writes incoming growth
+  // bytes BEFORE any verification and never rolls back. The tail of an open segment is
+  // unpinned by design (orphan-tolerant), so a malicious sync source can extend the victim
+  // writer's segment with garbage: it merges cleanly, then every honest future growth
+  // diverges at those offsets — import permanently fails for the whole space (sync wedge).
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-wedgeA-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-wedgeB-'));
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-wedge-xfer-'));
+  try {
+    const evType = {
+      domain: 'event' as const, type: 'wavevm:wedge_note', namespace: 'wavevm', contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: { attestation: 'per_record' as const, conflict_evidence: 'preserve_receipt' as const, durability: 'certified_durable' as const },
+    };
+    const registry = threadpassRegistry().register(evType);
+    const svcA = new ThreadPassService({ homeDir: homeA, registry });
+    const now = new Date().toISOString();
+    const wsMan = { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] };
+    const mkTxn = (anchorId: string, parent: string | null, evtId: string, seq: number) => ({
+      space_id: 'thr_wedge', ...(parent === null ? { is_new_space: true } : {}),
+      affected_lineages: [{
+        lineage_id: 'strm_main', expected_parent_head: parent,
+        anchor: { anchor_id: anchorId, space_id: 'thr_wedge', lineage_id: 'strm_main', parents: parent ? [parent] : [], workspace_manifest: wsMan, head_event_ids: [], created_at: now },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event' as const, event_id: evtId, lineage_id: 'strm_main', seq,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation' as const,
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now, payload: { type: 'wavevm:wedge_note', note: evtId },
+        }],
+        controls: [],
+      }],
+    });
+    svcA.engine.executeTransaction('proj_wedge', mkTxn('anc_wedge_1', null, 'evt_wedge_1', 1) as never);
+    const pkg1 = exportSyncPackage(svcA.engine, 'proj_wedge', 'thr_wedge', path.join(transfer, 'pkg1'));
+
+    const svcB = new ThreadPassService({ homeDir: homeB, registry });
+    pinTrustedDeviceKey(homeB, {
+      device_id: svcA.engine.identity.device_id, namespace_id: 'proj_wedge',
+      public_key_spki_b64: svcA.engine.identity.public_key_spki_b64, status: 'active',
+    });
+    const rep1 = svcB.importSyncPackage('proj_wedge', 'thr_wedge', pkg1.package_dir);
+    if (rep1.status === 'import_invalid') console.log('DBG rep1', JSON.stringify(rep1.errors), JSON.stringify(rep1.fsck_statuses), rep1.imported_files, rep1.idempotent_files);
+    assert.notEqual(rep1.status, 'import_invalid', 'honest baseline import must succeed');
+
+    // attacker fabricates a package: the honest segment extended with garbage tail bytes.
+    // The sync package format is unsigned — the attacker rewrites entry sha256/byte_length
+    // and re-marks the commit marker, everything internally consistent.
+    const evilDir = path.join(transfer, 'pkgEvil');
+    fs.cpSync(pkg1.package_dir, evilDir, { recursive: true });
+    const evilManifestPath = path.join(evilDir, 'sync-package.manifest.json');
+    const evilManifest = JSON.parse(fs.readFileSync(evilManifestPath, 'utf8')) as {
+      artifact_entries: Array<{ path: string; sha256: string; byte_length: number }>;
+    };
+    const segEntry = evilManifest.artifact_entries.find((e) => /seg_.*\.jsonl$/.test(e.path));
+    assert.ok(segEntry, 'fixture must carry a segment file');
+    const segFileInPkg = path.join(evilDir, ...segEntry.path.split('/'));
+    fs.appendFileSync(segFileInPkg, Buffer.from('GARBAGE-POISON-TAIL-BYTES-never-committed-anywhere\n', 'utf8'));
+    const poisoned = fs.readFileSync(segFileInPkg);
+    segEntry.sha256 = createHash('sha256').update(poisoned).digest('hex');
+    segEntry.byte_length = poisoned.length;
+    // the attacker recomputes the unsigned closure over entries — nothing in the format
+    // requires cryptographic authority for package fabrication
+    (evilManifest as { closure_sha256?: string }).closure_sha256 = canonicalSha256(
+      evilManifest.artifact_entries.map((e) => ({ ...e })).sort((a, b) => a.path.localeCompare(b.path)),
+    );
+    fs.writeFileSync(evilManifestPath, JSON.stringify(evilManifest), 'utf8');
+    fs.writeFileSync(path.join(evilDir, '.complete'), canonicalSha256(JSON.parse(fs.readFileSync(evilManifestPath, 'utf8'))), 'utf8');
+    const repEvil = svcB.importSyncPackage('proj_wedge', 'thr_wedge', evilDir);
+    assert.notEqual(repEvil.status, 'import_invalid', 'the poison package merges — that is the attack surface');
+
+    // honest growth on A: txn2 extends the same open segment with real bytes
+    svcA.engine.executeTransaction('proj_wedge', mkTxn('anc_wedge_2', 'anc_wedge_1', 'evt_wedge_2', 2) as never);
+    const pkg2 = exportSyncPackage(svcA.engine, 'proj_wedge', 'thr_wedge', path.join(transfer, 'pkg2'));
+
+    // convergence requirement: the honest sync must heal/arrive — pre-fix the poisoned tail
+    // diverges from honest growth and the import fails permanently (sync wedge).
+    const rep2 = svcB.importSyncPackage('proj_wedge', 'thr_wedge', pkg2.package_dir);
+    assert.notEqual(
+      rep2.status,
+      'import_invalid',
+      `honest growth must converge despite the earlier poison package — permanent wedge detected: ${rep2.errors.join('; ')}`,
+    );
+    const coverageB = collectEpochBatchCoverage(path.join(homeB, 'namespaces', 'proj_wedge', 'spaces', 'thr_wedge', 'history', 'committed'));
+    void coverageB;
+    const layoutB = svcB.engine.getLayout('proj_wedge', 'thr_wedge');
+    void layoutB;
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
+  }
+});
+
 test('escrow quota admission: grantless dispatch is refused (xiaob 5r r1 f1)', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-escq-'));
   try {
@@ -2579,6 +2758,269 @@ test('cross-device positive path: legitimate epoch coverage uplift propagates th
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });
     fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
+  }
+});
+
+test('wholesale-forged committed artifacts earn zero scan-time coverage credit — commit-intent signature must gate (xiaoc 10+10 round-1 probe)', () => {
+  // xiaoc round-1: the scan-time coverage machine verifies hash self-consistency only
+  // (certBindsManifest) but never the commit-intent SIGNATURE. Sync import admits artifact
+  // bytes without signature verification either (the read path verifies, the scan paths do
+  // not). A malicious sync source can therefore fabricate an entire committed transaction
+  // — segment + wrapper cert/manifest with self-consistent hashes — carrying a coverage
+  // certificate line that claims coverage for arbitrary victim record ids, laundering
+  // scan-time trust effects (evidence grades) with zero cryptographic authority. The probe
+  // hand-crafts exactly such a foreign fixture with no honest commit at all.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-scanforgery-'));
+  try {
+    const spaceRoot = path.join(home, 'namespaces', 'proj_wf', 'spaces', 'thr_wf');
+    const committedRoot = path.join(spaceRoot, 'history', 'committed');
+    const lineageDir = path.join(committedRoot, 'strm_main');
+    const txnsDir = path.join(spaceRoot, 'transactions', 'committed');
+    fs.mkdirSync(lineageDir, { recursive: true });
+    fs.mkdirSync(txnsDir, { recursive: true });
+
+    // attacker-crafted valid proof blob covering a victim record the attacker never wrote
+    const artifact = buildCheckpointArtifact({
+      trust_domain_id: 'td_attacker', resource_scope: 'wavevm:wf_note', start_tick: 1, end_tick: 1,
+      transitions: [{ tick: 1, state_root_sha256: 'bb'.repeat(32), record_ids: ['evt_victim_target'] }],
+    });
+    const blobPath = path.join(spaceRoot, 'blobs', 'objects', artifact.proof_blob_ref.slice(0, 2));
+    fs.mkdirSync(blobPath, { recursive: true });
+    fs.writeFileSync(path.join(blobPath, artifact.proof_blob_ref), Buffer.from(artifact.proof_blob_bytes));
+
+    // fabricated segment: a coverage certificate line claiming the victim id, pinned in range
+    const certLine = JSON.stringify({
+      kind: 'control', commit_txn_id: 'txn_forged',
+      payload: {
+        type: 'core:epoch_batch_certificate',
+        certificate: {
+          trust_domain_id: 'td_attacker', resource_scope: 'wavevm:wf_note',
+          start_tick: 1, end_tick: 1, covered_record_ids: ['evt_victim_target'],
+          proof_algorithm: 'core.batchproof.sha256-binary-merkle.1', proof_blob_ref: artifact.proof_blob_ref,
+        },
+      },
+    });
+    const segBytes = Buffer.from(`${certLine}\n`, 'utf8');
+    fs.writeFileSync(path.join(lineageDir, 'seg_evildrv_000001.jsonl'), segBytes);
+
+    // self-consistent manifest+cert wrapper — every hash correct, signature absent/stale
+    const shardEntry = {
+      lineage_id: 'strm_main', relative_path: 'history/committed/strm_main/seg_evildrv_000001.jsonl',
+      byte_offset: 0, byte_length: segBytes.length, range_sha256: sha256Hex(segBytes),
+    };
+    const unsignedManifest = {
+      schema_version: SCHEMA_VERSION, txn_id: 'txn_forged', namespace_id: 'proj_wf', space_id: 'thr_wf',
+      fencing_epoch: 1, affected_lineages: ['strm_main'], expected_parent_heads: {},
+      shards: [shardEntry], blobs: [], created_at: new Date().toISOString(),
+    };
+    const manifestHash = manifestDigestPayload(unsignedManifest as never);
+    const manifestObj = { ...unsignedManifest, manifest_hash: manifestHash };
+    const certObj = {
+      schema_version: SCHEMA_VERSION, txn_id: 'txn_forged', manifest_hash: manifestHash,
+      commit_intent_proof: {
+        proof_type: 'signed_attestation', mode: 'ed25519_signed', txn_id: 'txn_forged',
+        namespace_id: 'proj_wf', space_id: 'thr_wf', manifest_hash: manifestHash,
+        expected_parent_heads: {}, fencing_epoch: 1, issued_at: new Date().toISOString(),
+        signer_device_id: 'evildrv', public_key_spki_b64: 'AAAA', signature_b64: 'AAAA',
+      },
+      publication_closure_proof: {
+        txn_id: 'txn_forged', manifest_hash: manifestHash, verified_objects_count: 1,
+        verified_at: new Date().toISOString(), closure_digest: sha256Hex('x'),
+      },
+      finalized_at: new Date().toISOString(),
+    };
+    fs.writeFileSync(
+      path.join(txnsDir, 'txn_forged.finalized.json'),
+      JSON.stringify({ certificate: certObj, embedded_manifest: manifestObj }),
+    );
+
+    const coverage = collectEpochBatchCoverage(committedRoot).coveredIds;
+    assert.equal(
+      coverage.has('evt_victim_target'),
+      false,
+      'wholesale-forged committed transaction (self-consistent hashes, invalid/absent signature) must earn zero scan-time coverage credit',
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('delta-skipped certificates must not wedge segment replication — union verification heals honest convergence (xiaoc 10+10 round-2 probe)', () => {
+  // xiaoc round-2: certificates are immutable and delta-skippable on export, but segments
+  // always retransmit. A receiver that imports before pinning the writer key correctly
+  // rejects segment bytes (zero verified ranges) — but the certs land. After pinning, every
+  // later package omits the cert (delta_already_synced) while re-carrying the segment — and
+  // xiaob round-2's verification consulted package certs only: zero verified ranges forever,
+  // honest bytes permanently barred. Probe shape: import pre-pin, pin, re-import with the
+  // cert delta-skipped — the segment bytes must arrive.
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-deltaA-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-deltaB-'));
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-delta-xfer-'));
+  try {
+    const evType = {
+      domain: 'event' as const, type: 'wavevm:delta_note', namespace: 'wavevm', contract_version: 'wavevm.test.1',
+      policy: { policy: 'monotonic' as const, latency: 'sync' as const },
+      tiers: { attestation: 'per_record' as const, conflict_evidence: 'preserve_receipt' as const, durability: 'certified_durable' as const },
+    };
+    const registry = threadpassRegistry().register(evType);
+    const svcA = new ThreadPassService({ homeDir: homeA, registry });
+    const now = new Date().toISOString();
+    const wsMan = { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] };
+    const committed = svcA.engine.executeTransaction('proj_delta', {
+      space_id: 'thr_delta', is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main', expected_parent_head: null,
+        anchor: { anchor_id: 'anc_delta_1', space_id: 'thr_delta', lineage_id: 'strm_main', parents: [], workspace_manifest: wsMan, head_event_ids: [], created_at: now },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_delta_1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now, payload: { type: 'wavevm:delta_note', note: 'payload-marker' },
+        }],
+        controls: [],
+      }],
+    } as never);
+    const pkg1 = exportSyncPackage(svcA.engine, 'proj_delta', 'thr_delta', path.join(transfer, 'pkg1'));
+
+    // B imports BEFORE pinning: certs land, segment bytes correctly rejected (zero verified ranges)
+    const svcB = new ThreadPassService({ homeDir: homeB, registry });
+    const rep1 = svcB.importSyncPackage('proj_delta', 'thr_delta', pkg1.package_dir);
+    assert.notEqual(rep1.status, 'import_invalid', 'baseline import must succeed');
+    const layoutB = svcB.engine.getLayout('proj_delta', 'thr_delta');
+    const segDirB0 = path.join(layoutB.rootDir, 'history', 'committed', 'strm_main');
+    const segRelB = fs.existsSync(segDirB0) ? fs.readdirSync(segDirB0).filter((f) => f.startsWith('seg_')) : [];
+    const segPresentBefore = segRelB.length > 0 && fs.statSync(path.join(segDirB0, segRelB[0]!)).size > 0;
+
+    // B pins the writer key — the honest operational recovery path
+    pinTrustedDeviceKey(homeB, {
+      device_id: svcA.engine.identity.device_id, namespace_id: 'proj_delta',
+      public_key_spki_b64: svcA.engine.identity.public_key_spki_b64, status: 'active',
+    });
+
+    // delta sync round: the cert is already target-held, so export skips it — but segments retransmit
+    const certRel = `transactions/committed/${committed.txn_id}.finalized.json`;
+    const manRel = `transactions/committed/${committed.txn_id}.manifest.json`;
+    const pkg2 = exportSyncPackage(svcA.engine, 'proj_delta', 'thr_delta', path.join(transfer, 'pkg2'), {
+      skipArtifactPaths: [certRel, manRel],
+    });
+    const rep2 = svcB.importSyncPackage('proj_delta', 'thr_delta', pkg2.package_dir);
+    assert.notEqual(rep2.status, 'import_invalid', `delta-round import must succeed: ${rep2.errors.join('; ')}`);
+
+    // the wedge assertion: txn1's pinned bytes must finally land — pre-fix they never do
+    const segDirB = path.join(layoutB.rootDir, 'history', 'committed', 'strm_main');
+    const segFiles = fs.existsSync(segDirB) ? fs.readdirSync(segDirB).filter((f) => f.startsWith('seg_')) : [];
+    let found = false;
+    for (const f of segFiles) {
+      if (fs.readFileSync(path.join(segDirB, f), 'utf8').includes('evt_delta_1')) found = true;
+    }
+    assert.equal(segPresentBefore, false, 'fixture sanity: bytes must be absent after the pre-pin import (zero verified ranges is correct there)');
+    assert.equal(found, true, 'post-pin delta-round must heal the segment bytes — delta-skipped certs must still authorize pins (union verification)');
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(transfer, { recursive: true, force: true });
+  }
+});
+
+test('sync trust evidence federation split wedges fleet expansion — auth chain validation must union package + locally-resident evidence (xiaob 10+10 round-3 probe)', () => {
+  // federation multi-source shape of the xiaoc round-2 wedge family, one machine over: trust
+  // admission resolves trust_admin_authorization_ref ONLY against the current package's
+  // authorization objects. Device C pins a new device D under its delegated authorization and
+  // exports — but C's evidence store carries ONLY the new transition (the authorization chain
+  // lives on A and already synced to B). The transition then fails admission as 'missing
+  // verified trust-admin authorization' forever, even though the importing device already holds
+  // the entire chain locally — and no retransmission can heal it because C never had the chain.
+  const ns = 'proj_trustw';
+  const sp = 'thr_trustw';
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-twa-'));
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-twb-'));
+  const homeC = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-twc-'));
+  const homeD = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-twd-'));
+  const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-twx-'));
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: threadpassRegistry() });
+    const engineC = new LocalOfflineEngine({ homeDir: homeC, registry: threadpassRegistry() });
+    const engineD = new LocalOfflineEngine({ homeDir: homeD, registry: threadpassRegistry() });
+    const now = new Date().toISOString();
+    const wsMan = { schema_version: SCHEMA_VERSION, workspace_id: 'ws_none', workspace_kind: 'none', vcs: 'none', dirty_files: [], untracked_files: [], status_hash: 'none', completeness: 'complete', blind_spots: [] };
+    engineA.executeTransaction(ns, {
+      space_id: sp, is_new_space: true,
+      affected_lineages: [{
+        lineage_id: 'strm_main', expected_parent_head: null,
+        anchor: { anchor_id: 'anc_tw1', space_id: sp, lineage_id: 'strm_main', parents: [], workspace_manifest: wsMan, head_event_ids: [], created_at: now },
+        events: [{
+          schema_version: SCHEMA_VERSION, kind: 'event', event_id: 'evt_tw1', lineage_id: 'strm_main', seq: 1,
+          commit_txn_id: 'pending', trust_tier: 'untrusted_observation',
+          provenance: { capture_origin: 'test', verification_method: 'test', source_event_ref: 'test', adapter_version: 'test' },
+          created_at: now, payload: { type: 'threadpass:human_message', text: 'trust wedge fixture' },
+        }],
+        controls: [],
+      }],
+    });
+
+    // fleet generation 1: genesis device A delegates admin authority to device C and pins C's key
+    const authC = issueTrustAdminAuthorization({
+      homeDir: homeA, identity: engineA.identity, namespaceId: ns, spaceId: sp,
+      granteeDeviceId: engineC.identity.device_id,
+      allowedOperations: ['pin', 'retire', 'revoke', 'delegate'],
+    });
+    issueTrustTransition({
+      homeDir: homeA, identity: engineA.identity, namespaceId: ns, spaceId: sp,
+      subjectDeviceId: engineC.identity.device_id,
+      subjectPublicKeySpkiB64: engineC.identity.public_key_spki_b64,
+      transition: 'pin', toStatus: 'active',
+    });
+    const pkg1 = exportSyncPackage(engineA, ns, sp, path.join(transfer, 'pkg1'));
+
+    // B bootstraps the genesis device key and root authorization out-of-band (the operator
+    // trust root never travels inside packages — that would be self-certifying)
+    pinTrustedDeviceKey(homeB, {
+      device_id: engineA.identity.device_id, namespace_id: ns, space_id: sp,
+      public_key_spki_b64: engineA.identity.public_key_spki_b64, status: 'active',
+    });
+    const rootAuth = readTrustEvidence(homeA).find((e) => (e as { schema_version?: string; parent_authorization_ref?: string }).schema_version === 'threadpass.trust-admin-auth.1' && !(e as { parent_authorization_ref?: string }).parent_authorization_ref);
+    assert.ok(rootAuth, 'fixture sanity: genesis root authorization must exist on A');
+    const pinnedRootRefs = [canonicalObjectHash(rootAuth as never)];
+    const engineB = new LocalOfflineEngine({ homeDir: homeB, registry: threadpassRegistry() });
+    const rep1 = importSyncPackage(engineB, ns, sp, pkg1.package_dir, { trustedRootAuthorizationRefs: pinnedRootRefs });
+    assert.notEqual(rep1.status, 'import_invalid', `generation-1 import must succeed: ${rep1.errors.join('; ')}`);
+    const keysAfterGen1 = loadTrustedDeviceKeys(homeB).keys;
+    assert.ok(
+      keysAfterGen1.some((k) => k.device_id === engineC.identity.device_id && k.status === 'active'),
+      'fixture sanity: device C must be pinned on B after generation-1 sync',
+    );
+
+    // fleet generation 2: C pins device D under its delegated authorization. The transition is
+    // written into C's OWN evidence store — the natural federation shape. C exports; its package
+    // carries only the new transition because the authorization chain never entered C's store.
+    issueTrustTransition({
+      homeDir: homeC, identity: engineC.identity, namespaceId: ns, spaceId: sp,
+      subjectDeviceId: engineD.identity.device_id,
+      subjectPublicKeySpkiB64: engineD.identity.public_key_spki_b64,
+      transition: 'pin', toStatus: 'active',
+      authorization: authC,
+    });
+    const pkg2 = exportSyncPackage(engineC, ns, sp, path.join(transfer, 'pkg2'));
+    const authCrel = `trust-evidence/${trustDomainId(ns, sp)}/admin-authorizations/${authC.authorization_id}.json`;
+    assert.ok(!fs.existsSync(path.join(pkg2.package_dir, authCrel)), 'fixture sanity: the delegated authorization must be absent from device-C package');
+
+    const rep2 = importSyncPackage(engineB, ns, sp, pkg2.package_dir, { trustedRootAuthorizationRefs: pinnedRootRefs });
+    assert.notEqual(rep2.status, 'import_invalid', `generation-2 import must succeed: ${rep2.errors.join('; ')}`);
+
+    // the wedge assertion: device D's pin must be admitted — pre-fix it is quarantined forever
+    // because the validating authorization chain never travels in C's package, while B already
+    // holds the entire chain locally from generation-1
+    const keysAfterGen2 = loadTrustedDeviceKeys(homeB).keys;
+    assert.ok(
+      keysAfterGen2.some((k) => k.device_id === engineD.identity.device_id && k.status === 'active'),
+      `device D must be pinned on B after generation-2 sync — authorization chain must validate from the union of package + locally-resident evidence (trust evidence: ${JSON.stringify(rep2.trust_evidence)})`,
+    );
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(homeC, { recursive: true, force: true });
+    fs.rmSync(homeD, { recursive: true, force: true });
     fs.rmSync(transfer, { recursive: true, force: true });
   }
 });
