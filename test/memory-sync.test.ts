@@ -8,6 +8,8 @@ import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { MemoryBank } from '../src/memory/bank.js';
 import { memoryRegistry } from '../src/memory/schema.js';
 import { exportSyncPackage, importSyncPackage } from '../src/profile/local-offline/sync-package.js';
+import { pinTrustedAdminRoot, __testTrustEvidenceSigCryptoStats } from '../src/profile/local-offline/trust-evidence.js';
+import { canonicalObjectHash as evidenceCanonicalHash } from '../src/profile/local-offline/crypto-keys.js';
 import { rankForInput } from '../src/memory/retrieval.js';
 import { wrapMemoryKey } from '../src/memory/keywrap.js';
 import { pinTrustedDeviceKey } from '../src/profile/local-offline/crypto-keys.js';
@@ -564,6 +566,48 @@ test('memory-sync CLI must expose admin-root pinning — trust lifecycle federat
       /non-root|refusing|parent/,
       'non-root authorization must be refused as a root pin',
     );
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('sync import must not re-run signature cryptography on already-validated evidence — linear-per-import crypto growth wedges fleet sync (xiaob s2 round-7 probe)', () => {
+  // bookkeeping weaponized (xiaoc r3 / series-1 transfer list): every importSyncPackage
+  // revalidates the UNION of package + locally-resident trust evidence through the full
+  // pipeline — including Ed25519 signature verification, the expensive primitive.
+  // Signature validity of immutable content-addressed evidence is CRYPTO-STATIC: it cannot
+  // change ever. The time-dependent checks (expiry, issuer retirement, chain narrowing)
+  // are cheap arithmetic. Re-running the crypto every import means cost-per-import grows
+  // linearly with the evidence store and total sync cost grows QUADRATICALLY — a no-
+  // attacker performance wedge: a mid-size fleet's routine sync degrades until unusable.
+  // Correct fix shape: memoize the crypto-static primitive; re-run the cheap time-
+  // dependent semantics every time (zero security waterline change).
+  const homeA = home('s2r7a');
+  const homeB = home('s2r7b');
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: memoryRegistry() });
+    const engineB = new LocalOfflineEngine({ homeDir: homeB, registry: memoryRegistry() });
+    const rootAuth = ensureGenesisTrustAdminAuthorization(homeA, engineA.identity, 'memory', 'bank');
+    const bankA = new MemoryBank(engineA);
+    bankA.write({ content: 'probe memory', category: 'task-state', importance: 300 });
+    const pkg = path.join(homeA, 'pkg');
+    exportSyncPackage(engineA, 'memory', 'bank', pkg);
+    fs.copyFileSync(path.join(homeA, 'trusted-device-keys.json'), path.join(homeB, 'trusted-device-keys.json'));
+    pinTrustedAdminRoot(homeB, 'memory', evidenceCanonicalHash(rootAuth));
+
+    const stats = () => __testTrustEvidenceSigCryptoStats();
+    const imp1 = importSyncPackage(engineB, 'memory', 'bank', pkg);
+    assert.equal(imp1.status, 'imported_verified', `first import must verify: ${imp1.errors.join(';')}`);
+    const afterFirst = stats();
+    assert.equal(afterFirst.misses > 0, true, 'first import must perform real crypto (control)');
+    // second import of the SAME package: zero new signature verifications may be needed —
+    // every piece of evidence is already crypto-validated, and that fact is immutable
+    stats().reset();
+    const imp2 = importSyncPackage(engineB, 'memory', 'bank', pkg);
+    assert.equal(imp2.status, 'imported_verified', `second import must verify: ${imp2.errors.join(';')}`);
+    const second = stats();
+    assert.equal(second.misses, 0, `second import re-ran ${second.misses} signature verifications on already-validated immutable evidence — linear-per-import crypto growth wedge`);
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });
     fs.rmSync(homeB, { recursive: true, force: true });

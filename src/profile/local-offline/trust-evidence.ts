@@ -304,6 +304,35 @@ export interface TrustAdmissionResult {
 }
 
 /** Admit signed trust evidence without letting invalid or unauthorized evidence mutate the local trust store. */
+// xiaob s2 round-7: signature verification of immutable content-addressed evidence is
+// CRYPTO-STATIC — a given (object, key) pair either verifies forever or never does.
+// Re-running Ed25519 on every import made cost-per-import linear in the evidence store
+// (quadratic total sync cost — a no-attacker fleet-scale performance wedge). The cache
+// memoizes ONLY the crypto-static primitive; every time-dependent semantic (expiry,
+// issuer retirement, chain narrowing, root pinning) still re-evaluates on every import,
+// so the security waterline is bit-identical.
+const sigCryptoCache = new Map<string, boolean>();
+let sigStats = { hits: 0, misses: 0 };
+export function __testTrustEvidenceSigCryptoStats(): { hits: number; misses: number; reset: () => void } {
+  return {
+    hits: sigStats.hits,
+    misses: sigStats.misses,
+    reset: () => { sigStats = { hits: 0, misses: 0 }; },
+  };
+}
+function verifyEvidenceSignatureCached<T extends { signature_b64?: string }>(obj: T, publicKeySpkiB64: string): boolean {
+  const key = `${canonicalObjectHash(obj)}|${publicKeySpkiB64}`;
+  const cached = sigCryptoCache.get(key);
+  if (cached !== undefined) {
+    sigStats = { hits: sigStats.hits + 1, misses: sigStats.misses };
+    return cached;
+  }
+  const result = verifyCanonicalObjectSignature(obj, publicKeySpkiB64);
+  sigCryptoCache.set(key, result);
+  sigStats = { hits: sigStats.hits, misses: sigStats.misses + 1 };
+  return result;
+}
+
 export function admitTrustEvidence(
   homeDir: string,
   namespaceId: string,
@@ -372,7 +401,7 @@ export function admitTrustEvidence(
       if (quarantined.some((q) => q.ref === a.authorization_id)) continue;
       if (!a.causal_predecessors.every((pred) => localAuthorizationIds.has(pred) || accepted.includes(pred))) continue;
       const issuerKey = keyFor(keys, a.issuer_device_id, namespaceId, spaceId);
-      if (!issuerKey || issuerKey.status !== 'active' || !verifyCanonicalObjectSignature(a, issuerKey.public_key_spki_b64)) continue;
+      if (!issuerKey || issuerKey.status !== 'active' || !verifyEvidenceSignatureCached(a, issuerKey.public_key_spki_b64)) continue;
       if (a.not_after && Date.parse(a.not_after) <= Date.now()) { quarantined.push({ ref: a.authorization_id, reason: 'authorization expired at local admission' }); continue; }
       if (!a.parent_authorization_ref && !rootRefs.has(ref)) {
         quarantined.push({ ref: a.authorization_id, reason: 'root trust-admin authorization is not operator/genesis pinned' });
@@ -439,7 +468,7 @@ export function admitTrustEvidence(
     }
     const selfTightening = t.issuer_device_id === t.subject_device_id && (t.transition === 'retire' || t.transition === 'revoke');
     const signingKey = selfTightening ? t.subject_public_key_spki_b64 : keyFor(keys, t.issuer_device_id, namespaceId, spaceId)?.public_key_spki_b64;
-    if (!signingKey || !verifyCanonicalObjectSignature(t, signingKey)) { fail('unverifiable issuer signature'); continue; }
+    if (!signingKey || !verifyEvidenceSignatureCached(t, signingKey)) { fail('unverifiable issuer signature'); continue; }
     if (!selfTightening) {
       const authRef = t.trust_admin_authorization_ref;
       const auth = authRef ? validAuths.get(authRef) : undefined;
