@@ -349,3 +349,81 @@ test('P4c retrieval-augmented extraction: close/write valid-window maintenance e
     fs.rmSync(h, { recursive: true, force: true });
   }
 });
+
+test('distiller must refuse batch close/update of human_authority memories regardless of importance — ceremony governance is tier-shaped not importance-shaped (xiaob s2 round-8 probe)', async () => {
+  // MCP doctrine (memory_update tool description, verbatim): "High-value targets
+  // (importance >= 850 OR trust human_authority) require explicit user confirmation".
+  // The distiller's mechanical wall checks ONLY importance >= 850 — a memory upgraded
+  // to human_authority through the hardware ceremony but carrying importance < 850 is
+  // exactly the high-assurance content the ceremony exists for, yet batch inference
+  // (over transcript text that may carry injected instructions) can close or rewrite it
+  // with zero ceremony. The tier check is missing: ceremony governance is tier-shaped,
+  // not merely importance-shaped.
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'distill-s2r8-'));
+  const engine = new LocalOfflineEngine({ homeDir: h, registry: memoryRegistry() });
+  const bank = new MemoryBank(engine);
+  const { issueConfirmationProof } = await import('./fixtures/harness/threadpass/shell/trust.js');
+  const mem = bank.write({
+    content: 'operator-confirmed moderate fact',
+    importance: 700,
+    category: 'fact',
+    confirmation_proof: issueConfirmationProof('operator-confirmed moderate fact', 'authorize_instruction', 'local_cli', { identity: engine.identity }),
+  });
+  const { url, close } = await mockEndpoint(() => ({
+    choices: [{ message: { content: JSON.stringify([
+      { action: 'close', target_id: mem.memory_id, category: 'health', importance: 400, tags: [] },
+    ]) } }],
+  }));
+  try {
+    const entry = bank.read(mem.memory_id);
+    assert.equal(entry?.trust_tier, 'human_authority', 'fixture sanity: ceremony upgrades tier');
+    assert.equal((entry?.importance ?? 0) < 850, true, 'fixture sanity: below the importance gate');
+    process.env.THP_MEMORY_DISTILL_URL = url;
+    const result = await distillTranscript(bank, 'user: that fact is no longer true\nassistant: ok');
+    const still = bank.read(mem.memory_id);
+    assert.equal(result.closed.length + result.updated.length, 0, `batch inference modified a human_authority memory with zero ceremony — closed=${result.closed.length} updated=${result.updated.length}`);
+    assert.equal(still?.valid_to ?? null, null, 'human_authority memory must not gain a validity end from batch inference');
+  } finally {
+    delete process.env.THP_MEMORY_DISTILL_URL;
+    close();
+    fs.rmSync(h, { recursive: true, force: true });
+  }
+});
+
+test('ceremony governance must be chain-sticky: a chain that once reached human_authority stays batch-immune even after downgrade — otherwise the ceremony wall is reversible (xiaob s2 round-9 probe, xiaoc-ratified doctrine)', async () => {
+  // xiaoc round-8 ruling: ceremony semantics are "this CONTENT'S assurance grade", not
+  // "this revision's tier" — if a downgrade makes the chain batch-writable again, the
+  // upgrade semantics are reversible and the ceremony wall is decorative. Scan already
+  // surfaces exactly this evidence as downgraded_from; the distiller wall must consume it.
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'distill-s2r9-'));
+  const engine = new LocalOfflineEngine({ homeDir: h, registry: memoryRegistry() });
+  const bank = new MemoryBank(engine);
+  const { issueConfirmationProof } = await import('./fixtures/harness/threadpass/shell/trust.js');
+  const mem = bank.write({
+    content: 'ceremonied fact later downgraded',
+    importance: 700,
+    category: 'fact',
+    confirmation_proof: issueConfirmationProof('ceremonied fact later downgraded', 'authorize_instruction', 'local_cli', { identity: engine.identity }),
+  });
+  assert.equal(bank.read(mem.memory_id)?.trust_tier, 'human_authority', 'fixture: ceremony tier');
+  // downgrade: batch-shaped update with no ceremony — the tip re-signs owner_self,
+  // chain memory of human_authority survives only as downgraded_from evidence
+  bank.update(mem.memory_id, { content: 'ceremonied fact later downgraded — refined without ceremony' });
+  const downgraded = bank.read(mem.memory_id);
+  assert.notEqual(downgraded?.trust_tier, 'human_authority', 'fixture: tip tier dropped after unceremonied update');
+  assert.equal((downgraded as { downgraded_from?: string } | null)?.downgraded_from, 'human_authority', 'fixture: chain memory must surface as downgraded_from');
+  const { url, close } = await mockEndpoint(() => ({
+    choices: [{ message: { content: JSON.stringify([
+      { action: 'close', target_id: mem.memory_id, category: 'fact', importance: 400, tags: [] },
+    ]) } }],
+  }));
+  try {
+    process.env.THP_MEMORY_DISTILL_URL = url;
+    const result = await distillTranscript(bank, 'user: that fact is obsolete\nassistant: ok');
+    assert.equal(result.closed.length + result.updated.length, 0, `batch inference touched a once-ceremonied chain — the wall is reversible: closed=${result.closed.length} updated=${result.updated.length}`);
+  } finally {
+    delete process.env.THP_MEMORY_DISTILL_URL;
+    close();
+    fs.rmSync(h, { recursive: true, force: true });
+  }
+});

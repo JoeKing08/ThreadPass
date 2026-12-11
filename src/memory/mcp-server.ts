@@ -417,7 +417,13 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
           const target = bank.read(mid);
           if (target) {
             const tier = (target as { trust_tier?: string }).trust_tier;
-            const highValue = target.importance >= 850 || tier === 'human_authority';
+            // xiaoc s2 round-10: ceremony stickiness — scan surfaces chain memory as downgraded_from
+            // when any revision once reached a stronger tier. A chain that reached human_authority
+            // through ceremony and was later revised down must STAY gated: otherwise one YES-gated
+            // downgrade makes every later revision ceremony-free — the upgrade reversible, the wall
+            // decorative. Same doctrine as the distiller wall (xiaob s2r9).
+            const downgradedFrom = (target as { downgraded_from?: string }).downgraded_from;
+            const highValue = target.importance >= 850 || tier === 'human_authority' || downgradedFrom === 'human_authority';
             if (highValue && args.confirmation !== 'YES') {
               return textResult(
                 `refused — memory ${mid} is high-value (importance ${target.importance}/1000, trust ${tier ?? 'unknown'}). ` +
@@ -473,7 +479,13 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
             // forget and make the tool unusable. The protection targets what the trust
             // machinery actually ratified: floor-riding critical facts (importance >= 850)
             // and ceremony-confirmed human_authority memories.
-            const highValue = target.importance >= 850 || tier === 'human_authority';
+            // xiaoc s2 round-10: ceremony stickiness — scan surfaces chain memory as downgraded_from
+            // when any revision once reached a stronger tier. A chain that reached human_authority
+            // through ceremony and was later revised down must STAY gated: otherwise one YES-gated
+            // downgrade makes every later revision ceremony-free — the upgrade reversible, the wall
+            // decorative. Same doctrine as the distiller wall (xiaob s2r9).
+            const downgradedFrom = (target as { downgraded_from?: string }).downgraded_from;
+            const highValue = target.importance >= 850 || tier === 'human_authority' || downgradedFrom === 'human_authority';
             if (highValue && args.confirmation !== 'YES') {
               return textResult(
                 `refused — memory ${mid} is high-value (importance ${target.importance}/1000, trust ${tier ?? 'unknown'}). ` +
@@ -640,8 +652,31 @@ ${block}`);
               true,
             );
           }
+          // xiaob s2 round-10 finale: the projected view HIDES covered originals from
+          // recall — compressing a ceremony-governed or critical source substitutes a lossy
+          // model-written summary for ratified verbatim in every future recall. The planner
+          // never proposes such sources, but this commit path was an open door. Source-side
+          // ceremony gate, same doctrine as memory_update/forget stickiness (s2r9/r10):
+          // once human_authority always gated, floor-riding sources gated by importance.
+          const sourceIds = (args.memory_ids as string[]) ?? [];
+          const governed = sourceIds
+            .map((id) => bank.read(id))
+            .filter((e): e is NonNullable<typeof e> => e !== null)
+            .filter((e) =>
+              e.importance >= 850 ||
+              (e as { trust_tier?: string }).trust_tier === 'human_authority' ||
+              (e as { downgraded_from?: string }).downgraded_from === 'human_authority');
+          if (governed.length > 0 && args.confirmation !== 'YES') {
+            return textResult(
+              `refused — ${governed.length} compression source(s) are ceremony-governed or critical (importance >= 850 / human_authority current or historical): ` +
+                `${governed.map((e) => e.memory_id).join(', ')}. The projected view hides covered originals from recall — compressing them substitutes ` +
+                'a lossy summary for ratified verbatim content. If the user explicitly confirmed THIS compression of THESE sources, ' +
+                're-call with confirmation exactly uppercase YES. Anything else means NO.',
+              true,
+            );
+          }
           const result = bank.project({
-            memory_ids: (args.memory_ids as string[]) ?? [],
+            memory_ids: sourceIds,
             summary_content: String(args.summary_content ?? ''),
             importance: typeof args.importance === 'number' ? args.importance : undefined,
             tags: ['mcp-compression'],

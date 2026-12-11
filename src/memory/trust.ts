@@ -41,22 +41,40 @@ export const TIER_STRENGTH: readonly MemoryTrustTier[] = [
  * the evidence. Entries lacking status_history (pinned before r4-fix) or writes lacking a
  * commit timestamp conservatively fall back to scan-time status.
  */
+// xiaoc s2 round-9: instants must compare NUMERICALLY. Revocation/retirement history is
+// written with millisecond-precision ISO but committedAt is signer-claimed content — string
+// comparison is not instant ordering across precision/offset variants: '...00.0001Z' is
+// 0.1ms AFTER '...00.000Z' numerically but sorts BEFORE it lexicographically ('1' < 'Z'),
+// and '+08:00' offsets reorder arbitrarily. A compromised pinned device — exactly the threat
+// revocation exists for — could nullify its own revocation by precision-crafting committedAt.
+// Unparseable input is broken evidence: it must not benefit the signer, so it falls back to
+// the entry's current status (the most restrictive answer available without a time machine).
+function parseInstantMs(iso: string | undefined): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? null : ms;
+}
+
 export function effectiveKeyStatusAt(
   entry: TrustedDeviceKey,
   committedAt: string | undefined,
 ): DeviceKeyStatus {
   const history = entry.status_history;
   if (!history || history.length === 0 || !committedAt) return entry.status;
+  const committedMs = parseInstantMs(committedAt);
+  if (committedMs === null) return entry.status;
   // initial pin state is active; each transition applies from its timestamp forward
   let effective: DeviceKeyStatus = 'active';
   let sawApplicable = false;
   for (const h of history) {
-    if (h.at <= committedAt) {
+    const atMs = parseInstantMs(h.at);
+    if (atMs !== null && atMs <= committedMs) {
       effective = h.status;
       sawApplicable = true;
     }
   }
-  if (!sawApplicable && committedAt < entry.pinned_at) {
+  const pinnedMs = parseInstantMs(entry.pinned_at);
+  if (!sawApplicable && pinnedMs !== null && committedMs < pinnedMs) {
     // write predates the pin itself — impossible for a legitimately signed commit;
     // conservative scan-time fallback
     return entry.status;
@@ -247,11 +265,17 @@ export function deriveMemoryTrustTier(inputs: {
       ownerEntryScan && effectiveKeyStatusAt(ownerEntryScan, inputs.committedAt) === 'active'
         ? ownerEntryScan
         : undefined;
-    const committedAt = inputs.committedAt ?? '';
+    // xiaoc s2 round-9: same instant-comparison defect class — signer-claimed committedAt
+    // with crafted precision/offset could string-compare inside the cert window while being
+    // numerically outside it. Numeric parse; unparseable evidence does not benefit the signer.
+    const committedMs = parseInstantMs(inputs.committedAt);
+    const issuedMs = parseInstantMs(dc.issued_at);
+    const expiresMs = dc.expires_at === null ? null : parseInstantMs(dc.expires_at);
     const timeValid =
-      committedAt !== '' &&
-      committedAt >= dc.issued_at &&
-      (dc.expires_at === null || committedAt <= dc.expires_at);
+      committedMs !== null &&
+      issuedMs !== null &&
+      committedMs >= issuedMs &&
+      (dc.expires_at === null || (expiresMs !== null && committedMs <= expiresMs));
     const chainValid =
       verifyDelegationCertificate(dc) &&
       dc.delegate_device_id === signerId &&

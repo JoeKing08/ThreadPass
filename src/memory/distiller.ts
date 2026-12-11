@@ -252,6 +252,22 @@ export async function distillTranscript(bank: MemoryBank, transcript: string, op
         result.rejected.push({ content: (c.target_id ?? '').slice(0, 60), reason: `${c.action} refused — target is ceremony-governed (importance >= 850); batch inference never invalidates critical facts` });
         continue;
       }
+      // xiaob s2 round-8: ceremony governance is TIER-shaped, not merely importance-shaped —
+      // MCP doctrine gates memory_update on "importance >= 850 OR trust human_authority",
+      // and the importance-only wall here left the asymmetric half open: a memory upgraded
+      // to human_authority through the hardware ceremony but carrying importance < 850 is
+      // exactly the high-assurance content the ceremony exists for, yet batch inference over
+      // potentially-injected transcript text could close/rewrite it with zero ceremony.
+      // xiaob s2 round-9 (xiaoc-ratified stickiness doctrine): ceremony semantics are the
+      // CONTENT'S assurance grade, not the current revision's tier — scan surfaces chain
+      // memory as downgraded_from, and a chain that once reached human_authority stays
+      // batch-immune forever. Otherwise a downgrade makes ratified content batch-writable
+      // again: upgrade semantics reversible, ceremony wall decorative.
+      const targetTierEvidence = target as { trust_tier?: string; downgraded_from?: string };
+      if (targetTierEvidence.trust_tier === 'human_authority' || targetTierEvidence.downgraded_from === 'human_authority') {
+        result.rejected.push({ content: (c.target_id ?? '').slice(0, 60), reason: `${c.action} refused — target chain is ceremony-governed (trust human_authority, current or historical); batch inference never invalidates ratified facts` });
+        continue;
+      }
       try {
         if (c.action === 'close') {
           // close = annotate the validity window, never delete: content re-committed verbatim,
@@ -297,6 +313,13 @@ export async function distillTranscript(bank: MemoryBank, transcript: string, op
         // is no user in loop to answer YES). Recorded in rejected for auditability.
         if (dup.importance >= 850) {
           result.rejected.push({ content: c.content.slice(0, 60), reason: 'duplicate is ceremony-governed (importance >= 850) — batch inference never rewrites it' });
+          continue;
+        }
+        // xiaob s2 round-8: same tier-shaped hole as the explicit action path — a
+        // human_authority duplicate below the importance gate was batch-rewritable
+        const dupTierEvidence = dup as { trust_tier?: string; downgraded_from?: string };
+        if (dupTierEvidence.trust_tier === 'human_authority' || dupTierEvidence.downgraded_from === 'human_authority') {
+          result.rejected.push({ content: c.content.slice(0, 60), reason: 'duplicate chain is ceremony-governed (trust human_authority, current or historical) — batch inference never rewrites ratified facts' });
           continue;
         }
         // charter invariant 10: when in doubt prefer UPDATE of the existing id — the only

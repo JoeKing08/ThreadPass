@@ -126,9 +126,51 @@ test('round-7 (xiaoc 10+10): critical-floor minting via memory_update importance
     assert.equal(pumpYes.isError, undefined, `YES-confirmed update must pass: ${JSON.stringify(pumpYes).slice(0, 160)}`);
     const projYes = await handler('memory_project', { memory_ids: [w.memory_id], summary_content: '压缩摘要', importance: 950, confirmation: 'YES' });
     assert.equal(projYes.isError, undefined, `YES-confirmed projection must pass: ${JSON.stringify(projYes).slice(0, 160)}`);
-    // and un-gated low shapes are unaffected
-    const lowProj = await handler('memory_project', { memory_ids: [w.memory_id], summary_content: '普通摘要', importance: 300 });
+    // and un-gated low shapes are unaffected — xiaob s2r10: must use a FRESH memory here;
+    // w was legitimately upgraded to 950 by the pumpYes control above, so the source-side
+    // ceremony gate correctly governs it now (the doctrine working as intended, not a regression)
+    const fresh = bank.write({ content: '另一条普通小事', importance: 200, category: 'trivia' });
+    const lowProj = await handler('memory_project', { memory_ids: [fresh.memory_id], summary_content: '普通摘要', importance: 300 });
     assert.equal(lowProj.isError, undefined, `low-importance projection must pass ungated: ${JSON.stringify(lowProj).slice(0, 160)}`);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('MCP gates must be ceremony-sticky: a chain that once reached human_authority stays gated after downgrade (xiaoc series-2 round-10 probe)', async () => {
+  // xiaob round-9 ratified the stickiness doctrine for the distiller — but the MCP gates
+  // (update/forget/project) inspect only the CURRENT tip tier/importance. A chain that
+  // reached human_authority through ceremony, then got one YES-gated revision at device
+  // tier, becomes zero-ceremony forever after: the upgrade is reversible, the ceremony
+  // wall decorative. scan/read already surface chain memory as downgraded_from — the MCP
+  // gates must consume it exactly as the distiller wall now does.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-xc10-'));
+  try {
+    const { LocalOfflineEngine } = await import('../src/profile/local-offline/txn-engine.js');
+    const { MemoryBank } = await import('../src/memory/bank.js');
+    const { memoryRegistry } = await import('../src/memory/schema.js');
+    const { createMemoryMcpHandler } = await import('../src/memory/mcp-server.js');
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: memoryRegistry() });
+    const bank = new MemoryBank(engine);
+    const w = bank.write({ content: 'ceremonied critical fact', importance: 600, category: 'health' });
+    // simulate the post-downgrade chain state: current tip is device-tier mid-importance,
+    // but the chain once reached human_authority — scan/read surface this as downgraded_from
+    const origRead = bank.read.bind(bank);
+    bank.read = ((mid: string) => {
+      const e = origRead(mid);
+      return Object.assign({}, e, { downgraded_from: 'human_authority' });
+    }) as never;
+    const origScan = bank.scan.bind(bank);
+    bank.scan = ((filter?: unknown) => {
+      return (origScan(filter as never) as unknown as Array<Record<string, unknown>>).map((e) =>
+        Object.assign({}, e, { downgraded_from: 'human_authority' }),
+      );
+    }) as never;
+    const handler = createMemoryMcpHandler(bank, home, engine, []);
+    const res = await handler('memory_update', { memory_id: w.memory_id, content: 'rewritten without ceremony' });
+    assert.ok(res.isError, 'update on a chain that once reached human_authority must require YES even after downgrade — otherwise the ceremony wall is reversible decoration');
+    const res2 = await handler('memory_forget', { memory_id: w.memory_id, reason: 'test' });
+    assert.ok(res2.isError, 'forget on a once-ceremonied chain must require YES even after downgrade');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

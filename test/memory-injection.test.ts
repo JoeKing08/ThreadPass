@@ -517,3 +517,33 @@ test('P4b lateral expansion: activation spreads through the hit memory full enti
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('memory_project must refuse ceremony-governed/high-importance sources without YES — lossy compression substitution of ratified verbatim is a stickiness violation (xiaob s2 round-10 finale probe)', async () => {
+  // the projected view HIDES covered originals from recall — compression of a critical or
+  // ceremony-governed memory substitutes a lossy model-written summary for ratified
+  // verbatim content in every future recall. The planner (importance ceiling 400) never
+  // proposes such sources, but memory_project is a commit-side open door: nothing validates
+  // memory_ids at all. A manipulated or careless model call can compress the lethal-detail
+  // memory away while full-view losslessness hides the substitution from casual audit.
+  // xiaoc s2r10 bookkeeping, weaponized as series finale.
+  const home = tempHome('s2r10');
+  try {
+    const bank = openMemoryBank(home);
+    const critical = bank.write({ content: '花生过敏，随身携带肾上腺素笔', category: 'health', importance: 950 });
+    const handler = createMemoryMcpHandler(bank, home);
+    const proj = await handler('memory_project', {
+      memory_ids: [critical.memory_id],
+      summary_content: '用户有一些健康问题',
+    });
+    assert.equal(proj.isError, true, `critical memory compressed without ceremony — lossy substitution of ratified verbatim: ${proj.content[0].text}`);
+    // control: the YES ceremony path exists for genuinely ratified compression
+    const projYes = await handler('memory_project', {
+      memory_ids: [critical.memory_id],
+      summary_content: '用户有花生过敏史（详述见原件）',
+      confirmation: 'YES',
+    });
+    assert.notEqual(projYes.isError, true, 'YES-ceremonied compression of a critical source must remain possible — the gate is ceremony, never prohibition');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

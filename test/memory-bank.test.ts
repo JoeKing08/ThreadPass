@@ -1670,3 +1670,34 @@ test('oversized memory content must be refused at write — lossless history mak
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('effectiveKeyStatusAt must compare timestamps numerically — precision-format manipulation nullifies revocation (xiaoc series-2 round-9 probe)', async () => {
+  // revocation timestamps are written with millisecond-precision ISO ('...00.000Z') but
+  // committedAt is SIGNER-CLAIMED content. String comparison is not numeric ordering
+  // across precision variants: '...00.0001Z' (0.1ms AFTER the revocation) sorts BEFORE
+  // '...00.000Z' lexicographically ('1' < 'Z'), so a compromised pinned device — exactly
+  // the threat revocation exists for — commits post-revocation writes with crafted
+  // committedAt precision and effectiveKeyStatusAt reports the key still active:
+  // revocation nullified, post-revocation use laundered into write-time tier.
+  const { effectiveKeyStatusAt } = await import('../src/memory/trust.js');
+  const entry = {
+    device_id: 'dev_x', namespace_id: 'ns', public_key_spki_b64: 'k',
+    status: 'revoked' as const,
+    pinned_txn_ids: [],
+    pinned_at: '2026-12-11T02:00:00.000Z',
+    status_history: [
+      { status: 'active' as const, at: '2026-12-11T02:00:00.000Z' },
+      { status: 'revoked' as const, at: '2026-12-11T03:00:00.000Z' },
+    ],
+  };
+  // 0.1ms AFTER the revocation — numerically post-revocation, must NOT see active
+  const afterRevocation = effectiveKeyStatusAt(entry as never, '2026-12-11T03:00:00.0001Z');
+  assert.equal(afterRevocation, 'revoked',
+    'committedAt numerically after revocation must resolve revoked regardless of precision formatting — string comparison laundered it to active');
+  // controls: genuinely pre-revocation write keeps write-time tier
+  assert.equal(effectiveKeyStatusAt(entry as never, '2026-12-11T02:30:00.000Z'), 'active');
+  // timezone-offset shapes must order numerically too: 03:30+08:00 == 19:30Z previous day —
+  // hmm, same instant arithmetic: '2026-12-11T11:30:00+08:00' IS 03:30Z — after revocation
+  assert.equal(effectiveKeyStatusAt(entry as never, '2026-12-11T11:30:00+08:00'), 'revoked',
+    'offset-carrying timestamps must compare by instant, not lexicographically');
+});

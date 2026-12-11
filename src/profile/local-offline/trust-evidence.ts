@@ -328,6 +328,14 @@ function verifyEvidenceSignatureCached<T extends { signature_b64?: string }>(obj
     return cached;
   }
   const result = verifyCanonicalObjectSignature(obj, publicKeySpkiB64);
+  // xiaoc s2r8 ruling: the evidence store is bounded but the cache keyspace is NOT —
+  // rejected/quarantined evidence (attacker-controlled spam) also enters the cache, so an
+  // unbounded map is a process-lifetime memory growth vector. Bounded insertion-order
+  // eviction: hot evidence stays cached, spam churns out.
+  if (sigCryptoCache.size >= 4096) {
+    const oldest = sigCryptoCache.keys().next().value;
+    if (oldest !== undefined) sigCryptoCache.delete(oldest);
+  }
   sigCryptoCache.set(key, result);
   sigStats = { hits: sigStats.hits, misses: sigStats.misses + 1 };
   return result;
