@@ -10,7 +10,7 @@ import {
   verifyInclusionProof,
   verifyProofBlobDeep,
 } from '../src/core/batch-attestation.js';
-import { canonicalJson } from '../src/core/canonical.js';
+import { canonicalJson, sha256Hex as canonicalSha256ForProbe } from '../src/core/canonical.js';
 import * as profileReexport from '../src/profile/low-latency-directory/hot-path.js';
 import { assessEvidence, assessRecordEvidence } from '../src/core/evidence.js';
 import type { DegradationTiers } from '../src/core/types.js';
@@ -179,4 +179,80 @@ test('coverage binding: record ids ride the merkle leaves and inflated coverage 
   delete legacy.transitions;
   delete legacy.covered_record_ids;
   assert.equal(verifyProofBlobDeep(new TextEncoder().encode(canonicalJson(legacy))).ok, false);
+});
+
+test('batch proof tick structure is unbound: duplicate-pairing merkle collision enables coverage equivocation, tick range claims are decorative (xiaoc series-2 round-1 probe)', () => {
+  const seq = new HotPathSequencer('dom', 'scope_eq');
+  const hashes: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const h = (i.toString(16).padStart(2, '0')).repeat(32);
+    hashes.push(h);
+    seq.record(i, h, [`rec_${i}`]);
+  }
+  const sealed = seq.sealPending()!;
+  const artifact = buildCheckpointArtifact({
+    trust_domain_id: 'dom', resource_scope: 'scope_eq',
+    start_tick: sealed.start_tick, end_tick: sealed.end_tick, transitions: sealed.transitions,
+  });
+  const blobX = JSON.parse(new TextDecoder().decode(artifact.proof_blob_bytes));
+
+  // equivocation shape: the duplicate-pairing schedule pairs odd leaves with themselves —
+  // appending an exact copy of the final leaf produces the IDENTICAL merkle root for a
+  // DIFFERENT transition set (4 leaves vs 3). The merkle root therefore does not commit
+  // to the batch's content: a malicious sequencer can show different coverage claims to
+  // different verifiers under one root — cross-domain trust in the proof is the entire
+  // reason the machinery exists.
+  const dupTransition = blobX.transitions[2];
+  const blobY = JSON.parse(JSON.stringify(blobX));
+  blobY.transitions = [...blobX.transitions, dupTransition];
+  blobY.transition_sha256s = [...blobX.transition_sha256s, blobX.transition_sha256s[2]];
+  blobY.end_tick = 3;
+  // the attacker recomputes tree artifacts honestly for their crafted leaf set — they are
+  // the sequencer, merkle construction is public machinery
+  // inline copy of the public pairing schedule (odd nodes pair with themselves) — the
+  // attacker needs no private machinery to assemble a self-consistent crafted blob
+  const sha = (x: string) => canonicalSha256ForProbe(x);
+  const pair = (leaves: string[]): { root: string; nodes: string[] } => {
+    let level = [...leaves];
+    const nodes: string[] = [];
+    while (level.length > 1) {
+      const next: string[] = [];
+      for (let i = 0; i < level.length; i += 2) {
+        const left = level[i]!;
+        const right = i + 1 < level.length ? level[i + 1]! : left;
+        next.push(sha(`${left}${right}`));
+      }
+      nodes.push(...next);
+      level = next;
+    }
+    return { root: level[0]!, nodes };
+  };
+  const recomputedY = pair(blobY.transition_sha256s);
+  blobY.merkle_nodes = recomputedY.nodes;
+  blobY.state_root_sha256 = recomputedY.root;
+  assert.equal(
+    recomputedY.root,
+    blobX.state_root_sha256,
+    'probe setup: duplicate-pairing must collide the two roots — if not, the analysis is wrong',
+  );
+  const yBytes = new TextEncoder().encode(canonicalJson(blobY));
+  assert.equal(
+    verifyProofBlobDeep(yBytes).ok,
+    false,
+    'equivocating blob (duplicated final transition, colliding root) must be rejected — tick structure is currently unbound',
+  );
+
+  // tick-range fraud shape: start/end ticks are decorative claims — nothing binds the
+  // transitions' tick content to them, so a batch can claim arbitrary coverage ranges
+  const blobZ = JSON.parse(JSON.stringify(blobX));
+  blobZ.end_tick = 99;
+  const zBytes = new TextEncoder().encode(canonicalJson(blobZ));
+  assert.equal(
+    verifyProofBlobDeep(zBytes).ok,
+    false,
+    'tick-range fraud (end_tick=99 over 3 transitions) must reject — range claims must bind leaf content',
+  );
+
+  // control: the honest blob still deep-verifies
+  assert.equal(verifyProofBlobDeep(artifact.proof_blob_bytes).ok, true, 'honest blob must survive tick-structure validation');
 });

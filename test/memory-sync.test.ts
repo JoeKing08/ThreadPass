@@ -11,6 +11,8 @@ import { exportSyncPackage, importSyncPackage } from '../src/profile/local-offli
 import { rankForInput } from '../src/memory/retrieval.js';
 import { wrapMemoryKey } from '../src/memory/keywrap.js';
 import { pinTrustedDeviceKey } from '../src/profile/local-offline/crypto-keys.js';
+import { execFileSync } from 'node:child_process';
+import { ensureGenesisTrustAdminAuthorization, loadTrustedAdminRoots } from '../src/profile/local-offline/trust-evidence.js';
 import { encryptMemoryContent } from '../src/memory/keys.js';
 
 function home(label: string): string {
@@ -524,6 +526,44 @@ test('fsck two-tier reporting: revoked residue is visible but not fresh quaranti
       'foreign garbage must classify untrusted_unverified — the fresh-corruption tier',
     );
     fs.rmSync(homeEvil, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('memory-sync CLI must expose admin-root pinning — trust lifecycle federation is operator-inaccessible otherwise (xiaob s2 round-2 probe)', () => {
+  // wedge: trust-admin root authorizations deliberately never self-admit from packages
+  // (self-certifying prevention) — they need OUT-OF-BAND operator pinning. The pin verb
+  // exists for device keys but NO CLI path exists for admin roots: fleet trust lifecycle
+  // (pin/retire/revoke transitions) can never validate on any device through the only
+  // operator tooling that exists. Incident response degenerates to hand-editing JSON on
+  // every machine. Genesis self-pin covers only single-device.
+  const homeA = home('s2r2a');
+  const homeB = home('s2r2b');
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: memoryRegistry() });
+    const auth = ensureGenesisTrustAdminAuthorization(homeA, engineA.identity, 'memory', 'bank');
+    const authFile = path.join(homeA, 'root-auth.json');
+    fs.writeFileSync(authFile, JSON.stringify(auth, null, 2));
+
+    const cli = path.resolve('dist/src/memory/memory-sync.js');
+    const out = execFileSync(process.execPath, [cli, 'pin-admin-root', '--home', homeB, '--auth-file', authFile, '--issuer-pub', engineA.identity.public_key_spki_b64], { encoding: 'utf8' });
+    const result = JSON.parse(out) as { pinned?: string };
+    assert.equal(typeof result.pinned, 'string', 'pin-admin-root must report the pinned authorization ref');
+
+    // the pinned root must now admit through the library path the import pipeline uses
+    const roots = loadTrustedAdminRoots(homeB);
+    assert.equal(roots.roots.length, 1, 'root must persist in the admin roots registry');
+
+    // refusal discipline: non-root (child) authorizations must not be pinnable as roots
+    const notRoot = { ...auth, parent_authorization_ref: 'tauth_parent' };
+    fs.writeFileSync(authFile, JSON.stringify(notRoot, null, 2));
+    assert.throws(
+      () => execFileSync(process.execPath, [cli, 'pin-admin-root', '--home', homeB, '--auth-file', authFile, '--issuer-pub', engineA.identity.public_key_spki_b64], { encoding: 'utf8', stdio: 'pipe' }),
+      /non-root|refusing|parent/,
+      'non-root authorization must be refused as a root pin',
+    );
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });
     fs.rmSync(homeB, { recursive: true, force: true });

@@ -244,6 +244,33 @@ export function verifyProofBlobDeep(blobBytes: Uint8Array): { ok: boolean; reaso
       return { ok: false, reason: `plaintext transition ${i} does not recompute to its leaf hash — coverage content is not bound to the proof` };
     }
   }
+  // xiaoc series-2 round-1: tick structure binding. Pre-fix the transitions' tick content
+  // was never validated against anything — start_tick/end_tick were decorative claims, and
+  // worse: the duplicate-pairing schedule (odd nodes pair with themselves) collides the
+  // merkle root of any batch with the batch-plus-a-copy-of-its-final-leaf, so the root did
+  // NOT commit to the transition set — a malicious sequencer could equivocate coverage to
+  // different verifiers under one root, and cross-domain trust in proofs is the entire
+  // reason this machinery exists. Strictly-increasing ticks make duplicate leaves impossible
+  // (distinct ticks => distinct leaf hashes), which collapses the practical collision class
+  // without an algorithm-version change or compatibility break; the endpoint bindings make
+  // the range claim auditable against leaf content. Honest construction already satisfies
+  // every clause (sequencer record() enforces strict increase; sealPending derives the
+  // endpoints from the first/last transition), so this is validation-only hardening.
+  if (!Number.isSafeInteger(blob.start_tick) || !Number.isSafeInteger(blob.end_tick) || blob.end_tick < blob.start_tick) {
+    return { ok: false, reason: 'batch tick range malformed' };
+  }
+  for (let i = 0; i < blob.transitions.length; i++) {
+    const t = blob.transitions[i]!;
+    if (i > 0 && t.tick <= blob.transitions[i - 1]!.tick) {
+      return { ok: false, reason: `transition ${i} tick ${t.tick} does not strictly increase — duplicate-pairing collision defense` };
+    }
+  }
+  if (blob.transitions[0]!.tick !== blob.start_tick) {
+    return { ok: false, reason: `batch start_tick ${blob.start_tick} does not match the first transition tick ${blob.transitions[0]!.tick} — range claims must bind leaf content` };
+  }
+  if (blob.transitions[blob.transitions.length - 1]!.tick !== blob.end_tick) {
+    return { ok: false, reason: `batch end_tick ${blob.end_tick} does not match the last transition tick ${blob.transitions[blob.transitions.length - 1]!.tick} — range claims must bind leaf content` };
+  }
   const union = [...new Set(blob.transitions.flatMap((t) => t.record_ids ?? []))].sort();
   if (!Array.isArray(blob.covered_record_ids) || blob.covered_record_ids.length !== union.length
     || blob.covered_record_ids.some((id, i) => id !== union[i])) {

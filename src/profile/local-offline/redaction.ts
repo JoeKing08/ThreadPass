@@ -21,7 +21,27 @@ const BUILTIN_PATTERNS: SecretPattern[] = [
   { name: 'bearer_token', regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi },
   {
     name: 'kv_secret',
-    regex: /\b(password|passwd|api_key|apikey|secret_key|access_token|auth_token)['"]?\s*[:=]\s*(?:"(?!\[REDACTED:)(?:\\.|[^"\\\r\n]){8,}"|'(?!\[REDACTED:)(?:\\.|[^'\\\r\n]){8,}'|(?!\[REDACTED:)[A-Za-z0-9._~+/=-]{8,})/gi,
+    // s2 round-1: the idempotency lookahead must exempt ONLY the exact marker shape a first
+    // pass emits (`[REDACTED:rulename]` immediately closed by the matching quote) — a plain
+    // prefix lookahead exempts ANY value starting with the literal text `[REDACTED:`, which
+    // smuggles plaintext secrets through the egress filter behind a forged marker prefix.
+    // xiaoc s2 round-2: no leading \b — `_` is a regex word character, so a word boundary
+    // before the key name silently exempted exactly the commonest real-world config shapes
+    // (db_password, aws_secret_access_key, prod_api_key): underscore-prefixed assignments
+    // never matched and their secrets passed the egress filter in plaintext. Boundaryless
+    // matching is safe here because the trailing `[:=]` requirement already excludes prose
+    // ("passwords are rotated" never follows with a colon/equals), over-redaction is the
+    // fail-safe direction for an egress filter, and the replacement preserves the full
+    // matched key prefix verbatim. The key itself is an identifier CONTAINING a signal
+    // word (aws_secret_access_key carries its signal in the middle — adjacency-to-colon
+    // key alternation can never catch compound shapes); the cost is over-redaction of
+    // rare key shapes like `tokenize` — fail-safe direction, accepted.
+    // xiaob s2 round-3: bare `token` overshoots into destruction — token_endpoint/token_uri
+    // are standard NON-SECRET OIDC configuration fields, and in a lossless store redaction
+    // is permanent data destruction of honest config. Token therefore requires its
+    // secret-bearing compound forms (access/auth/refresh); bare `secret` stays because the
+    // word itself is secret-bearing semantics (client_secret/secret_access_key shapes).
+    regex: /[A-Za-z0-9_]*(?:password|passwd|api[-_]?key|secret|(?:access|auth|refresh)[-_]?token)[A-Za-z0-9_]*['"]?\s*[:=]\s*(?:"(?!\[REDACTED:[A-Za-z0-9_]+\]")(?:\\.|[^"\\\r\n]){8,}"|'(?!\[REDACTED:[A-Za-z0-9_]+\]')(?:\\.|[^'\\\r\n]){8,}'|(?!\[REDACTED:)[A-Za-z0-9._~+/=-]{8,})/gi,
   },
 ];
 

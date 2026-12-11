@@ -26,7 +26,8 @@ import { LocalOfflineEngine } from '../profile/local-offline/txn-engine.js';
 import { exportSyncPackage, importSyncPackage } from '../profile/local-offline/sync-package.js';
 import { memoryRegistry } from './schema.js';
 import { MemoryBank } from './bank.js';
-import { pinTrustedDeviceKey } from '../profile/local-offline/crypto-keys.js';
+import { pinTrustedDeviceKey, canonicalObjectHash, verifyCanonicalObjectSignature } from '../profile/local-offline/crypto-keys.js';
+import { pinTrustedAdminRoot } from '../profile/local-offline/trust-evidence.js';
 import type { WrappedMemoryKey } from './keywrap.js';
 
 function arg(args: string[], name: string): string | undefined {
@@ -49,10 +50,10 @@ function main(): void {
   const verb = args[0];
   const home = arg(args, 'home');
   if (!verb || !home) {
-    console.log('usage: memory-sync <device|export|import|pin> --home <dir> [--out dir] [--pkg dir] [--target-device id] [--recipient-pub b64] [--skip-manifest file] [--wraps dir]');
+    console.log('usage: memory-sync <device|export|import|pin|pin-admin-root> --home <dir> [--out dir] [--pkg dir] [--target-device id] [--recipient-pub b64] [--skip-manifest file] [--wraps dir] [--auth-file json]');
     process.exit(verb ? 1 : 0);
   }
-  if (!['device', 'export', 'import', 'pin'].includes(verb)) fail(`unknown verb: ${verb}`);
+  if (!['device', 'export', 'import', 'pin', 'pin-admin-root'].includes(verb)) fail(`unknown verb: ${verb}`);
   const { engine, bank } = openBank(home);
 
   if (verb === 'device') {
@@ -130,6 +131,55 @@ function main(): void {
       note: dev.note ?? 'pinned via memory-sync pin (out-of-band)',
     } as Parameters<typeof pinTrustedDeviceKey>[1]);
     console.log(JSON.stringify({ pinned: entry.device_id, status: entry.status }, null, 2));
+    return;
+  }
+
+  if (verb === 'pin-admin-root') {
+    // s2 round-2: trust-admin root authorizations never self-admit from packages
+    // (self-certifying prevention) — without this verb the ONLY operator tooling had no
+    // path to pin them, so fleet trust lifecycle (pin/retire/revoke transitions) could
+    // never validate anywhere and incident response degenerated to hand-editing JSON on
+    // every machine. Same out-of-band discipline as pin: the operator physically carries
+    // the root authorization file; the CLI validates shape + signature self-consistency
+    // so garbage/partial files never mint a trust anchor.
+    const authFile = arg(args, 'auth-file') ?? fail('pin-admin-root requires --auth-file <json>');
+    const auth = JSON.parse(fs.readFileSync(authFile, 'utf8')) as Record<string, unknown>;
+    const shapeOk =
+      auth.schema_version === 'threadpass.trust-admin-auth.1' &&
+      typeof auth.authorization_id === 'string' &&
+      typeof auth.trust_domain_id === 'string' &&
+      typeof auth.grantee_device_id === 'string' &&
+      typeof auth.issuer_device_id === 'string' &&
+      typeof auth.signature_b64 === 'string' &&
+      Array.isArray(auth.allowed_operations);
+    if (!shapeOk) fail('auth-file is not a well-formed trust-admin authorization — refusing to pin unverifiable material');
+    if (auth.parent_authorization_ref) {
+      fail('non-root authorization carries parent_authorization_ref — refusing to pin a delegated authorization as a trust anchor; roots have no parent');
+    }
+    // the root is self-issued: issuer and grantee are the same device, and the signature
+    // must verify against the issuer key embedded in the authorization itself. This check
+    // cannot substitute for operator verification of provenance — it only refuses
+    // corrupted/tampered files before they become anchors.
+    const { signature_b64: _sig, ...unsigned } = auth;
+    void _sig;
+    // signature verification is MANDATORY and needs an independent key source — the auth
+    // object never embeds the issuer key (signCanonicalObject signs bare). Sources in
+    // priority order: --issuer-pub (operator carries it with the file, same physical
+    // channel), or this device's own identity when the issuer IS this device (genesis
+    // re-pin shape). Without either the ceremony cannot verify and must refuse.
+    const issuerPubArg = arg(args, 'issuer-pub');
+    const issuerPub = issuerPubArg
+      ?? (auth.issuer_device_id === engine.identity.device_id ? engine.identity.public_key_spki_b64 : undefined);
+    if (!issuerPub) {
+      fail('cannot verify the authorization signature — pass --issuer-pub <spki-b64> from the issuer device file (the same out-of-band channel as the auth file)');
+    }
+    if (!verifyCanonicalObjectSignature(auth as never, issuerPub)) {
+      fail('authorization signature does not verify against the issuer key — corrupted or tampered file, refusing to pin');
+    }
+    void unsigned;
+    const ref = canonicalObjectHash(auth as never);
+    pinTrustedAdminRoot(home, String(auth.trust_domain_id), ref);
+    console.log(JSON.stringify({ pinned: ref, trust_domain_id: auth.trust_domain_id }, null, 2));
     return;
   }
 
