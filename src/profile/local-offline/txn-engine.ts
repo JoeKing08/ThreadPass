@@ -4152,7 +4152,19 @@ export class LocalOfflineEngine {
           spaceId,
         );
         if (!sigCheck.valid) {
-          report.status = 'untrusted_unverified_txn';
+          // round-10 two-tier quarantine reporting: a cryptographically AUTHENTIC txn whose
+          // signer key is revoked/retired (keyStatus present means the Ed25519 binding itself
+          // verified) is incident-response aftermath the operator already knows about —
+          // distinct from unknown-key/invalid-signature/mismatch evidence, which is active
+          // corruption signal. Lumping them trains operators to ignore quarantine reports
+          // (alert fatigue is a security hole): revocation residue stays loud FOREVER while
+          // meaning nothing new. Both tiers stay in fsck_statuses as evidence — neither is
+          // deleted or hidden — but only the non-resident tier counts as fresh quarantine.
+          report.status = sigCheck.keyStatus === 'revoked'
+            ? 'resident_revoked_unverified_txn'
+            : sigCheck.keyStatus === 'retired'
+              ? 'resident_retired_unverified_txn'
+              : 'untrusted_unverified_txn';
           report.reason = sigCheck.reason ?? 'Untrusted or invalid commit_intent_proof';
           txnData.set(txnId, { ...entry, cert, manifest });
           continue;

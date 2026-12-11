@@ -858,7 +858,12 @@ export function importSyncPackage(
   const fsck = engine.runFsck(namespaceId, spaceId, { rebuildSqlite: true });
   const unknownCount = scanUnknownRecordTypes(engine, layout.rootDir);
   const partial = fsck.txn_reports.some((r) => r.missing_local_only_blobs.length > 0) || manifest.excluded.some((e) => e.reason === 'sync_policy_not_approved');
-  const quarantined = fsck.txn_reports.some((r) => r.status !== 'verified');
+  // round-10: resident revoked/retired residue is incident-response aftermath — visible in
+  // fsck_statuses forever (never hidden) but NOT fresh quarantine signal; otherwise every
+  // post-incident import reports quarantined forever and operators learn to ignore the
+  // report exactly when a NEW corruption tier arrives.
+  const quarantined = fsck.txn_reports.some((r) =>
+    r.status !== 'verified' && r.status !== 'resident_revoked_unverified_txn' && r.status !== 'resident_retired_unverified_txn');
   return {
     ...baseReport,
     package_id: manifest.package_id,

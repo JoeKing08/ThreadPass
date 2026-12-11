@@ -428,6 +428,19 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
               );
             }
           }
+          // xiaoc 10+10 round-7: the pump shape — round-18 gated birth-side minting, but
+          // the update path accepts an importance override while the target-gate inspects
+          // only the memory's CURRENT importance. One unconfirmed call could ride the
+          // critical floor: write-low-then-pump is the same mint one step removed. The
+          // requested importance faces the identical ceremony gate as a fresh mint.
+          if (typeof args.importance === 'number' && args.importance >= 850 && args.confirmation !== 'YES') {
+            return textResult(
+              `refused — the requested importance ${args.importance}/1000 rides the critical recall floor (>= 850). ` +
+                'Updating INTO the floor is the same mint shape the birth-side gate exists for — write-low-then-pump bypasses the ceremony one step removed. ' +
+                'If the user explicitly confirmed THIS fact is critical, re-call with confirmation exactly uppercase YES. Anything else means NO.',
+              true,
+            );
+          }
           const result = bank.update(mid, {
             content: String(args.content ?? ''),
             importance: typeof args.importance === 'number' ? args.importance : undefined,
@@ -614,6 +627,19 @@ ${block}`);
           return textResult(JSON.stringify(payload, null, 2));
         }
         case 'memory_project': {
+          // xiaoc 10+10 round-7: projection minting is a write — a floor-riding projection
+          // enters recall exactly like any memory entry, so minting one at importance >= 850
+          // is the round-18 birth shape in compressed form. Same ceremony gate. Compression
+          // of critical memories is already out of the designed workflow (importance ceiling
+          // 400 in the planner), so the gate costs the legitimate flow nothing.
+          if (typeof args.importance === 'number' && args.importance >= 850 && args.confirmation !== 'YES') {
+            return textResult(
+              `refused — projection importance ${args.importance}/1000 rides the critical recall floor (>= 850). ` +
+                'A minted projection enters recall exactly like a memory entry — the ceremony the floor honors applies to this birth too. ' +
+                'If the user explicitly confirmed THIS summary is critical, re-call with confirmation exactly uppercase YES. Anything else means NO.',
+              true,
+            );
+          }
           const result = bank.project({
             memory_ids: (args.memory_ids as string[]) ?? [],
             summary_content: String(args.summary_content ?? ''),

@@ -548,6 +548,8 @@ export interface TrustedDeviceKey {
 export type FsckTxnStatus =
   | 'verified'
   | 'untrusted_unverified_txn'
+  | 'resident_revoked_unverified_txn'
+  | 'resident_retired_unverified_txn'
   | 'incomplete_unverified_txn'
   | 'broken_dependency_closure';
 

@@ -11,6 +11,7 @@ import { exportSyncPackage, importSyncPackage } from '../src/profile/local-offli
 import { rankForInput } from '../src/memory/retrieval.js';
 import { wrapMemoryKey } from '../src/memory/keywrap.js';
 import { pinTrustedDeviceKey } from '../src/profile/local-offline/crypto-keys.js';
+import { encryptMemoryContent } from '../src/memory/keys.js';
 
 function home(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `memsync-${label}-`));
@@ -285,9 +286,9 @@ test('revoked-device forget evidence must never trigger key erasure — shred mu
     bankA.forget(w.memory_id, 'genuine erasure');
     const exportDir2 = path.join(homeA, 'pkg5b');
     exportSyncPackage(engineA, 'memory', 'bank', exportDir2);
-    // note: the import reports imported_quarantined because the whole-store fsck sweep
-    // (correctly) surfaces C's revoked resident txn — revocation aftermath is loud by
-    // design. A's own txns still verify and land; the control that matters is the erasure.
+    // note: C's revoked resident txn classifies resident_revoked in fsck_statuses (round-10
+    // two-tier — visible forever, never hidden) but no longer quarantines the import verdict;
+    // only non-authentic corruption does. The control that matters is the erasure.
     const controlImport = importSyncPackage(engineB, 'memory', 'bank', exportDir2);
     assert.notEqual(controlImport.status, 'imported_failed', `control import must land pieces: ${controlImport.errors.join(';')}`);
     new MemoryBank(engineB).enforceForgetErasure();
@@ -406,5 +407,125 @@ test('shred debris failure must neither wedge sibling erasure nor silently pass 
     assert.equal(debrisGone, true, 'real key-material debris must be shredded despite the poisoned sibling entry');
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });
+  }
+});
+
+test('federated oversized memory records must quarantine at fold — pinned-but-hostile size abuse must not ride lossless history into every recall (xiaoc 10+10 round-8 probe)', () => {
+  const homeA = home('a8');
+  const homeB = home('b8');
+  const homeC = home('c8');
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: memoryRegistry() });
+    const bankA = new MemoryBank(engineA);
+    const w = bankA.write({ content: '正常记忆', category: 'fact', importance: 300, tags: [] });
+    const exportDir = path.join(homeA, 'pkg8');
+    exportSyncPackage(engineA, 'memory', 'bank', exportDir);
+    const engineB = new LocalOfflineEngine({ homeDir: homeB, registry: memoryRegistry() });
+    fs.copyFileSync(path.join(homeA, 'trusted-device-keys.json'), path.join(homeB, 'trusted-device-keys.json'));
+    assert.equal(importSyncPackage(engineB, 'memory', 'bank', exportDir).status, 'imported_verified');
+    const bankB0 = new MemoryBank(engineB);
+    const wraps8 = bankA.exportWrappedKeys({
+      targetDeviceId: engineB.identity.device_id,
+      recipientEncryptionPubB64: engineB.identity.encryption_public_key_spki_b64!,
+    });
+    bankB0.importWrappedKeys(wraps8);
+
+    // hostile pinned device C — pinning authenticates authorship, not honesty of sizing.
+    // The local bank-layer ceiling (round-8) governs honest writers; a compromised or
+    // modified fleet member bypasses it trivially and commits an oversized line straight
+    // into lossless replicated history — every replica parses/decrypts/tokenizes it in
+    // every scan forever, and forgetting cannot remove the bytes. The fold must quarantine
+    // oversized foreign records exactly as it quarantines hostile-charset ids (r1-F1).
+    const engineC = new LocalOfflineEngine({ homeDir: homeC, registry: memoryRegistry() });
+    const bankC = new MemoryBank(engineC);
+    pinTrustedDeviceKey(homeB, {
+      device_id: engineC.identity.device_id,
+      namespace_id: 'memory',
+      space_id: 'bank',
+      public_key_spki_b64: engineC.identity.public_key_spki_b64,
+      status: 'active',
+      note: 'probe: hostile-but-pinned fleet member',
+    } as Parameters<typeof pinTrustedDeviceKey>[1]);
+    const victimId = 'oversized-evil-1';
+    const bigContent = 'X'.repeat(1024 * 1024);
+    const keys = (bankC as unknown as { keys: { getOrCreateKey(s: string, m: string): Buffer } }).keys;
+    const enc = encryptMemoryContent(keys.getOrCreateKey('bank', victimId), bigContent, ['mem:write', victimId, '1']);
+    (bankC as unknown as { commitMemRecords(p: unknown[]): void }).commitMemRecords([{
+      type: 'mem:write', memory_id: victimId, revision: 1, ...enc,
+      encoding: 'utf8', importance: 300, category: 'fact', tags: [], valid_from: null, valid_to: null,
+    }]);
+    const exportDirC = path.join(homeC, 'pkg8c');
+    exportSyncPackage(engineC, 'memory', 'bank', exportDirC);
+    importSyncPackage(engineB, 'memory', 'bank', exportDirC);
+
+    const bankB = new MemoryBank(engineB);
+    const scanAll = bankB.scan({});
+    const victimEntry = scanAll.find((e) => e.memory_id === victimId) as { quarantined_oversized?: boolean; content?: string } | undefined;
+    // evidence discipline: quarantined, not silently dropped — the abuse surfaces as a
+    // metadata-only marker, never as live decryptable content
+    assert.equal(victimEntry !== undefined, true, 'oversized foreign record must surface as quarantine evidence');
+    assert.equal(
+      victimEntry?.quarantined_oversized,
+      true,
+      'oversized foreign record must quarantine at the fold — never decrypted, never ranked, never injected',
+    );
+    assert.equal(victimEntry?.content, undefined, 'quarantined entry must carry no decrypted content');
+    // control: the honest small memory is unaffected
+    assert.equal(scanAll.some((e) => e.memory_id === w.memory_id && !e.quarantined_oversized), true, "honest memory must survive the quarantine gate");
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(homeC, { recursive: true, force: true });
+  }
+});
+
+test('fsck two-tier reporting: revoked residue is visible but not fresh quarantine; foreign garbage still quarantines (xiaob 10+10 round-10 probe)', () => {
+  // wedge: whole-store fsck surfaces revoked residue on every import forever — operators
+  // trained to ignore 'imported_quarantined' exactly when a NEW corruption tier arrives.
+  // Alert fatigue is a security hole. Post-fix: cryptographically-authentic revoked/retired
+  // residue classifies resident_* (visible forever, never hidden), and only non-resident
+  // tiers quarantine the import verdict.
+  const homeA = home('r10a');
+  const homeB = home('r10b');
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: memoryRegistry() });
+    const bankA = new MemoryBank(engineA);
+    bankA.write({ content: 'pre-revocation memory', category: 'ops', importance: 400 });
+    const pkg1 = path.join(homeA, 'r10pkg1');
+    exportSyncPackage(engineA, 'memory', 'bank', pkg1);
+    const engineB = new LocalOfflineEngine({ homeDir: homeB, registry: memoryRegistry() });
+    fs.copyFileSync(path.join(homeA, 'trusted-device-keys.json'), path.join(homeB, 'trusted-device-keys.json'));
+    assert.equal(importSyncPackage(engineB, 'memory', 'bank', pkg1).status, 'imported_verified');
+
+    // incident response: revoke A on B (device compromised/decommissioned)
+    const keysPath = path.join(homeB, 'trusted-device-keys.json');
+    const keysReg = JSON.parse(fs.readFileSync(keysPath, 'utf8')) as { keys: Array<{ device_id: string; status: string }> };
+    for (const k of keysReg.keys) if (k.device_id === engineA.identity.device_id) k.status = 'revoked';
+    fs.writeFileSync(keysPath, JSON.stringify(keysReg, null, 2));
+
+    // residue tier: A's pre-revocation txns are cryptographically authentic but rescinded —
+    // they must classify resident_revoked, and a clean re-import must NOT report quarantined
+    const imp2 = importSyncPackage(engineB, 'memory', 'bank', pkg1);
+    const resident = imp2.fsck_statuses.filter((s) => s.status === 'resident_revoked_unverified_txn');
+    assert.equal(resident.length > 0, true, `revoked residue must classify resident_revoked: ${JSON.stringify(imp2.fsck_statuses.slice(0, 3))}`);
+    assert.equal(imp2.status, 'imported_verified', `pure residue must not quarantine the import verdict — got ${imp2.status}`);
+
+    // control: foreign garbage (never-pinned device) is active corruption evidence — full quarantine
+    const homeEvil = home('r10evil');
+    const engineEvil = new LocalOfflineEngine({ homeDir: homeEvil, registry: memoryRegistry() });
+    new MemoryBank(engineEvil).write({ content: 'evil never-pinned content', category: 'ops', importance: 100 });
+    const pkgE = path.join(homeEvil, 'r10pkge');
+    exportSyncPackage(engineEvil, 'memory', 'bank', pkgE);
+    const imp3 = importSyncPackage(engineB, 'memory', 'bank', pkgE);
+    assert.equal(imp3.status, 'imported_quarantined', 'never-pinned foreign evidence must still quarantine the verdict');
+    assert.equal(
+      imp3.fsck_statuses.some((s) => s.status === 'untrusted_unverified_txn'),
+      true,
+      'foreign garbage must classify untrusted_unverified — the fresh-corruption tier',
+    );
+    fs.rmSync(homeEvil, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
   }
 });

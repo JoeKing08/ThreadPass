@@ -727,7 +727,11 @@ test('revoked device keys verify only checkpoint-pinned historical transactions'
     const pinnedReport = revokedFsck.txn_reports.find((r) => r.txn_id === beforeRevoke.txn_id);
     const unpinnedReport = revokedFsck.txn_reports.find((r) => r.txn_id === afterRevoke.txn_id);
     assert.equal(pinnedReport?.status, 'verified');
-    assert.equal(unpinnedReport?.status, 'untrusted_unverified_txn');
+    // round-10 two-tier: cryptographically authentic-but-rescinded evidence classifies
+    // resident_revoked (the reason string still carries post_revoked_use timing detail);
+    // untrusted_unverified is now reserved for non-authentic corruption (see line 642's
+    // never-pinned rogue, which keeps the fresh-corruption tier)
+    assert.equal(unpinnedReport?.status, 'resident_revoked_unverified_txn');
     assert.equal(revokedFsck.ok, false);
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });

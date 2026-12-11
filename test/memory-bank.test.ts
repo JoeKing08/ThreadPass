@@ -1647,3 +1647,26 @@ test('scan consumes only pin-verified memory lines — crash-orphan noise must n
     'the honest memory must survive noise presence',
   );
 });
+
+test('oversized memory content must be refused at write — lossless history makes size abuse permanent (xiaob 10+10 round-8 probe)', () => {
+  // hit shape: ONE oversized write enters immutable history forever — every scan/inject/recall
+  // on every replica parses the giant line for the lifetime of the bank; even forget cannot
+  // remove the bytes (tombstone ≠ deletion of history). Permanent fleet-wide recall-performance
+  // degradation from a single semi-trusted model action. Memory entries are facts, not file
+  // storage — blob-scale content has no legitimate place in the lineage.
+  const home = homeOf('r8cap');
+  try {
+    const { bank } = openBank(home);
+    const big = 'x'.repeat(1024 * 1024);
+    assert.throws(
+      () => bank.write({ content: big, category: 'ops', importance: 100 }),
+      /size|too large|exceeds/i,
+      'oversized content must be refused at write time',
+    );
+    // a fact-sized entry stays writable — the ceiling must not touch legitimate use
+    const ok = bank.write({ content: '用户对花生过敏'.repeat(100), category: 'health', importance: 900 });
+    assert.equal(typeof ok.memory_id, 'string');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

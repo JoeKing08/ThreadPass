@@ -61,6 +61,7 @@ export interface MemoryEntry {
   evidence_kind?: 'hardware_webauthn' | 'typed_yes' | null;
   /** Federation quarantine evidence (r1-F1): hostile-charset memory_id, excluded from live view but surfaced. */
   quarantined_unsafe_id?: boolean;
+  quarantined_oversized?: boolean;
   /** Present when the chain's historical maximum tier exceeds this entry's tier (xiaob F2 visibility). */
   downgraded_from?: MemoryTrustTier;
   memory_id: string;
@@ -206,6 +207,29 @@ function assertDelegationClockValid(cert: { issued_at: string; expires_at: strin
  * retired_legacy is included: point-in-time doctrine says writes made while the key was
  * active age honestly; excluding them would make routine key rotation a recall freeze.
  */
+/** round-8 size ceiling: generous for facts, fatal for file-storage abuse. */
+export const MEMORY_CONTENT_CHAR_CAP = 256 * 1024;
+/**
+ * xiaoc 10+10 round-8 federation twin: the bank-layer char cap governs HONEST writers.
+ * A pinned-but-hostile fleet member bypasses it trivially — pinning authenticates
+ * authorship, not honesty of sizing — so the fold must quarantine oversized foreign
+ * records at consumption, exactly as it quarantines hostile-charset ids (r1-F1).
+ * Bound derivation: content is capped at 256Ki UTF-16 units; the worst-case UTF-8
+ * expansion is 3 bytes/unit (BMP) plus the GCM tag, and base64 inflates 4/3 — anything
+ * beyond ~1.06Mi base64 chars is unattainable for an honest writer, so the line is abuse
+ * by construction, never a judgment call.
+ */
+export const MEMORY_CIPHERTEXT_B64_QUARANTINE_CAP = Math.ceil((MEMORY_CONTENT_CHAR_CAP * 3 + 16) / 3) * 4;
+
+function assertMemoryContentSize(content: string): void {
+  if (typeof content === 'string' && content.length > MEMORY_CONTENT_CHAR_CAP) {
+    throw new Error(
+      `memory content size ${content.length} exceeds the ${MEMORY_CONTENT_CHAR_CAP}-char ceiling — ` +
+      'memory entries are facts, not file storage; oversized content permanently degrades every scan on every replica (lossless history)',
+    );
+  }
+}
+
 const EFFECTIVE_TRUST_TIERS = new Set(['retired_legacy', 'device_verified', 'owner_delegated', 'owner_self', 'human_authority']);
 
 export class MemoryBank {
@@ -351,6 +375,10 @@ export class MemoryBank {
   }
 
   write(spec: MemoryWriteSpec): { memory_id: string; revision: 1; txn_id: string } {
+    // round-8: size is physics, not ceremony — one oversized write enters immutable history
+    // forever and every scan on every replica parses it for the lifetime of the bank;
+    // even forget cannot remove the bytes. Memory entries are facts, not file storage.
+    assertMemoryContentSize(spec.content);
     const memoryId = newId('mem', 12);
     const keyExistedBefore = this.keys.hasKey(this.spaceId, memoryId);
     const key = this.keys.getOrCreateKey(this.spaceId, memoryId);
@@ -419,6 +447,7 @@ export class MemoryBank {
     const chainMax = (this.fold().revisions.get(memoryId) ?? []).reduce((m, n) => Math.max(m, n.payload.revision), 0);
     const revision = Math.max(chainMax, current.revision) + 1;
     const key = this.keys.getOrCreateKey(this.spaceId, memoryId);
+    assertMemoryContentSize(spec.content);
     const enc = encryptMemoryContent(key, spec.content, [MEM_UPDATE, memoryId, String(revision)]);
     const payload: MemWritePayload = {
       type: MEM_UPDATE,
@@ -582,6 +611,7 @@ export class MemoryBank {
     });
     const projectionId = newId('proj', 12);
     const key = this.keys.getOrCreateKey(this.spaceId, projectionId);
+    assertMemoryContentSize(spec.summary_content);
     const enc = encryptMemoryContent(key, spec.summary_content, [MEM_PROJECTION, projectionId, '1']);
     const maxImportance = Math.max(...covers.map((c) => this.read(c.memory_id)?.importance ?? 0));
     const payload: MemProjectionPayload = {
@@ -982,6 +1012,28 @@ export class MemoryBank {
           });
           continue;
         }
+        if (typeof p.ciphertext_b64 === 'string' && p.ciphertext_b64.length > MEMORY_CIPHERTEXT_B64_QUARANTINE_CAP) {
+          // round-8 federation twin: oversized foreign records quarantine at the fold —
+          // excluded from the live view (never decrypted, never ranked, never injected),
+          // surfaced as metadata-only evidence. Lossless history still carries the bytes
+          // honestly; the recall path simply refuses to keep paying for them.
+          quarantined.push({
+            memory_id: chainKey,
+            revision: p.revision,
+            importance: p.importance,
+            category: p.category,
+            tags: [...p.tags],
+            ...(p.entities ? { entities: [...p.entities] } : {}),
+            valid_from: p.valid_from,
+            valid_to: p.valid_to,
+            recorded_at: rec.created_at,
+            quarantined_oversized: true,
+            forgotten: false,
+            superseded: false,
+            kind: 'memory',
+          } as MemoryEntry);
+          continue;
+        }
         if (!revisions.has(chainKey)) revisions.set(chainKey, []);
         revisions.get(chainKey)?.push({
           payload: p,
@@ -1008,6 +1060,27 @@ export class MemoryBank {
             superseded: false,
             kind: 'projection',
           });
+          continue;
+        }
+        if (typeof p.ciphertext_b64 === 'string' && p.ciphertext_b64.length > MEMORY_CIPHERTEXT_B64_QUARANTINE_CAP) {
+          // round-8 federation twin — projections encrypt their summary under the same
+          // shape; the compression workflow's summaries are strictly smaller than the
+          // memories they compress, so oversize here is abuse by the same construction
+          quarantined.push({
+            memory_id: p.projection_id,
+            revision: 1,
+            importance: p.importance,
+            category: p.category,
+            tags: [...p.tags],
+        ...(p.entities ? { entities: [...p.entities] } : {}),
+            valid_from: p.valid_from,
+            valid_to: p.valid_to,
+            recorded_at: rec.created_at,
+            quarantined_oversized: true,
+            forgotten: false,
+            superseded: false,
+            kind: 'projection',
+          } as MemoryEntry);
           continue;
         }
         projections.push({ payload: p, recorded_at: rec.created_at, commit_txn_id: rec.commit_txn_id });
@@ -1490,6 +1563,7 @@ export class MemoryBank {
     const content: string = resolution.merge_content;
     const revision = maxRev + 1;
     const key = this.keys.getOrCreateKey(this.spaceId, memoryId);
+    assertMemoryContentSize(content);
     const enc = encryptMemoryContent(key, content, [MEM_UPDATE, memoryId, String(revision)]);
     // inherit metadata from the first max-revision branch (both branches diverged from the
     // same parent, so metadata is the merge base unless the caller overrides importance)

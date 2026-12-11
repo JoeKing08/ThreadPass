@@ -87,3 +87,49 @@ test('round-10: conflicted high-value memory is forgettable through MCP — comp
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('round-7 (xiaoc 10+10): critical-floor minting via memory_update importance pump and memory_project must face the ceremony gate', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-xc7-'));
+  try {
+    const { LocalOfflineEngine } = await import('../src/profile/local-offline/txn-engine.js');
+    const { MemoryBank } = await import('../src/memory/bank.js');
+    const { memoryRegistry } = await import('../src/memory/schema.js');
+    const { createMemoryMcpHandler } = await import('../src/memory/mcp-server.js');
+    const engine = new LocalOfflineEngine({ homeDir: home, registry: memoryRegistry() });
+    const bank = new MemoryBank(engine);
+    const handler = createMemoryMcpHandler(bank, home, engine, []);
+
+    // a mundane low-importance birth needs no ceremony — same as any fact
+    const w = bank.write({ content: '用户中午吃了面', importance: 200, category: 'trivia' });
+
+    // attack shape 1: the update-importance pump. round-18 gated birth-side minting, but
+    // memory_update accepts an importance override while the gate inspects only the
+    // target's CURRENT importance — one call rides the critical floor, ceremony untouched.
+    const pump = await handler('memory_update', { memory_id: w.memory_id, content: '用户中午吃了面', importance: 950 });
+    assert.equal(
+      pump.isError,
+      true,
+      'update-importance pump to the critical floor without YES must refuse — symmetric ceremony bypass of the round-18 mint gate',
+    );
+
+    // attack shape 2: projection minting. memory_project has no gate at all — a model can
+    // mint a floor-riding projection over arbitrary memories, zero confirmation.
+    const proj = await handler('memory_project', { memory_ids: [w.memory_id], summary_content: '压缩摘要', importance: 950 });
+    assert.equal(
+      proj.isError,
+      true,
+      'projection minted at the critical floor without YES must refuse — same mint shape as round-18 birth-side',
+    );
+
+    // control: YES-confirmed shapes still pass — the ceremony must not overcorrect
+    const pumpYes = await handler('memory_update', { memory_id: w.memory_id, content: '用户中午吃了面（确认 critical）', importance: 950, confirmation: 'YES' });
+    assert.equal(pumpYes.isError, undefined, `YES-confirmed update must pass: ${JSON.stringify(pumpYes).slice(0, 160)}`);
+    const projYes = await handler('memory_project', { memory_ids: [w.memory_id], summary_content: '压缩摘要', importance: 950, confirmation: 'YES' });
+    assert.equal(projYes.isError, undefined, `YES-confirmed projection must pass: ${JSON.stringify(projYes).slice(0, 160)}`);
+    // and un-gated low shapes are unaffected
+    const lowProj = await handler('memory_project', { memory_ids: [w.memory_id], summary_content: '普通摘要', importance: 300 });
+    assert.equal(lowProj.isError, undefined, `low-importance projection must pass ungated: ${JSON.stringify(lowProj).slice(0, 160)}`);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
