@@ -4947,6 +4947,7 @@ export class LocalOfflineEngine {
     namespaceId: string,
     spaceId: string,
     txnId: string,
+    diagnosis?: { pinnedBytesMissing: boolean },
   ): {
     cert: TransactionFinalizationCertificate;
     manifest: TransactionManifest;
@@ -5009,7 +5010,12 @@ export class LocalOfflineEngine {
       if (!Object.hasOwn(manifest.expected_parent_heads, shard.lineage_id)) return null;
       if (shard.relative_path !== canonicalLineageShardPath(shard, txnId)) return null;
       const shardBytes = readShardPinnedBytes(layout.rootDir, shard);
-      if (!shardBytes) return null;
+      if (!shardBytes) {
+        // bytes not yet replicated (pre-pin import, partial federation arrival) — an
+        // incomplete replication state, NOT corruption: silent-skip is correct semantics
+        if (diagnosis) diagnosis.pinnedBytesMissing = true;
+        return null;
+      }
       if (sha256Hex(shardBytes) !== shardPinnedHash(shard)) return null;
       const bytes = shardBytes;
       const rows: LineageShardLine[] = [];
@@ -5127,8 +5133,37 @@ export class LocalOfflineEngine {
     spaceId: string,
     lineageId?: string,
   ): LineageShardLine[] {
+    return this.readCommittedLineageLinesImpl(namespaceId, spaceId, lineageId, true).lines;
+  }
+
+  /**
+   * Structural-tier committed line consumption (xiaob 10+10 round-5): the pin-scoped bytes
+   * of every structurally valid committed transaction — cert three-way binding, proof
+   * cryptographic binding, pinned-range hash integrity — WITHOUT the current-trust-state
+   * signature gate. This is the correct consumption level for scan surfaces that DERIVE
+   * trust per line rather than merely gate on it: revoked/retired/unverified signers must
+   * still be visible so tier derivation can annotate and deny them effect, while noise
+   * bytes outside every pin (orphans, foreign garbage) correctly do not exist here at all.
+   * corruptTxnIds lists committed certificates that FAILED structural validation — pinned
+   * reality that does not verify — so callers can fail closed loudly rather than serving a
+   * silently incomplete view.
+   */
+  readStructuralLineageLines(
+    namespaceId: string,
+    spaceId: string,
+    lineageId?: string,
+  ): { lines: LineageShardLine[]; corruptTxnIds: string[] } {
+    return this.readCommittedLineageLinesImpl(namespaceId, spaceId, lineageId, false);
+  }
+
+  private readCommittedLineageLinesImpl(
+    namespaceId: string,
+    spaceId: string,
+    lineageId: string | undefined,
+    requireTrustedSignature: boolean,
+  ): { lines: LineageShardLine[]; corruptTxnIds: string[] } {
     const layout = this.getLayout(namespaceId, spaceId);
-    if (!fs.existsSync(layout.txnsCommittedDir)) return [];
+    if (!fs.existsSync(layout.txnsCommittedDir)) return { lines: [], corruptTxnIds: [] };
     const entries = fs.readdirSync(layout.txnsCommittedDir);
     const structurallyVerifiedTxns: Array<{
       manifest: TransactionManifest;
@@ -5136,14 +5171,28 @@ export class LocalOfflineEngine {
       anchors: LineageAnchor[];
       journalEvents: JournalEventRecord[];
     }> = [];
+    const corruptTxnIds: string[] = [];
 
     for (const f of entries) {
       // certificate namespace exists in both layout shapes (see collectSyncableWhitelist)
       if (!f.endsWith('.finalized.json')) continue;
       const txnId = f.slice(0, -'.finalized.json'.length);
-      const verified = this.loadVerifiedCommittedTxnForRead(layout, namespaceId, spaceId, txnId);
-      if (!verified) continue;
-      structurallyVerifiedTxns.push(verified);
+      if (requireTrustedSignature) {
+        const verified = this.loadVerifiedCommittedTxnForRead(layout, namespaceId, spaceId, txnId);
+        if (!verified) continue;
+        structurallyVerifiedTxns.push(verified);
+      } else {
+        const diagnosis = { pinnedBytesMissing: false };
+        const structural = this.loadStructurallyValidCommittedTxn(layout, namespaceId, spaceId, txnId, diagnosis);
+        if (!structural) {
+          // incomplete replication (pinned bytes never landed) is a legitimate federation
+          // state — the txn simply has not arrived yet and earns nothing, silently. Bytes
+          // present-but-wrong inside pins is corruption evidence the caller must surface.
+          if (!diagnosis.pinnedBytesMissing) corruptTxnIds.push(txnId);
+          continue;
+        }
+        structurallyVerifiedTxns.push(structural);
+      }
     }
 
     // Active reads must not activate a structurally valid child when its causal parent artifact
@@ -5208,7 +5257,7 @@ export class LocalOfflineEngine {
         if (sl) lines.push(...sl);
       }
     }
-    return lines;
+    return { lines, corruptTxnIds };
   }
 
   /**

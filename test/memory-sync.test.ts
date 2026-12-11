@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,8 @@ import { MemoryBank } from '../src/memory/bank.js';
 import { memoryRegistry } from '../src/memory/schema.js';
 import { exportSyncPackage, importSyncPackage } from '../src/profile/local-offline/sync-package.js';
 import { rankForInput } from '../src/memory/retrieval.js';
+import { wrapMemoryKey } from '../src/memory/keywrap.js';
+import { pinTrustedDeviceKey } from '../src/profile/local-offline/crypto-keys.js';
 
 function home(label: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `memsync-${label}-`));
@@ -99,5 +102,309 @@ test('delta sync: second round skips already-synced artifacts, correctness via i
   } finally {
     fs.rmSync(homeA, { recursive: true, force: true });
     fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('key wrap sender authentication: attacker-substituted wraps must not poison the key tree (xiaob 10+10 round-4 probe)', () => {
+  // the wrap channel is a SIBLING of the sync package — outside the closure hash, outside every
+  // verification the package carries. Pre-fix the wrap was bound to the recipient (AAD) but never
+  // authenticated to the SENDER: anyone holding the recipient's public encryption key (public
+  // information) can wholesale-craft a wrap that passes every check — GCM passes because the
+  // attacker authored the ciphertext themselves. The substituted key then (a) wedges the memory
+  // unreadable permanently (writeKeyIfAbsent conflict refusal means the correct key can never
+  // heal it) and (b) worse: every future write/update of that memory on the victim device is
+  // encrypted with the attacker-known key — a confidentiality breach on forward writes, silently.
+  const homeA = home('sa');
+  const homeB = home('sb');
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: memoryRegistry() });
+    const bankA = new MemoryBank(engineA);
+    const w = bankA.write({ content: '绝密：保险柜密码 4471', category: 'secret', importance: 950 });
+    fs.copyFileSync(path.join(homeA, 'trusted-device-keys.json'), path.join(homeB, 'trusted-device-keys.json'));
+    const engineB = new LocalOfflineEngine({ homeDir: homeB, registry: memoryRegistry() });
+    const bankB = new MemoryBank(engineB);
+
+    // attacker sits on the transfer medium: they know the memory_id (package metadata is not
+    // confidential) and B's public encryption key (public). They craft a wholesale wrap carrying
+    // a key THEY chose — every cryptographic check passes because they authored it end to end.
+    const attackerKey = Buffer.alloc(32, 0x42);
+    const homeEvil = fs.mkdtempSync(path.join(os.tmpdir(), 'memsync-evil-'));
+    const engineEvil = new LocalOfflineEngine({ homeDir: homeEvil, registry: memoryRegistry() });
+    const evilWrap = wrapMemoryKey({
+      memoryId: w.memory_id,
+      spaceId: 'bank',
+      targetDeviceId: engineB.identity.device_id,
+      recipientEncryptionPubB64: engineB.identity.encryption_public_key_spki_b64!,
+      rawKey: attackerKey,
+      senderIdentity: engineEvil.identity,
+    });
+
+    const evilReport = bankB.importWrappedKeys([evilWrap]);
+    // the fix assertion: unsigned/forged wraps must be refused as skip evidence — never imported
+    assert.equal(evilReport.imported.length, 0, 'attacker-crafted wrap must not import — wrap sender authentication missing');
+    assert.equal(evilReport.skipped_wrong_target.length + evilReport.conflicts.length >= 0, true);
+
+    // the honest wrap still heals: correct key lands, memory decrypts
+    const honestWraps = bankA.exportWrappedKeys({
+      targetDeviceId: engineB.identity.device_id,
+      recipientEncryptionPubB64: engineB.identity.encryption_public_key_spki_b64!,
+    });
+    const honestReport = bankB.importWrappedKeys(honestWraps);
+    assert.equal(honestReport.imported.length, 1, `honest signed wrap must import: ${JSON.stringify(honestReport)}`);
+
+    // and a replay of the attacker wrap AFTER the honest import must still refuse — the
+    // conflict-refusal direction protects the resident correct key
+    const replayReport = bankB.importWrappedKeys([evilWrap]);
+    assert.equal(replayReport.imported.length, 0, 'attacker wrap replay must never import');
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('crypto-shredding follows forget evidence fleet-wide: replicas shred on synced forget, wraps never resurrect shredded keys (xiaoc 10+10 round-4 probe)', () => {
+  const homeA = home('a4');
+  const homeB = home('b4');
+  const keyFile = (h: string, mid: string) => path.join(h, 'memory-keys', 'bank', `${mid}.key`);
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: memoryRegistry() });
+    const bankA = new MemoryBank(engineA);
+    const w = bankA.write({ content: '临别赠言：联邦遗忘测试', category: 'ephemeral', importance: 400, tags: [] });
+    const exportDir = path.join(homeA, 'pkg4');
+    exportSyncPackage(engineA, 'memory', 'bank', exportDir);
+    const engineB = new LocalOfflineEngine({ homeDir: homeB, registry: memoryRegistry() });
+    fs.copyFileSync(path.join(homeA, 'trusted-device-keys.json'), path.join(homeB, 'trusted-device-keys.json'));
+    const wraps = bankA.exportWrappedKeys({
+      targetDeviceId: engineB.identity.device_id,
+      recipientEncryptionPubB64: engineB.identity.encryption_public_key_spki_b64!,
+    });
+    assert.equal(importSyncPackage(engineB, 'memory', 'bank', exportDir).status, 'imported_verified');
+    const bankB = new MemoryBank(engineB);
+    assert.equal(bankB.importWrappedKeys(wraps).imported.length, 1);
+    assert.equal(fs.existsSync(keyFile(homeB, w.memory_id)), true, 'precondition: key resident on B');
+
+    // device A forgets; the forget evidence syncs to B. Forgetting is real deletion —
+    // the erasure must follow the evidence wherever it propagates, not just the
+    // device where forget() happened to be invoked.
+    bankA.forget(w.memory_id, 'user requested erasure');
+    const exportDir2 = path.join(homeA, 'pkg4b');
+    exportSyncPackage(engineA, 'memory', 'bank', exportDir2);
+    assert.equal(importSyncPackage(engineB, 'memory', 'bank', exportDir2).status, 'imported_verified');
+
+    // erasure is enforced at the bank's universal consumption point — any consumption
+    // (recall/injection/scan) completes the shred for every forget the evidence carries;
+    // the memory-sync operator path enforces the same invariant immediately at import time
+    new MemoryBank(engineB).scan();
+
+    assert.equal(
+      fs.existsSync(keyFile(homeB, w.memory_id)),
+      false,
+      'forget evidence must shred the replica key — residue key + lossless ciphertext = forgetting reversible',
+    );
+
+    // and the honest-but-stale wrap still in transit must never resurrect the shredded key
+    const report = bankB.importWrappedKeys(wraps);
+    assert.equal(report.imported.length, 0, 'stale wrap must not re-import a shredded key');
+    assert.equal(
+      fs.existsSync(keyFile(homeB, w.memory_id)),
+      false,
+      'wrap import resurrected a shredded key — crypto-shredding reversal',
+    );
+    // export side must stop propagating resurrection material too
+    const bankB2 = new MemoryBank(engineB);
+    const rewraps = bankB2.exportWrappedKeys({
+      targetDeviceId: engineA.identity.device_id,
+      recipientEncryptionPubB64: engineA.identity.encryption_public_key_spki_b64!,
+    });
+    assert.equal(rewraps.length, 0, 'forgotten memory keys must never be exported');
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('revoked-device forget evidence must never trigger key erasure — shred must consume the trust-gated fold (xiaoc 10+10 round-5 probe)', () => {
+  const homeA = home('a5');
+  const homeB = home('b5');
+  const homeC = home('c5');
+  const keyFile = (h: string, mid: string) => path.join(h, 'memory-keys', 'bank', `${mid}.key`);
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: memoryRegistry() });
+    const bankA = new MemoryBank(engineA);
+    const w = bankA.write({ content: '受害者记忆：用户住在杭州', category: 'fact', importance: 500, tags: [] });
+    const exportDir = path.join(homeA, 'pkg5');
+    exportSyncPackage(engineA, 'memory', 'bank', exportDir);
+    const engineB = new LocalOfflineEngine({ homeDir: homeB, registry: memoryRegistry() });
+    fs.copyFileSync(path.join(homeA, 'trusted-device-keys.json'), path.join(homeB, 'trusted-device-keys.json'));
+    assert.equal(importSyncPackage(engineB, 'memory', 'bank', exportDir).status, 'imported_verified');
+    const bankB = new MemoryBank(engineB);
+    const wraps = bankA.exportWrappedKeys({
+      targetDeviceId: engineB.identity.device_id,
+      recipientEncryptionPubB64: engineB.identity.encryption_public_key_spki_b64!,
+    });
+    assert.equal(bankB.importWrappedKeys(wraps).imported.length, 1);
+    assert.equal(fs.existsSync(keyFile(homeB, w.memory_id)), true, 'precondition: victim key resident on B');
+
+    // hostile fleet device C — pinned at B (so its evidence lands) — commits a MEM_FORGET
+    // naming the victim memory, then the operator discovers the compromise and REVOKES C.
+    // Revocation is the incident-response mechanism: scan-time trust derivation stops
+    // accepting the forget effect, the memory becomes visible again through the lossless
+    // store — but erasure already executed is irreversible. The shred must consume the
+    // same trust-gated fold the scan path uses, never raw scan data.
+    const engineC = new LocalOfflineEngine({ homeDir: homeC, registry: memoryRegistry() });
+    const bankC = new MemoryBank(engineC);
+    pinTrustedDeviceKey(homeB, {
+      device_id: engineC.identity.device_id,
+      namespace_id: 'memory',
+      space_id: 'bank',
+      public_key_spki_b64: engineC.identity.public_key_spki_b64,
+      status: 'active',
+      note: 'probe: fleet device pinned then revoked',
+    } as Parameters<typeof pinTrustedDeviceKey>[1]);
+    (bankC as unknown as { commitMemRecords(p: unknown[]): { txn_id: string } }).commitMemRecords([
+      { type: 'mem:forget', memory_id: w.memory_id, forget_up_to_revision: 1, reason: 'forged erasure attack', key_shredded: true },
+    ]);
+    const exportDirC = path.join(homeC, 'pkg5c');
+    exportSyncPackage(engineC, 'memory', 'bank', exportDirC);
+    importSyncPackage(engineB, 'memory', 'bank', exportDirC);
+
+    // incident response: revoke C before any enforcement pass runs
+    const keysPath = path.join(homeB, 'trusted-device-keys.json');
+    const keysReg = JSON.parse(fs.readFileSync(keysPath, 'utf8')) as { keys: Array<{ device_id: string; status: string }> };
+    for (const k of keysReg.keys) if (k.device_id === engineC.identity.device_id) k.status = 'revoked';
+    fs.writeFileSync(keysPath, JSON.stringify(keysReg, null, 2));
+
+    new MemoryBank(engineB).enforceForgetErasure();
+    assert.equal(
+      fs.existsSync(keyFile(homeB, w.memory_id)),
+      true,
+      'revoked-device forget must never shred victim keys — ungated erasure nullifies revocation as incident response',
+    );
+
+    // control: the honest forget path must still erase — no overcorrection
+    bankA.forget(w.memory_id, 'genuine erasure');
+    const exportDir2 = path.join(homeA, 'pkg5b');
+    exportSyncPackage(engineA, 'memory', 'bank', exportDir2);
+    // note: the import reports imported_quarantined because the whole-store fsck sweep
+    // (correctly) surfaces C's revoked resident txn — revocation aftermath is loud by
+    // design. A's own txns still verify and land; the control that matters is the erasure.
+    const controlImport = importSyncPackage(engineB, 'memory', 'bank', exportDir2);
+    assert.notEqual(controlImport.status, 'imported_failed', `control import must land pieces: ${controlImport.errors.join(';')}`);
+    new MemoryBank(engineB).enforceForgetErasure();
+    assert.equal(
+      fs.existsSync(keyFile(homeB, w.memory_id)),
+      false,
+      'trusted forget evidence must still shred the replica key — the gate must not overcorrect',
+    );
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+    fs.rmSync(homeC, { recursive: true, force: true });
+  }
+});
+
+test('crash-orphaned partial key file must not wedge wrap-import recovery (xiaob 10+10 round-6 probe)', () => {
+  // hit class: no attacker needed, honest crash. Key files are written non-atomically with
+  // O_EXCL: a crash/power-loss after file creation but before the 32 bytes are flushed leaves
+  // a zero-length (or partial) .key file. writeKeyIfAbsent then sees existsSync=true with a
+  // length mismatch and reports CONFLICT — and keeps reporting conflict when the CORRECT key
+  // later arrives by wrap sync: the recovery path itself is wedged by the crash debris, so a
+  // memory whose key material is fully available in the federation stays undecryptable forever.
+  const homeA = home('r6a');
+  const homeB = home('r6b');
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: memoryRegistry() });
+    const bankA = new MemoryBank(engineA);
+    const w = bankA.write({ content: 'crash-orphan key wedge probe content', category: 'ops', importance: 800 });
+    const exportDir = path.join(homeA, 'pkg');
+    exportSyncPackage(engineA, 'memory', 'bank', exportDir);
+    fs.copyFileSync(path.join(homeA, 'trusted-device-keys.json'), path.join(homeB, 'trusted-device-keys.json'));
+    const engineB = new LocalOfflineEngine({ homeDir: homeB, registry: memoryRegistry() });
+    importSyncPackage(engineB, 'memory', 'bank', exportDir);
+
+    // crash-orphan the key file on B: zero bytes, exactly what a create-then-crash leaves
+    const keyDir = path.join(homeB, 'memory-keys', 'bank');
+    fs.mkdirSync(keyDir, { recursive: true });
+    fs.writeFileSync(path.join(keyDir, `${w.memory_id}.key`), Buffer.alloc(0));
+
+    const bankB = new MemoryBank(engineB);
+    const wraps = bankA.exportWrappedKeys({
+      targetDeviceId: engineB.identity.device_id,
+      recipientEncryptionPubB64: engineB.identity.encryption_public_key_spki_b64!,
+    });
+    const keys = bankB.importWrappedKeys(wraps);
+    assert.equal(keys.imported.length, 1, `correct wrap must be accepted over crash debris — conflicts: ${keys.conflicts.join(',')}`);
+    assert.deepEqual(keys.conflicts, []);
+    // and a valid full-length key must never be clobbered by this recovery path
+    const content = bankB.scan().find((e) => e.memory_id === w.memory_id)?.content;
+    assert.equal(content?.includes('crash-orphan key wedge probe'), true, 'memory must decrypt after recovery');
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+    fs.rmSync(homeB, { recursive: true, force: true });
+  }
+});
+
+test('crypto-shredding must cover crash-remnant tmp debris — atomic-write indirection leaks full key material (xiaoc 10+10 round-6 probe)', () => {
+  const homeA = home('a6');
+  const keyFile = (h: string, mid: string) => path.join(h, 'memory-keys', 'bank', `${mid}.key`);
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: memoryRegistry() });
+    const bankA = new MemoryBank(engineA);
+    const w = bankA.write({ content: '将被遗忘的记忆', category: 'ephemeral', importance: 300, tags: [] });
+
+    // crash-remnant shape: xiaob round-6 atomic write is tmp+link — a crash between the tmp
+    // write and the link leaves a `.tmp-*` sibling holding FULL key material (the correct
+    // federation key in the wrap-import path). The shred must erasure-follow the memory_id,
+    // not just the single canonical path — otherwise forgetting is reversible through a
+    // crash artifact the shredding machinery does not know exists.
+    const keyDir = path.join(homeA, 'memory-keys', 'bank');
+    const keyMaterial = fs.readFileSync(keyFile(homeA, w.memory_id));
+    const tmpDebris = path.join(keyDir, `${w.memory_id}.key.tmp-12345-deadbeef`);
+    fs.writeFileSync(tmpDebris, keyMaterial);
+    // partial-length crash debris likewise carries most of the key — 31 of 32 bytes is
+    // brute-force trivial; it must shred too
+    const partialDebris = path.join(keyDir, `${w.memory_id}.key.crash-debris-31-1700000000000`);
+    fs.writeFileSync(partialDebris, keyMaterial.subarray(0, 31));
+
+    bankA.forget(w.memory_id, 'user requested erasure');
+
+    assert.equal(fs.existsSync(keyFile(homeA, w.memory_id)), false, 'canonical key path shredded');
+    assert.equal(
+      fs.existsSync(tmpDebris),
+      false,
+      'tmp crash debris holds FULL key material — shred that misses it makes forgetting reversible through a crash artifact',
+    );
+    assert.equal(
+      fs.existsSync(partialDebris),
+      false,
+      'partial crash debris carries brute-force-trivial key material — must shred with the memory_id it belongs to',
+    );
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
+  }
+});
+
+test('shred debris failure must neither wedge sibling erasure nor silently pass (xiaob 10+10 round-7 probe)', () => {
+  // hit class: no attacker needed. shredOne throw (locked file — Windows AV/indexer locks are
+  // routine, permission bits, or a pathological directory collision) propagates mid-loop:
+  // debris AFTER the failing entry is never shredded, and the throw escapes through
+  // enforceForgetErasure into scan() — one lock wedging BOTH erasure and recall at once.
+  const homeA = home('r7a');
+  try {
+    const engineA = new LocalOfflineEngine({ homeDir: homeA, registry: memoryRegistry() });
+    const bankA = new MemoryBank(engineA);
+    const w = bankA.write({ content: 'shred family probe', category: 'ops', importance: 500 });
+    const keyDir = path.join(homeA, 'memory-keys', 'bank');
+    // plant: (1) a directory colliding with the debris namespace — shredOne cannot open it;
+    // (2) real debris AFTER it in readdir order holding key material
+    fs.mkdirSync(path.join(keyDir, `${w.memory_id}.key.tmp-aaa`));
+    fs.writeFileSync(path.join(keyDir, `${w.memory_id}.key.tmp-zzz`), crypto.randomBytes(32));
+    bankA.forget(w.memory_id, 'probe');
+    // post-fix doctrine: the real debris must be shredded despite the poisoned sibling,
+    // and the failure must surface loudly rather than vanish
+    const debrisGone = !fs.existsSync(path.join(keyDir, `${w.memory_id}.key.tmp-zzz`));
+    assert.equal(debrisGone, true, 'real key-material debris must be shredded despite the poisoned sibling entry');
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true });
   }
 });

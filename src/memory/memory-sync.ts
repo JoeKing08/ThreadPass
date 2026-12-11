@@ -96,6 +96,9 @@ function main(): void {
   if (verb === 'import') {
     const pkg = arg(args, 'pkg') ?? fail('import requires --pkg');
     const report = importSyncPackage(engine, 'memory', 'bank', pkg);
+    // round-4: erasure follows forget evidence wherever sync carries it — replicas shred
+    // resident keys for every forgotten memory the package evidences, before any wrap applies
+    const shreddedKeys = bank.enforceForgetErasure();
     const wrapDir = arg(args, 'wraps') ?? (pkg + '-wraps');
     const wraps: WrappedMemoryKey[] = [];
     if (fs.existsSync(wrapDir)) {
@@ -104,7 +107,7 @@ function main(): void {
       }
     }
     const keyReport = wraps.length > 0 ? bank.importWrappedKeys(wraps) : null;
-    console.log(JSON.stringify({ ...report, key_import: keyReport }, null, 2));
+    console.log(JSON.stringify({ ...report, key_import: keyReport, forget_erasure_shredded: shreddedKeys }, null, 2));
     return;
   }
 

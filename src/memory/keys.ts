@@ -36,6 +36,26 @@ function assertSafeKeyComponent(value: string, field: string): void {
   }
 }
 
+/**
+ * Keys are small but their write must still be atomic: create-then-crash otherwise leaves
+ * zero/partial debris that masquerades as key material and wedges recovery (round-6).
+ * tmp+rename within the same directory; caller-side existsSync/EEXIST handling preserved.
+ */
+function atomicWriteKeyFile(p: string, key: Buffer): void {
+  const tmp = `${p}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
+  fs.writeFileSync(tmp, key, { mode: 0o600, flag: 'wx' });
+  try {
+    // link(2) is the atomic no-clobber publish: it fails EEXIST if the target appeared
+    // meanwhile, so the r11 loser-surfaces-winner semantics survive the tmp indirection
+    // (a plain rename would silently clobber the winner — the exact race O_EXCL closed).
+    fs.linkSync(tmp, p);
+    fs.rmSync(tmp, { force: true });
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* cleanup best-effort */ }
+    throw err;
+  }
+}
+
 export class MemoryKeyStore {
   constructor(private readonly homeDir: string) {}
 
@@ -63,7 +83,7 @@ export class MemoryKeyStore {
     const key = crypto.randomBytes(KEY_LEN);
     fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
     try {
-      fs.writeFileSync(p, key, { mode: 0o600, flag: 'wx' });
+      atomicWriteKeyFile(p, key);
       return key;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
@@ -110,14 +130,20 @@ export class MemoryKeyStore {
     if (fs.existsSync(p)) {
       const existing = fs.readFileSync(p);
       if (existing.length === KEY_LEN && existing.equals(key)) return 'identical';
-      return 'conflict';
+      if (existing.length === KEY_LEN) return 'conflict';
+      // crash debris (round-6): a create-then-crash leaves a zero/partial-length file that
+      // is NOT a key and never was — treating it as conflict evidence wedges the recovery
+      // path itself, refusing the correct federation key forever. Debris is preserved aside
+      // as evidence (never destroyed) and the correct key accepted. A full-length mismatch
+      // stays a hard conflict — that IS a live-key disagreement.
+      fs.renameSync(p, `${p}.crash-debris-${existing.length}-${Date.now()}`);
     }
     // same TOCTOU as getOrCreateKey (r11): concurrent conflicting imports could both pass
     // the existsSync check and last-writer-win WITHOUT surfacing the conflict evidence the
     // fail-closed semantics exist to produce. O_EXCL makes the loser observe the winner.
     fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
     try {
-      fs.writeFileSync(p, key, { mode: 0o600, flag: 'wx' });
+      atomicWriteKeyFile(p, key);
       return 'written';
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
@@ -136,17 +162,59 @@ export class MemoryKeyStore {
    */
   shredKey(spaceId: string, memoryId: string): boolean {
     const p = this.keyPath(spaceId, memoryId);
-    if (!fs.existsSync(p)) return false;
-    const len = fs.statSync(p).size;
-    const fd = fs.openSync(p, 'r+');
-    try {
-      fs.writeSync(fd, crypto.randomBytes(len), 0);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
+    // xiaoc 10+10 round-6: erasure follows the memory_id, not the single canonical path.
+    // The round-6 atomic write is tmp+link — a crash between tmp write and link leaves
+    // `.tmp-*` debris holding FULL key material, and `.crash-debris-*` partials carry
+    // brute-force-trivial fractions. A shred that misses them makes forgetting reversible
+    // through crash artifacts the canonical-path-only shred never knew existed.
+    // xiaob 10+10 round-7: erasure is best-effort-complete across the whole family, never
+    // first-failure-aborting. A single locked/poisoned artifact (AV lock, permission bit, a
+    // pathological directory collision) must neither shield the remaining key material from
+    // erasure nor silently pass — every sibling is attempted, failures aggregate into one
+    // loud throw AFTER the family is fully processed.
+    const failures: string[] = [];
+    const shredOne = (target: string): void => {
+      try {
+        // directories cannot hold key material — a collision in the debris namespace is
+        // namespace evidence but not unshredded bytes; skipping is honest, recursing into
+        // rm would be overreach destruction
+        if (fs.statSync(target).isDirectory()) return;
+        const len = fs.statSync(target).size;
+        if (len > 0) {
+          const fd = fs.openSync(target, 'r+');
+          try {
+            fs.writeSync(fd, crypto.randomBytes(len), 0);
+            fs.fsyncSync(fd);
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+        fs.unlinkSync(target);
+      } catch (err) {
+        failures.push(`${path.basename(target)}: ${(err as Error).message}`);
+      }
+    };
+    let shredded = false;
+    if (fs.existsSync(p)) {
+      const before = failures.length;
+      shredOne(p);
+      shredded = failures.length === before && !fs.existsSync(p);
     }
-    fs.unlinkSync(p);
-    return true;
+    // debris family: every sibling belonging to this memory id — tmp crash remnants and
+    // quarantined partials. The `.key` infix disambiguates id prefixes (`ab` vs `abc`).
+    const dir = path.dirname(p);
+    const prefix = `${memoryId}.key`;
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        if (f.startsWith(prefix) && f !== `${memoryId}.key` && fs.existsSync(path.join(dir, f))) {
+          shredOne(path.join(dir, f));
+        }
+      }
+    } catch { /* directory itself absent — nothing left to shred */ }
+    if (failures.length > 0) {
+      throw new Error(`key shred incomplete for ${memoryId} — erasure evidence: ${failures.join('; ')}`);
+    }
+    return shredded;
   }
 }
 

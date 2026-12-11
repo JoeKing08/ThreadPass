@@ -39,7 +39,7 @@ import {
   type MemoryTrustTier,
 } from './trust.js';
 import { loadHardwareCredentials as hwcertLoadCredentials, consumeCeremony as hwcertConsumeCeremony, issueCeremony as hwcertIssueCeremony, verifyAssertion as hwcertVerifyAssertion, peekCeremony as hwcertPeekCeremony } from './hwcert.js';
-import { loadTrustedDeviceKeys } from '../profile/local-offline/crypto-keys.js';
+import { loadTrustedDeviceKeys, verifyCanonicalObjectSignature } from '../profile/local-offline/crypto-keys.js';
 
 export class MemoryConflictError extends Error {
   constructor(memoryId: string, revisions: number[]) {
@@ -619,37 +619,40 @@ export class MemoryBank {
   // ─── read path ─────────────────────────────────────────────────────────────
 
   private scanRawRecords(): RawMemRecord[] {
-    const layout = this.engine.getLayout(this.namespaceId, this.spaceId);
-    const dir = path.join(layout.historyCommittedDir, MEMORY_LINEAGE);
-    if (!fs.existsSync(dir)) return [];
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort();
+    // xiaob 10+10 round-5: the scan is a scan-time trust-issuing surface — it must consume
+    // pin-contained lines only. Pre-fix this whole-file-read every .jsonl in the lineage dir
+    // with zero verification: noise bytes were parsed as memory truth, and since segments
+    // legitimately carry crash-orphan noise (a prepare-time append torn before txn_log
+    // commit), one honest crash left an unparseable trailing fragment that THREW every scan
+    // forever — total recall DoS with no attacker anywhere. Bytes that did parse were
+    // consumed with zero cryptographic authority. Noise outside every pin does not exist at
+    // the structural consumption level — orphan, foreign, forged bytes earn nothing here.
+    // consumption level is STRUCTURAL, not current-trust-state verified: the memory trust
+    // system derives tiers per line (revoked/retired/unverified signers must stay visible so
+    // derivation can annotate and deny them effect) — gating consumption itself on current
+    // key validity would make trust-tiered history invisible wholesale. What must never be
+    // consumed is bytes outside every pin, and those simply do not exist at this level.
+    const { lines, corruptTxnIds } = this.engine.readStructuralLineageLines(this.namespaceId, this.spaceId, MEMORY_LINEAGE);
+    if (corruptTxnIds.length > 0) {
+      // a committed certificate whose pinned reality does not verify is corruption evidence —
+      // serving a scan with committed memory silently missing could hide a forget tombstone
+      // (resurfacing erased content) or drop memories without a trace. Refuse loudly.
+      throw new Error(
+        `memory scan refuses a silently incomplete view: ${corruptTxnIds.length} committed transaction(s) fail structural verification (${corruptTxnIds.slice(0, 3).join(',')}) — corruption evidence, run fsck`,
+      );
+    }
     const out: RawMemRecord[] = [];
-    for (const file of files) {
-      const text = fs.readFileSync(path.join(dir, file), 'utf8');
-      for (const line of text.split('\n')) {
-        if (!line.trim()) continue;
-        let rec: ControlRecord;
-        try {
-          rec = JSON.parse(line) as ControlRecord;
-        } catch {
-          // fail-closed: committed shards are immutable and atomically published, so an
-          // unparseable line is corruption evidence — never legitimate. Silently skipping
-          // could hide a forget tombstone (resurfacing erased content, the exact inversion
-          // of the erasure promise) or drop a memory silently. Refuse the scan instead.
-          throw new Error(
-            `memory shard ${file} contains an unparseable line — committed shards are immutable, so this is corruption evidence; refusing to serve a potentially incomplete scan (run fsck)`,
-          );
-        }
-        if (rec.kind !== 'control') continue;
-        const type = (rec.payload as { type?: string }).type ?? '';
-        if (!type.startsWith('mem:')) continue;
-        out.push({
-          payload: rec.payload as unknown as MemControlPayload,
-          control_id: rec.control_id,
-          created_at: rec.created_at,
-          commit_txn_id: rec.commit_txn_id,
-        });
-      }
+    for (const line of lines) {
+      const rec = line as ControlRecord;
+      if (rec.kind !== 'control') continue;
+      const type = (rec.payload as { type?: string }).type ?? '';
+      if (!type.startsWith('mem:')) continue;
+      out.push({
+        payload: rec.payload as unknown as MemControlPayload,
+        control_id: rec.control_id,
+        created_at: rec.created_at,
+        commit_txn_id: rec.commit_txn_id,
+      });
     }
     return out;
   }
@@ -1170,6 +1173,43 @@ export class MemoryBank {
    * Wire placement: serialize each wrap JSON into the `<out>-wraps/` SIBLING directory
    * (never inside the sync package — unknown pieces poison import validation).
    */
+  /**
+   * xiaoc 10+10 round-4: forgetting is real deletion, and deletion is a property of the
+   * EVIDENCE, not of the device where forget() happened to run. Pre-fix the shred executed
+   * only locally — replicas receiving MEM_FORGET through sync kept their key files forever,
+   * and since the ciphertext is lossless pinned history, the memory stayed readable on every
+   * replica: crypto-shredding was structurally reversible in any federation. Erasure must
+   * follow forget evidence wherever it propagates. Returns the ids shredded this pass.
+   */
+  enforceForgetErasure(): string[] {
+    const forgotten = this.forgottenIds();
+    const shredded: string[] = [];
+    // round-7: one id's shred failure must not freeze erasure of the remaining forgotten
+    // set (nor wedge scan, the universal consumption point, before the rest are attempted).
+    // Every id is attempted; failures aggregate loud AFTER the pass completes.
+    const failures: string[] = [];
+    for (const id of forgotten) {
+      try {
+        if (this.keys.shredKey(this.spaceId, id)) shredded.push(id);
+      } catch (err) {
+        failures.push(`${id}: ${(err as Error).message}`);
+      }
+    }
+    if (failures.length > 0) {
+      throw new Error(`forget erasure incomplete — ${failures.length} id(s) resist shredding: ${failures.join('; ')}`);
+    }
+    return shredded;
+  }
+
+  private forgottenIds(): Set<string> {
+    // xiaoc 10+10 round-5: erasure is irreversible destruction — it must consume the SAME
+    // trust-gated fold the scan path uses, never raw scan data. Pre-fix this set was built
+    // from ungated scanRawRecords: a revoked device's forget evidence — cryptographically
+    // valid, structurally present, but scan-time rejected — still shredded victim keys,
+    // nullifying revocation as incident response exactly when it matters most.
+    return new Set(this.fold().forgotten.keys());
+  }
+
   exportWrappedKeys(params: {
     targetDeviceId: string;
     recipientEncryptionPubB64: string;
@@ -1177,8 +1217,12 @@ export class MemoryBank {
   }): WrappedMemoryKey[] {
     const ids = params.memoryIds ?? this.keys.listKeyIds(this.spaceId);
     const out: WrappedMemoryKey[] = [];
+    const forgotten = this.forgottenIds();
     for (const id of ids) {
       if (!this.keys.hasKey(this.spaceId, id)) continue;
+      // never export resurrection material: a forgotten memory's key leaving this device
+      // re-arming every replica it reaches is the crypto-shredding reversal vector (round-4)
+      if (forgotten.has(id)) continue;
       const rawKey = this.keys.readKey(this.spaceId, id);
       out.push(
         wrapMemoryKey({
@@ -1187,6 +1231,7 @@ export class MemoryBank {
           targetDeviceId: params.targetDeviceId,
           recipientEncryptionPubB64: params.recipientEncryptionPubB64,
           rawKey,
+          senderIdentity: this.engine.identity,
           createdAt: this.engine.clock.wallIso(),
         }),
       );
@@ -1206,6 +1251,8 @@ export class MemoryBank {
     identical: string[];
     skipped_wrong_target: string[];
     conflicts: string[];
+    refused_unauthenticated: string[];
+    refused_forgotten: string[];
   } {
     const identity = this.engine.identity;
     if (!identity.encryption_private_key_pkcs8_b64 || !identity.encryption_public_key_spki_b64) {
@@ -1215,6 +1262,12 @@ export class MemoryBank {
     const identical: string[] = [];
     const skipped: string[] = [];
     const conflicts: string[] = [];
+    const refusedUnauthenticated: string[] = [];
+    const refusedForgotten: string[] = [];
+    // round-4: erasure follows evidence — any forget already resident here completes its
+    // shred before this batch, so no ordering of sync-import vs wrap-import leaves residue
+    this.enforceForgetErasure();
+    const forgotten = this.forgottenIds();
     for (const wrap of wraps) {
       // hostile-charset memory_id in a wrap artifact (r1-F1 family): the key-tree write
       // would throw mid-import — quarantine as skip evidence instead, never crash the batch
@@ -1236,6 +1289,23 @@ export class MemoryBank {
         skipped.push(wrap.memory_id);
         continue;
       }
+      // xiaob 10+10 round-4: sender authentication precedes everything else. The wrap channel
+      // is sibling-of-package — outside the closure hash — so the Ed25519 sender signature is the
+      // only thing binding the artifact to a pinned trusted device. An attacker-crafted wrap
+      // passes GCM trivially (they authored the ciphertext); what they cannot do is sign as a
+      // device the operator pinned out-of-band. Unsigned or untrusted-signer wraps refuse here.
+      if (typeof wrap.signer_device_id !== 'string' || typeof wrap.signature_b64 !== 'string') {
+        refusedUnauthenticated.push(wrap.memory_id);
+        continue;
+      }
+      const trustedKeys = loadTrustedDeviceKeys(this.engine.homeDir).keys;
+      const signerKey = trustedKeys.find(
+        (k) => k.device_id === wrap.signer_device_id && k.namespace_id === 'memory' && (k.space_id === this.spaceId || k.space_id === undefined) && k.status === 'active',
+      );
+      if (!signerKey || !verifyCanonicalObjectSignature(wrap, signerKey.public_key_spki_b64)) {
+        refusedUnauthenticated.push(wrap.memory_id);
+        continue;
+      }
       if (wrap.target_device_id !== identity.device_id) {
         skipped.push(wrap.memory_id);
         continue;
@@ -1252,6 +1322,12 @@ export class MemoryBank {
         recipientEncryptionPrivB64: identity.encryption_private_key_pkcs8_b64,
         recipientEncryptionPubB64: identity.encryption_public_key_spki_b64,
       });
+      if (forgotten.has(unwrapped.memory_id)) {
+        // an honestly-signed but STALE wrap must never resurrect a shredded key — sender
+        // authentication binds the artifact to its author, not to its freshness (round-4)
+        refusedForgotten.push(unwrapped.memory_id);
+        continue;
+      }
       const outcome = this.keys.writeKeyIfAbsent(this.spaceId, unwrapped.memory_id, unwrapped.rawKey);
       if (outcome === 'written') imported.push(unwrapped.memory_id);
       else if (outcome === 'identical') identical.push(unwrapped.memory_id);
@@ -1262,7 +1338,7 @@ export class MemoryBank {
         );
       }
     }
-    return { imported, identical, skipped_wrong_target: skipped, conflicts };
+    return { imported, identical, skipped_wrong_target: skipped, conflicts, refused_unauthenticated: refusedUnauthenticated, refused_forgotten: refusedForgotten };
   }
 
   // ─── automatic compression pipeline (charter pillar 1: compression as a
@@ -1452,6 +1528,12 @@ export class MemoryBank {
 
   scan(filter: MemoryScanFilter = {}): MemoryEntry[] {
     const { revisions, recordedAt, forgotten, projections, conflicts, endorsements, quarantined } = this.fold();
+    // round-4: erasure is a continuously-enforced invariant, not an event local to the
+    // forgetting device — any forget evidence visible to this fold shreds the residue key
+    // at the bank's universal consumption point, regardless of how the evidence arrived.
+    // Cost is one existsSync per forgotten id; the at-rest immediacy complement lives in
+    // the memory-sync import wiring.
+    for (const id of forgotten.keys()) this.keys.shredKey(this.spaceId, id);
     const view = filter.view ?? 'full';
     const out: MemoryEntry[] = [];
 

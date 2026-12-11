@@ -7,7 +7,9 @@ import path from 'node:path';
 import url from 'node:url';
 import { LocalOfflineEngine } from '../src/profile/local-offline/txn-engine.js';
 import { MemoryBank, scanAcrossBanks } from '../src/memory/bank.js';
-import { memoryRegistry, MEM_FORGET } from '../src/memory/schema.js';
+import { memoryRegistry, MEMORY_RECORD_TYPES, MEM_FORGET } from '../src/memory/schema.js';
+import { coreRecordTypes } from '../src/core/core-types.js';
+import { RecordTypeRegistry } from '../src/core/registry.js';
 import { MemoryKeyStore } from '../src/memory/keys.js';
 import { pinTrustedDeviceKey, loadTrustedDeviceKeys, saveTrustedDeviceKeys, updateTrustedDeviceKeyStatus } from '../src/profile/local-offline/crypto-keys.js';
 import { exportSyncPackage, importSyncPackage } from '../src/profile/local-offline/sync-package.js';
@@ -264,6 +266,11 @@ test('cross-device key wrap round-trip: A wraps for B, B unwraps and decrypts (v
   assert.ok(!serialized.includes(keyA.toString('base64')), 'wrap artifact never carries plaintext key');
   assert.ok(!serialized.includes(keyA.toString('hex')), 'wrap artifact never carries plaintext key hex');
 
+  // round-4 sender authentication: the recipient must have the sender's key pinned out-of-band
+  pinTrustedDeviceKey(homeB, {
+    device_id: a.engine.identity.device_id, namespace_id: 'memory', space_id: 'bank',
+    public_key_spki_b64: a.engine.identity.public_key_spki_b64, status: 'active',
+  });
   const result = b.bank.importWrappedKeys(wraps);
   assert.equal(result.imported.length, 2);
   assert.equal(result.conflicts.length, 0);
@@ -280,6 +287,12 @@ test('wrap import fail-closed: wrong target skipped, tampered refused, conflict 
   const b = openBank(homeB);
   const c = openBank(homeC);
 
+  for (const h of [homeB, homeC]) {
+    pinTrustedDeviceKey(h, {
+      device_id: a.engine.identity.device_id, namespace_id: 'memory', space_id: 'bank',
+      public_key_spki_b64: a.engine.identity.public_key_spki_b64, status: 'active',
+    });
+  }
   const w = a.bank.write({ content: 'targeted', importance: 100, category: 'fact' });
   const wraps = a.bank.exportWrappedKeys({
     targetDeviceId: b.engine.identity.device_id,
@@ -292,12 +305,17 @@ test('wrap import fail-closed: wrong target skipped, tampered refused, conflict 
   assert.equal(cResult.imported.length, 0);
   assert.equal(new MemoryKeyStore(homeC).hasKey('bank', w.memory_id), false);
 
-  // tampered ciphertext: B refuses with authentication failure
+  // tampered ciphertext: the sender signature no longer matches (it covers wrapped_b64) —
+  // refusal is unauthenticated-quarantine, never a partial import (round-4: the signature IS
+  // the authentication; GCM failure remains as defense-in-depth for signed-then-decayed bytes)
   const tampered = wraps.map((x) => ({
     ...x,
     wrapped_b64: Buffer.from(Buffer.from(x.wrapped_b64, 'base64').map((v, i) => (i === 0 ? v ^ 1 : v))).toString('base64'),
   }));
-  assert.throws(() => b.bank.importWrappedKeys(tampered), /fails authentication|refusing/);
+  const tamperReport = b.bank.importWrappedKeys(tampered);
+  assert.equal(tamperReport.imported.length, 0, 'tampered wrap must never import');
+  assert.deepEqual(tamperReport.refused_unauthenticated, [w.memory_id]);
+  assert.equal(new MemoryKeyStore(homeB).hasKey('bank', w.memory_id), false);
   assert.equal(new MemoryKeyStore(homeB).hasKey('bank', w.memory_id), false, 'tampered key never landed');
 
   // honest import works, and re-import is idempotent-identical
@@ -481,14 +499,23 @@ test('adversarial F2: corrupt shard line fails the scan closed — never a silen
   const home = homeOf('corrupt-shard');
   const { bank } = openBank(home);
   bank.write({ content: 'x', importance: 100, category: 'fact' });
-  // corrupt one committed shard line
   const dir = path.join(home, 'namespaces', 'memory', 'spaces', 'bank', 'history', 'committed', 'mem_main');
   assert.ok(fs.existsSync(dir), 'shard dir exists');
   const file = fs.readdirSync(dir).find((f) => f.endsWith('.jsonl'));
   assert.ok(file);
-  fs.appendFileSync(path.join(dir, file), '{corrupt-json-line\n');
-  assert.throws(() => bank.scan(), /corruption evidence|refusing/);
-  assert.throws(() => bank.read('anything'), /corruption evidence|refusing/);
+  const filePath = path.join(dir, file);
+  // doctrine update (xiaob 10+10 round-5): in the segment world bytes OUTSIDE every pin are
+  // noise by design (crash remnants and tampering are indistinguishable — both earn zero
+  // credit, never scan attention). A garbage suffix is exactly that noise and must NOT kill
+  // the scan; what must fail closed is corruption INSIDE pinned bytes — committed reality
+  // itself no longer verifying. Flip one byte inside the pinned range instead.
+  fs.appendFileSync(filePath, '{corrupt-json-line\n');
+  assert.doesNotThrow(() => bank.scan(), 'noise suffixes outside every pin earn nothing — not even scan attention');
+  const bytes = fs.readFileSync(filePath);
+  bytes[10] = bytes[10] ^ 1;
+  fs.writeFileSync(filePath, bytes);
+  assert.throws(() => bank.scan(), /corruption evidence|refusing|fails structural/);
+  assert.throws(() => bank.read('anything'), /corruption evidence|refusing|fails structural/);
 });
 
 test('adversarial F3: failed write leaves no orphan key in the tree', () => {
@@ -1151,7 +1178,7 @@ test('r4: cert claiming ceiling above owner_delegated is capped, never honored',
 
 test('r1-F1: hostile-charset memory_id — write-time schema rejection + scan-time quarantine (federation DoS wall)', () => {
   const home = homeOf('r1evilid');
-  const { bank } = openBank(home);
+  const { bank, engine } = openBank(home);
   // wall 1: local writes with hostile ids are schema-rejected
   const evilPayload = {
     type: 'mem:write', memory_id: '../evil', revision: 1,
@@ -1161,22 +1188,58 @@ test('r1-F1: hostile-charset memory_id — write-time schema rejection + scan-ti
   } as never;
   assert.throws(() => (bank as unknown as { commitMemRecords(p: unknown[]): void }).commitMemRecords([evilPayload]), /structurally valid/);
 
-  // wall 2: federation-arrival simulation — hostile bytes crafted by a malicious writer
-  // (who controls their own validation) must not crash scan; entries quarantine as evidence
+  // wall 2: federation-arrival — a malicious writer (controlling their own validation) commits
+  // a hostile-id memory through the ENGINE directly, bypassing bank-level schema rejection.
+  // The transaction is properly pinned and signed — bytes verify perfectly — so scan consumes
+  // it and must quarantine the hostile id as evidence, never crash (round-5 doctrine: what is
+  // cryptographically committed IS consumed; the charset wall is the scan-time quarantine).
   const w = bank.write({ content: 'content that becomes hostile', importance: 500, category: 'fact' });
-  const nsDir = `${home}/namespaces`;
-  const walk = (d: string): void => {
-    for (const f of fs.readdirSync(d, { withFileTypes: true })) {
-      const fp = `${d}/${f.name}`;
-      if (f.isDirectory()) walk(fp);
-      else if (f.name.endsWith('.jsonl') || f.name.endsWith('.json')) {
-        const orig = fs.readFileSync(fp, 'utf8');
-        const next = orig.split(w.memory_id).join('../evil');
-        if (next !== orig) fs.writeFileSync(fp, next);
-      }
-    }
-  };
-  walk(nsDir);
+  void w;
+  const nowIso = new Date().toISOString();
+  // the hostile writer runs a validation-stripped registry — bank/engine schema rejection is
+  // application-level; a malicious device simply does not enforce it on itself
+  const evilTypes = MEMORY_RECORD_TYPES.map((t) => ({ ...t, validate: (() => undefined) as never }));
+  const evilEngine = new LocalOfflineEngine({ homeDir: home, registry: new RecordTypeRegistry([...coreRecordTypes(), ...evilTypes]) });
+  void engine;
+  const headStore = evilEngine.openStore('memory', 'bank');
+  let evilHead: string | null = null;
+  try {
+    evilHead = headStore.getLineage('mem_main')?.head_anchor_id ?? null;
+  } finally {
+    headStore.close();
+  }
+  evilEngine.executeTransaction('memory', {
+    space_id: 'bank',
+    affected_lineages: [
+      {
+        lineage_id: 'mem_main',
+        expected_parent_head: evilHead,
+        anchor: {
+          anchor_id: `anc_evil_${Date.now()}`,
+          space_id: 'bank',
+          lineage_id: 'mem_main',
+          parents: evilHead ? [evilHead] : [],
+          workspace_manifest: { kind: 'memory_bank', version: 1 },
+          summary: 'hostile writer fixture',
+          head_event_ids: [],
+          control_only_kind: 'mem:write',
+          created_at: nowIso,
+        },
+        events: [],
+        controls: [
+          {
+            schema_version: '1.0.0',
+            kind: 'control',
+            control_id: `ctrl_evil_${Date.now()}`,
+            lineage_id: 'mem_main',
+            commit_txn_id: 'pending',
+            created_at: nowIso,
+            payload: evilPayload,
+          },
+        ],
+      },
+    ],
+  } as never);
   const entries = bank.scan({});
   const quarantined = entries.filter((e) => e.quarantined_unsafe_id);
   assert.equal(quarantined.length, 1, 'hostile entry surfaces as quarantine evidence');
@@ -1544,4 +1607,43 @@ test('round-19 integration: real delegate-init cert scope covers mem:forget — 
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('scan consumes only pin-verified memory lines — crash-orphan noise must never kill recall (xiaob 10+10 round-5 probe)', () => {
+  // scanRawRecords whole-file reads every .jsonl in the memory lineage dir with zero pin
+  // containment: noise bytes are parsed as memory truth. Two honest-path consequences:
+  // (a) a crash-orphan TORN line (prepare-time append interrupted before txn_log commit —
+  // the exact orphan shape the segment design legitimately produces) is unparseable, and
+  // scanRawRecords THROWS on unparseable lines — one honest crash permanently kills all
+  // recall on the device, no attacker anywhere; (b) noise bytes that happen to parse are
+  // consumed as memory records with zero cryptographic authority. The scan is a scan-time
+  // trust-issuing surface — it must consume pin-verified lines only, like every sibling
+  // surface xiaoc round-1 hardened.
+  const home = homeOf('scannoise');
+  const { bank, engine } = openBank(home);
+  const victim = bank.write({ content: '诚实记忆必须存活', importance: 800, category: 'fact' });
+
+  // simulate the crash orphan: partial bytes of an interrupted append, torn mid-line,
+  // sitting in the same segment the writer was appending to (or a sibling segment file —
+  // noise placement is irrelevant, the scan must not care either way)
+  const layout = engine.getLayout('memory', 'bank');
+  const lineageDir = path.join(layout.historyCommittedDir, 'mem_main');
+  fs.appendFileSync(
+    path.join(lineageDir, 'seg_evildrv_000001.jsonl' in fs.readdirSync(lineageDir) ? 'unused' : 'zz_noise.jsonl'),
+    '{"kind":"control","payload":{"type":"mem:write","memory_id":"torn',
+  );
+
+  let scanResult: ReturnType<typeof bank.scan> | null = null;
+  let scanThrew = false;
+  try {
+    scanResult = bank.scan();
+  } catch {
+    scanThrew = true;
+  }
+  assert.equal(scanThrew, false, 'crash-orphan noise bytes must never kill the scan — pin-verified consumption only');
+  assert.equal(
+    (scanResult ?? []).some((e) => e.memory_id === victim.memory_id),
+    true,
+    'the honest memory must survive noise presence',
+  );
 });

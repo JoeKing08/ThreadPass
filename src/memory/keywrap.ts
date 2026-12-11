@@ -19,6 +19,7 @@
  */
 import crypto from 'node:crypto';
 import { canonicalJson, sha256Hex } from '../core/canonical.js';
+import { signCanonicalObject, type LocalDeviceIdentity } from '../profile/local-offline/crypto-keys.js';
 
 const HKDF_INFO = 'threadpass-memory-keywrap-v1';
 const KEY_LEN = 32;
@@ -34,6 +35,15 @@ export interface WrappedMemoryKey {
   wrapped_b64: string;
   aad_sha256: string;
   created_at: string;
+  // xiaob 10+10 round-4: the wrap must be authenticated to the SENDER, not just bound to the
+  // recipient. Pre-fix the channel was sibling-of-package with zero sender authentication —
+  // anyone holding the recipient's public encryption key could wholesale-craft a wrap passing
+  // every check (GCM passes for the author of the ciphertext), permanently wedging memory
+  // readability (conflict-refusal blocks the healing correct key) and worse: every forward
+  // write of that memory encrypts under the attacker-chosen key. The signature is Ed25519 over
+  // the canonical wrap fields, verifiable against pinned trusted device keys.
+  signer_device_id: string;
+  signature_b64: string;
 }
 
 export class KeyWrapError extends Error {
@@ -74,6 +84,7 @@ export function wrapMemoryKey(params: {
   targetDeviceId: string;
   recipientEncryptionPubB64: string;
   rawKey: Buffer;
+  senderIdentity: LocalDeviceIdentity;
   createdAt?: string;
 }): WrappedMemoryKey {
   if (params.rawKey.length !== KEY_LEN) {
@@ -92,8 +103,8 @@ export function wrapMemoryKey(params: {
   cipher.setAAD(aad);
   const body = Buffer.concat([cipher.update(params.rawKey), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return {
-    version: 1,
+  const unsigned = {
+    version: 1 as const,
     memory_id: params.memoryId,
     space_id: params.spaceId,
     target_device_id: params.targetDeviceId,
@@ -102,7 +113,9 @@ export function wrapMemoryKey(params: {
     wrapped_b64: Buffer.concat([body, tag]).toString('base64'),
     aad_sha256,
     created_at: params.createdAt ?? new Date().toISOString(),
+    signer_device_id: params.senderIdentity.device_id,
   };
+  return signCanonicalObject(params.senderIdentity, unsigned);
 }
 
 /**
