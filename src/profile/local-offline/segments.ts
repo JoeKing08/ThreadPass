@@ -120,9 +120,32 @@ export function appendToSegment(
   }
   const fd = fs.openSync(filePath, existed ? 'r+' : 'w', 0o600);
   try {
-    // pinned-range write: deterministic bytes at a deterministic offset. A torn
-    // prefix from a crashed earlier attempt is overwritten byte-for-byte; bytes
-    // already correct are rewritten identically — both directions idempotent.
+    // pinned-range write: deterministic bytes at a deterministic offset. Existing
+    // bytes in the range are legitimate only as a byte-for-byte PREFIX-CONSISTENT
+    // subset of the incoming content — the torn remains of a crashed earlier attempt
+    // at writing these same deterministic bytes, which the rewrite completes
+    // idempotently. Any byte that diverges from the incoming content is NOT a torn
+    // prefix: it is corruption evidence (bit rot, foreign write, adversarial flip)
+    // and must surface loudly. Silently overwriting it (the pre-fix behavior) laundered
+    // corruption into a clean file and destroyed exactly the forensic material the
+    // certified-durability doctrine exists to preserve.
+    if (existed) {
+      const stat2 = fs.statSync(filePath);
+      const overlap = Math.min(Math.max(stat2.size - offset, 0), byteLength);
+      if (overlap > 0) {
+        const existing = Buffer.alloc(overlap);
+        fs.readSync(fd, existing, 0, overlap, offset);
+        for (let i = 0; i < overlap; i++) {
+          if (existing[i] !== bytes[i]) {
+            throw new Error(
+              `divergent bytes at pinned range [${offset}, ${offset + overlap}) of ${filePath}: ` +
+              `corruption evidence — byte ${offset + i} is 0x${existing[i]!.toString(16)} but deterministic content requires 0x${bytes[i]!.toString(16)}; ` +
+              `refusing to silently overwrite forensic material`,
+            );
+          }
+        }
+      }
+    }
     writeAllToFd(fd, bytes, offset);
     fs.fsyncSync(fd);
   } finally {

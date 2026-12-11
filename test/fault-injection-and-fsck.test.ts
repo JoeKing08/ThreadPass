@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { spawn } from 'node:child_process';
 import { getHostWindow, listTranscriptLocators, lookupHostBinding, projectHostWindowMigration, projectTranscriptLocator } from '../test/fixtures/harness/threadpass/projections.js';
 import { threadpassEngineOptions } from '../test/fixtures/harness/threadpass/registry.js';
 import { canonicalSha256, deterministicEventId, newId, sha256Hex } from '../src/core/canonical.js';
@@ -24,6 +25,7 @@ import {
   publishImmutable,
   writeAllToFd,
 } from '../src/profile/local-offline/acl-and-fs.js';
+import { appendToSegment } from '../src/profile/local-offline/segments.js';
 import { loadOrCreateDeviceIdentity, loadTrustedDeviceKeys, signCommitIntentProof, updateTrustedDeviceKeyStatus } from '../src/profile/local-offline/crypto-keys.js';
 import {
   EgressBlockedError,
@@ -3793,3 +3795,155 @@ test('L10: retiring a device key auto-pins its locally certified txns — certif
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('appendToSegment must throw on divergent bytes in a pinned range, not silently overwrite corruption evidence (xiaoc series-2 round-4 probe)', () => {
+  // the appendToSegment doctrine comment states: "identical re-publication is a no-op,
+  // divergent bytes at the pinned range are corruption evidence and throw". The
+  // implementation does neither half of that sentence: divergent existing bytes fall
+  // through to an unconditional pwrite that silently OVERWRITES them — corruption of
+  // committed content (bit rot, torn foreign write, adversarial flip) is laundered into
+  // a clean file with zero evidence surfaced, and the repair destroys exactly the
+  // forensic material fsck exists to preserve. Legitimate crash recovery needs only
+  // torn-PREFIX tolerance: existing bytes that are a byte-for-byte prefix-consistent
+  // subset of the incoming content.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thp-seg-probe-'));
+  try {
+    const file = path.join(dir, 'seg_probe_000001.jsonl');
+    const content = Buffer.from('{"committed":"transaction","padding":"aaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n');
+    const first = appendToSegment(file, 0, content);
+    assert.equal(first.status, 'appended');
+    // corrupt a byte in the MIDDLE of the committed range — not a torn prefix shape
+    {
+      const fd = fs.openSync(file, 'r+');
+      const evil = Buffer.from('X');
+      fs.writeSync(fd, evil, 0, 1, 15);
+      fs.closeSync(fd);
+    }
+    // republish of the same committed bytes must surface corruption evidence, not launder it
+    assert.throws(
+      () => appendToSegment(file, 0, content),
+      /corrupt|divergen|mismatch/i,
+      'divergent bytes at a pinned range must throw corruption evidence — silent overwrite launders bit rot/foreign writes into a clean file',
+    );
+    // control 1: torn prefix (crash mid-write) must still repair idempotently
+    const file2 = path.join(dir, 'seg_probe_000002.jsonl');
+    {
+      const fd = fs.openSync(file2, 'w');
+      fs.writeSync(fd, content, 0, 10, 0); // torn: only first 10 bytes landed
+      fs.closeSync(fd);
+    }
+    const repaired = appendToSegment(file2, 0, content);
+    assert.equal(repaired.status, 'appended', 'torn prefix overwrite is legitimate crash recovery');
+    assert.deepEqual(fs.readFileSync(file2), content);
+    // control 2: identical re-publish remains a no-op
+    const again = appendToSegment(file2, 0, content);
+    assert.equal(again.status, 'idempotent_hit');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('lease liveness must distinguish pid reuse — a dead owner whose pid was recycled must not wedge the stream forever (xiaoc series-2 round-5 probe)', () => {
+  // lease takeover trusts isPidAlive(pid) as ownership evidence. Pids are RECYCLED: after
+  // the owner crashes, the OS hands the pid to an unrelated process — or a container
+  // restart reproducibly reassigns the same small pid set (pid 1 in containers) — and the
+  // wedged lease then blocks every future commit on the stream with CommitConflictError
+  // forever: crash + pid reuse = permanent availability wedge with no attacker and no
+  // recovery path short of hand-editing SQLite. The owner_token carries no binding to the
+  // owning PROCESS INSTANCE, so liveness of the pid number is all the design consults.
+  if (process.platform !== 'linux') return; // /proc starttime corroboration is Linux-specific in this probe
+  const home = makeTempHome('pidreuse');
+  const child = spawn('sleep', ['30']);
+  try {
+    const svc = new ThreadPassService({ homeDir: home });
+    const init = svc.initThread({ projectId: 'proj_pr', threadId: 'thr_pr' });
+    const engine = svc.engine as unknown as {
+      clock: { bootEpoch(): string; clockDomainId(): string; monotonicNs(): bigint };
+      openStore(p: string, t: string): { db: { prepare(q: string): { run(...a: unknown[]): void } }; close(): void };
+    };
+    // pid reuse shape: the dead owner's lease token carries the OWNER's starttime, which
+    // diverges from the starttime of whatever process now holds the recycled pid. Simulated
+    // by embedding startTicks+1 — from the lease's perspective the live child at this pid is
+    // a different process instance than the owner that wrote the token.
+    const stat = fs.readFileSync(`/proc/${child.pid}/stat`, 'utf8');
+    const afterComm = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    const startTicks = afterComm[19]; // field 22 (starttime) — index 19 after comm
+    const store = svc.engine.openStore('proj_pr', 'thr_pr');
+    const farFuture = ((svc.engine as unknown as { clock: { monotonicNs(): bigint } }).clock.monotonicNs() + BigInt(3600e9)).toString();
+    (store as unknown as { db: { prepare(q: string): { run(...a: unknown[]): void } } }).db.prepare(
+      `INSERT INTO lineage_leases(lineage_id, txn_id, owner_token, fencing_epoch, clock_domain_id, boot_epoch, lease_until_mono_ns, lease_state, pid)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+    ).run(
+      init.main_stream_id, 'txn_dead_owner', `own_${child.pid}_${(BigInt(startTicks) + 1n).toString()}_deadbeef`, 1,
+      (svc.engine as never as { clock: { clockDomainId(): string } }).clock.clockDomainId(),
+      (svc.engine as never as { clock: { bootEpoch(): string } }).clock.bootEpoch(),
+      farFuture, child.pid,
+    );
+    store.close();
+    // the dead owner's lease must not block us: pid reuse means the live process at that pid
+    // is NOT the owner. Pre-fix this throws CommitConflictError forever (wedge); the fix
+    // corroborates process-instance identity via /proc starttime and reclaims the stream.
+    const storeHead = svc.engine.openStore('proj_pr', 'thr_pr');
+    const headBefore = storeHead.getLineage(init.main_stream_id)!.head_anchor_id!;
+    storeHead.close();
+    let wedged = false;
+    try {
+      svc.engine.executeTransaction('proj_pr', {
+        space_id: 'thr_pr',
+        affected_lineages: [
+          {
+            lineage_id: init.main_stream_id,
+            expected_parent_head: headBefore,
+            anchor: {
+              anchor_id: 'anc_reclaim',
+              space_id: 'thr_pr',
+              lineage_id: init.main_stream_id,
+              parents: [headBefore],
+              workspace_manifest: {
+                schema_version: SCHEMA_VERSION,
+                workspace_id: 'ws_none',
+                workspace_kind: 'none' as const,
+                vcs: 'none' as const,
+                dirty_files: [],
+                untracked_files: [],
+                status_hash: sha256Hex('none'),
+                completeness: 'complete' as const,
+                blind_spots: [],
+              },
+              summary: 'reclaim after pid reuse',
+              head_event_ids: ['evt_reclaim_1'],
+              created_at: new Date().toISOString(),
+            },
+            events: [
+              {
+                schema_version: SCHEMA_VERSION,
+                kind: 'event',
+                event_id: 'evt_reclaim_1',
+                lineage_id: init.main_stream_id,
+                seq: 2,
+                commit_txn_id: 'pending',
+                trust_tier: 'human_authority',
+                provenance: {
+                  capture_origin: 'test',
+                  verification_method: 'local_cli_direct',
+                  source_event_ref: '1',
+                  adapter_version: '0.1.0',
+                },
+                created_at: new Date().toISOString(),
+                payload: { type: 'threadpass:human_message', text: 'reclaim test' } as ThreadPassEventRecord['payload'],
+              },
+            ],
+          },
+        ],
+      });
+    } catch (err) {
+      if (/reserved by txn|locked by/i.test(String(err))) wedged = true;
+      else throw err;
+    }
+    assert.equal(wedged, false, 'stream wedged by pid-reused dead-owner lease — permanent availability loss');
+  } finally {
+    child.kill();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+

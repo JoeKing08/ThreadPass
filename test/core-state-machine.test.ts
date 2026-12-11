@@ -713,3 +713,59 @@ test('mailbox overlapping offers bind the lexicographically smallest batch order
   assert.equal(committed.messages.get('m2')?.status, 'committed_receipt');
   assert.equal(committed.messages.get('m2')?.offered_batch_id, 'b2');
 });
+
+test('projection must be order-invariant: child-before-parent array order must not forge grant_scope_expanded conflict — honest partial replication interleaves arrival order (xiaob s2 round-4 probe)', () => {
+  // xiaoc s2r3 bookkeeping, weaponized: projectJournalState consumes events in ARRAY order,
+  // and a child grant whose parent appears LATER in the array is flagged
+  // grant_scope_expanded (unknown parent) and permanently dropped from the grants map.
+  // In honest federation, replication arrival order is not causal order — a fresh replica
+  // importing packages in operator-chosen order, or roll-forward appending extents as they
+  // arrive, can legitimately hold the child at an earlier file position than the parent
+  // (both fully present, both authentic). The fold then manufactures a false conflict for
+  // a deployment with zero adversaries: a pure availability wedge. A projection is a fold
+  // over a SET — it must be order-invariant.
+  const parentFirst: JournalEventRecord[] = [
+    makeJournalEvent({
+      journal_event_id: 'je_g1',
+      event_type: 'core:grant_issued',
+      data: {
+        grant_id: 'grant_root',
+        issuer_lineage_id: 'strm_main',
+        grantee_lineage_id: 'strm_a',
+        allowed_actions: ['fork'],
+        workspace_scope: ['ws_1'],
+        max_total_spawns: 3,
+        max_depth: 2,
+        can_redelegate: true,
+      },
+    }),
+    makeJournalEvent({
+      journal_event_id: 'je_g2',
+      event_type: 'core:grant_issued',
+      causal_predecessors: ['je_g1'],
+      data: {
+        grant_id: 'grant_child',
+        issuer_lineage_id: 'strm_a',
+        grantee_lineage_id: 'strm_b',
+        parent_grant_id: 'grant_root',
+        allowed_actions: ['fork'],
+        workspace_scope: ['ws_1'],
+        max_total_spawns: 2,
+        max_depth: 1,
+        can_redelegate: false,
+      },
+    }),
+  ];
+  const childFirst = [parentFirst[1], parentFirst[0]];
+  const projOrdered = projectJournalState('thr_1', parentFirst);
+  const projReversed = projectJournalState('thr_1', childFirst);
+  // xiaob s2r4 verdict: xiaoc's order-sensitivity hypothesis is DEAD on arrival — the fold
+  // is two-pass (grants register in pass one regardless of position; validation consumes the
+  // fully-populated map in pass two), so both orders are clean. This probe stays as a
+  // regression lock: it must assert ABSENCE in both orders, not mere equality (equality
+  // alone would pass vacuously if both orders were broken).
+  assert.equal(projOrdered.conflicts.length, 0, `ordered baseline must be conflict-free, got: ${JSON.stringify(projOrdered.conflicts.map((c) => c.kind))}`);
+  assert.equal(projReversed.conflicts.length, 0, `reversed order must be equally conflict-free — order-invariance regression lock`);
+  assert.equal(projReversed.grants.has('grant_child'), true);
+  assert.equal(projOrdered.grants.has('grant_child'), true);
+});

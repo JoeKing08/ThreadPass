@@ -1124,6 +1124,43 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
+/**
+ * Linux /proc starttime (clock ticks since boot) uniquely identifies a process INSTANCE:
+ * a pid recycled after its owner's death always carries a different starttime, so
+ * pid+starttime is exact ownership evidence where bare pid liveness is not. Returns null
+ * off-Linux or when /proc is unreadable — callers must fall back to the conservative path.
+ */
+export function processStartTicks(pid: number): string | null {
+  if (process.platform !== 'linux') return null;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // comm is parenthesized and may itself contain spaces/parens — fields after the LAST
+    // close-paren begin at field 3 (state); starttime is field 22 → index 19 of that split.
+    const afterComm = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    return afterComm[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Lease ownership evidence. owner_token embeds `<pid>_<startticks>` when available:
+ * a live pid whose starttime diverges from the lease token is a RECYCLED pid — the true
+ * owner is dead and the lease must not wedge the stream. Legacy tokens (no embedding) and
+ * unreadable /proc fall back to bare pid liveness — never weaker than the pre-fix behavior.
+ */
+export function isLeaseOwnerAlive(pid: number, ownerToken: string): boolean {
+  if (!isPidAlive(pid)) return false;
+  const m = /^own_(\d+)_([0-9]+)_.+$/.exec(ownerToken);
+  if (!m) return true; // legacy token shape: conservative bare-pid semantics
+  const embeddedPid = Number(m[1]);
+  if (embeddedPid !== pid) return true; // malformed embedding — conservative
+  const currentTicks = processStartTicks(pid);
+  if (currentTicks === null) return true; // cannot corroborate — conservative
+  // exact instance match required: divergence means the pid was recycled after the owner died
+  return currentTicks === m[2];
+}
+
 /** Every record must be a registered type; certificate-carrying ones must verify against their epoch claims. */
 function assertCanonicalWireType(domain: 'journal' | 'control' | 'event', type: string): void {
   if (!RecordTypeRegistry.isCanonicalQualifiedType(type)) {
@@ -1750,7 +1787,13 @@ export class LocalOfflineEngine {
   ): PreparedTxnContext {
     assertStagedTransactionContracts(spec);
     const txnId = newId('txn', 10);
-    const ownerToken = newId('own', 12);
+    // bind the token to this process INSTANCE (pid+starttime): bare pid liveness cannot
+    // distinguish a recycled pid from the genuine owner, and a dead owner whose pid was
+    // reused otherwise wedges its streams permanently (crash + pid recycle needs no attacker)
+    const selfTicks = processStartTicks(process.pid);
+    const ownerToken = selfTicks !== null
+      ? `own_${process.pid}_${selfTicks}_${newId('own', 12)}`
+      : newId('own', 12);
     const nowIso = this.clock.wallIso();
     const leaseUntilNs = (
       this.clock.monotonicNs() +
@@ -1779,6 +1822,7 @@ export class LocalOfflineEngine {
               boot_epoch: string;
               lease_state: string;
               pid: number;
+              owner_token: string;
             }
           | undefined;
         if (existingLease) {
@@ -1796,7 +1840,7 @@ export class LocalOfflineEngine {
               existingLease.clock_domain_id,
               existingLease.boot_epoch,
             ) ?? false);
-          const ownerAlive = isPidAlive(existingLease.pid);
+          const ownerAlive = isLeaseOwnerAlive(existingLease.pid, existingLease.owner_token);
           const expired =
             !uncertain &&
             !bootChanged &&

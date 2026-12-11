@@ -414,7 +414,10 @@ export function formatInjectionBlock(ranked: readonly ScoredMemory[]): string {
     // immune but must keep the data/instruction boundary maximally visible: fence
     // every entry, flatten embedded newlines so content cannot escape its fence
     // and visually impersonate scaffolding structure.
-    let safeContent = (entry.content ?? '').replace(/\s+/g, ' ').trim();
+    // xiaob s2 round-5: same fence-escape hole as the coordination channel — the newline
+    // flattening above claims fence integrity but quotes were never neutralized, so
+    // content carrying """ broke out of the data fence on the recall path too.
+    let safeContent = (entry.content ?? '').replace(/\s+/g, ' ').replace(/"/g, "'").trim();
     if (safeContent.length > INJECTION_ENTRY_CHAR_CAP) {
       safeContent = `${safeContent.slice(0, INJECTION_ENTRY_CHAR_CAP)}… [truncated — full text in memory store]`;
     }
@@ -568,7 +571,14 @@ export function formatCoordinationSection(entries: readonly CoordinationEntryLik
   let budget = COORDINATION_CHAR_CAP;
   let omitted = 0;
   for (const e of entries) {
-    let safe = (e.content ?? '').replace(/\s+/g, ' ').trim();
+    // xiaob s2 round-5: the sanitizer must neutralize the fence, not censor the data.
+    // Whitespace collapse alone left `"""` intact — content carrying triple-quotes closed
+    // the DATA fence early and its tail read as instructions OUTSIDE the frame, riding the
+    // guaranteed channel into every prompt (device_verified passes the trust allow-list —
+    // the exact tier a compromised-but-pinned fleet member holds). Double-quotes become
+    // single in the RENDERING only; the stored memory is untouched (lossless doctrine —
+    // this is display-layer frame hygiene, not data alteration).
+    let safe = (e.content ?? '').replace(/\s+/g, ' ').replace(/"/g, "'").trim();
     if (safe.length > 200) safe = `${safe.slice(0, 200)}…`;
     const conflictNote = e.conflicted ? ' [CONFLICTED — unresolved divergent revisions]' : '';
     const tierNote = e.trust_tier ? `, trust=${e.trust_tier}` : "";
