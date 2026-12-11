@@ -148,17 +148,6 @@ const TOOLS = [
     },
   },
   {
-    name: 'memory_hardware_upgrade',
-    description: 'Adversarial-grade memory upgrade via hardware-bound ceremony (WebAuthn). Unlike memory_confirm_upgrade (typed YES — anti-dumb only), this path is unforgeable by you or any software: the operator must physically touch their security key / biometric. Calling this tool STARTS the ceremony — it opens a localhost page on the operator machine showing the exact memory content; the operator reads and touches. You cannot complete, influence, or fake any part of it. Requires prior one-time enrollment.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        memory_id: { type: 'string' },
-      },
-      required: ['memory_id'],
-    },
-  },
-  {
     name: 'memory_recall',
     description: 'Actively search memories relevant to a query. Prefer memory_inject for input-triggered passive recall.',
     inputSchema: {
@@ -508,8 +497,9 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
           // upgrade BY DESIGN (owner_self bypasses the 800 cap it rode in on); the tier
           // ceiling does NOT contain a forged upgrade. The ceremony's entire value is
           // making mistaken upgrades/non-upgrades impossible for weak models and vague
-          // users: exact uppercase YES or nothing, fail-closed. Adversarial-grade upgrade
-          // exists only through memory_hardware_upgrade (physical touch unforgeable).
+          // users: exact uppercase YES or nothing, fail-closed. (The WebAuthn hardware path
+          // was removed as over-engineering for a personal memory bank — typed YES is the
+          // only ceremony now, honestly scoped anti-dumb.)
           if (args.confirmation !== 'YES') {
             return textResult('not upgraded — confirmation must be exactly uppercase YES; anything else means NO. This is fail-closed by design.', true);
           }
@@ -529,57 +519,6 @@ export function createMemoryMcpHandler(bank: MemoryBank, homeDir?: string, engin
             source: 'user-confirmed',
           });
           return textResult(`upgraded ${mid} -> revision ${u.revision}: now owner_self tier, eligible for the critical floor. The user confirmed this exact content with YES.`);
-        }
-        case 'memory_hardware_upgrade': {
-          const mid = String(args.memory_id ?? '');
-          if (!homeDir) {
-            return textResult('hardware ceremony unavailable — server started without a home directory binding', true);
-          }
-          const home = homeDir;
-          const current = bank.read(mid);
-          if (!current || !current.content) {
-            return textResult(`not upgraded — memory ${mid} missing or forgotten`, true);
-          }
-          // hardware ceremony (memory-hardware-ceremony-design): the bank starts a one-shot
-          // localhost server and the operator completes the physical ceremony in their browser.
-          // The model's only capability here is INITIATION — completion requires the touch.
-          const { startCeremonyServer } = await import('./hwcert-server.js');
-          const outcome = await new Promise<{ ok: boolean; error?: string; url?: string }>((resolve) => {
-            let settled = false;
-            try {
-              const srv = startCeremonyServer({
-                bank,
-                homeDir: home,
-                mode: 'upgrade',
-                memoryId: mid,
-                onComplete: (r) => {
-                  if (!settled) {
-                    settled = true;
-                    setTimeout(() => srv.close(), 2000);
-                    resolve({ ...r, url: srv.url });
-                  }
-                },
-              });
-              // best-effort browser launch on the operator host — failure is non-fatal,
-              // the URL is reported either way so the operator can open it manually
-              const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open';
-              const openerArgs = process.platform === 'win32' ? ['/c', 'start', srv.url] : [srv.url];
-              try { execFile(opener, openerArgs, () => {}); } catch { /* non-fatal */ }
-              setTimeout(() => {
-                if (!settled) {
-                  settled = true;
-                  srv.close();
-                  resolve({ ok: false, error: 'ceremony timed out after 120s — operator did not complete', url: srv.url });
-                }
-              }, 120000);
-            } catch (err) {
-              resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
-            }
-          });
-          if (outcome.ok) {
-            return textResult(`hardware upgrade complete: ${mid} is now human_authority tier with hardware_webauthn evidence — adversarial-grade, unforgeable by any software including you.`);
-          }
-          return textResult(`ceremony not completed: ${outcome.error}. The operator may retry — initiation is harmless, only a physical touch completes an upgrade.`, true);
         }
         case 'memory_recall': {
           const { ranked } = await rankWithOptionalSemantic(bank, String(args.query ?? ''), typeof args.top_k === 'number' ? args.top_k : 5, homeDir, scanSpaces, engine);

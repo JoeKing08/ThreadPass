@@ -55,8 +55,6 @@ export interface MemWritePayload {
    */
   confirmation_proof?: import('../core/types.js').ConfirmationProof;
   delegation_cert?: import('./trust.js').DelegationCertificate;
-  /** Hardware-bound upgrade evidence (memory-hardware-ceremony-design.md) — rides the rewrite payload. */
-  hardware_proof?: import('./hwcert.js').HardwareProof;
 }
 
 export interface MemUpdatePayload extends MemWritePayload {

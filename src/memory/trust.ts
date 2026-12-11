@@ -5,7 +5,6 @@
  * time, never stored. A stored tier is a claim; a derived tier is evidence.
  */
 import crypto from 'node:crypto';
-import { verifyAssertion as verifyHwAssertion } from './hwcert.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalJson, sha256Hex } from '../core/canonical.js';
@@ -183,8 +182,6 @@ export function deriveMemoryTrustTier(inputs: {
   spaceId: string;
   ownDeviceId: string;
   delegationCert?: DelegationCertificate;
-  hardwareProof?: import('./hwcert.js').HardwareProof;
-  hardwareCredentials?: readonly import('./hwcert.js').HardwareCredential[];
   operationKind?: string;
   committedAt?: string;
   /**
@@ -336,30 +333,6 @@ export function deriveMemoryTrustTier(inputs: {
   // can distinguish ceremony strength. Replay needs no scan-time nonce state: the challenge
   // binds memory_id+content hash+nonce, so reuse on different content or memory fails the
   // binding equality, and reuse on identical content is semantically the same act.
-  const hp = inputs.hardwareProof;
-  if (hp && inputs.decryptedContent !== null) {
-    const cred = (inputs.hardwareCredentials ?? []).find((c) => c.credential_id === hp.credential_id);
-    if (cred) {
-      // lazy import avoidance: verification lives in hwcert but is pure — inline call via require-style import
-      const verdict = verifyHwAssertion({
-        proof: hp,
-        credential: cred,
-        memory_id: inputs.memoryId ?? '',
-        plaintext_sha256: sha256Hex(inputs.decryptedContent),
-      });
-      if (verdict.ok && inputs.memoryId) {
-        return {
-          tier: 'human_authority',
-          signer_device_id: signerId,
-          key_status: keyStatus,
-          proof_present: true,
-          confirmation_proof_present: inputs.confirmationProof !== undefined,
-          evidence_kind: 'hardware_webauthn',
-        };
-      }
-    }
-    // a hardware proof present but unverifiable is evidence-corrupted — degrade continues below
-  }
 
   // human_authority: operator confirmation proof with VALID signature from a trusted-active
   // signer AND content binding equal to THIS revision's decrypted plaintext hash (xiaob Q1 —

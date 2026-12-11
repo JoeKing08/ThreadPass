@@ -1,5 +1,7 @@
 # Hardware-Bound Upgrade Ceremony — concept design v1 (draft for adversarial review)
 
+**Status: SUPERSEDED / REMOVED (2026-12-11)** — the entire WebAuthn hardware ceremony machinery (hwcert.ts, hwcert-server.ts, memory_hardware_upgrade MCP tool) was removed by owner decision as over-engineering for a personal memory bank. The typed-YES confirmation path (anti-dumb, honestly scoped) remains the only ceremony. This document is kept as design history — the threat analysis in §1-2 stays accurate; the remedy was judged disproportionate to the deployment shape.
+
 Status: DRAFT — xiaoC authored, xiaoB adversarial review pending. Ledger item R2:
 the YES/NO ceremony is honestly scoped anti-dumb (charter §11 after the honesty fix),
 and this document designs the missing adversarial-grade upgrade path.

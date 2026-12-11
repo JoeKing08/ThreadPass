@@ -38,7 +38,6 @@ import {
   type MemoryTrustEvidence,
   type MemoryTrustTier,
 } from './trust.js';
-import { loadHardwareCredentials as hwcertLoadCredentials, consumeCeremony as hwcertConsumeCeremony, issueCeremony as hwcertIssueCeremony, verifyAssertion as hwcertVerifyAssertion, peekCeremony as hwcertPeekCeremony } from './hwcert.js';
 import { loadTrustedDeviceKeys, verifyCanonicalObjectSignature } from '../profile/local-offline/crypto-keys.js';
 
 export class MemoryConflictError extends Error {
@@ -106,8 +105,6 @@ export interface MemoryWriteSpec {
     identity: import('../profile/local-offline/crypto-keys.js').LocalDeviceIdentity;
     cert: import('./trust.js').DelegationCertificate;
   };
-  /** Hardware ceremony proof (memory-hardware-ceremony-design) — upgrade path evidence. */
-  hardware_proof?: import('./hwcert.js').HardwareProof;
 }
 
 export interface MemoryScanFilter {
@@ -478,29 +475,6 @@ export class MemoryBank {
       assertDelegationClockValid(spec.delegation.cert);
       payload.delegation_cert = spec.delegation.cert;
     }
-    if (spec.hardware_proof) {
-      if (spec.delegation) {
-        throw new Error('hardware proof on a delegated write is a mixed-evidence shape — rejected');
-      }
-      // round-5 containment: hardware proofs may enter the immutable record ONLY through
-      // completeHardwareUpgrade, which verifies the assertion cryptographically, binds it
-      // to the exact plaintext, and consumes the single-use nonce BEFORE writing. The raw
-      // update path previously carried ANY proof through unverified — junk evidence could
-      // enter history, and worse, a legitimately minted proof could be replayed onto a
-      // later identical-content resurrection revision without any fresh physical actuation
-      // (the nonce consumption wall only ever guarded the ceremony path). Scan is stateless
-      // and cannot enforce freshness — so the write path is the only wall, and it must be
-      // total. Replay-on-identical-content at scan time remains a documented physics limit
-      // for SYNCED history replication (which is ledger copy, not a new write — unaffected).
-      if (!internal?.ceremonyCompletion) {
-        throw new Error(
-          'hardware_proof writes must go through completeHardwareUpgrade — the ceremony path is the only ' +
-          'channel that verifies the assertion and consumes the nonce. Carrying proofs through raw update ' +
-          'would let stale or junk evidence enter the immutable record without any physical actuation',
-        );
-      }
-      payload.hardware_proof = spec.hardware_proof;
-    }
     const res = this.commitMemRecords(
       [payload],
       spec.delegation ? { signer_override: spec.delegation.identity } : undefined,
@@ -793,77 +767,6 @@ export class MemoryBank {
   }
 
   /**
-   * Hardware ceremony step 1 (memory-hardware-ceremony-design): issue the challenge. Serial
-   * enforced — a second begin while one is pending throws, so the operator can never be
-   * ambiguous about which memory a touch confirms (xiaob D2). Reads the CURRENT content:
-   * the challenge binds what the operator will be shown in the ceremony UI.
-   */
-  beginHardwareUpgrade(memoryId: string): { nonce: string; issued_at: string; challenge: string; content: string } {
-    const entry = this.read(memoryId);
-    if (!entry || entry.content === undefined || entry.content === null) {
-      throw new Error(`memory ${memoryId} not found or content unreadable — nothing to upgrade`);
-    }
-    const content_sha256 = sha256Hex(entry.content);
-    const issued = hwcertIssueCeremony(this.engine.homeDir, { memory_id: memoryId, content_sha256 });
-    return { ...issued, content: entry.content };
-  }
-
-  /**
-   * Hardware ceremony step 2: consume the pending ceremony and rewrite the content VERBATIM
-   * carrying the hardware proof. The proof's nonce/issued_at must equal the consumed ceremony
-   * values — a mismatch means the assertion was minted for a different challenge. Write-time
-   * consumption is the freshness wall; scan-time binding equality is the second, stateless wall.
-   */
-  completeHardwareUpgrade(
-    memoryId: string,
-    proof: import('./hwcert.js').HardwareProof,
-  ): { memory_id: string; revision: number; txn_id: string } {
-    // verify-before-consume (round-6): the previous consume-FIRST order was a nonce-burn
-    // DoS — the model holds the ceremony URL+token (returned in the MCP tool result) and
-    // could POST junk proofs that consumed the nonce without writing, burning the operator's
-    // in-flight touch and making hardware upgrade impossible while the model is active.
-    // Only a cryptographically VALID proof — which requires the physical touch — may consume.
-    const pending = hwcertPeekCeremony(this.engine.homeDir, memoryId); // throws if none pending
-    if (proof.nonce !== pending.nonce || proof.issued_at !== pending.issued_at) {
-      throw new Error('hardware proof does not match the pending ceremony — wrong challenge');
-    }
-    const entry = this.read(memoryId);
-    if (!entry || entry.content == null) {
-      throw new Error(`memory ${memoryId} unreadable at completion time`);
-    }
-    // write-time verification (r6 self-scan): completion previously committed the rewrite
-    // WITHOUT verifying the proof cryptographically — a garbage proof minted a junk revision
-    // (scan-time downgrade visibility polluted, revision spam). The ceremony is fail-closed
-    // honest: invalid assertions never enter the immutable record at all.
-    const cred = this.hwCredentials().find((c) => c.credential_id === proof.credential_id);
-    if (!cred) {
-      throw new Error(`hardware proof references unenrolled credential ${proof.credential_id} — refusing to commit`);
-    }
-    const verdict = hwcertVerifyAssertion({
-      proof,
-      credential: cred,
-      memory_id: memoryId,
-      plaintext_sha256: sha256Hex(entry.content),
-    });
-    if (!verdict.ok) {
-      throw new Error(`hardware proof invalid — refusing to commit junk revision: ${verdict.failure ?? 'verification failed'}`);
-    }
-    // consumption is the point of no return: everything verifiable has verified. A write
-    // failure after this burns a valid ceremony (operator re-touches) — rare and honest,
-    // the inverse ordering was exploitable.
-    hwcertConsumeCeremony(this.engine.homeDir, memoryId);
-    // verbatim rewrite WITHOUT delegation — the owner device signs, exactly like the typed-YES path
-    return this.update(
-      memoryId,
-      {
-        content: entry.content,
-        hardware_proof: proof,
-      },
-      { ceremonyCompletion: true },
-    );
-  }
-
-  /**
    * Owner-side endorsement write (r4 endorsement ruling): the operator's init ceremony
    * commits a mem:endorse record embedding the cert identity. Signed by the engine identity
    * — which IS the owner key on the operator's node — making the endorsement unforgeable.
@@ -886,14 +789,6 @@ export class MemoryBank {
     return [...new Set(endorsements.map((e) => e.payload.delegate_device_id))];
   }
 
-  private hwCredsCache: import('./hwcert.js').HardwareCredential[] | null = null;
-  private hwCredentials(): import('./hwcert.js').HardwareCredential[] {
-    if (this.hwCredsCache === null) {
-      this.hwCredsCache = hwcertLoadCredentials(this.engine.homeDir);
-    }
-    return this.hwCredsCache;
-  }
-
   private deriveTrust(
     commitTxnId: string | undefined,
     confirmationProof: import('../core/types.js').ConfirmationProof | undefined,
@@ -902,7 +797,6 @@ export class MemoryBank {
     trustedKeys: readonly import('../core/types.js').TrustedDeviceKey[],
     extra?: {
       delegationCert?: import('./trust.js').DelegationCertificate;
-      hardwareProof?: import('./hwcert.js').HardwareProof;
       memoryId?: string;
       operationKind?: string;
       committedAt?: string;
@@ -929,8 +823,6 @@ export class MemoryBank {
       confirmationProof,
       decryptedContent,
       trustedKeys,
-      ...(extra?.hardwareProof ? { hardwareProof: extra.hardwareProof } : {}),
-      hardwareCredentials: this.hwCredentials(),
       ...(extra?.memoryId ? { memoryId: extra.memoryId } : {}),
       namespaceId: this.namespaceId,
       spaceId: this.spaceId,
@@ -1192,7 +1084,6 @@ export class MemoryBank {
         node.control_id,
         this.deriveTrust(node.commit_txn_id, node.payload.confirmation_proof, nodeContent, proofCache, trustedKeys, {
           ...(node.payload.delegation_cert ? { delegationCert: node.payload.delegation_cert } : {}),
-          ...(node.payload.hardware_proof ? { hardwareProof: node.payload.hardware_proof } : {}),
           memoryId: node.payload.memory_id,
           operationKind: node.payload.type,
           committedAt: node.recorded_at,
@@ -1215,7 +1106,6 @@ export class MemoryBank {
       trustedKeys,
       {
         ...(latest.payload.delegation_cert ? { delegationCert: latest.payload.delegation_cert } : {}),
-        ...(latest.payload.hardware_proof ? { hardwareProof: latest.payload.hardware_proof } : {}),
         memoryId: latest.payload.memory_id,
         operationKind: latest.payload.type,
         committedAt: latest.recorded_at,
@@ -1678,7 +1568,6 @@ export class MemoryBank {
           trustedKeys,
           {
             ...(node.payload.delegation_cert ? { delegationCert: node.payload.delegation_cert } : {}),
-            ...(node.payload.hardware_proof ? { hardwareProof: node.payload.hardware_proof } : {}),
             memoryId: node.payload.memory_id,
             operationKind: node.payload.type,
             committedAt: node.recorded_at,
@@ -1750,7 +1639,6 @@ export class MemoryBank {
           trustedKeys,
           {
             ...(p.delegation_cert ? { delegationCert: p.delegation_cert } : {}),
-            ...(p.hardware_proof ? { hardwareProof: p.hardware_proof } : {}),
             memoryId: p.memory_id,
             operationKind: p.type,
             committedAt: node.recorded_at,
