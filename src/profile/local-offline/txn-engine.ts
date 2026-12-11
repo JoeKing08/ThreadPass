@@ -62,6 +62,7 @@ import {
   pinTrustedDeviceKey,
   resolveMachineFingerprint,
   signCommitIntentProof,
+  verifyCanonicalObjectSignature,
   verifyCommitIntentProofCryptographicBinding,
   verifyCommitIntentProofSignature,
   type LocalDeviceIdentity,
@@ -1300,6 +1301,84 @@ function collectSpecConfirmationProofs(
     }
   }
   return [...byNonce.values()];
+}
+
+/**
+ * Policy-lattice enforcement audit finding (2026-12-11): a confirmation proof is the certificate
+ * behind every external_authority certified fact, yet the commit machine historically checked
+ * only its PRESENCE and nonce uniqueness — never its validity. A proof-shaped blob with a random
+ * signature and a never-pinned signer committed certified facts and passed fsck as verified.
+ * Baseline §0.1.2.1: certified takes effect ONLY with the arbiter's valid certificate — so every
+ * proof must be cryptographically self-consistent AND signed by a currently-active pinned device
+ * of this namespace. Content binding (what the proof attests to) remains the type verifier's
+ * application-layer duty; these three checks are the engine-level floor without which the rest
+ * is decorative. hmac_hex-only proofs are channel-verified shapes the engine cannot adjudicate —
+ * they pass through to the type verifier, but a proof with NO cryptographic material at all is
+ * a bare assertion and can certify nothing.
+ */
+function assertConfirmationProofCryptographicallyValid(
+  proof: ConfirmationProof,
+  trustedKeys: readonly TrustedDeviceKey[],
+  namespaceId: string,
+  spaceId: string,
+): void {
+  const hasSigMaterial = Boolean(proof.signature_b64 || proof.public_key_spki_b64 || proof.signer_device_id);
+  if (!hasSigMaterial) {
+    if (!proof.hmac_hex) {
+      throw new CommitConflictError(
+        `Confirmation proof nonce ${proof.nonce} carries no cryptographic material at all — a bare assertion cannot certify anything`,
+      );
+    }
+    return;
+  }
+  if (!proof.signature_b64 || !proof.public_key_spki_b64 || !proof.signer_device_id) {
+    throw new CommitConflictError(
+      `Confirmation proof nonce ${proof.nonce} carries partial signature material — all of signature_b64, public_key_spki_b64 and signer_device_id are required`,
+    );
+  }
+  if (!verifyCanonicalObjectSignature(proof, proof.public_key_spki_b64)) {
+    throw new CommitConflictError(
+      `Confirmation proof nonce ${proof.nonce} has an invalid Ed25519 signature — the certificate is self-inconsistent garbage, not evidence`,
+    );
+  }
+  const entry = trustedKeys.find(
+    (k) => k.device_id === proof.signer_device_id && k.namespace_id === namespaceId && k.space_id === spaceId,
+  ) ?? trustedKeys.find(
+    (k) => k.device_id === proof.signer_device_id && k.namespace_id === namespaceId && k.space_id === undefined,
+  );
+  if (!entry) {
+    throw new CommitConflictError(
+      `Confirmation proof nonce ${proof.nonce} signer device ${proof.signer_device_id} is not pinned in trusted_device_keys for namespace ${namespaceId} — an arbitrary self-generated keypair cannot certify`,
+    );
+  }
+  if (entry.public_key_spki_b64 !== proof.public_key_spki_b64) {
+    throw new CommitConflictError(
+      `Confirmation proof nonce ${proof.nonce} key material does not match the pinned entry for device ${proof.signer_device_id}`,
+    );
+  }
+  if (entry.status !== 'active') {
+    throw new CommitConflictError(
+      `Confirmation proof nonce ${proof.nonce} signer device ${proof.signer_device_id} is pinned but ${entry.status} — only active keys may certify new facts`,
+    );
+  }
+}
+
+/**
+ * Scan-time half of the same enforcement: signature validity of a proof over immutable committed
+ * content is crypto-static — it can never become valid later, so an invalid signature in committed
+ * history is permanent certified-fraud evidence fsck must surface. (Pinning/tier semantics are
+ * time-dependent and stay with the memory trust derivation layer.)
+ */
+function confirmationProofSignatureScanFailure(proof: ConfirmationProof): string | null {
+  const hasSigMaterial = Boolean(proof.signature_b64 || proof.public_key_spki_b64 || proof.signer_device_id);
+  if (!hasSigMaterial) return null; // hmac/absent shapes are channel-verified, not fsck's crypto domain
+  if (!proof.signature_b64 || !proof.public_key_spki_b64 || !proof.signer_device_id) {
+    return `confirmation proof nonce ${proof.nonce} carries partial signature material`;
+  }
+  if (!verifyCanonicalObjectSignature(proof, proof.public_key_spki_b64)) {
+    return `confirmation proof nonce ${proof.nonce} has an invalid Ed25519 signature in committed history — certified fraud evidence`;
+  }
+  return null;
 }
 
 export class SpaceDirLayout {
@@ -2759,6 +2838,15 @@ export class LocalOfflineEngine {
     certificate: TransactionFinalizationCertificate;
   } {
     assertSpecOperationPolicies(this.registry, spec);
+    {
+      const specProofs = collectSpecConfirmationProofs(this.registry, spec);
+      if (specProofs.length > 0) {
+        const trustedKeys = loadTrustedDeviceKeys(this.homeDir).keys;
+        for (const proof of specProofs) {
+          assertConfirmationProofCryptographicallyValid(proof, trustedKeys, namespaceId, spec.space_id);
+        }
+      }
+    }
     // signer_override: delegated sub-identity signing (docs/memory-sub-delegation-design.md).
     // Profile-layer only — core types untouched; the proof shape is already device-agnostic,
     // a delegate is simply "another device" as far as the commit machine is concerned.
@@ -4314,6 +4402,18 @@ export class LocalOfflineEngine {
             mergeObservedHlc((rec as EventRecord).hlc);
             const ep = rec.payload as EventPayload;
             const def = this.registry.find('event', ep.type);
+            const scanProofs = [
+              ...((rec as EventRecord).provenance?.confirmation_proof?.nonce ? [(rec as EventRecord).provenance.confirmation_proof as ConfirmationProof] : []),
+              ...(def?.evidence?.(ep) ?? []),
+            ];
+            for (const sp of scanProofs) {
+              const sigFail = confirmationProofSignatureScanFailure(sp);
+              if (sigFail) {
+                incompleteReason = `Shard ${s.relative_path} event ${(rec as EventRecord).event_id}: ${sigFail}`;
+                break;
+              }
+            }
+            if (incompleteReason) break;
             noteEvidence('event', def);
             trackEpochRecord('event', def, typeof rec.event_id === 'string' ? rec.event_id : undefined);
             trackUnattested('event', def, typeof rec.event_id === 'string' && fsckUnattestedPins.has(rec.event_id));
@@ -4416,6 +4516,14 @@ export class LocalOfflineEngine {
                 entry.journalEvents.push(journalEvent);
                 const def = this.registry.find('journal', journalEvent.event_type);
                 entry.snapshotBlobRefs.push(...(def?.requiredBlobRefs?.(journalEvent.data) ?? []));
+                for (const jp of def?.evidence?.(journalEvent.data) ?? []) {
+                  const sigFail = confirmationProofSignatureScanFailure(jp);
+                  if (sigFail) {
+                    incompleteReason = `Journal event ${journalEvent.journal_event_id}: ${sigFail}`;
+                    break;
+                  }
+                }
+                if (incompleteReason) break;
               }
             }
           }
